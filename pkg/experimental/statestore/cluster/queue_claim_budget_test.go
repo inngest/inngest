@@ -13,7 +13,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +30,7 @@ func TestClaimResponseBudgetMatchesWireSize(t *testing.T) {
 	for _, clientID := range []string{"", "worker", string(bytes.Repeat([]byte{'c'}, stqueue.MaxClientIDBytes))} {
 		for _, limit := range []int64{4 << 10, 1 << 20, MaxQueueBulkResponseBytes} {
 			queueBulkResponseMaxBytesOverride.Store(limit)
-			req := queuev2.ClaimBatchReq{ClientID: clientID}
+			req := queueengine.ClaimBatchReq{ClientID: clientID}
 			boundClaimResponse(&req)
 			var items []stqueue.ClaimedItem
 			var used int64
@@ -231,7 +230,7 @@ var claimBudgetKinds = []string{"ClaimBatch", "ClaimBatchProvisional", "ClaimWor
 // TestNodeQueueV2ClaimRPCsStayWithinResponseLimit drains a pointer whose due
 // jobs are larger than one response through each claim RPC.  the leases outlive
 // the test, so each job must arrive exactly once without an expired lease.
-func TestNodeQueueV2ClaimRPCsStayWithinResponseLimit(t *testing.T) {
+func TestNodeQueueClaimRPCsStayWithinResponseLimit(t *testing.T) {
 	c := newClaimBudgetCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -271,7 +270,7 @@ func TestNodeQueueV2ClaimRPCsStayWithinResponseLimit(t *testing.T) {
 // TestNodeQueueV2ParkedClaimsShareLargePointer parks several long polls and
 // then adds more jobs than one response can carry.  each parked call must get
 // a part of the pointer.
-func TestNodeQueueV2ParkedClaimsShareLargePointer(t *testing.T) {
+func TestNodeQueueParkedClaimsShareLargePointer(t *testing.T) {
 	c := newClaimBudgetCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -315,7 +314,7 @@ func TestNodeQueueV2ParkedClaimsShareLargePointer(t *testing.T) {
 // while a claim waits for read credit, so the claim is built with the old
 // budget and cannot be sent.  the leases outlive the test, so the jobs are only
 // claimable again if the failed call returned them.
-func TestNodeQueueV2OversizeClaimResponseReleasesLeases(t *testing.T) {
+func TestNodeQueueOversizeClaimResponseReleasesLeases(t *testing.T) {
 	c := newClaimBudgetCluster(t)
 	for n, kind := range claimBudgetKinds {
 		t.Run(kind, func(t *testing.T) {
@@ -387,7 +386,7 @@ func TestNodeQueueV2OversizeClaimResponseReleasesLeases(t *testing.T) {
 
 // TestNodeQueueV2ReleaseUnsentClaimKeepsOtherLeases releases one claim and
 // checks that a second claim on the same pointer keeps its leases.
-func TestNodeQueueV2ReleaseUnsentClaimKeepsOtherLeases(t *testing.T) {
+func TestNodeQueueReleaseUnsentClaimKeepsOtherLeases(t *testing.T) {
 	c := newClaimBudgetCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -404,7 +403,7 @@ func TestNodeQueueV2ReleaseUnsentClaimKeepsOtherLeases(t *testing.T) {
 			epoch, active := c.qg.partition(pid).activePrimaryEpoch()
 			require.True(t, active)
 			claim := func(max int) []stqueue.ClaimedItem {
-				resp, err := c.qg.ClaimBatch(ctx, pid, epoch, queuev2.ClaimBatchReq{Pointer: ptr, MaxItems: max, LeaseTTLMS: 600_000, Provisional: provisional, ClientID: "w"})
+				resp, err := c.qg.ClaimBatch(ctx, pid, epoch, queueengine.ClaimBatchReq{Pointer: ptr, MaxItems: max, LeaseTTLMS: 600_000, Provisional: provisional, ClientID: "w"})
 				require.NoError(t, err)
 				return convertClaimedItems(resp.Items, c.clk.NowMS())
 			}

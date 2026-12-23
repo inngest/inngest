@@ -113,7 +113,7 @@ var (
 // NewEmbedded creates a self-contained ssqueue.Shard.
 //
 // Pass dir == "" for a zero-disk in-memory shard ideal for unit tests.
-// Pass a directory path for a durable shard backed by WAL + coldqueue +
+// Pass a directory path for a durable shard backed by WAL + coldlog/coldstore +
 // file-backed KV state that recovers cleanly across restarts.
 func NewEmbedded(dir string, opts ...Option) (*Shard, error) {
 	o := applyOptions(opts)

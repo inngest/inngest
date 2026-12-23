@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -90,9 +91,9 @@ func TestQueueLeaseBatch_DirectPrimaryFollowerRedirectAndReplication(t *testing.
 	require.Equal(t, sr0.Primary, npErr.PrimaryNode)
 
 	// 2. Client call succeeds via primary in 1 WAL record (LSN += 1) and replicates to follower!
-	primaryTbl := tc.nodes[sr0.Primary].QueueShard(sid0).Table()
-	followerTbl := tc.nodes[followerID].QueueShard(sid0).Table()
-	lsnBeforeConfirm := primaryTbl.AppliedLSN()
+	primaryQG := tc.nodes[sr0.Primary].QueueGroup(sid0)
+	followerQG := tc.nodes[followerID].QueueGroup(sid0)
+	lsnBeforeConfirm := primaryQG.AppliedLSN()
 
 	cResp, err := c.QueueConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{Items: confirmReqs})
 	require.NoError(t, err)
@@ -101,15 +102,15 @@ func TestQueueLeaseBatch_DirectPrimaryFollowerRedirectAndReplication(t *testing.
 		require.NoError(t, r.Err, "confirm[%d]", i)
 		require.Greater(t, r.LeaseExpiresAtMS, nowMS)
 	}
-	require.Equal(t, lsnBeforeConfirm+1, primaryTbl.AppliedLSN(), "ConfirmLeaseBatch must write exactly 1 WAL record")
+	require.Equal(t, lsnBeforeConfirm+1, primaryQG.AppliedLSN(), "ConfirmLeaseBatch must write exactly 1 WAL record")
 
 	// Wait for follower replication to apply the batch confirm LSN.
-	confirmLSN := primaryTbl.AppliedLSN()
+	confirmLSN := primaryQG.AppliedLSN()
 	require.Eventually(t, func() bool {
-		return followerTbl.AppliedLSN() >= confirmLSN
+		return followerQG.AppliedLSN() >= confirmLSN
 	}, 5*time.Second, 10*time.Millisecond, "follower must replicate ConfirmLeaseBatch WAL record")
 	for i, it := range cl.Items {
-		st, gErr := followerTbl.GetItem(ctx, it.ItemIDHash)
+		st, gErr := queueGroupGetTestItem(ctx, t, tbl, followerQG, g0, it.ItemIDHash)
 		require.NoError(t, gErr)
 		require.False(t, st.Provisional, "follower item[%d] must be confirmed", i)
 		require.Equal(t, cResp.Results[i].LeaseExpiresAtMS, st.LeaseExpiresAtMS)
@@ -136,21 +137,21 @@ func TestQueueLeaseBatch_DirectPrimaryFollowerRedirectAndReplication(t *testing.
 	require.NoError(t, err)
 	require.ErrorAs(t, DecodeWireError(folAckResp.Err), &npErr, "follower must reject AckLeaseBatch with NotPrimaryError")
 
-	lsnBeforeAck := primaryTbl.AppliedLSN()
+	lsnBeforeAck := primaryQG.AppliedLSN()
 	aResp, err := c.QueueAckLeaseBatch(ctx, stqueue.AckLeaseBatchReq{Items: ackReqs})
 	require.NoError(t, err)
 	require.Len(t, aResp.Results, n)
 	for i, r := range aResp.Results {
 		require.NoError(t, r.Err, "ack[%d]", i)
 	}
-	require.Equal(t, lsnBeforeAck+1, primaryTbl.AppliedLSN(), "AckLeaseBatch must write exactly 1 WAL record")
+	require.Equal(t, lsnBeforeAck+1, primaryQG.AppliedLSN(), "AckLeaseBatch must write exactly 1 WAL record")
 
-	ackLSN := primaryTbl.AppliedLSN()
+	ackLSN := primaryQG.AppliedLSN()
 	require.Eventually(t, func() bool {
-		return followerTbl.AppliedLSN() >= ackLSN
+		return followerQG.AppliedLSN() >= ackLSN
 	}, 5*time.Second, 10*time.Millisecond, "follower must replicate AckLeaseBatch WAL record")
 	for _, it := range cl.Items {
-		_, gErr := followerTbl.GetItem(ctx, it.ItemIDHash)
+		_, gErr := queueGroupGetTestItem(ctx, t, tbl, followerQG, g0, it.ItemIDHash)
 		require.ErrorIs(t, gErr, stqueue.ErrNotFound)
 	}
 }
@@ -379,7 +380,7 @@ func TestQueueLeaseBatch_ServerRejectsMisroutedTokenAndDuplicateHashConsistency(
 	// Verify the item is still provisional (was not confirmed by the duplicate entry).
 	sr1, ok := tbl.Shard(sid1)
 	require.True(t, ok)
-	st, err := tc.nodes[sr1.Primary].QueueShard(sid1).Table().GetItem(ctx, it.ItemIDHash)
+	st, err := queueGroupGetTestItem(ctx, t, tbl, tc.nodes[sr1.Primary].QueueGroup(sid1), g1, it.ItemIDHash)
 	require.NoError(t, err)
 	require.True(t, st.Provisional)
 
@@ -509,21 +510,27 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 		require.NoError(t, err)
 	}
 
-	// the primary can append a tracker digest between client requests.
+	// the primary can append a replica digest between client requests.
 	// count the other WAL records so a digest cannot hide an extra park record.
 	primary := tc.nodes[sr0.Primary]
 	w := primary.WALCoordinatorForShard(sid0).WAL()
-	from := primary.QueueShard(sid0).DurableLSN() + 1
+	from := primary.QueueGroup(sid0).DurableLSN() + 1
 	checkRecords := func(want int) {
 		t.Helper()
 		records := 0
 		require.NoError(t, w.ReplayShard(sid0, from, func(rec wal.Record) error {
-			require.Equal(t, wal.RecQueueOp, rec.Type)
-			ops, err := queueengine.DecodeMutations(nil, rec.Payload)
+			if rec.Type != wal.RecPartitionBatch {
+				return nil
+			}
+			env, err := partition.DecodeEnvelope(rec.Payload, false)
 			if err != nil {
 				return err
 			}
-			if len(ops) == 1 && ops[0].Op == queueengine.OpTrackerDigest {
+			ops, err := queueengine.DecodeBatchOps(env.Payload)
+			if err != nil {
+				return err
+			}
+			if len(ops) == 1 && ops[0].Kind == queueengine.OpReplicaDigest {
 				return nil
 			}
 			records++

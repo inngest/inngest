@@ -21,7 +21,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -208,7 +208,7 @@ func (r *ckptFloorRandomRig) openGroup() error {
 		PebbleDB:             r.pool.DBForGroup(1),
 		PebbleFS:             r.d.pebbleFS(),
 		Clock:                r.clk,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		ColdLogDisableAdvise: true,
 		ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
 			r.d.mu.Lock()

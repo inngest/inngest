@@ -11,7 +11,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
@@ -59,7 +59,7 @@ func TestQueueGroupSingleCutCrashRecoveryAndEarlyCheckpoint(t *testing.T) {
 	// Claim and ack half of the pre-checkpoint cold items, flush Pebble WITHOUT
 	// checkpointing, and verify PendingCutSize grows while pre-cut rows stay intact.
 	clk.Advance(2 * time.Minute)
-	cl, err := p.qv2.ClaimBatch(ctx, queuev2.ClaimBatchReq{
+	cl, err := p.qv2.ClaimBatch(ctx, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   6,
 		LeaseTTLMS: 30_000,
@@ -68,7 +68,7 @@ func TestQueueGroupSingleCutCrashRecoveryAndEarlyCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, cl.Items, 6)
 	for _, it := range cl.Items {
-		require.NoError(t, p.qv2.AckLease(ctx, queuev2.AckLeaseReq{
+		require.NoError(t, p.qv2.AckLease(ctx, queueengine.AckLeaseReq{
 			ItemKey:  it.ItemKey,
 			Token:    it.Token,
 			ClientID: "c1",
@@ -107,7 +107,7 @@ func TestQueueGroupSingleCutCrashRecoveryAndEarlyCheckpoint(t *testing.T) {
 
 	// Verify PendingCutSize threshold triggers HasMaintenanceWork and early Checkpoint in RunColdGC.
 	node.group.pendingCutCheckpointThreshold = 4
-	cl2, err := p.qv2.ClaimBatch(ctx, queuev2.ClaimBatchReq{
+	cl2, err := p.qv2.ClaimBatch(ctx, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   6,
 		LeaseTTLMS: 30_000,
@@ -116,7 +116,7 @@ func TestQueueGroupSingleCutCrashRecoveryAndEarlyCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, cl2.Items, 6)
 	for _, it := range cl2.Items {
-		require.NoError(t, p.qv2.AckLease(ctx, queuev2.AckLeaseReq{
+		require.NoError(t, p.qv2.AckLease(ctx, queueengine.AckLeaseReq{
 			ItemKey:  it.ItemKey,
 			Token:    it.Token,
 			ClientID: "c1",

@@ -20,10 +20,10 @@ import (
 func TestQueueApplyCompleteTraceBeforeFinishAck(t *testing.T) {
 	clk := sim.NewSimClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))
 	const shardID uint32 = 339
-	sh, _, _ := openTestQueueShard(t, clk, shardID, 33_901, false, func(c *QueueShardConfig) {
+	sh, _, _ := openTestQueueGroup(t, clk, shardID, 33_901, false, func(c *QueueGroupConfig) {
 		c.StartFenced = false
 		c.CommitTracking = false
-		c.AutoPersist = true
+		c.DeferEngineApply = false
 	})
 	sh.Unfence(1)
 
@@ -57,7 +57,7 @@ func TestQueueApplyCompleteTraceBeforeFinishAck(t *testing.T) {
 	})
 	t.Cleanup(func() { sim.SetPointHook(nil) })
 
-	resp, err := sh.Table().Enqueue(context.Background(), stqueue.EnqueueReq{
+	resp, err := sh.Enqueue(context.Background(), testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 		Pointer: queueTestPtr(1, 10, 339),
 		GroupID: queueTestGroupID(1),
 		ItemID:  []byte("q-order-1"),
@@ -66,6 +66,9 @@ func TestQueueApplyCompleteTraceBeforeFinishAck(t *testing.T) {
 	})
 	require.NoError(t, err)
 	sim.SetPointHook(nil)
+	groupLSN := sh.AppliedLSN()
+	require.Positive(t, groupLSN)
+	_ = resp
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -73,16 +76,16 @@ func TestQueueApplyCompleteTraceBeforeFinishAck(t *testing.T) {
 	for i, ev := range events {
 		switch ev.Action {
 		case "ApplyCompleteHead", "ApplyCompleteBatch":
-			if applyIdx < 0 && ev.Watermarks.A >= resp.LSN {
+			if applyIdx < 0 && ev.Watermarks.A >= groupLSN {
 				applyIdx = i
 			}
 		case "PrimaryAckWrite":
-			if ackIdx < 0 && ev.RecordID.LSN == resp.LSN {
+			if ackIdx < 0 && ev.RecordID.LSN == groupLSN {
 				ackIdx = i
 			}
 		}
 	}
-	require.GreaterOrEqual(t, applyIdx, 0, "no apply trace for LSN %d", resp.LSN)
-	require.GreaterOrEqual(t, ackIdx, 0, "no ack trace for LSN %d", resp.LSN)
-	require.Less(t, applyIdx, ackIdx, "ack of LSN %d traced before its apply", resp.LSN)
+	require.GreaterOrEqual(t, applyIdx, 0, "no apply trace for LSN %d", groupLSN)
+	require.GreaterOrEqual(t, ackIdx, 0, "no ack trace for LSN %d", groupLSN)
+	require.Less(t, applyIdx, ackIdx, "ack of LSN %d traced before its apply", groupLSN)
 }

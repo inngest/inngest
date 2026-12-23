@@ -7,8 +7,6 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
@@ -204,17 +202,14 @@ type ShardDebug struct {
 	ColdDefragAborts                uint64 `json:"cold_defrag_aborts,omitempty"`
 	ColdDefraggedBlocks             int64  `json:"cold_defragged_blocks,omitempty"`
 
-	QueueOverlayBytes  int64                        `json:"queue_overlay_bytes,omitempty"`
-	QueueOverlayBudget int64                        `json:"queue_overlay_budget,omitempty"`
-	QueueColdReads     *coldqueue.InspectionStats   `json:"queue_cold_reads,omitempty"`
-	QueueDefrag        *queueengine.ColdDefragStats `json:"queue_defrag,omitempty"`
-	QueueColdGate      *QueueColdGateDebug          `json:"queue_cold_gate,omitempty"`
-	QueueV2            *QueueV2Debug                `json:"queue_v2,omitempty"`
+	QueueOverlayBytes  int64       `json:"queue_overlay_bytes,omitempty"`
+	QueueOverlayBudget int64       `json:"queue_overlay_budget,omitempty"`
+	Queue              *QueueDebug `json:"queue,omitempty"`
 }
 
-// QueueV2Debug reports live Queue v2 storage, GC, read, and apply health stats
+// QueueDebug reports live Queue storage, GC, read, and apply health stats
 // for one mounted QueueGroup replica.
-type QueueV2Debug struct {
+type QueueDebug struct {
 	ArenaLiveBytes           int64  `json:"arena_live_bytes"`
 	ColdLogDiskBytes         uint64 `json:"coldlog_disk_bytes"`
 	ColdLogLiveBytes         uint64 `json:"coldlog_live_bytes"`
@@ -239,51 +234,6 @@ type QueueV2Debug struct {
 	ColdRelocationReadBytesTotal uint64 `json:"cold_relocation_read_bytes_total"`
 	ColdTransferReadsTotal       uint64 `json:"cold_transfer_reads_total"`
 	ColdTransferReadBytesTotal   uint64 `json:"cold_transfer_read_bytes_total"`
-}
-
-// QueueColdGateDebug reports the use of coldGateMu in one queue shard and the
-// index deletes that wait for a checkpoint.
-type QueueColdGateDebug struct {
-	Phases                     map[string]QueueColdGatePhaseDebug `json:"phases"`
-	PendingIndexDeleteKeys     int64                              `json:"pending_index_delete_keys"`
-	PendingIndexDeleteBytes    int64                              `json:"pending_index_delete_bytes"`
-	OldestPendingEpoch         uint64                             `json:"oldest_pending_epoch"`
-	CommittedSpillEpoch        uint64                             `json:"committed_spill_epoch"`
-	IndexKeysRetired           uint64                             `json:"index_keys_retired"`
-	IndexKeysDeleted           uint64                             `json:"index_keys_deleted"`
-	IndexDeleteBudgetExhausted uint64                             `json:"index_delete_budget_exhausted"`
-	SinceTombstoneGCMS         int64                              `json:"since_tombstone_gc_ms"`
-}
-
-// QueueColdGatePhaseDebug reports one phase since the queue table opened.
-// RecentMaxUS covers the last one to two minutes.
-type QueueColdGatePhaseDebug struct {
-	Count       uint64 `json:"count"`
-	TotalUS     int64  `json:"total_us"`
-	RecentMaxUS int64  `json:"recent_max_us"`
-}
-
-func newQueueColdGateDebug(st queueengine.ColdGateStats) *QueueColdGateDebug {
-	out := &QueueColdGateDebug{
-		Phases:                     make(map[string]QueueColdGatePhaseDebug, len(queueengine.ColdGatePhases)),
-		PendingIndexDeleteKeys:     st.PendingIndexDeleteKeys,
-		PendingIndexDeleteBytes:    st.PendingIndexDeleteBytes,
-		OldestPendingEpoch:         st.OldestPendingIndexDeleteEpoch,
-		CommittedSpillEpoch:        st.CommittedSpillEpoch,
-		IndexKeysRetired:           st.IndexKeysRetired,
-		IndexKeysDeleted:           st.IndexKeysDeleted,
-		IndexDeleteBudgetExhausted: st.IndexDeleteBudgetExhausted,
-		SinceTombstoneGCMS:         st.SinceTombstoneGC.Milliseconds(),
-	}
-	for _, phase := range queueengine.ColdGatePhases {
-		p := st.Phases[phase]
-		out.Phases[phase.String()] = QueueColdGatePhaseDebug{
-			Count:       p.Count,
-			TotalUS:     p.Total.Microseconds(),
-			RecentMaxUS: p.RecentMax.Microseconds(),
-		}
-	}
-	return out
 }
 
 // Status returns a read-only operational snapshot of this node.
@@ -414,11 +364,6 @@ func (n *Node) Status() NodeStatus {
 			}
 			if ms.idem != nil {
 				if cs, ok := idemPebbleCompactionStats(ms.idem); ok {
-					pebbleCompact.add(cs)
-				}
-			}
-			if ms.queue != nil {
-				if cs, ok := queuePebbleCompactionStats(ms.queue); ok {
 					pebbleCompact.add(cs)
 				}
 			}
@@ -708,27 +653,17 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.ColdDefragErrors = es.ColdDefragErrors
 	}
 
-	if ms.queue != nil {
-		if tbl := ms.queue.Table(); tbl != nil {
-			sd.QueueOverlayBytes = tbl.OverlayBytes()
-			sd.QueueOverlayBudget = tbl.OverlayBudget()
-			reads, defrag := tbl.ColdReadStats()
-			sd.QueueColdReads = &reads
-			sd.QueueDefrag = &defrag
-			sd.QueueColdGate = newQueueColdGateDebug(tbl.ColdGateStats())
-		}
-	}
 	if ms.queueGroup != nil {
 		sd.QueueOverlayBytes = ms.queueGroup.OverlayBytes()
 		sd.QueueOverlayBudget = ms.queueGroup.OverlayBudget()
-		vm := ms.queueGroup.V2MetricsSnapshot()
+		vm := ms.queueGroup.MetricsSnapshot()
 		sd.HotSlabBytes = vm.ArenaLiveBytes
 		sd.ColdBlocks = vm.ColdLogActiveSegments + vm.ColdLogSealedSegments
 		sd.ColdLiveBytes = int64(vm.ColdLogLiveBytes)
 		sd.ColdNonliveBytes = int64(vm.ColdLogGarbageBytes)
 		sd.ColdHalted = vm.ColdLogHalted
 		sd.ColdHaltErr = vm.ColdLogHaltErr
-		sd.QueueV2 = &QueueV2Debug{
+		sd.Queue = &QueueDebug{
 			ArenaLiveBytes:           vm.ArenaLiveBytes,
 			ColdLogDiskBytes:         vm.ColdLogDiskBytes,
 			ColdLogLiveBytes:         vm.ColdLogLiveBytes,

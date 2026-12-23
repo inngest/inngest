@@ -11,7 +11,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
@@ -268,7 +267,7 @@ func TestQueueGroupRPCFullSurfaceRF3(t *testing.T) {
 			b3, err := pri.Enqueue(ctx, part1, ep1, makeTestEnqueueReq(ptrBatch, "batch-3", nowMS+2, []byte("b3")))
 			require.NoError(t, err)
 
-			provClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			provClaim, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrBatch,
 				MaxItems:    2,
 				LookaheadMS: 100,
@@ -358,7 +357,7 @@ func TestQueueGroupRPCFullSurfaceRF3(t *testing.T) {
 			// -----------------------------------------------------------------
 			// 3. UnclaimAndPark (volatile provisional + confirmed with RequeueAtMS)
 			// -----------------------------------------------------------------
-			prov3, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			prov3, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrBatch,
 				MaxItems:    1,
 				LookaheadMS: 100,
@@ -389,7 +388,7 @@ func TestQueueGroupRPCFullSurfaceRF3(t *testing.T) {
 
 			require.NoError(t, pri.WakeGroup(ctx, part1, ep1, stqueue.WakeGroupReq{Pointer: &ptrBatch}))
 
-			conf3, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			conf3, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrBatch,
 				MaxItems:    1,
 				LookaheadMS: 100,
@@ -467,7 +466,7 @@ func TestQueueGroupRPCFullSurfaceRF3(t *testing.T) {
 			require.ErrorIs(t, err, stqueue.ErrNotFound)
 
 			// UnleasedOnly rejects an actively leased item.
-			leasedClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			leasedClaim, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrMixed,
 				MaxItems:    1,
 				LookaheadMS: 100,
@@ -582,7 +581,7 @@ func TestQueueGroupRPCFullSurfaceRF3(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			foeClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			foeClaim, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrFOE,
 				MaxItems:    1,
 				LookaheadMS: 100,
@@ -898,7 +897,7 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 					require.Equal(t, uint16(10), resp.Priority)
 				}
 				// Ack each item immediately so hot Arena drains cleanly.
-				require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, pri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 					ItemKey: resp.Items[0].ItemIDHash,
 					Token: stqueue.LogicalLeaseToken{
 						PartitionID:    part1,
@@ -953,7 +952,7 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 					"claiming due cold items via ClaimWork must allocate 0 B hot Arena live bytes")
 				require.Equal(t, arenaBeforeCold.AllocatedBytes, curArena.AllocatedBytes,
 					"claiming due cold items via ClaimWork must allocate 0 new hot Arena slab bytes")
-				require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, pri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 					ItemKey: resp.Items[0].ItemIDHash,
 					Token: stqueue.LogicalLeaseToken{
 						PartitionID:    part1,
@@ -1048,7 +1047,7 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 				require.Len(t, resp.Items, 1)
 				require.NotEqual(t, canceledPtr, resp.Pointer)
 				require.NotEqual(t, phantomPtr, resp.Pointer)
-				require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, pri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 					ItemKey: resp.Items[0].ItemIDHash,
 					Token: stqueue.LogicalLeaseToken{
 						PartitionID:    part1,
@@ -1093,7 +1092,7 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 				require.NoError(t, got.err)
 				require.Len(t, got.resp.Items, 1)
 				require.Equal(t, []byte("woken-payload"), got.resp.Items[0].Payload)
-				require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, pri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 					ItemKey: got.resp.Items[0].ItemIDHash,
 					Token: stqueue.LogicalLeaseToken{
 						PartitionID:    part1,
@@ -1126,7 +1125,7 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 			select {
 			case cerr := <-stepCh:
 				require.Error(t, cerr)
-				require.True(t, errors.Is(cerr, ErrNotPrimary) || errors.Is(cerr, queuev2.ErrNotPrimary) || errors.Is(cerr, engine.ErrFenced),
+				require.True(t, errors.Is(cerr, ErrNotPrimary) || errors.Is(cerr, queueengine.ErrNotPrimary) || errors.Is(cerr, engine.ErrFenced),
 					"expected ErrNotPrimary/ErrFenced on OnSteppedDown, got %v", cerr)
 			case <-time.After(2 * time.Second):
 				t.Fatal("parked ClaimWork did not unblock on OnSteppedDown")
@@ -1258,7 +1257,7 @@ func TestQueueGroupDeferredApplySingletonAndValidation(t *testing.T) {
 	singKey1 := stqueue.HashSingletonKey("singleton-key-1")
 	singKey2 := stqueue.HashSingletonKey("singleton-key-2")
 
-	// Validation checks mirrored from queuev2.validateEnqueueReq must reject
+	// Validation checks mirrored from queueengine.validateEnqueueReq must reject
 	// invalid requests before WAL staging even under DeferEngineApply=true.
 	_, err := pri.Enqueue(ctx, part1, ep1, stqueue.EnqueueReq{
 		Pointer: ptr,
@@ -1913,15 +1912,15 @@ func TestQueueGroupReadFencingSyncHubScopedAndSiblingBusy(t *testing.T) {
 	// Follower (NotPrimary) + stepped-down SyncReadyHub guard:
 	f1 := rf3.followerNodes()[0].group
 	_, err = f1.GetItem(ctx, part1, ep1, missingKey)
-	require.ErrorIs(t, err, queuev2.ErrNotPrimary)
+	require.ErrorIs(t, err, queueengine.ErrNotPrimary)
 	_, err = f1.ClaimWork(ctx, part1, ep1, stqueue.ClaimWorkReq{MaxItems: 1})
-	require.True(t, errors.Is(err, ErrNotPrimary) || errors.Is(err, queuev2.ErrNotPrimary))
+	require.True(t, errors.Is(err, ErrNotPrimary) || errors.Is(err, queueengine.ErrNotPrimary))
 
 	// Fenced:
 	_, _, _, err = pri.Fence()
 	require.NoError(t, err)
 	_, err = pri.GetItem(ctx, part1, ep1, missingKey)
-	require.True(t, errors.Is(err, engine.ErrFenced) || errors.Is(err, queuev2.ErrNotPrimary))
+	require.True(t, errors.Is(err, engine.ErrFenced) || errors.Is(err, queueengine.ErrNotPrimary))
 	_, err = pri.ClaimWork(ctx, part1, ep1, stqueue.ClaimWorkReq{MaxItems: 1})
 	require.True(t, errors.Is(err, engine.ErrFenced) || errors.Is(err, stqueue.ErrFenced) || errors.Is(err, ErrNotPrimary))
 
@@ -1988,7 +1987,7 @@ func TestQueueGroupGroupStatsIgnoresUnCPActivatedPartition(t *testing.T) {
 		Payload: []byte("p2-cold-payload"),
 	})
 	require.NoError(t, err)
-	clm, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+	clm, err := pri.ClaimBatch(ctx, part2, ep1, queueengine.ClaimBatchReq{
 		Pointer:     ptr2,
 		MaxItems:    1,
 		LeaseTTLMS:  10_000,

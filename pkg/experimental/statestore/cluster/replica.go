@@ -263,7 +263,7 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 			switch c.Store.(type) {
 			case *KVShard, *KVGroup:
 				c.Kind = ShardKindKV
-			case *QueueShard:
+			case *QueueGroup:
 				c.Kind = ShardKindQueue
 			}
 		}
@@ -3078,7 +3078,7 @@ func (r *Replica) completePromotion(
 	// unfencing.
 	needPostCommitDrain := advancedCommit || r.store.AppliedLSN() < r.store.CommittedLSN()
 	if !needPostCommitDrain {
-		if qs, ok := r.store.(*QueueShard); ok && qs.HasPendingApply() {
+		if qg, ok := r.store.(*QueueGroup); ok && qg.HasPendingApply() {
 			needPostCommitDrain = true
 		}
 	}

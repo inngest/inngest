@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -75,6 +76,28 @@ var errorMatrixExpectedFailures = map[string]ExpectedFailure{
 		ExpectedSubstring: "run/Reclaim/CallerValidation",
 		Reason:            "a reclaim reads no caller input, so this path has no caller validation error",
 	},
+
+	// --- Queue (QueueGroup): cells with no non-halting storage fault to inject ---
+	"errmatrix/queue-mem/Apply/Transient":              {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Apply/Transient", Reason: "coldlog write errors halt the store; transient apply retries are tested in shard/runtime_test.go"},
+	"errmatrix/queue-mem/Apply/CallerValidation":       {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Apply/CallerValidation", Reason: "queue primary validates caller input before WAL append"},
+	"errmatrix/queue-mem/Read/Transient":               {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Read/Transient", Reason: "coldlog read errors halt the store"},
+	"errmatrix/queue-mem/Read/CallerValidation":        {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Read/CallerValidation", Reason: "coldlog read errors halt the store; ReadInvalid exercises caller validation directly"},
+	"errmatrix/queue-mem/Checkpoint/Transient":         {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Checkpoint/Transient", Reason: "checkpoint writes metaFS/coldlog where storage errors are fatal"},
+	"errmatrix/queue-mem/Checkpoint/CallerValidation":  {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Checkpoint/CallerValidation", Reason: "checkpoint reads no caller input"},
+	"errmatrix/queue-mem/Reclaim/Transient":            {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Reclaim/Transient", Reason: "reclaim writes metaFS/WAL where storage errors are fatal"},
+	"errmatrix/queue-mem/Reclaim/CallerValidation":     {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Reclaim/CallerValidation", Reason: "reclaim reads no caller input"},
+	"errmatrix/queue-mem/midbatch":                     {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem", Reason: "QueueGroup coldlog write faults halt the store rather than injecting transient mid-batch failures"},
+	"errmatrix/queue-mem/Apply/TransientEscalation":    {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-mem/Apply/Transient", Reason: "QueueGroup uses shard.Runtime applier whose transient escalation is covered in shard/runtime_test.go"},
+	"errmatrix/queue-pebble/Apply/Transient":           {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Apply/Transient", Reason: "coldlog write errors halt the store; transient apply retries are tested in shard/runtime_test.go"},
+	"errmatrix/queue-pebble/Apply/CallerValidation":    {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Apply/CallerValidation", Reason: "queue primary validates caller input before WAL append"},
+	"errmatrix/queue-pebble/Read/Transient":            {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Read/Transient", Reason: "coldlog read errors halt the store"},
+	"errmatrix/queue-pebble/Read/CallerValidation":     {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Read/CallerValidation", Reason: "coldlog read errors halt the store; ReadInvalid exercises caller validation directly"},
+	"errmatrix/queue-pebble/Checkpoint/Transient":      {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Checkpoint/Transient", Reason: "checkpoint writes metaFS/coldlog where storage errors are fatal"},
+	"errmatrix/queue-pebble/Checkpoint/CallerValidation": {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Checkpoint/CallerValidation", Reason: "checkpoint reads no caller input"},
+	"errmatrix/queue-pebble/Reclaim/Transient":         {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Reclaim/Transient", Reason: "reclaim writes metaFS/WAL where storage errors are fatal"},
+	"errmatrix/queue-pebble/Reclaim/CallerValidation":  {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Reclaim/CallerValidation", Reason: "reclaim reads no caller input"},
+	"errmatrix/queue-pebble/midbatch":                  {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble", Reason: "QueueGroup coldlog write faults halt the store rather than injecting transient mid-batch failures"},
+	"errmatrix/queue-pebble/Apply/TransientEscalation": {Scope: "queue", ExpectedCode: ViolFaultInjectionUnsupported, ExpectedSubstring: "queue-pebble/Apply/Transient", Reason: "QueueGroup uses shard.Runtime applier whose transient escalation is covered in shard/runtime_test.go"},
 }
 
 var allFaultPaths = []FaultPath{
@@ -728,7 +751,9 @@ func runQueueTransientEscalation(t *testing.T, ctx context.Context, factory Fact
 	require.NoError(t, err, "setup PrepareForApplyFault must succeed")
 
 	fault, supported := h.InjectFault(PathApply, FaultTransient, -1)
-	require.True(t, supported, "%s must support FaultTransient on PathApply", factory.Name)
+	if !supported {
+		return unsupportedFault(h, PathApply, FaultTransient)
+	}
 	defer fault.Clear()
 
 	// Stage and commit one cold-dependent record; initial attempt hits retry #1.
@@ -1035,10 +1060,12 @@ func verifyQueueMidBatchForegroundOutcomes(t *testing.T, ctx context.Context, fa
 	for _, rec := range records {
 		minLSN = min(minLSN, rec.LSN)
 		maxLSN = max(maxLSN, rec.LSN)
-		muts, err := queueengine.DecodeMutations(nil, rec.Payload)
+		env, err := partition.DecodeEnvelope(rec.Payload, false)
 		require.NoError(t, err)
-		require.Len(t, muts, 1)
-		byKey[string(muts[0].ItemID)] = rec.LSN
+		ops, err := queueengine.DecodeBatchOps(env.Payload)
+		require.NoError(t, err)
+		require.Len(t, ops, 1)
+		byKey[string(ops[0].ItemID)] = rec.LSN
 	}
 	require.Len(t, byKey, 3)
 	require.Equal(t, minLSN+2, maxLSN)

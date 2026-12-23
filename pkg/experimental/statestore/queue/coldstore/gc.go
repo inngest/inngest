@@ -592,7 +592,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 	// Step 4: Prune obsolete per-queue BulkCancel tombstones once no physical
 	// items covered by those tombstones remain and all prior Pebble deletes
 	// (0x7B sweeps) are durably flushed (flushedApplySeq >= applySeq), matching
-	// QueueV2SingleCut.tla's GCPruneScopeCancel guard.
+	// QueueSingleCut.tla's GCPruneScopeCancel guard.
 	prunedBulks, cancelNeedsFlush, err := s.pruneObsoleteCancels(ctx, cfg.DeferFlush)
 	if err != nil {
 		return stats, err
@@ -1446,7 +1446,11 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) (uint64, bool, err
 
 func (s *Store) reportSegmentCount(segID uint64, reason string, err error) {
 	s.statsGCCountMismatches.Add(1)
-	slog.Error("coldstore: gc found a wrong segment", "segment_id", segID, "reason", reason, "err", err)
+	l := s.cfg.Logger
+	if l == nil {
+		l = slog.Default()
+	}
+	l.Error("coldstore: gc found a wrong segment", "segment_id", segID, "reason", reason, "err", err)
 }
 
 type activeCancel struct {

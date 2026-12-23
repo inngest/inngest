@@ -24,7 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -981,14 +981,14 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 				return ErrPartNotFound
 			}
 			isFrozen := p.poolMeta().State == pebblepool.StateFrozen
-			var ckptInfo queuev2.CheckpointInfo
+			var ckptInfo queueengine.CheckpointInfo
 			if !isFrozen {
 				var err error
 				ckptInfo, err = p.qv2.Checkpoint(ctx)
 				if err != nil {
 					if errors.Is(err, pebblepool.ErrPartitionFrozen) {
 						isFrozen = true
-						ckptInfo = queuev2.CheckpointInfo{}
+						ckptInfo = queueengine.CheckpointInfo{}
 					} else {
 						return g.observeColdErr(err)
 					}
@@ -1152,7 +1152,7 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 				g.partMigMu.Unlock()
 				return engine.ErrFenced
 			}
-			if g.Role() != queuev2.RolePrimary {
+			if g.Role() != queueengine.RolePrimary {
 				g.partMigMu.Unlock()
 				return ErrNotPrimary
 			}
@@ -2219,7 +2219,7 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 	}
 	if crc32.Checksum(buf.ckptBuf, kvSnapCRC32Table) != buf.manifest.CheckpointCRC32C {
 		detachAndAbortBuf()
-		return PartSnapInstallResp{}, fmt.Errorf("%w: checkpoint crc mismatch", queuev2.ErrCorruptCheckpoint)
+		return PartSnapInstallResp{}, fmt.Errorf("%w: checkpoint crc mismatch", queueengine.ErrCorruptCheckpoint)
 	}
 	if buf.pebbleBytes != buf.manifest.PebbleExportLen || buf.pebbleCount != buf.manifest.PebbleEntryCount {
 		detachAndAbortBuf()
@@ -2327,7 +2327,7 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 		}
 		buf.coldInstallStore = nil
 
-		if err := writeQueueCheckpointAtomic(buf.stageFS, queuev2.DefaultCheckpointFile, buf.ckptBuf); err != nil {
+		if err := writeQueueCheckpointAtomic(buf.stageFS, queueengine.DefaultCheckpointFile, buf.ckptBuf); err != nil {
 			return err
 		}
 		if err := writeQGroupCkptMeta(buf.stageFS, 0, req.SnapSeq, coldLogDigest); err != nil {
@@ -2346,7 +2346,7 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 		if curOld := g.partition(req.PartitionID); curOld != nil && curOld.qv2 != nil {
 			if curOld.qv2.AppliedSeq() > curOld.qv2.CheckpointSeq() || curOld.qv2.WALReclaimFloor() != 0 {
 				var (
-					ckptInfo queuev2.CheckpointInfo
+					ckptInfo queueengine.CheckpointInfo
 					ckptErr  error
 				)
 				func() {
@@ -2419,6 +2419,7 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 			oldColdLog = oldPart.coldLog
 			oldColdFS = oldPart.coldFS
 			delete(g.partitions, req.PartitionID)
+			g.refreshPriorityPartsLocked()
 		}
 		g.mu.Unlock()
 		if oldPart != nil {
@@ -3965,14 +3966,14 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 						return nil
 					}
 					isFrozen := p.poolMeta().State == pebblepool.StateFrozen
-					var ckptInfo queuev2.CheckpointInfo
+					var ckptInfo queueengine.CheckpointInfo
 					if !isFrozen {
 						var err error
 						ckptInfo, err = p.qv2.Checkpoint(ctx)
 						if err != nil {
 							if errors.Is(err, pebblepool.ErrPartitionFrozen) {
 								isFrozen = true
-								ckptInfo = queuev2.CheckpointInfo{}
+								ckptInfo = queueengine.CheckpointInfo{}
 							} else {
 								return g.observeColdErr(err)
 							}
@@ -4810,7 +4811,7 @@ func (g *QueueGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN
 				_ = partFS.SyncDir()
 			}
 		}
-		if err := writeQueueCheckpointAtomic(partFS, queuev2.DefaultCheckpointFile, opened.blobs[pr.CkptFileName]); err != nil {
+		if err := writeQueueCheckpointAtomic(partFS, queueengine.DefaultCheckpointFile, opened.blobs[pr.CkptFileName]); err != nil {
 			return 0, err
 		}
 		segMetas := make([]qPartSnapSegMeta, len(pr.ColdFiles))
@@ -4887,6 +4888,8 @@ func (g *QueueGroup) persistMemGroupSnap(ctx context.Context, snapLSN uint64) er
 	if g.memDB == nil || g.metaFS == nil {
 		return nil
 	}
+	g.memSnapMu.Lock()
+	defer g.memSnapMu.Unlock()
 	gm, durableParts, tombstones, err := g.memDB.ExportMemGroupDurable(ctx, g.groupID)
 	if err != nil {
 		return err
@@ -5045,7 +5048,7 @@ func (g *QueueGroup) removeMemGroupSnap() error {
 // snapshot transfer. When qv2.Checkpoint took its clean-skip path because the
 // on-disk checkpoint file is already current, ckptInfo.Data is empty and the
 // durable length-prefixed checkpoint bytes are read back from p.partFS.
-func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.CheckpointInfo) ([]byte, error) {
+func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queueengine.CheckpointInfo) ([]byte, error) {
 	if len(ckptInfo.Data) > 0 || p.partFS == nil {
 		return ckptInfo.Data, nil
 	}
@@ -5053,13 +5056,13 @@ func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.Checkp
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains(names, queuev2.DefaultCheckpointFile) {
+	if !slices.Contains(names, queueengine.DefaultCheckpointFile) {
 		if p.qv2 == nil || (p.qv2.CheckpointSeq() == 0 && p.qv2.AppliedSeq() == 0) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%w: missing checkpoint file", queuev2.ErrCorruptCheckpoint)
+		return nil, fmt.Errorf("%w: missing checkpoint file", queueengine.ErrCorruptCheckpoint)
 	}
-	f, err := p.partFS.Open(queuev2.DefaultCheckpointFile)
+	f, err := p.partFS.Open(queueengine.DefaultCheckpointFile)
 	if err != nil {
 		return nil, err
 	}
@@ -5069,7 +5072,7 @@ func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.Checkp
 		return nil, err
 	}
 	if sz < 4 {
-		return nil, fmt.Errorf("%w: truncated checkpoint file size=%d", queuev2.ErrCorruptCheckpoint, sz)
+		return nil, fmt.Errorf("%w: truncated checkpoint file size=%d", queueengine.ErrCorruptCheckpoint, sz)
 	}
 	readLen := ((int(sz) + coldlog.PageSize - 1) / coldlog.PageSize) * coldlog.PageSize
 	buf := make([]byte, readLen)
@@ -5092,7 +5095,7 @@ func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.Checkp
 	}
 	dataLen := int(binary.BigEndian.Uint32(buf[0:4]))
 	if dataLen < 0 || 4+dataLen > int(sz) {
-		return nil, fmt.Errorf("%w: invalid checkpoint length %d (file size %d)", queuev2.ErrCorruptCheckpoint, dataLen, sz)
+		return nil, fmt.Errorf("%w: invalid checkpoint length %d (file size %d)", queueengine.ErrCorruptCheckpoint, dataLen, sz)
 	}
 	out := make([]byte, dataLen)
 	copy(out, buf[4:4+dataLen])

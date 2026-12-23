@@ -27,8 +27,6 @@ func newLocalBackendWithOptions(ctx context.Context, dir string, o options) (*Lo
 		ReadyHubMaxEntriesPerL1: o.readyHubMaxEntriesPerL1,
 		MaintenanceInterval:     o.maintenanceInterval,
 		ShardID:                 o.shardID,
-		VShard:                  o.vshard,
 		WALDelay:                o.walDelay,
-		TableOptions:            o.tableOptions,
 	})
 }

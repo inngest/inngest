@@ -22,7 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -168,7 +168,7 @@ func openOutboxFuzzNode(
 	nodeID string,
 	clk sys.Clock,
 	backing *outboxFuzzBacking,
-	role queuev2.Role,
+	role queueengine.Role,
 	opts outboxFuzzGroupOpts,
 ) *outboxFuzzNode {
 	t.Helper()
@@ -204,7 +204,7 @@ func openOutboxFuzzNode(
 		CommitTracking:     true,
 		StartFenced:        true,
 		InitialRole:        role,
-		ArenaBudget:        queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 32 << 20}),
+		ArenaBudget:        queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{TotalBytes: 32 << 20}),
 		ReadBufferPool:     readPool,
 		PebbleDB:           pool.DBForGroup(groupID),
 		PebbleFS:           backing.pebbleFS,
@@ -279,9 +279,9 @@ func newOutboxFuzzRF3(
 	nodes := make([]*outboxFuzzNode, 3)
 	for i := range 3 {
 		nid := fmt.Sprintf("g%d-n%d", groupID, i+1)
-		role := queuev2.RoleFollower
+		role := queueengine.RoleFollower
 		if i == 0 {
-			role = queuev2.RolePrimary
+			role = queueengine.RolePrimary
 		}
 		backing := newOutboxFuzzBacking(seedBase + uint64(i)*100)
 		nodes[i] = openOutboxFuzzNode(t, groupID, nid, clk, backing, role, opts)
@@ -535,7 +535,7 @@ func (r *outboxFuzzRF3) crashAndReopenReplica(
 	victim.close()
 	backing.restoreAfterCrash(crashedPeb)
 
-	reopened := openOutboxFuzzNode(r.t, r.groupID, nid, r.clk, backing, queuev2.RoleFollower, r.opts)
+	reopened := openOutboxFuzzNode(r.t, r.groupID, nid, r.clk, backing, queueengine.RoleFollower, r.opts)
 	r.nodes[idx] = reopened
 
 	// Pick the highest (term, durableLSN) surviving replica as new primary.
@@ -590,7 +590,7 @@ func (r *outboxFuzzRF3) crashAllAndReopen(
 	}
 	for i := range r.nodes {
 		backings[i].restoreAfterCrash(crashedPebs[i])
-		r.nodes[i] = openOutboxFuzzNode(r.t, r.groupID, nids[i], r.clk, backings[i], queuev2.RoleFollower, r.opts)
+		r.nodes[i] = openOutboxFuzzNode(r.t, r.groupID, nids[i], r.clk, backings[i], queueengine.RoleFollower, r.opts)
 	}
 
 	bestIdx := 0
@@ -1729,7 +1729,7 @@ func (h *outboxMoveFuzzHarness) stepClaimAndMutate(ctx context.Context) bool {
 	}
 
 	const leaseTTLMS = 30_000
-	claim, err := dstPri.ClaimBatch(ctx, dstPart, dstEp, queuev2.ClaimBatchReq{
+	claim, err := dstPri.ClaimBatch(ctx, dstPart, dstEp, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   4,
 		LeaseTTLMS: leaseTTLMS,
@@ -1743,7 +1743,7 @@ func (h *outboxMoveFuzzHarness) stepClaimAndMutate(ctx context.Context) bool {
 	nowMS := h.clk.NowMS()
 	for _, ci := range claim.Items {
 		if ci.Flags&stqueue.ItemFlagFinalize != 0 {
-			require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queuev2.AckLeaseReq{
+			require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queueengine.AckLeaseReq{
 				ItemKey:  ci.ItemKey,
 				Token:    ci.Token,
 				ClientID: "fuzz-worker",
@@ -1775,7 +1775,7 @@ func (h *outboxMoveFuzzHarness) stepClaimAndMutate(ctx context.Context) bool {
 		switch {
 		case act < 6: // AckLease (populates Single-Cut delete + seenRing)
 			const idemTTLMS = 60_000
-			require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queuev2.AckLeaseReq{
+			require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queueengine.AckLeaseReq{
 				ItemKey:          ci.ItemKey,
 				Token:            ci.Token,
 				ClientID:         "fuzz-worker",
@@ -1791,7 +1791,7 @@ func (h *outboxMoveFuzzHarness) stepClaimAndMutate(ctx context.Context) bool {
 				newAt = nowMS + 1000
 			}
 			newPayload := makeFuzzPayload(h.rng, job.itemID, uint32(2+h.rng.IntN(50)))
-			require.NoError(h.t, dstPri.Requeue(ctx, dstPart, dstEp, queuev2.RequeueReq{
+			require.NoError(h.t, dstPri.Requeue(ctx, dstPart, dstEp, queueengine.RequeueReq{
 				ItemKey:        ci.ItemKey,
 				Token:          ci.Token,
 				NewAtMS:        newAt,
@@ -2253,12 +2253,12 @@ func (h *outboxMoveFuzzHarness) verifyInvariants(ctx context.Context, checkOptio
 		if checkOptionCParity {
 			// Option C full logical state parity across all 3 RF3 replicas (with payload CRC!).
 			pri := dRF3.primaryNode()
-			priSnap, err := pri.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+			priSnap, err := pri.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 			require.NoError(h.t, err)
 			for _, f := range dRF3.followerNodes() {
-				fSnap, ferr := f.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+				fSnap, ferr := f.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 				require.NoError(h.t, ferr)
-				diffs := queuev2.CompareLogicalState(priSnap, fSnap)
+				diffs := queueengine.CompareLogicalState(priSnap, fSnap)
 				require.Nil(h.t, diffs,
 					"RF3 Option C parity diff on dst=%d between primary %s and follower %s", dstPart, pri.nodeID, f.nodeID)
 			}
@@ -2364,7 +2364,7 @@ func (h *outboxMoveFuzzHarness) drainAndVerifyResourceReturn(ctx context.Context
 			drainedAny := false
 			for _, ptr := range drainPtrs {
 				for {
-					claim, err := dstPri.ClaimBatch(ctx, dstPart, dstEp, queuev2.ClaimBatchReq{
+					claim, err := dstPri.ClaimBatch(ctx, dstPart, dstEp, queueengine.ClaimBatchReq{
 						Pointer:    ptr,
 						MaxItems:   16,
 						LeaseTTLMS: 30_000,
@@ -2377,7 +2377,7 @@ func (h *outboxMoveFuzzHarness) drainAndVerifyResourceReturn(ctx context.Context
 					drainedAny = true
 					for _, ci := range claim.Items {
 						if ci.Flags&stqueue.ItemFlagFinalize != 0 {
-							require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queuev2.AckLeaseReq{
+							require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queueengine.AckLeaseReq{
 								ItemKey:  ci.ItemKey,
 								Token:    ci.Token,
 								ClientID: "fuzz-drainer",
@@ -2398,7 +2398,7 @@ func (h *outboxMoveFuzzHarness) drainAndVerifyResourceReturn(ctx context.Context
 								run.armed = true
 							}
 						}
-						require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queuev2.AckLeaseReq{
+						require.NoError(h.t, dstPri.AckLease(ctx, dstPart, dstEp, queueengine.AckLeaseReq{
 							ItemKey:  ci.ItemKey,
 							Token:    ci.Token,
 							ClientID: "fuzz-drainer",
@@ -2460,16 +2460,16 @@ func (h *outboxMoveFuzzHarness) drainAndVerifyResourceReturn(ctx context.Context
 
 		// Final Option C parity + zero live items/leases/runs/pendingCut/raw cold keys/sealed segments!
 		pri := dRF3.primaryNode()
-		priSnap, err := pri.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+		priSnap, err := pri.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 		require.NoError(h.t, err)
 		require.Empty(h.t, priSnap.Items, "dst=%d must have 0 live items after drain", dstPart)
 		require.Empty(h.t, priSnap.Leases, "dst=%d must have 0 active leases after drain", dstPart)
 		require.Empty(h.t, priSnap.Runs, "dst=%d must have 0 tracked runs after drain", dstPart)
 
 		for _, n := range dRF3.nodes {
-			snap, serr := n.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+			snap, serr := n.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 			require.NoError(h.t, serr)
-			require.Nil(h.t, queuev2.CompareLogicalState(priSnap, snap),
+			require.Nil(h.t, queueengine.CompareLogicalState(priSnap, snap),
 				"post-drain RF3 Option C parity diff on dst=%d node=%s", dstPart, n.nodeID)
 
 			p := n.group.partition(dstPart)
@@ -2642,7 +2642,7 @@ func TestQueueGroupOutboxRegression_SeenRingIdempotentDuplicateRejected(t *testi
 	require.Equal(t, outbox.DeliveryApplied, res1.Status)
 	require.Equal(t, outbox.OutcomeAccepted, res1.Outcome.Code)
 
-	claim, err := pri.ClaimBatch(ctx, dstPart, ep, queuev2.ClaimBatchReq{
+	claim, err := pri.ClaimBatch(ctx, dstPart, ep, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   4,
 		LeaseTTLMS: 30_000,
@@ -2650,7 +2650,7 @@ func TestQueueGroupOutboxRegression_SeenRingIdempotentDuplicateRejected(t *testi
 	})
 	require.NoError(t, err)
 	require.Len(t, claim.Items, 1)
-	require.NoError(t, pri.AckLease(ctx, dstPart, ep, queuev2.AckLeaseReq{
+	require.NoError(t, pri.AckLease(ctx, dstPart, ep, queueengine.AckLeaseReq{
 		ItemKey:          claim.Items[0].ItemKey,
 		Token:            claim.Items[0].Token,
 		ClientID:         "w1",
@@ -2687,13 +2687,13 @@ func TestQueueGroupOutboxRegression_SeenRingIdempotentDuplicateRejected(t *testi
 
 	// 4. Verify Option C RF3 parity and empty queue.
 	rf3.flushAll(ctx)
-	priSnap, err := pri.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+	priSnap, err := pri.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 	require.NoError(t, err)
 	require.Empty(t, priSnap.Items)
 	for _, f := range rf3.followerNodes() {
-		fSnap, ferr := f.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+		fSnap, ferr := f.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 		require.NoError(t, ferr)
-		require.Nil(t, queuev2.CompareLogicalState(priSnap, fSnap))
+		require.Nil(t, queueengine.CompareLogicalState(priSnap, fSnap))
 	}
 }
 
@@ -2750,7 +2750,7 @@ func TestQueueGroupOutboxRegression_FinalizeOnEmptyFieldPreservedThroughOutbox(t
 	require.Equal(t, outbox.OutcomeAccepted, res.Outcome.Code)
 
 	// Claim and Ack the Start item -> must arm FinalizeOnEmpty and emit ItemFlagFinalize!
-	claim, err := pri.ClaimBatch(ctx, dstPart, ep, queuev2.ClaimBatchReq{
+	claim, err := pri.ClaimBatch(ctx, dstPart, ep, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   4,
 		LeaseTTLMS: 30_000,
@@ -2758,7 +2758,7 @@ func TestQueueGroupOutboxRegression_FinalizeOnEmptyFieldPreservedThroughOutbox(t
 	})
 	require.NoError(t, err)
 	require.Len(t, claim.Items, 1)
-	require.NoError(t, pri.AckLease(ctx, dstPart, ep, queuev2.AckLeaseReq{
+	require.NoError(t, pri.AckLease(ctx, dstPart, ep, queueengine.AckLeaseReq{
 		ItemKey:  claim.Items[0].ItemKey,
 		Token:    claim.Items[0].Token,
 		ClientID: "w-foe",
@@ -2769,7 +2769,7 @@ func TestQueueGroupOutboxRegression_FinalizeOnEmptyFieldPreservedThroughOutbox(t
 	rf3.crashAllAndReopen(ctx, sim.PowerLossDropAll, 0, rand.New(rand.NewPCG(77, 88)), map[partition.PartitionID]partition.OwnershipEpoch{dstPart: ep})
 	pri2 := rf3.primaryNode().group
 
-	finClaim, err := pri2.ClaimBatch(ctx, dstPart, ep, queuev2.ClaimBatchReq{
+	finClaim, err := pri2.ClaimBatch(ctx, dstPart, ep, queueengine.ClaimBatchReq{
 		Pointer:    stqueue.FinalizePointer(ptr.Scope),
 		MaxItems:   4,
 		LeaseTTLMS: 30_000,
@@ -2779,7 +2779,7 @@ func TestQueueGroupOutboxRegression_FinalizeOnEmptyFieldPreservedThroughOutbox(t
 	require.Len(t, finClaim.Items, 1, "expected ItemFlagFinalize job to fire and survive power-loss crash")
 	require.NotZero(t, finClaim.Items[0].Flags&stqueue.ItemFlagFinalize)
 	require.Equal(t, gid, finClaim.Items[0].GroupID)
-	require.NoError(t, pri2.AckLease(ctx, dstPart, ep, queuev2.AckLeaseReq{
+	require.NoError(t, pri2.AckLease(ctx, dstPart, ep, queueengine.AckLeaseReq{
 		ItemKey:  finClaim.Items[0].ItemKey,
 		Token:    finClaim.Items[0].Token,
 		ClientID: "w-foe-fin",
@@ -2870,7 +2870,7 @@ func TestQueueGroupOutboxRegression_PointInTimeCancelVsPreStagedOutboxIntent(t *
 
 	// Advance clock and claim: ONLY post-cancel-job must be delivered!
 	h.clk.Advance(2 * time.Minute)
-	claim, err := dstRF3.primaryNode().group.ClaimBatch(ctx, fuzzDstPart1, dstEp, queuev2.ClaimBatchReq{
+	claim, err := dstRF3.primaryNode().group.ClaimBatch(ctx, fuzzDstPart1, dstEp, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   10,
 		LeaseTTLMS: 30_000,
@@ -3063,7 +3063,7 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 		defer wg.Done()
 		for round := range 20 {
 			ptr := ptrs[round%len(ptrs)]
-			claim, err := pri.ClaimBatch(ctx, dstPart, ep, queuev2.ClaimBatchReq{
+			claim, err := pri.ClaimBatch(ctx, dstPart, ep, queueengine.ClaimBatchReq{
 				Pointer:    ptr,
 				MaxItems:   4,
 				LeaseTTLMS: 30_000,
@@ -3075,7 +3075,7 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 			}
 			for j, ci := range claim.Items {
 				if j%2 == 0 {
-					if err := pri.AckLease(ctx, dstPart, ep, queuev2.AckLeaseReq{
+					if err := pri.AckLease(ctx, dstPart, ep, queueengine.AckLeaseReq{
 						ItemKey:          ci.ItemKey,
 						Token:            ci.Token,
 						ClientID:         "race-worker",
@@ -3085,7 +3085,7 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 						return
 					}
 				} else {
-					if err := pri.Requeue(ctx, dstPart, ep, queuev2.RequeueReq{
+					if err := pri.Requeue(ctx, dstPart, ep, queueengine.RequeueReq{
 						ItemKey:  ci.ItemKey,
 						Token:    ci.Token,
 						NewAtMS:  baseMS + 5000,
@@ -3138,7 +3138,7 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 		drained := false
 		for _, ptr := range drainPtrs {
 			for {
-				claim, cerr := pri.ClaimBatch(ctx, dstPart, ep, queuev2.ClaimBatchReq{
+				claim, cerr := pri.ClaimBatch(ctx, dstPart, ep, queueengine.ClaimBatchReq{
 					Pointer:    ptr,
 					MaxItems:   16,
 					LeaseTTLMS: 30_000,
@@ -3150,7 +3150,7 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 				}
 				drained = true
 				for _, ci := range claim.Items {
-					require.NoError(t, pri.AckLease(ctx, dstPart, ep, queuev2.AckLeaseReq{
+					require.NoError(t, pri.AckLease(ctx, dstPart, ep, queueengine.AckLeaseReq{
 						ItemKey:  ci.ItemKey,
 						Token:    ci.Token,
 						ClientID: "race-drainer",
@@ -3174,15 +3174,15 @@ func TestQueueGroupOutboxConcurrentDeliverCancelRetireRace(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	priSnap, err := pri.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+	priSnap, err := pri.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 	require.NoError(t, err)
 	require.Empty(t, priSnap.Items)
 	require.Empty(t, priSnap.Leases)
 	require.Empty(t, priSnap.Runs)
 	for _, n := range rf3.nodes {
-		snap, serr := n.group.SnapshotLogicalState(ctx, dstPart, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+		snap, serr := n.group.SnapshotLogicalState(ctx, dstPart, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 		require.NoError(t, serr)
-		require.Nil(t, queuev2.CompareLogicalState(priSnap, snap))
+		require.Nil(t, queueengine.CompareLogicalState(priSnap, snap))
 		p := n.group.partition(dstPart)
 		require.NotNil(t, p)
 		require.Zero(t, p.qv2.PendingCutSize())

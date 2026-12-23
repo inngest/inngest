@@ -21,10 +21,10 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -644,23 +644,20 @@ func (n *stuckWALNode) writeQueue(sid uint32) error {
 	gid[1] = byte(n.seq >> 8)
 	itemID := fmt.Appendf(nil, "stuck-item-%06d", n.seq)
 	payload := n.rng.Bytes(stuckNodeBlobBytes)
-	var resp stqueue.EnqueueResp
-	err := n.node.QueueShard(sid).WithTable(func(tbl *queueengine.Table) error {
-		var opErr error
-		resp, opErr = tbl.Enqueue(n.ctx, stqueue.EnqueueReq{
-			Pointer: ptr,
-			ItemID:  itemID,
-			GroupID: gid,
-			AtMS:    n.clk.NowMS(),
-			Payload: payload,
-		})
-		return opErr
+	qg := n.node.QueueGroup(sid)
+	pid, ep := queueGroupPrimaryPart(n.t, qg)
+	resp, err := qg.Enqueue(n.ctx, pid, ep, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  itemID,
+		GroupID: gid,
+		AtMS:    n.clk.NowMS(),
+		Payload: payload,
 	})
 	if err == nil {
 		if n.queueItems[sid] == nil {
 			n.queueItems[sid] = make(map[stqueue.ItemKey][]byte)
 		}
-		n.queueItems[sid][resp.ItemIDHash] = payload
+		n.queueItems[sid][resp.ItemKey] = payload
 	}
 	return err
 }
@@ -814,9 +811,10 @@ func (n *stuckWALNode) requireData(src *stuckWALNode, sids []uint32) {
 				require.Equal(n.t, want, got, "idem shard %d changed claim %s", sid, key)
 			}
 		case ShardKindQueue:
-			qs := n.node.QueueShard(sid)
+			qs := n.node.QueueGroup(sid)
+			pid, ep := queueGroupPrimaryPart(n.t, qs)
 			for itemKey, want := range src.queueItems[sid] {
-				item, err := qs.Shard().GetItem(n.ctx, itemKey)
+				item, err := qs.GetItem(n.ctx, pid, ep, itemKey)
 				require.NoError(n.t, err, "queue shard %d lost item %x", sid, itemKey)
 				require.True(n.t, bytes.Equal(want, item.Payload), "queue shard %d changed item payload %x", sid, itemKey)
 			}
@@ -2919,26 +2917,26 @@ func TestNodeSharedWALEscalateRaceWithPromotionAndCatchup(t *testing.T) {
 			require.NoError(t, err)
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 
-			coldStore, err := coldqueue.Open(coldqueue.Options{
-				FS:     disks.shardFS[shardID][0],
-				Clock:  clk,
-				SyncIO: true,
-			})
+			mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = mp.Close() })
 
-			qs, err := OpenQueueShard(QueueShardConfig{
-				ShardID:        shardID,
-				VShard:         coldqueue.VShardID(shardID),
-				Clock:          clk,
-				WALCoord:       walCoord,
-				WAL:            w,
-				ColdStore:      coldStore,
-				ColdIndex:      queueengine.NewMemColdIndex(),
-				StartFenced:    true,
-				CommitTracking: true,
-				DeferApply:     true,
+			qs, err := OpenQueueGroup(QueueGroupConfig{
+				GroupID:          shardID,
+				Clock:            clk,
+				WALCoord:         walCoord,
+				WAL:              w,
+				MemDB:            mp.DBForGroup(shardID),
+				MetaFS:           disks.shardFS[shardID][0],
+				ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+					return sim.NewSimFS(rng.Derive(fmt.Sprintf("cold-%d", pid))), nil
+				},
+				StartFenced:      true,
+				CommitTracking:   true,
+				DeferEngineApply: true,
 			})
 			require.NoError(t, err)
+			require.NoError(t, syncTestDefaultQueuePartition(qs))
 
 			rep, err := NewReplica(ReplicaConfig{
 				ShardID:  shardID,
@@ -2983,7 +2981,9 @@ func TestNodeSharedWALEscalateRaceWithPromotionAndCatchup(t *testing.T) {
 			if rep.Mode() == ModePrimary || !qs.IsFenced() {
 				require.False(t, qs.NeedsCatchup(),
 					"iter %d: serving/unfenced queue primary must never have NeedsCatchup=true", iter)
-				require.False(t, coldStore.HasInstallMarker(),
+				hasMarker, mErr := qs.HasInstallMarker()
+				require.NoError(t, mErr)
+				require.False(t, hasMarker,
 					"iter %d: serving/unfenced queue primary must never have install marker on disk", iter)
 				require.False(t, w.IsShardForgotten(shardID),
 					"iter %d: serving/unfenced queue primary must never be forgotten in shared WAL", iter)
@@ -3432,25 +3432,20 @@ func (f *blockingMarkerSysFile) Pwrite(p []byte, off int64) (int, error) {
 	return f.File.Pwrite(p, off)
 }
 
-// cleanupQueueShardWithin closes qs at test cleanup and fails the test when
-// the close takes longer than d.  after a test failure it closes the engine
-// shard first.  this ends an Unfence call that a broken escalate path leaves
-// in a loop, so QueueShard.Close can lock resyncMu and the test fails fast.
-func cleanupQueueShardWithin(t *testing.T, qs *QueueShard, d time.Duration) {
+// cleanupQueueGroupWithin closes qs at test cleanup and fails the test when
+// the close takes longer than d.
+func cleanupQueueGroupWithin(t *testing.T, qs *QueueGroup, d time.Duration) {
 	t.Helper()
 	t.Cleanup(func() {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if t.Failed() {
-				_ = qs.Shard().Close()
-			}
 			_ = qs.Close()
 		}()
 		select {
 		case <-done:
 		case <-time.After(d):
-			t.Errorf("QueueShard.Close did not return within %v", d)
+			t.Errorf("QueueGroup.Close did not return within %v", d)
 		}
 	})
 }
@@ -3477,9 +3472,9 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			rng := sim.NewRand(9401)
 			const shardID = uint32(11)
 			walFS := sim.NewSimFS(rng.Derive("wal"))
-			rawColdFS := sim.NewSimFS(rng.Derive("cold"))
+			rawMetaFS := sim.NewSimFS(rng.Derive("cold"))
 			blockFS := &blockingMarkerFileStore{
-				FileStore: rawColdFS,
+				FileStore: rawMetaFS,
 				entered:   make(chan struct{}),
 				release:   make(chan struct{}),
 				failErr:   errStuckNodeMarkerFault,
@@ -3490,23 +3485,27 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 			t.Cleanup(func() { _ = walCoord.Close() })
 
-			coldStore, err := coldqueue.Open(coldqueue.Options{FS: blockFS, Clock: clk, SyncIO: true})
+			mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = mp.Close() })
 
-			qs, err := OpenQueueShard(QueueShardConfig{
-				ShardID:        shardID,
-				VShard:         coldqueue.VShardID(shardID),
-				Clock:          clk,
-				WALCoord:       walCoord,
-				WAL:            w,
-				ColdStore:      coldStore,
-				ColdIndex:      queueengine.NewMemColdIndex(),
-				StartFenced:    true,
-				CommitTracking: true,
-				DeferApply:     true,
+			qs, err := OpenQueueGroup(QueueGroupConfig{
+				GroupID:          shardID,
+				Clock:            clk,
+				WALCoord:         walCoord,
+				WAL:              w,
+				MemDB:            mp.DBForGroup(shardID),
+				MetaFS:           blockFS,
+				ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+					return sim.NewSimFS(rng.Derive(fmt.Sprintf("cl-%d", pid))), nil
+				},
+				StartFenced:      true,
+				CommitTracking:   true,
+				DeferEngineApply: true,
 			})
 			require.NoError(t, err)
-			cleanupQueueShardWithin(t, qs, 10*time.Second)
+			require.NoError(t, syncTestDefaultQueuePartition(qs))
+			cleanupQueueGroupWithin(t, qs, 10*time.Second)
 
 			escDone := make(chan struct{})
 			var releaseOnce sync.Once
@@ -3567,7 +3566,9 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			require.ErrorIs(t, escErr, errStuckNodeMarkerFault)
 			require.False(t, qs.NeedsCatchup(), "failed escalation must keep NeedsCatchup=false")
 			require.False(t, qs.IsFenced(), "concurrent Unfence must not be lost after failed EscalateStuckFenced")
-			require.False(t, coldStore.HasInstallMarker(), "failed marker write must not leave install.inprogress behind")
+			hasMarker, mErr := qs.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.False(t, hasMarker, "failed marker write must not leave install.inprogress behind")
 			require.False(t, w.IsShardForgotten(shardID), "failed escalation must not forget shard in wal.ckpt")
 		})
 	}
@@ -3587,9 +3588,9 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			rng := sim.NewRand(9403)
 			const shardID = uint32(13)
 			walFS := sim.NewSimFS(rng.Derive("wal"))
-			rawColdFS := sim.NewSimFS(rng.Derive("cold"))
+			rawMetaFS := sim.NewSimFS(rng.Derive("cold"))
 			blockFS := &blockingMarkerFileStore{
-				FileStore: rawColdFS,
+				FileStore: rawMetaFS,
 				entered:   make(chan struct{}),
 				release:   make(chan struct{}),
 			}
@@ -3599,23 +3600,27 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 			t.Cleanup(func() { _ = walCoord.Close() })
 
-			coldStore, err := coldqueue.Open(coldqueue.Options{FS: blockFS, Clock: clk, SyncIO: true})
+			mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = mp.Close() })
 
-			qs, err := OpenQueueShard(QueueShardConfig{
-				ShardID:        shardID,
-				VShard:         coldqueue.VShardID(shardID),
-				Clock:          clk,
-				WALCoord:       walCoord,
-				WAL:            w,
-				ColdStore:      coldStore,
-				ColdIndex:      queueengine.NewMemColdIndex(),
-				StartFenced:    true,
-				CommitTracking: true,
-				DeferApply:     true,
+			qs, err := OpenQueueGroup(QueueGroupConfig{
+				GroupID:          shardID,
+				Clock:            clk,
+				WALCoord:         walCoord,
+				WAL:              w,
+				MemDB:            mp.DBForGroup(shardID),
+				MetaFS:           blockFS,
+				ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+					return sim.NewSimFS(rng.Derive(fmt.Sprintf("cl-%d", pid))), nil
+				},
+				StartFenced:      true,
+				CommitTracking:   true,
+				DeferEngineApply: true,
 			})
 			require.NoError(t, err)
-			cleanupQueueShardWithin(t, qs, 10*time.Second)
+			require.NoError(t, syncTestDefaultQueuePartition(qs))
+			cleanupQueueGroupWithin(t, qs, 10*time.Second)
 
 			var releaseOnce sync.Once
 			releaseMarker := func() {
@@ -3674,7 +3679,9 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 			require.True(t, escalated, "marker write succeeded so escalation must succeed")
 			require.True(t, qs.NeedsCatchup(), "escalated shard must remain in NeedsCatchup")
 			require.True(t, qs.IsFenced(), "concurrent Unfence/UnfenceFollower must re-check needsCatchup after waitEscalationLocked and stay fenced")
-			require.True(t, coldStore.HasInstallMarker())
+			hasMarker, mErr := qs.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, hasMarker)
 			require.True(t, w.IsShardForgotten(shardID))
 		})
 	}
@@ -3684,9 +3691,9 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 		rng := sim.NewRand(9402)
 		const shardID = uint32(12)
 		walFS := sim.NewSimFS(rng.Derive("wal"))
-		rawColdFS := sim.NewSimFS(rng.Derive("cold"))
+		rawMetaFS := sim.NewSimFS(rng.Derive("cold"))
 		blockFS := &blockingMarkerFileStore{
-			FileStore: rawColdFS,
+			FileStore: rawMetaFS,
 			entered:   make(chan struct{}),
 			release:   make(chan struct{}),
 		}
@@ -3696,23 +3703,27 @@ func TestNodeSharedWALQueueEscalateFailDoesNotLoseUnfence(t *testing.T) {
 		walCoord := wal.NewNodeWALCoordinator(w, clk)
 		t.Cleanup(func() { _ = walCoord.Close() })
 
-		coldStore, err := coldqueue.Open(coldqueue.Options{FS: blockFS, Clock: clk, SyncIO: true})
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = mp.Close() })
 
-		qs, err := OpenQueueShard(QueueShardConfig{
-			ShardID:        shardID,
-			VShard:         coldqueue.VShardID(shardID),
-			Clock:          clk,
-			WALCoord:       walCoord,
-			WAL:            w,
-			ColdStore:      coldStore,
-			ColdIndex:      queueengine.NewMemColdIndex(),
-			StartFenced:    true,
-			CommitTracking: true,
-			DeferApply:     true,
+		qs, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:          shardID,
+			Clock:            clk,
+			WALCoord:         walCoord,
+			WAL:              w,
+			MemDB:            mp.DBForGroup(shardID),
+			MetaFS:           blockFS,
+			ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+				return sim.NewSimFS(rng.Derive(fmt.Sprintf("cl-%d", pid))), nil
+			},
+			StartFenced:      true,
+			CommitTracking:   true,
+			DeferEngineApply: true,
 		})
 		require.NoError(t, err)
-		cleanupQueueShardWithin(t, qs, 10*time.Second)
+		require.NoError(t, syncTestDefaultQueuePartition(qs))
+		cleanupQueueGroupWithin(t, qs, 10*time.Second)
 
 		var releaseOnce sync.Once
 		releaseMarker := func() {
@@ -3795,30 +3806,42 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			rng := sim.NewRand(9411)
 			const shardID = uint32(21)
 			disks := newStuckNodeDisks(rng, []uint32{shardID})
-			coldFS, _, _, err := disks.shardFiles(shardID, ShardKindQueue)
+			coldFS, auxFS, _, err := disks.shardFiles(shardID, ShardKindQueue)
 			require.NoError(t, err)
+			coldLogFactory, coldLogRemove := newPrefixColdLogFSFactory(auxFS)
 
-			openQ := func(startFenced bool) (*wal.NodeWALCoordinator, *coldqueue.ODirectFIFOWheelStore, *QueueShard) {
+			openQ := func(startFenced bool) (*wal.NodeWALCoordinator, *pebblepool.Pool, *QueueGroup) {
 				w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
 				require.NoError(t, err)
 				walCoord := wal.NewNodeWALCoordinator(w, clk)
-				coldStore, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
-				require.NoError(t, err)
-				qs, err := OpenQueueShard(QueueShardConfig{
-					ShardID:     shardID,
-					VShard:      coldqueue.VShardID(shardID),
-					Clock:       clk,
-					WALCoord:    walCoord,
-					WAL:         w,
-					ColdStore:   coldStore,
-					ColdIndex:   queueengine.NewMemColdIndex(),
-					StartFenced: startFenced,
+				pool, err := pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "queue/pool-21",
+					FS:            disks.pebbleFS(disks.qPebble),
+					Class:         pebblepool.ClassQueue,
+					NumDBs:        1,
+					MemTableBytes: 256 << 10,
+					Clock:         clk,
 				})
 				require.NoError(t, err)
-				return walCoord, coldStore, qs
+				qs, err := OpenQueueGroup(QueueGroupConfig{
+					GroupID:          shardID,
+					Clock:            clk,
+					WALCoord:         walCoord,
+					WAL:              w,
+					PebbleDB:         pool.DBForGroup(shardID),
+					PebbleFS:         disks.pebbleFS(disks.qPebble),
+					SnapshotDir:      "queue/shard-21",
+					MetaFS:           coldFS,
+					ColdLogFSFactory: coldLogFactory,
+					ColdLogRemoveFS:  coldLogRemove,
+					StartFenced:      startFenced,
+				})
+				require.NoError(t, err)
+				require.NoError(t, syncTestDefaultQueuePartition(qs))
+				return walCoord, pool, qs
 			}
 
-			walCoord, coldStore, qs := openQ(false)
+			walCoord, pool, qs := openQ(false)
 			ptr := stqueue.PointerKey{
 				Scope:     stqueue.ScopePath{L1: [16]byte{1}, L2: [16]byte{2}, L3: [16]byte{3}, L4: [16]byte{4}},
 				BucketVer: 1,
@@ -3826,19 +3849,15 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 				KeyHash:   1,
 			}
 			enqueueItem := func(id string, payload []byte) stqueue.ItemKey {
-				var resp stqueue.EnqueueResp
-				require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
-					var opErr error
-					resp, opErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
-						Pointer: ptr,
-						ItemID:  []byte(id),
-						GroupID: [16]byte{1},
-						AtMS:    clk.NowMS(),
-						Payload: payload,
-					})
-					return opErr
-				}))
-				return resp.ItemIDHash
+				resp, opErr := qs.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  []byte(id),
+					GroupID: [16]byte{1},
+					AtMS:    clk.NowMS(),
+					Payload: payload,
+				})
+				require.NoError(t, opErr)
+				return resp.ItemKey
 			}
 
 			k1 := enqueueItem("item-1", []byte("payload-1"))
@@ -3850,7 +3869,9 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			escalated, escErr := qs.EscalateStuckFenced()
 			require.False(t, escalated)
 			require.Error(t, escErr)
-			require.False(t, coldStore.HasInstallMarker(), "failed marker write must not leave install.inprogress behind")
+			hasMarker, mErr := qs.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.False(t, hasMarker, "failed marker write must not leave install.inprogress behind")
 			require.False(t, qs.NeedsCatchup())
 
 			// Clear fault, unfence, write a second committed item, close cleanly, and reopen.
@@ -3860,29 +3881,37 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			k2 := enqueueItem("item-2", []byte("payload-2"))
 			require.NoError(t, qs.FlushWAL())
 			require.NoError(t, qs.Close())
+			require.NoError(t, pool.Close())
 			require.NoError(t, walCoord.Close())
 
-			walCoord2, coldStore2, qs2 := openQ(false)
+			walCoord2, pool2, qs2 := openQ(false)
 			defer func() {
 				_ = qs2.Close()
+				_ = pool2.Close()
 				_ = walCoord2.Close()
 			}()
-			require.False(t, coldStore2.HasInstallMarker(), "reopened queue shard must not see a stale install marker")
+			hasMarker, mErr = qs2.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.False(t, hasMarker, "reopened queue shard must not see a stale install marker")
 			require.False(t, qs2.NeedsCatchup(), "reopened queue shard must not enter NeedsCatchup")
-			it1, err := qs2.Shard().GetItem(ctx, k1)
+			it1, err := qs2.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, k1)
 			require.NoError(t, err)
 			require.Equal(t, []byte("payload-1"), it1.Payload)
-			it2, err := qs2.Shard().GetItem(ctx, k2)
+			it2, err := qs2.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, k2)
 			require.NoError(t, err)
 			require.Equal(t, []byte("payload-2"), it2.Payload)
 
 			// A failed rewrite must NOT remove a pre-existing valid marker.
-			require.NoError(t, coldStore2.WriteInstallMarker())
-			require.True(t, coldStore2.HasInstallMarker())
+			require.NoError(t, qs2.writeInstallMarker())
+			hasMarker, mErr = qs2.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, hasMarker)
 			disks.markerFault.Store(fault.kind)
-			require.Error(t, coldStore2.WriteInstallMarker())
+			require.Error(t, qs2.writeInstallMarker())
 			disks.markerFault.Store(stuckMarkerNoFault)
-			require.True(t, coldStore2.HasInstallMarker(), "failed rewrite must preserve pre-existing install marker")
+			hasMarker, mErr = qs2.HasInstallMarker()
+			require.NoError(t, mErr)
+			require.True(t, hasMarker, "failed rewrite must preserve pre-existing install marker")
 		})
 
 		t.Run("kv_pebble/"+fault.name, func(t *testing.T) {
@@ -4098,7 +4127,7 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 			rng := sim.NewRand(9431)
 			const shardID = uint32(41)
 			disks := newStuckNodeDisks(rng, []uint32{shardID})
-			coldFS, _, _, err := disks.shardFiles(shardID, ShardKindQueue)
+			coldFS, auxFS, _, err := disks.shardFiles(shardID, ShardKindQueue)
 			require.NoError(t, err)
 
 			w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
@@ -4106,19 +4135,23 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 			t.Cleanup(func() { _ = walCoord.Close() })
 
-			coldStore, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+			mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 			require.NoError(t, err)
+			t.Cleanup(func() { _ = mp.Close() })
+			coldLogFactory, coldLogRemove := newPrefixColdLogFSFactory(auxFS)
 
-			qs, err := OpenQueueShard(QueueShardConfig{
-				ShardID:   shardID,
-				VShard:    coldqueue.VShardID(shardID),
-				Clock:     clk,
-				WALCoord:  walCoord,
-				WAL:       w,
-				ColdStore: coldStore,
-				ColdIndex: queueengine.NewMemColdIndex(),
+			qs, err := OpenQueueGroup(QueueGroupConfig{
+				GroupID:          shardID,
+				Clock:            clk,
+				WALCoord:         walCoord,
+				WAL:              w,
+				MemDB:            mp.DBForGroup(shardID),
+				MetaFS:           coldFS,
+				ColdLogFSFactory: coldLogFactory,
+				ColdLogRemoveFS:  coldLogRemove,
 			})
 			require.NoError(t, err)
+			require.NoError(t, syncTestDefaultQueuePartition(qs))
 			t.Cleanup(func() { _ = qs.Close() })
 
 			ptr := stqueue.PointerKey{
@@ -4127,30 +4160,29 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 				BucketID:  41,
 				KeyHash:   41,
 			}
-			require.NoError(t, qs.WithTable(func(tbl *queueengine.Table) error {
-				_, enqErr := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-					Pointer: ptr,
-					ItemID:  []byte("item-1"),
-					GroupID: [16]byte{1},
-					AtMS:    clk.NowMS(),
-					Payload: []byte("payload-1"),
-				})
-				return enqErr
-			}))
+			_, enqErr := qs.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte("item-1"),
+				GroupID: [16]byte{1},
+				AtMS:    clk.NowMS(),
+				Payload: []byte("payload-1"),
+			})
+			require.NoError(t, enqErr)
 			_, _, _, err = qs.Fence()
 			require.NoError(t, err)
 
 			disks.markerFault.Store(fc.fault)
 			markerErr := markerError(t, qs.EscalateStuckFenced, qs.WipeForInstall)
-			require.ErrorIs(t, markerErr, coldqueue.ErrInstallMarkerIndeterminate)
+			require.ErrorIs(t, markerErr, engine.ErrInstallMarkerIndeterminate)
 			require.True(t, qs.IsFenced())
 			require.True(t, qs.NeedsCatchup())
-			require.True(t, coldStore.NeedsCatchup())
 			require.False(t, w.IsShardForgotten(shardID), "indeterminate marker failure must keep shared WAL pinned")
 
 			disks.markerFault.Store(stuckMarkerNoFault)
 			if fc.fault == stuckMarkerDirAndRemoveFault {
-				require.True(t, coldStore.HasInstallMarker(), "failed remove must leave install.inprogress on disk")
+				hasMarker, mErr := qs.HasInstallMarker()
+				require.NoError(t, mErr)
+				require.True(t, hasMarker, "failed remove must leave install.inprogress on disk")
 			}
 
 			// Clearing the disk fault must NOT allow Unfence/UnfenceFollower or serving writes.
@@ -4158,7 +4190,14 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 			require.True(t, qs.IsFenced(), "queue shard must refuse Unfence while indeterminate marker latch is active")
 			qs.UnfenceFollower(2)
 			require.True(t, qs.IsFenced(), "queue shard must refuse UnfenceFollower while indeterminate marker latch is active")
-			require.ErrorIs(t, qs.WithTable(func(*queueengine.Table) error { return nil }), stqueue.ErrFenced)
+			_, writeErr := qs.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte("item-2"),
+				GroupID: [16]byte{1},
+				AtMS:    clk.NowMS(),
+				Payload: []byte("payload-2"),
+			})
+			require.ErrorIs(t, writeErr, engine.ErrFenced)
 			_, barrierErr := qs.AppendTermBarrier(2)
 			require.ErrorIs(t, barrierErr, ErrNeedCatchup)
 			require.False(t, w.IsShardForgotten(shardID), "shared WAL must remain pinned until clean catchup or durable marker")
@@ -4393,67 +4432,46 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 	}
 }
 
-type faultQueueColdIndex struct {
-	queueengine.ColdIndex
-	getItemErr atomic.Pointer[error]
-}
-
-func (f *faultQueueColdIndex) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
-	if p := f.getItemErr.Load(); p != nil && *p != nil {
-		return queueengine.ColdIndexEntry{}, false, *p
-	}
-	return f.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
-}
-
-func (f *faultQueueColdIndex) GetItemsBatch(keys []stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) ([]queueengine.ColdItemLookupResult, error) {
-	if p := f.getItemErr.Load(); p != nil && *p != nil && len(keys) > 0 {
-		return nil, *p
-	}
-	return f.ColdIndex.GetItemsBatch(keys, maxValidEpoch, aborted)
-}
-
 // TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr verifies that a
-// fatal ColdIndex error during commit advancement in ApplyReplicatedWithCommit
-// is latched on UnhealthyError and returned to the caller instead of masked as
-// nil / ordinary overlay pressure (so Follower latches ApplyDiverged +
-// NeedCatchup on overlay-full commit advancement).
+// fatal cold-storage write error during commit advancement in
+// ApplyReplicatedWithCommit is latched on UnhealthyError and surfaced to
+// Follower (latching ApplyDiverged + NeedCatchup) even when an incoming batch
+// hits overlay pressure.
 func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) {
-	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 20, 0, 0, time.UTC))
 	rng := sim.NewRand(9421)
 	const shardID = uint32(31)
 	walFS := sim.NewSimFS(rng.Derive("wal"))
-	coldFS := sim.NewSimFS(rng.Derive("cold"))
+	partColdFS := sim.NewSimFS(rng.Derive("cold"))
 
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = w.Close() })
 
-	coldStore, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
 	require.NoError(t, err)
-	faultIdx := &faultQueueColdIndex{ColdIndex: queueengine.NewMemColdIndex()}
+	t.Cleanup(func() { _ = mp.Close() })
 
-	qs, err := OpenQueueShard(QueueShardConfig{
-		ShardID:         shardID,
-		VShard:          coldqueue.VShardID(shardID),
-		Clock:           clk,
-		WAL:             w,
-		ColdStore:       coldStore,
-		ColdIndex:       faultIdx,
-		StartFenced:     true,
-		CommitTracking:  true,
-		DeferApply:      true,
-		OverlayBytes:    12 << 10,
-		MaxHotDRAMBytes: 256,
-		MaxKHot:         1,
-		MinKHot:         1,
+	qs, err := OpenQueueGroup(QueueGroupConfig{
+		GroupID:          shardID,
+		Clock:            clk,
+		WAL:              w,
+		MemDB:            mp.DBForGroup(shardID),
+		ColdLogFSFactory: func(partition.PartitionID) (sys.FileStore, error) { return partColdFS, nil },
+		StartFenced:      true,
+		CommitTracking:   true,
+		DeferEngineApply: true,
+		OverlayBytes:     12 << 10,
+		HotHeadMaxItems:  1,
+		ArenaBudget: queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+			TotalBytes:         4 << 10,
+			PerArenaFloorBytes: 4 << 10,
+		}),
 	})
 	require.NoError(t, err)
+	require.NoError(t, syncTestDefaultQueuePartition(qs))
 	t.Cleanup(func() { _ = qs.Close() })
 
-	// Seed 2 items on ptr with MaxKHot=1 so item 2 spills to cold during
-	// ReclaimWALContext, giving coldIdx a committed epoch (maxValidEpoch > 0).
-	// OpCancelItem needs the cold index after item 2 spills.
 	ptr := stqueue.PointerKey{
 		Scope:     stqueue.ScopePath{L1: [16]byte{31}, L2: [16]byte{1}, L3: [16]byte{2}, L4: [16]byte{3}},
 		BucketVer: 1,
@@ -4461,83 +4479,24 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 		KeyHash:   31,
 	}
 	now := clk.NowMS()
-	item1Hash := stqueue.HashItemID([]byte("hot-item-1"))
-	item2Hash := stqueue.HashItemID([]byte("cold-item-2"))
-	pl1 := queueengine.AppendMutations(nil, []queueengine.Mutation{
-		{
-			Op:         queueengine.OpEnqueue,
-			Pointer:    ptr,
-			GroupID:    [16]byte{1},
-			ItemIDHash: item1Hash,
-			ItemID:     []byte("hot-item-1"),
-			AtMS:       now,
-			NowMS:      now,
-			Payload:    bytes.Repeat([]byte("a"), 512),
-		},
-		{
-			Op:         queueengine.OpEnqueue,
-			Pointer:    ptr,
-			GroupID:    [16]byte{2},
-			ItemIDHash: item2Hash,
-			ItemID:     []byte("cold-item-2"),
-			AtMS:       now,
-			NowMS:      now,
-			Payload:    bytes.Repeat([]byte("a"), 512),
-		},
-	})
-	h1 := wal.NextPrefixHash(0, 1, 1, wal.RecQueueOp, pl1)
-	rec1 := wal.Record{Type: wal.RecQueueOp, ShardID: shardID, Term: 1, LSN: 1, PrefixHash: h1, Payload: pl1}
+	rec1 := queueTestEnqueueRecord(shardID, 1, 1, 0, ptr, "hot-item-1", [16]byte{1}, now, now, bytes.Repeat([]byte("a"), 512))
 
 	qs.UnfenceFollower(1)
 	require.NoError(t, qs.ApplyReplicatedWithCommit([]wal.Record{rec1}, 1))
 	require.NoError(t, qs.FlushPendingReplicated())
-	require.NoError(t, qs.ReclaimWALContext(ctx))
-	_, err = qs.Shard().Table().MaintainCold(ctx, now, 0, 0)
-	require.NoError(t, err)
-	require.NoError(t, qs.ReclaimWALContext(ctx))
-	require.Greater(t, faultIdx.MaxWrittenEpoch(), uint64(0), "item 2 must spill into ColdIndex")
 
-	// Replicate LSN 2 uncommitted: a duplicate OpEnqueue for the spilled cold
-	// item (which hits coldItemBloom and MUST probe ColdIndex) with enough
-	// payload to fill most of the 12 KiB overlay so LSN 3 triggers ErrOverlayFull.
-	pl2 := queueengine.AppendMutations(nil, []queueengine.Mutation{
-		{
-			Op:         queueengine.OpCancelItem,
-			ItemIDHash: item2Hash,
-			NowMS:      now + 2,
-		},
-		{
-			Op:         queueengine.OpEnqueue,
-			Pointer:    ptr,
-			GroupID:    [16]byte{2},
-			ItemIDHash: item2Hash,
-			ItemID:     []byte("cold-item-2"),
-			AtMS:       now + 2,
-			NowMS:      now + 2,
-			Payload:    bytes.Repeat([]byte("b"), 4500),
-		},
-	})
-	h2 := wal.NextPrefixHash(h1, 1, 2, wal.RecQueueOp, pl2)
-	rec2 := wal.Record{Type: wal.RecQueueOp, ShardID: shardID, Term: 1, LSN: 2, PrefixHash: h2, Payload: pl2}
+	// Replicate LSN 2 uncommitted: a direct-cold enqueue (> DirectColdLeadMS)
+	// with a large payload occupying most of the 12 KiB overlay so LSN 3 hits
+	// ErrOverlayFull while LSN 2 applies into coldlog.
+	rec2 := queueTestEnqueueRecord(shardID, 1, 2, rec1.PrefixHash, ptr, "cold-item-2", [16]byte{2}, now+120_000, now+2, bytes.Repeat([]byte("b"), 6000))
 	require.NoError(t, qs.ApplyReplicatedWithCommit([]wal.Record{rec2}, 1))
 
-	// LSN 3 exceeds the 8 KiB overlay budget while LSN 2 is still uncommitted.
-	pl3 := queueengine.AppendMutations(nil, []queueengine.Mutation{{
-		Op:         queueengine.OpEnqueue,
-		Pointer:    ptr,
-		GroupID:    [16]byte{3},
-		ItemIDHash: stqueue.HashItemID([]byte("overflow-item-3")),
-		ItemID:     []byte("overflow-item-3"),
-		AtMS:       now + 3,
-		NowMS:      now + 3,
-		Payload:    bytes.Repeat([]byte("c"), 4500),
-	}})
-	h3 := wal.NextPrefixHash(h2, 1, 3, wal.RecQueueOp, pl3)
-	rec3 := wal.Record{Type: wal.RecQueueOp, ShardID: shardID, Term: 1, LSN: 3, PrefixHash: h3, Payload: pl3}
+	// LSN 3 exceeds the remaining 12 KiB overlay budget while LSN 2 is uncommitted.
+	rec3 := queueTestEnqueueRecord(shardID, 1, 3, rec2.PrefixHash, ptr, "overflow-item-3", [16]byte{3}, now+3, now+3, bytes.Repeat([]byte("c"), 7000))
 
-	// the index read for LSN 2 must fail even when LSN 3 cannot fit.
-	var eio error = syscall.EIO
-	faultIdx.getItemErr.Store(&eio)
+	// Inject a fatal EIO on coldlog write so applying LSN 2 latches UnhealthyError
+	// even when LSN 3 cannot fit in the overlay.
+	partColdFS.InjectWriteError(syscall.EIO, 4)
 
 	f := NewFollower(shardID, qs, clk)
 	batch := ReplBatchMsg{
@@ -4545,29 +4504,23 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 		Epoch:              1,
 		Term:               1,
 		PrevLSN:            2,
-		PrevPrefixHash:     h2,
+		PrevPrefixHash:     rec2.PrefixHash,
 		LeaderCommittedLSN: 2,
 		Records:            []wal.Record{rec3},
 	}
 	ack := f.HandleBatch(batch)
 	require.False(t, ack.OK)
-	// Under shard.Runtime, SetCommittedLSN(2) performs zero synchronous Apply
-	// and wakes the background applier asynchronously. Wait for the applier to
-	// hit the injected fatal cold-index EIO and latch UnhealthyError, then
-	// verify HandleBatch surfaces NeedCatchup + ApplyDiverged.
 	require.Eventually(t, func() bool {
-		return errors.Is(qs.UnhealthyError(), syscall.EIO)
-	}, 5*time.Second, time.Millisecond, "fatal cold-index error must latch Shard.UnhealthyError")
+		return qs.UnhealthyError() != nil
+	}, 5*time.Second, time.Millisecond, "fatal cold-storage error must latch UnhealthyError")
 	if !ack.NeedCatchup {
-		// Next heartbeat / commit-advance batch observes the latched fatal
-		// UnhealthyError and transitions the follower to NeedCatchup + ApplyDiverged.
 		hb := batch
 		hb.Records = nil
 		ack = f.HandleBatch(hb)
 		require.False(t, ack.OK)
 	}
-	require.True(t, ack.NeedCatchup, "fatal cold-index error during overlay-full commit advance must request catchup (errMsg=%q)", ack.ErrMsg)
-	require.True(t, f.ApplyDiverged(), "fatal cold-index error during overlay-full commit advance must latch ApplyDiverged")
+	require.True(t, ack.NeedCatchup, "fatal cold-storage error during overlay-full commit advance must request catchup (errMsg=%q)", ack.ErrMsg)
+	require.True(t, f.ApplyDiverged(), "fatal cold-storage error during overlay-full commit advance must latch ApplyDiverged")
 	require.ErrorIs(t, qs.UnhealthyError(), syscall.EIO, "fatal cold-index error must latch Shard.UnhealthyError")
 }
 

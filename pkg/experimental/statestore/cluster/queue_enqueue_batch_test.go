@@ -88,13 +88,15 @@ func TestQueueEnqueueBatch_SingleShardAndReplication(t *testing.T) {
 		}
 	}
 
-	followerTbl := tc.nodes[followerID].QueueShard(sid0).Table()
+	followerQG := tc.nodes[followerID].QueueGroup(sid0)
+	primaryQG := tc.nodes[sr0.Primary].QueueGroup(sid0)
+	targetLSN := primaryQG.AppliedLSN()
 	require.Eventually(t, func() bool {
-		return followerTbl.AppliedLSN() >= maxLSN
+		return followerQG.AppliedLSN() >= targetLSN
 	}, 5*time.Second, 10*time.Millisecond, "follower must replicate enqueued batch")
 
 	for i := range n {
-		got, gErr := followerTbl.GetItem(ctx, resps[i].Resp.ItemIDHash)
+		got, gErr := queueGroupGetTestItem(ctx, t, tbl, followerQG, g0, resps[i].Resp.ItemIDHash)
 		require.NoError(t, gErr, "follower GetItem[%d]", i)
 		require.Equal(t, reqs[i].Payload, got.Payload)
 	}
@@ -145,7 +147,7 @@ func TestQueueEnqueueBatch_MultiShardAutoGroupingPreservesOrder(t *testing.T) {
 		// Verify the item landed on its exact owning shard primary.
 		sr, ok := tbl.Shard(shardIDs[sIdx])
 		require.True(t, ok)
-		got, gErr := tc.nodes[sr.Primary].QueueShard(shardIDs[sIdx]).Table().GetItem(ctx, wantHash)
+		got, gErr := queueGroupGetTestItem(ctx, t, tbl, tc.nodes[sr.Primary].QueueGroup(shardIDs[sIdx]), reqs[i].Pointer.Scope.L4, wantHash)
 		require.NoError(t, gErr, "primary shard %d missing item %d", shardIDs[sIdx], i)
 		require.Equal(t, reqs[i].Payload, got.Payload)
 		require.Equal(t, reqs[i].GroupID, got.GroupID)
@@ -338,7 +340,7 @@ func TestQueueEnqueueBatch_BulkTransportLargeBytesAndLargeItemCount(t *testing.T
 	require.True(t, ok)
 	for i := range largeReqs {
 		require.NoError(t, resps[i].Err)
-		got, gErr := tc.nodes[sr0.Primary].QueueShard(shardIDs[0]).Table().GetItem(ctx, resps[i].Resp.ItemIDHash)
+		got, gErr := queueGroupGetTestItem(ctx, t, tbl, tc.nodes[sr0.Primary].QueueGroup(shardIDs[0]), g0, resps[i].Resp.ItemIDHash)
 		require.NoError(t, gErr)
 		require.Equal(t, largeReqs[i].Payload, got.Payload)
 	}
@@ -404,7 +406,7 @@ func TestQueueEnqueueBatch_MultiShardOversizedGroupNoPartialCommit(t *testing.T)
 
 	sr0, ok := tbl.Shard(shardIDs[0])
 	require.True(t, ok)
-	_, gErr := tc.nodes[sr0.Primary].QueueShard(shardIDs[0]).Table().GetItem(ctx, stqueue.HashItemID([]byte("sibling-must-not-commit")))
+	_, gErr := queueGroupGetTestItem(ctx, t, tbl, tc.nodes[sr0.Primary].QueueGroup(shardIDs[0]), g0, stqueue.HashItemID([]byte("sibling-must-not-commit")))
 	require.ErrorIs(t, gErr, stqueue.ErrNotFound, "shard 0 must have zero partial commits when shard 1 fails upfront frame size check")
 }
 
@@ -454,10 +456,10 @@ func TestQueueEnqueueBatch_StaleTableSplitRegroupsAndPartitionMovedRetries(t *te
 	}
 	sr0, _ := realTbl.Shard(shardIDs[0])
 	sr1, _ := realTbl.Shard(shardIDs[1])
-	got0, err := tc.nodes[sr0.Primary].QueueShard(shardIDs[0]).Table().GetItem(ctx, resps[1].Resp.ItemIDHash)
+	got0, err := queueGroupGetTestItem(ctx, t, realTbl, tc.nodes[sr0.Primary].QueueGroup(shardIDs[0]), g0, resps[1].Resp.ItemIDHash)
 	require.NoError(t, err)
 	require.Equal(t, []byte("p-s0"), got0.Payload)
-	got1, err := tc.nodes[sr1.Primary].QueueShard(shardIDs[1]).Table().GetItem(ctx, resps[0].Resp.ItemIDHash)
+	got1, err := queueGroupGetTestItem(ctx, t, realTbl, tc.nodes[sr1.Primary].QueueGroup(shardIDs[1]), g1, resps[0].Resp.ItemIDHash)
 	require.NoError(t, err)
 	require.Equal(t, []byte("p-s1"), got1.Payload)
 
@@ -581,7 +583,7 @@ func TestQueueEnqueueBatch_CanceledContextLeadingLogicalAndMidBatchMetrics(t *te
 	hdr := ClientHeader{ShardID: qSID, TableVersion: tbl.Version}
 
 	// 1. P1-4: Already-canceled context must abort before staging any WAL record.
-	lsnBefore := n.QueueShard(qSID).Table().AppliedLSN()
+	lsnBefore := n.QueueGroup(qSID).AppliedLSN()
 	canceledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
 	cancelWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{
@@ -597,7 +599,7 @@ func TestQueueEnqueueBatch_CanceledContextLeadingLogicalAndMidBatchMetrics(t *te
 	require.NoError(t, err)
 	require.NotEqual(t, WireErrNone, cancelResp.Err.Code)
 	require.Contains(t, DecodeWireError(cancelResp.Err).Error(), context.Canceled.Error())
-	require.Equal(t, lsnBefore, n.QueueShard(qSID).Table().AppliedLSN(), "canceled context must not stage WAL")
+	require.Equal(t, lsnBefore, n.QueueGroup(qSID).AppliedLSN(), "canceled context must not stage WAL")
 
 	// Seed one existing item to trigger a pre-WAL duplicate on item 0.
 	seedWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{
@@ -822,9 +824,9 @@ func TestQueueEnqueueBatch_HandleRPCPooledBorrowedSliceClobber(t *testing.T) {
 	}
 
 	// Read back every item and verify ItemID, ConstraintKeys, and Payload were copied cleanly.
-	qTbl := n.QueueShard(qSID).Table()
+	qg := n.QueueGroup(qSID)
 	for i, want := range items {
-		got, gErr := qTbl.GetItem(ctx, decResp.Results[i].ItemIDHash)
+		got, gErr := queueGroupGetTestItem(ctx, t, tbl, qg, ptr.Scope.L4, decResp.Results[i].ItemIDHash)
 		require.NoError(t, gErr, "GetItem[%d]", i)
 		require.Equal(t, want.ItemID, got.ItemID)
 		require.Equal(t, want.ConstraintKeys, got.ConstraintKeys)

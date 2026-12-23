@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"runtime"
 	"slices"
@@ -76,13 +77,14 @@ func nextOrderFloor(atMS int64, itemKey queue.ItemKey) (scanOrderFloor, bool) {
 	return scanOrderFloor{atMS: atMS + 1}, true
 }
 
-// Config configures a Queue v2 coldstore.Store instance.
+// Config configures a Queue coldstore.Store instance.
 type Config struct {
 	ColdLog *coldlog.Store
 	Index   IndexBackend
 	Pebble  *pebblepool.PartitionHandle
 	Mem     *pebblepool.MemPartitionHandle
 	Clock   sys.Clock
+	Logger  *slog.Logger
 
 	SpillPoolMaxBytes          int64
 	SpillPoolBudget            *atomic.Int64
@@ -187,7 +189,7 @@ func (c *Config) normalize() error {
 	return nil
 }
 
-// Stats reports Queue v2 coldstore write accounting, spill-pool usage, bloom
+// Stats reports Queue coldstore write accounting, spill-pool usage, bloom
 // hit/miss counters, SST ingest stats, and relocation stats.
 type Stats struct {
 	SchedulingIndexBytesWritten uint64
@@ -229,7 +231,7 @@ type deferredRecycle struct {
 	minApplySeq uint64
 }
 
-// Store implements the Queue v2 cold storage tier combining placement streams
+// Store implements the Queue cold storage tier combining placement streams
 // over a shared bounded SpillPool, pebblepool-queue v2 scheduling/exact/meta
 // indices, bounded pendingDelta with bulk SST ingest, lock-free coldItemBloom,
 // lazy tombstones, grouped primary read assembly, and two-phase relocation.
@@ -405,7 +407,7 @@ type Store struct {
 	statsGCCountMismatches   atomic.Uint64
 }
 
-// Open initializes a Queue v2 coldstore.Store and recovers manifests, lazy
+// Open initializes a Queue coldstore.Store and recovers manifests, lazy
 // tombstones, store metadata, per-queue backlog state, orphan sealed segments,
 // and coldItemBloom from the configured IndexBackend.
 func Open(cfg Config) (*Store, error) {
@@ -1969,7 +1971,7 @@ func (s *Store) DeleteExactItemsUpToSeq(ctx context.Context, queueID uint64, ite
 // CancelGroup cancels all non-finalize cold items matching the exact 16-byte
 // groupID with EnqueueSeq <= maxCancelSeq across all queues in the partition.
 //
-// In Single-Cut mode (queue/v2 production), CancelGroup performs ZERO Pebble
+// In Single-Cut mode (queue/engine production), CancelGroup performs ZERO Pebble
 // reads/writes and ZERO coldlog reads during WAL Apply — recording exact
 // groupID in activeCut.groupCancels so CommitCheckpointCut sweeps [0x78|groupID]
 // atomically without writing any persistent 0x7C|0x02 lazy tombstone.

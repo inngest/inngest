@@ -321,10 +321,13 @@ func TestClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
 
 		node := s.Node()
 		require.NotNil(t, node)
+		ab := node.QueueArenaBudget()
+		require.NotNil(t, ab)
+		require.Equal(t, wantPlan.NodeQueueArenaBudgetBytes, ab.TotalBytes())
 		for _, qid := range tbl.QueueShardIDs {
-			qs := node.QueueShard(qid)
-			require.NotNil(t, qs)
-			require.Equal(t, wantPlan.PerShardQueueArenaBytes, qs.ArenaMaxBytes())
+			qg := node.QueueGroup(qid)
+			require.NotNil(t, qg)
+			require.Same(t, ab, qg.ArenaBudget())
 		}
 		for _, sid := range tbl.RunShardIDs {
 			rep := node.Replica(sid)
@@ -377,10 +380,13 @@ func TestClusterFXForwardsDerivedNodeBudgetsIntoNode(t *testing.T) {
 		require.NotNil(t, tbl)
 		require.Len(t, tbl.QueueShardIDs, 2)
 		node := s.Node()
+		ab := node.QueueArenaBudget()
+		require.True(t, ab == nil || ab.TotalBytes() == 0, "explicit QueueArenaMaxBytes < 0 must keep queue arena unlimited")
 		for _, qid := range tbl.QueueShardIDs {
-			qs := node.QueueShard(qid)
-			require.NotNil(t, qs)
-			require.Zero(t, qs.ArenaMaxBytes(), "explicit QueueArenaMaxBytes < 0 must keep queue arena unlimited")
+			qg := node.QueueGroup(qid)
+			require.NotNil(t, qg)
+			qab := qg.ArenaBudget()
+			require.True(t, qab == nil || qab.TotalBytes() == 0, "explicit QueueArenaMaxBytes < 0 must keep queue arena unlimited")
 		}
 	})
 }
@@ -415,20 +421,19 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 		require.Positive(t, runIdxBudget)
 		require.GreaterOrEqual(t, plan.PerShardRunArenaBytes, cluster.MinPerShardRunArenaBytes)
 		require.GreaterOrEqual(t, plan.PerShardQueueArenaBytes, cluster.MinPerShardQueueArenaBytes)
-		require.GreaterOrEqual(t, plan.PerShardQueueFinalizePoolBytes, cluster.MinPerShardQueueFinalizePoolBytes)
 		require.GreaterOrEqual(t, plan.PerShardTailMaxBytes, cluster.MinPerShardTailBytes)
 		require.GreaterOrEqual(t, plan.PerShardStagingMaxBytes, cluster.MinPerShardStagingBytes)
-		require.LessOrEqual(t, int64(256)*plan.PerShardQueueFinalizePoolBytes, plan.NodeQueueFinalizeBudgetBytes)
 
 		// Default zero Pebble caches auto-size to exact required memtable + block cache floors
-		// (using pebblepool-kv's DefaultKVNumDBs * KVMemTableStopWritesThreshold = 4 * 4).
+		// (using pebblepool-kv's DefaultKVNumDBs * KVMemTableStopWritesThreshold = 4 * 4
+		// and pebblepool-queue's DefaultQueueNumDBs * 2 = 4 * 2).
 		def := cfg.withDefaults()
 		wantKVCache := int64(pebblepool.DefaultKVNumDBs)*int64(pebblepool.KVMemTableStopWritesThreshold)*int64(cluster.DefaultKVMemTableBytes) +
-			int64(256)*2*int64(cluster.DefaultQueueColdIndexMemTableBytes) +
+			int64(pebblepool.DefaultQueueNumDBs)*2*int64(cluster.DefaultQueueColdIndexMemTableBytes) +
 			cluster.DefaultMinKVBlockCacheBytes
 		wantIdemCache := int64(256)*2*cluster.DefaultIdemPebbleMemTableBytes +
 			cluster.DefaultMinIdemBlockCacheBytes
-		require.Equal(t, wantKVCache, def.Tuning.KVCacheBytes)
+		require.Equal(t, max(cluster.DefaultKVCacheBytes, wantKVCache), def.Tuning.KVCacheBytes)
 		require.Equal(t, wantIdemCache, def.Tuning.IdemPebbleCacheBytes)
 		require.NoError(t, def.Validate())
 	})
@@ -442,7 +447,7 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 
 	t.Run("explicit_too_small_caches_still_rejected", func(t *testing.T) {
 		smallKV := base256()
-		smallKV.Tuning.KVCacheBytes = 1 << 30 // explicit 1 GiB << 12.25 GiB required
+		smallKV.Tuning.KVCacheBytes = 512 << 20 // explicit 512 MiB << 800 MiB required (4*4*32 + 4*2*4 + 256 MiB)
 		err := smallKV.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "shared pebble kv cache")
@@ -477,10 +482,10 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 
 		plan, _, err := joinCfg.planNodeMemoryBudget()
 		require.NoError(t, err)
-		require.Equal(t, int64(16<<30), plan.NodeRunArenaBudgetBytes,
-			"joining node must reserve full 25%% (16 GiB) Run arena budget, not 512 MiB")
+		wantRunPct := cluster.NodeOffHeapBudgetRatios(true, true, true, true).RunArenaPercent
+		require.Equal(t, percentOf(64<<30, wantRunPct), plan.NodeRunArenaBudgetBytes,
+			"joining node must reserve full role-derived Run arena budget, not 512 MiB")
 		require.Greater(t, plan.NodeQueueArenaBudgetBytes, cluster.DefaultPerShardMaxQueueArenaBytes)
-		require.Greater(t, plan.NodeQueueFinalizeBudgetBytes, cluster.DefaultQueueFinalizePoolPerShardBytes)
 		require.LessOrEqual(t, plan.OffHeapReservedBytes+plan.RecommendedGoMemLimit, int64(64<<30))
 	})
 }
@@ -557,7 +562,8 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, planBefore, planAfter)
 				require.Equal(t, runIdxBefore, runIdxAfter)
-				require.Equal(t, int64(16<<30), planBefore.NodeRunArenaBudgetBytes)
+				wantRunPct := cluster.NodeOffHeapBudgetRatios(true, true, true, true).RunArenaPercent
+				require.Equal(t, percentOf(64<<30, wantRunPct), planBefore.NodeRunArenaBudgetBytes)
 
 				// Verify the resolved caches pass mount-time Pebble budget validation for dense shard layouts.
 				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
@@ -654,7 +660,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 	})
 
 	t.Run("explicit_small_caches_on_joining_node_are_honored", func(t *testing.T) {
-		// 4 default KV pool DBs * 4 * 32 MiB + 256 MiB min block cache = 768 MiB floor.
+		// 4 default KV pool DBs * 4 * 32 MiB + 4 default Queue pool DBs * 2 * 4 MiB + 256 MiB min block cache = 800 MiB floor.
 		cfg := Config{
 			NodeID:   "join-explicit",
 			BindAddr: "127.0.0.1:0",
@@ -666,7 +672,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				NodeMemoryTotalBytes: 64 << 30,
 			},
 			Tuning: TuningConfig{
-				KVCacheBytes:         768 << 20,
+				KVCacheBytes:         800 << 20,
 				IdemPebbleCacheBytes: 64 << 20,
 			},
 		}
@@ -676,16 +682,16 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 		require.NoError(t, err)
 		idemResolved, err := cfg.resolvedIdemPebbleCacheBytes()
 		require.NoError(t, err)
-		require.Equal(t, int64(768<<20), kvResolved)
+		require.Equal(t, int64(800<<20), kvResolved)
 		require.Equal(t, int64(64<<20), idemResolved)
 
 		def := cfg.withDefaults()
-		require.Equal(t, int64(768<<20), def.Tuning.KVCacheBytes)
+		require.Equal(t, int64(800<<20), def.Tuning.KVCacheBytes)
 		require.Equal(t, int64(64<<20), def.Tuning.IdemPebbleCacheBytes)
 
 		// Undersized explicit KVCacheBytes on a KV-accepting joining node is rejected.
 		tooSmall := cfg
-		tooSmall.Tuning.KVCacheBytes = (768 << 20) - 1
+		tooSmall.Tuning.KVCacheBytes = (800 << 20) - 1
 		require.ErrorIs(t, tooSmall.Validate(), statestore.ErrInvalidArg)
 	})
 
@@ -754,8 +760,9 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 		cfg8Exact.Tuning.KVCacheBytes = 2304 * MiB
 		require.NoError(t, cfg8Exact.Validate())
 
-		// 3) Joining node (!hasBootstrapShards) accepting KV with KVPebblePoolDBs=0 (->4)
-		// and KVMemTableBytes=64 MiB must auto-size >= 1280 MiB and reject 1 GiB.
+		// 3) Joining node (!hasBootstrapShards) accepting KV+Queue with KVPebblePoolDBs=0 (->4),
+		// QueuePebblePoolDBs=0 (->4), and KVMemTableBytes=64 MiB must auto-size >= 1312 MiB
+		// (4*4*64 + 4*2*4 + 256) and reject 1 GiB.
 		join64 := Config{
 			NodeID:      "kv-join-64",
 			BindAddr:    "127.0.0.1:0",
@@ -764,7 +771,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 			NoBootstrap: true,
 			KeyTTL:      24 * time.Hour,
 			Admission: AdmissionConfig{
-				NodeMemoryTotalBytes: 8 * GiB, // 8% of 8 GiB = 640 MiB < 1280 MiB floor
+				NodeMemoryTotalBytes: 8 * GiB, // 8% of 8 GiB = 640 MiB < 1312 MiB floor
 			},
 			Tuning: TuningConfig{
 				KVMemTableBytes: int(64 * MiB),
@@ -772,7 +779,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 		}
 		require.NoError(t, join64.Validate())
 		joinDef := join64.withDefaults()
-		require.Equal(t, 1280*MiB, joinDef.Tuning.KVCacheBytes)
+		require.Equal(t, 1312*MiB, joinDef.Tuning.KVCacheBytes)
 		require.NoError(t, joinDef.Validate())
 
 		joinBad := join64
@@ -811,11 +818,10 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.Zero(t, runIdx)
 		require.Equal(t, percentOf(64*GiB, 45), plan.NodeQueueArenaBudgetBytes)
 		require.Equal(t, percentOf(64*GiB, 45)/32, plan.PerShardQueueArenaBytes)
-		require.Equal(t, int64(32)*cluster.DefaultQueueFinalizePoolPerShardBytes, plan.NodeQueueFinalizeBudgetBytes)
 		require.Zero(t, plan.NodeRunArenaBudgetBytes)
 		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, 65))
 
-		// Joining 64 GiB Queue-only node reserves full 45% Queue arena + 5% finalize + 15% ColdIndex Pebble.
+		// Joining 64 GiB Queue-only node reserves 45% Go-heap Queue arena + 15% ColdIndex Pebble.
 		joinCfg := Config{
 			NodeID:      "q-join-1",
 			BindAddr:    "127.0.0.1:0",
@@ -837,10 +843,9 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, joinRunIdx)
 		require.Equal(t, percentOf(64*GiB, 45), joinPlan.NodeQueueArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
-		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
+		wantJoinOffHeap := int64(0)
 		if cluster.PebbleUsesOffHeapCGO() {
-			wantJoinOffHeap += percentOf(64*GiB, 15)
+			wantJoinOffHeap = percentOf(64*GiB, 15)
 		}
 		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
 		require.LessOrEqual(t, joinPlan.OffHeapReservedBytes+joinPlan.RecommendedGoMemLimit, 64*GiB)
@@ -966,11 +971,10 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, qkvCfg.Validate())
 		qkvDef := qkvCfg.withDefaults()
 		require.NoError(t, qkvDef.Validate())
-		require.Equal(t, percentOf(64*GiB, 20), qkvDef.Tuning.KVCacheBytes)
+		require.Equal(t, percentOf(64*GiB, 22), qkvDef.Tuning.KVCacheBytes)
 		qkvPlan, _, err := qkvDef.planNodeMemoryBudget()
 		require.NoError(t, err)
-		require.Equal(t, percentOf(64*GiB, 39), qkvPlan.NodeQueueArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 5), qkvPlan.NodeQueueFinalizeBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 42), qkvPlan.NodeQueueArenaBudgetBytes)
 
 		kvIdemCfg := Config{
 			NodeID:      "kvidem-1",
@@ -1043,7 +1047,6 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, jeRunIdx)
 		require.Equal(t, percentOf(64*GiB, 45), jePlan.NodeQueueArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 5), jePlan.NodeQueueFinalizeBudgetBytes)
 
 		noBootPeers := Config{
 			NodeID:      "q-noboot-peers",
@@ -1069,7 +1072,6 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, npRunIdx)
 		require.Equal(t, percentOf(64*GiB, 45), npPlan.NodeQueueArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 5), npPlan.NodeQueueFinalizeBudgetBytes)
 	})
 
 	t.Run("all_kinds_zero_run_shards_does_not_reserve_phantom_run_index", func(t *testing.T) {
@@ -1158,7 +1160,7 @@ func TestClusterFX_RoleAwareNodeMemoryAllocation(t *testing.T) {
 		rmDef := runMemCold.withDefaults()
 		rmPlan, _, err := rmDef.planNodeMemoryBudget()
 		require.NoError(t, err)
-		require.Equal(t, percentOf(64*GiB, 31), rmPlan.NodeRunArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 18), rmPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 33), rmPlan.NodeRunArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 20), rmPlan.NodeQueueArenaBudgetBytes)
 	})
 }

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -942,13 +941,14 @@ func TestQueueFanoutPartialFailureConvergence(t *testing.T) {
 	shardPaused := func(sid uint32) bool {
 		sr, exists := tc.coord.Table().Shard(sid)
 		require.True(t, exists)
-		qs := tc.nodes[sr.Primary].QueueShard(sid)
-		require.NotNil(t, qs)
-		var paused bool
-		require.NoError(t, qs.WithTable(func(qTbl *queueengine.Table) error {
-			paused = qTbl.IsScopePaused(stqueue.ScopeLevelL1, acctID)
-			return nil
-		}))
+		qg := tc.nodes[sr.Primary].QueueGroup(sid)
+		require.NotNil(t, qg)
+		pids := qg.PrimaryPartitionIDs()
+		require.NotEmpty(t, pids)
+		ep, okEp := qg.PartitionEpoch(pids[0])
+		require.True(t, okEp)
+		paused, pErr := qg.IsScopePaused(ctx, pids[0], ep, stqueue.ScopeLevelL1, acctID)
+		require.NoError(t, pErr)
 		return paused
 	}
 	require.True(t, shardPaused(shardIDs[0]), "healthy shard 0 should have applied pause")

@@ -163,6 +163,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"CatchupSession_PrewarmOnOverflow.cfg:CatchupSession.tla:-lncheck final" \
 		"CatchupSession_Install.cfg:CatchupSession.tla:-lncheck final" \
 		"QueueCatchupReplay.cfg:QueueCatchupReplay.tla:-lncheck final" \
+		"QueueMoveColdIntegrity.cfg:QueueMoveColdIntegrity.tla" \
 		"StuckFenceEscalation.cfg:StuckFenceEscalation.tla" \
 		"SharedWALReclaim_CandidateEscalate.cfg:SharedWALReclaim.tla" \
 		"SharedWALReclaim_FencedReplayForever.cfg:SharedWALReclaim.tla" \
@@ -210,49 +211,20 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	done
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
 	for pair in \
-		"QueuePipeline.cfg:QueuePipeline.tla" \
-		"QueuePipeline_Follower.cfg:QueuePipeline.tla" \
-		"QueuePipeline_CkptOffColdGate.cfg:QueuePipeline.tla" \
-		"QueuePipeline_CommitIgnoresReset.cfg:QueuePipeline.tla" \
 		"QueueSemantics.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ScavengeDrop.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ReconcileRepairLiveness.cfg:QueueSemantics.tla:-lncheck final" \
 		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
-		"QueueStageOrder.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_Liveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_Relaxed.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_ApplyRetry.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedCountLSNNoPendingCheck.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedCountLSNTwoWorkers.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedCountLSNLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_RelaxedLiveCheck.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedLiveCheckNoPendingCheck.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedLiveCheckTwoWorkers.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedLiveCheckLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_ExactLiveCheck.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_FloorAtAssign.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_FloorAtAssignLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_FloorAtAssignThreeStagers.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_ExactLiveCheckFloorAtAssign.cfg:QueueStageOrder.tla" \
+		"CommitLeaseAtomicity_PointInTimeCancel.cfg:CommitLeaseAtomicity.tla" \
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
-		"QueueColdCopies.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_Repair.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_WheelCheckpoint.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_CkptOffColdGate.cfg:QueueColdCopies.tla" \
-		"QueueColdCopies_CkptOffColdGateWheel.cfg:QueueColdCopies.tla" \
+		"QueueBoundedReady.cfg:QueueBoundedReady.tla" \
+		"QueueSeqPauseLifecycle.cfg:QueueSeqPauseLifecycle.tla" \
+		"QueueSeqPauseLifecycle_FIFO.cfg:QueueSeqPauseLifecycle.tla" \
+		"QueuePipelineOrder.cfg:QueuePipelineOrder.tla" \
 		"QueueColdTombstoneGC.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_Respill.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_Reschedule.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_TwoItems.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_CkptOffColdGate.cfg:QueueColdTombstoneGC.tla" \
-		"QueueApplyLifecycle.cfg:QueueApplyLifecycle.tla" \
-		"QueueApplyLifecycle_CkptOffColdGate.cfg:QueueApplyLifecycle.tla" \
-		"QueueColdTombstoneGC_RestoreDuringCkpt.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_RestoreUngatedCommit.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_DropClearance.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_DropClearanceCkptOffColdGate.cfg:QueueColdTombstoneGC.tla"; do \
+		"QueueCrashRecovery.cfg:QueueCrashRecovery.tla" \
+		"QueueSingleCut.cfg:QueueSingleCut.tla" \
+		"QueueSingleCut_Hardened.cfg:QueueSingleCut.tla"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
 		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
@@ -303,7 +275,6 @@ statestore-tla-queue-slow: ## Model-check the queue TLA+ specs that take more th
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
 	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
 	for pair in \
-		"QueuePipeline_Follower_CkptOffColdGate.cfg:QueuePipeline.tla" \
 		"QueueSemantics_Finalize.cfg:QueueSemantics.tla" \
 		"QueueSemantics_FinalizeCancels.cfg:QueueSemantics.tla" \
 		"QueueSemantics_FinalizeCommitLease.cfg:QueueSemantics.tla" \
@@ -317,10 +288,8 @@ statestore-tla-queue-slow: ## Model-check the queue TLA+ specs that take more th
 		"QueueSemantics_ReconcileCountLSN.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ReconcileRepairLivenessSharedKey.cfg:QueueSemantics.tla:-lncheck final" \
 		"QueueSemantics_ReconcileFinalizeLiveness.cfg:QueueSemantics.tla:-lncheck final" \
-		"QueueStageOrder_Claims.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_PendingLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
-		"QueueStageOrder_RelaxedCountLSNAllOps.cfg:QueueStageOrder.tla" \
-		"QueueStageOrder_RelaxedLiveCheckAllOps.cfg:QueueStageOrder.tla"; do \
+		"QueueCrashRecovery_Deep.cfg:QueueCrashRecovery.tla" \
+		"QueueSingleCut_Deep.cfg:QueueSingleCut.tla"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
 		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
@@ -410,8 +379,7 @@ statestore-tla-conform: ## Run Go trace conformance tests against cluster, shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestShardRuntimeTraceConform' ./pkg/experimental/statestore/shard
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestOutboxConform' ./pkg/experimental/statestore/outbox
 	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestIdemConform' ./pkg/experimental/statestore/idem
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueuePipelineConform|TestQueueSemanticsConform|TestQueueFinalizeConform|TestCommitLeaseAtomicityConform|TestQueueWorkConservationConform|TestQueueColdCopiesConform|TestQueueColdCopiesDrainStepsConform|TestQueueColdTombstoneGCConform' ./pkg/experimental/statestore/queue/engine
-	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueueV2ColdlogConform|TestQueueV2DirectColdConform' ./pkg/experimental/statestore/queue/v2
+	REQUIRE_EVERYSTATE=1 CGO_ENABLED=0 go test -v -count=1 -run 'TestQueueColdlogConform|TestQueueDirectColdConform|TestQueueCoreSpecsEverystateConform|TestQueueSingleCutConform_Scenarios|TestQueueSingleCutConform_Random|TestQueuePipelineOrderConform|TestQueueColdTombstoneGCConform|TestQueueSeqPauseLifecycleFIFOConform|TestQueueSemanticsFinSpecConform|TestQueueBoundedReadyConform|TestCommitLeaseAtomicityPointInTimeCancelConform' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-tla-conform-chaos
 statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_SEEDS=5) against TLA+ specs
@@ -427,11 +395,11 @@ statestore-tla-all: ## Run all statestore TLA+ model checks, shard specs, bug ch
 	$(MAKE) TLA_WORKERS=$(SHARD_TLA_WORKERS) SHARD_TLA_WORKERS=$(SHARD_TLA_WORKERS) statestore-tla statestore-tla-queue-slow statestore-tla-shard statestore-tla-bugs statestore-tla-coverage statestore-tla-conform
 
 .PHONY: statestore-queue-oracles-long
-statestore-queue-oracles-long: ## Run the three randomized queue oracles for seeds 1 to 40 at 1000 steps each, with the coldqueue placement points on
-	QUEUE_ORACLE_LONG=1 QUEUE_PLACEMENT_BUGGIFY=1 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestConformanceDifferentialOracleAndQuiescence|TestConformanceRealColdOracleExactOrderAndCounters|TestEndToEndSimFSFaultAndQuiescence|TestColdCopyPlacement_' ./pkg/experimental/statestore/queue/engine
+statestore-queue-oracles-long: ## Run the randomized queue crash/differential/fuzz soak suite
+	QUEUE_FUZZ_SEEDS=40 QUEUE_FUZZ_STEPS=1000 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestQueueSingleCutFuzz|TestQueueCrashRecoveryFuzz|TestQueueDifferential' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV, queue, idem & run tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/shard/... ./pkg/experimental/statestore/kvstore/engine/
-	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueShard|TestQueuePrereq|TestIdem|TestRun' ./pkg/experimental/statestore/cluster/
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/queue/engine/cold/ ./pkg/experimental/statestore/record/engine/ ./pkg/experimental/statestore/record/engine/cold/ ./pkg/experimental/statestore/coldlog/ ./pkg/experimental/statestore/queue/coldstore/ ./pkg/experimental/statestore/queue/v2/
+	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueGroup|TestQueuePrereq|TestIdem|TestRun' ./pkg/experimental/statestore/cluster/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/record/engine/ ./pkg/experimental/statestore/record/engine/cold/ ./pkg/experimental/statestore/coldlog/ ./pkg/experimental/statestore/queue/coldstore/

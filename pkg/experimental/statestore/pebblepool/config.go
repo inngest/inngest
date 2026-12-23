@@ -101,10 +101,8 @@ const (
 	// filters at open time instead of silently returning false negatives.
 	QueueComparerName = "statestore.pebblepool.queue/v3"
 
-	// Queue v2 logical key family bytes (disjoint from KV 0x00..0x0F,
-	// Run 0x30..0x3F, Idem 0x40..0x41, Outbox 0x50..0x55, and legacy queue 'f'..'w').
-	// 0x78 ('x') is also the pending-finalize family of the legacy queue; the two
-	// engines never share a partition, and both use the same 17-byte inner prefix split.
+	// Queue logical key family bytes (disjoint from KV 0x00..0x0F,
+	// Run 0x30..0x3F, Idem 0x40..0x41, and Outbox 0x50..0x55).
 	//   0x78 ('x'): Group index       [0x78][GroupID:16B][QueueID:8B BE][ItemKey:16B][EnqueueSeq:8B BE]
 	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + GroupID Bloom).
 	//   0x79 ('y'): Order index       [0x79][QueueID:8B BE][orderInt64(dueAt):8B][ItemKey:16B]
@@ -115,20 +113,20 @@ const (
 	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + ItemKey Bloom).
 	//   0x7C ('|'): Meta / segment manifest / tombstones
 	//               Full-key split.
-	QueueV2GroupFamily       byte = 0x78
-	QueueV2OrderFamily       byte = 0x79
-	QueueV2EligibilityFamily byte = 0x7A
-	QueueV2ItemFamily        byte = 0x7B
-	QueueV2MetaFamily        byte = 0x7C
+	QueueGroupFamily       byte = 0x78
+	QueueOrderFamily       byte = 0x79
+	QueueEligibilityFamily byte = 0x7A
+	QueueItemFamily        byte = 0x7B
+	QueueMetaFamily        byte = 0x7C
 
 	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope/group
 	queueInnerSingletonPrefixLen = 1 + 16 + 16 // 33 B: 'l' + ScopeL4 + KeyHash
-	queueV2OrderInnerPrefixLen   = 1 + 8       // 9 B: 0x79 + QueueID(8B BE)
-	queueV2ItemInnerPrefixLen    = 1 + 16      // 17 B: 0x7B + ItemKey(16B)
+	queueOrderInnerPrefixLen     = 1 + 8       // 9 B: 0x79 + QueueID(8B BE)
+	queueItemInnerPrefixLen      = 1 + 16      // 17 B: 0x7B + ItemKey(16B)
 	queueFullPrefixLen           = DataPrefixLen + queueInnerPrefixLen
 	queueFullSingletonPrefixLen  = DataPrefixLen + queueInnerSingletonPrefixLen
-	queueV2OrderFullPrefixLen    = DataPrefixLen + queueV2OrderInnerPrefixLen
-	queueV2ItemFullPrefixLen     = DataPrefixLen + queueV2ItemInnerPrefixLen
+	queueOrderFullPrefixLen      = DataPrefixLen + queueOrderInnerPrefixLen
+	queueItemFullPrefixLen       = DataPrefixLen + queueItemInnerPrefixLen
 )
 
 // Sentinel errors returned by pebblepool.
@@ -241,13 +239,12 @@ func isQueuePrefixedKey(prefix byte) bool {
 // QueueComparer is the Pebble comparer used by ClassQueue pools.
 //
 // For partition data keys ([0x03][partID:8][incarnation:8][logicalKey...]), it
-// supports both legacy queue/engine coldIndexComparer prefixes and Queue v2
-// prefixes, all offset by DataPrefixLen (17 bytes):
+// defines prefix splits offset by DataPrefixLen (17 bytes):
 //   - 17 + 33 = 50 byte prefix Split for logical prefix 'l' (singleton lock)
-//   - 17 + 17 = 34 byte prefix Split for Queue v2 Exact Item family 0x7B ('{', family + ItemKey(16B))
-//   - 17 + 17 = 34 byte prefix Split for Queue v2 Group family 0x78 ('x', family + GroupID(16B)) and legacy prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
-//   - 17 + 9 = 26 byte prefix Split for Queue v2 Order family 0x79 ('y', family + QueueID(8B BE))
-//   - full-key Split (len(key)) for Queue v2 Eligibility (0x7A), Meta (0x7C),
+//   - 17 + 17 = 34 byte prefix Split for Queue Exact Item family 0x7B ('{', family + ItemKey(16B))
+//   - 17 + 17 = 34 byte prefix Split for Queue Group family 0x78 ('x', family + GroupID(16B)) and prefixed keys
+//   - 17 + 9 = 26 byte prefix Split for Queue Order family 0x79 ('y', family + QueueID(8B BE))
+//   - full-key Split (len(key)) for Queue Eligibility (0x7A), Meta (0x7C),
 //     all other data keys, and metadata namespaces
 var QueueComparer = &pebble.Comparer{
 	Name:                 QueueComparerName,
@@ -265,14 +262,14 @@ var QueueComparer = &pebble.Comparer{
 			if len(key) >= queueFullSingletonPrefixLen && logicalPrefix == 'l' {
 				return queueFullSingletonPrefixLen
 			}
-			if len(key) >= queueV2ItemFullPrefixLen && logicalPrefix == QueueV2ItemFamily {
-				return queueV2ItemFullPrefixLen
+			if len(key) >= queueItemFullPrefixLen && logicalPrefix == QueueItemFamily {
+				return queueItemFullPrefixLen
 			}
 			if len(key) >= queueFullPrefixLen && isQueuePrefixedKey(logicalPrefix) {
 				return queueFullPrefixLen
 			}
-			if len(key) >= queueV2OrderFullPrefixLen && logicalPrefix == QueueV2OrderFamily {
-				return queueV2OrderFullPrefixLen
+			if len(key) >= queueOrderFullPrefixLen && logicalPrefix == QueueOrderFamily {
+				return queueOrderFullPrefixLen
 			}
 		}
 		return len(key)
@@ -286,8 +283,8 @@ var QueueComparer = &pebble.Comparer{
 				}
 			}
 		}
-		if len(a) == queueV2ItemFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueV2ItemFamily {
-			for i := queueV2ItemFullPrefixLen - 1; i >= 0; i-- {
+		if len(a) == queueItemFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueItemFamily {
+			for i := queueItemFullPrefixLen - 1; i >= 0; i-- {
 				if a[i] != 0xff {
 					dst = append(dst, a[:i]...)
 					return append(dst, a[i]+1)
@@ -302,8 +299,8 @@ var QueueComparer = &pebble.Comparer{
 				}
 			}
 		}
-		if len(a) == queueV2OrderFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueV2OrderFamily {
-			for i := queueV2OrderFullPrefixLen - 1; i >= 0; i-- {
+		if len(a) == queueOrderFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueOrderFamily {
+			for i := queueOrderFullPrefixLen - 1; i >= 0; i-- {
 				if a[i] != 0xff {
 					dst = append(dst, a[:i]...)
 					return append(dst, a[i]+1)

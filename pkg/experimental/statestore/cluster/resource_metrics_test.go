@@ -15,8 +15,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -427,8 +425,9 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 		}
 	}
 	n.FlushMetrics(ctx, true)
-	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + 1 Queue ColdIndex DB = 6.
-	checkScheduler(2, 2+int64(pebblepool.DefaultKVNumDBs))
+	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + DefaultQueueNumDBs (4) Queue pool DBs.
+	wantRegisteredDBs := 1 + int64(pebblepool.DefaultKVNumDBs) + int64(pebblepool.DefaultQueueNumDBs)
+	checkScheduler(2, wantRegisteredDBs)
 
 	// Grant primary leases to all mounted RF=1 replicas so writes commit immediately.
 	n.mu.RLock()
@@ -451,10 +450,10 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	require.NotNil(t, qMS)
 	kvShard := kvMS.kvGroup
 	idemShard := idemMS.idem
-	qShard := qMS.queue
+	qGroup := qMS.queueGroup
 	require.NotNil(t, kvShard)
 	require.NotNil(t, idemShard)
-	require.NotNil(t, qShard)
+	require.NotNil(t, qGroup)
 
 	// 1. Seed KV Pebble with multiple flushed batches so L0 SSTables exist.
 	for batch := range 3 {
@@ -482,50 +481,49 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 		require.NoError(t, idemShard.FileSnapshotStore().FlushForSnapshot(ctx, dur, 0))
 	}
 
-	// 3. Seed Queue PebbleColdIndex with flushed L0 SSTables.
-	pIdx, ok := qShard.shard.Table().ColdIndex().(*queueengine.PebbleColdIndex)
-	require.True(t, ok, "expected mounted QueueShard to use *queueengine.PebbleColdIndex")
+	// 3. Seed Queue PebblePool DB with flushed L0 SSTables via far-future cold enqueue + checkpoint.
+	qDB := qGroup.PebbleDB()
+	require.NotNil(t, qDB, "expected mounted QueueGroup to use *pebblepool.DB")
 	nowMS := clk.NowMS()
 	gid := ulid.MustNew(uint64(nowMS), nil)
-	ptrHash := queue.PointerHash{0x12, 0x34, 0x56, 0x78}
-	// one flush leaves a file in L0.  multiple overlapping files can
-	// compact before the metrics scrape reads them.
-	{
-		const epoch = uint64(1)
-		entries := make([]queueengine.ColdIndexEntry, 0, 20)
-		for i := range 20 {
-			id := []byte(fmt.Sprintf("q-pebble-e%d-i%03d", epoch, i))
-			entries = append(entries, queueengine.ColdIndexEntry{
-				ItemIDHash:  queue.HashItemID(id),
-				GroupID:     gid,
-				PointerHash: ptrHash,
-				AtMS:        nowMS + int64(epoch*100+uint64(i)),
-				EnqueueLSN:  epoch*100 + uint64(i) + 1,
-				MutLSN:      epoch*100 + uint64(i) + 1,
-				ColdLoc:     coldqueue.ColdLocHint{BlockID: uint32(epoch), BlockEpoch: epoch, Valid: true},
-				SpillEpoch:  epoch,
-				ItemID:      id,
-			})
-		}
-		require.NoError(t, pIdx.PutBatch(epoch, entries))
-		require.NoError(t, pIdx.Flush(ctx))
+	var scopeL4 [16]byte
+	scopeL4[15] = 0x42
+	qPID, qEpoch := queueGroupPartitionForScope(t, tbl, qGroup, scopeL4)
+	ptr := queue.PointerKey{
+		Scope:     queue.ScopePath{L4: scopeL4},
+		BucketVer: 1,
+		BucketID:  1,
+		KeyHash:   1,
 	}
+	for i := range 20 {
+		id := []byte(fmt.Sprintf("q-pebble-i%03d", i))
+		_, eErr := qGroup.Enqueue(ctx, qPID, qEpoch, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  id,
+			GroupID: [16]byte(gid),
+			AtMS:    nowMS + 10*60_000 + int64(i), // far future -> direct cold write
+			Payload: bytes.Repeat([]byte("q"), 512),
+		})
+		require.NoError(t, eErr)
+	}
+	require.NoError(t, n.walCoord.WAL().Flush())
+	_, err = qGroup.Checkpoint(ctx)
+	require.NoError(t, err)
 
 	// Direct stats sanity check across all 3 Pebble stores.
 	kvCS, ok := kvPebbleCompactionStats(kvShard)
 	require.True(t, ok)
 	idemCS, ok := idemPebbleCompactionStats(idemShard)
 	require.True(t, ok)
-	qCS, ok := queuePebbleCompactionStats(qShard)
-	require.True(t, ok)
+	qCS := pebblePoolDBCompactionStats(qDB)
 
 	// Verify all 3 Pebble stores produced non-empty L0 state.
 	require.Greater(t, kvCS.l0Files, int64(0), "expected KV Pebble L0 files > 0 after 3 flushes")
 	require.Greater(t, idemCS.l0Files, int64(0), "expected Idem Pebble L0 files > 0 after 3 flushes")
-	require.Greater(t, qCS.l0Files, int64(0), "expected Queue PebbleColdIndex L0 files > 0 after flush")
+	require.Greater(t, qCS.l0Files, int64(0), "expected Queue PebblePool L0 files > 0 after checkpoint flush")
 	require.Greater(t, kvCS.l0Bytes, int64(0), "expected KV Pebble L0 bytes > 0 after 3 flushes")
 	require.Greater(t, idemCS.l0Bytes, int64(0), "expected Idem Pebble L0 bytes > 0 after 3 flushes")
-	require.Greater(t, qCS.l0Bytes, int64(0), "expected Queue PebbleColdIndex L0 bytes > 0 after flush")
+	require.Greater(t, qCS.l0Bytes, int64(0), "expected Queue PebblePool L0 bytes > 0 after checkpoint flush")
 
 	// FlushMetrics and unconditionally assert non-zero L0 files, L0 bytes, and
 	// L0 sublevels on the exported gauges for every Pebble store (kv, idem, queue).
@@ -558,7 +556,7 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	require.Greater(t, st.PebbleL0Files, int64(0), "expected Node.Status().PebbleL0Files > 0")
 
 	require.Equal(t, 2, st.PebbleCompactionLimit)
-	require.Equal(t, 2+pebblepool.DefaultKVNumDBs, st.PebbleCompactionRegisteredDBs)
+	require.Equal(t, int(wantRegisteredDBs), st.PebbleCompactionRegisteredDBs)
 	n.FlushMetrics(ctx, false)
 	checkScheduler(0, 0)
 	for _, kind := range []string{"kv", "idem", "queue"} {
@@ -587,7 +585,7 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 			for range 100 {
 				_, _ = kvPebbleCompactionStats(kvShard)
 				_, _ = idemPebbleCompactionStats(idemShard)
-				_, _ = queuePebbleCompactionStats(qShard)
+				_ = pebblePoolDBCompactionStats(qDB)
 				_ = n.Status()
 				n.FlushMetrics(ctx, true)
 			}
@@ -604,7 +602,7 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	afterIdem, okIdem := idemPebbleCompactionStats(idemShard)
 	require.False(t, okIdem)
 	require.Equal(t, pebbleCompactionStats{}, afterIdem)
-	afterQueue, _ := queuePebbleCompactionStats(qShard)
+	afterQueue := pebblePoolDBCompactionStats(qDB)
 	require.Equal(t, pebbleCompactionStats{}, afterQueue)
 }
 

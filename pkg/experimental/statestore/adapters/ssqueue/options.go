@@ -7,8 +7,6 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/jonboulle/clockwork"
@@ -172,9 +170,7 @@ type options struct {
 	maintenanceInterval     time.Duration
 	clientID              string
 	shardID               uint32
-	vshard                coldqueue.VShardID
 	walDelay              time.Duration
-	tableOptions          *queueengine.TableOptions
 }
 
 func defaultOptions() options {
@@ -196,7 +192,6 @@ func defaultOptions() options {
 		readySelectorScopeCap: defaultReadySelectorScopeCap,
 		maintenanceInterval:   defaultMaintenanceInterval,
 		shardID:               1,
-		vshard:                1,
 	}
 }
 
@@ -468,20 +463,10 @@ func WithClientID(id string) Option {
 	}
 }
 
-// WithShardID sets the numeric shard/vshard IDs for durable embedded shards.
-func WithShardID(shardID uint32, vshard coldqueue.VShardID) Option {
+// WithShardID sets the numeric shard ID for durable embedded shards.
+func WithShardID(shardID uint32) Option {
 	return func(o *options) {
 		o.shardID = shardID
-		o.vshard = vshard
-	}
-}
-
-// WithTableOptions allows overriding low-level queueengine.TableOptions on
-// embedded shards (e.g. arena sizing or K_hot tuning in tests).
-func WithTableOptions(t queueengine.TableOptions) Option {
-	return func(o *options) {
-		cp := t
-		o.tableOptions = &cp
 	}
 }
 

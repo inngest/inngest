@@ -110,10 +110,14 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, leaseID)
 
-	// Confirm 0 ready pointers remain before checkpoint + restart!
+	// Confirm 0 due ready pointers remain before checkpoint + restart (fnParked,
+	// fnPaused, and fnSeq are excluded; fnFuture is only due in +5m).
 	readyBefore, err := shard.Client().ReadyPointers(ctx)
 	require.NoError(t, err)
-	require.Empty(t, readyBefore, "all 4 pointers should be non-ready before checkpoint")
+	for _, ev := range readyBefore {
+		require.Greater(t, ev.MinAtMS, baseTime.UnixMilli(), "no pointer should be due before checkpoint (got %+v)", ev)
+		require.Equal(t, [16]byte(fnFuture), ev.Pointer.Scope.L4, "only fnFuture may appear as future-scheduled")
+	}
 
 	// Checkpoint, close, and reopen from disk so in-memory liveByID starts empty.
 	_, err = shard.FlushAndCheckpoint(ctx)
@@ -530,13 +534,30 @@ func TestInvariant_ClaimWorkNeverSpinsOnUnclaimablePointer(t *testing.T) {
 		// that arrives after the empty event from the claim does.
 		lb.ReadyHub().OnPointerReady(ptr, baseTime.UnixMilli(), 1)
 
-		// each 10 ms transient wait allows one ClaimBatch.  without the wait,
-		// ClaimWork calls ClaimBatch in a loop until its 50 ms timeout.
+		// The first ClaimWork pass evicts the stale entry for the sequential-busy
+		// pointer so subsequent calls do zero wasted ClaimBatch passes while item 1
+		// holds the sequential lease, and acking item 1 immediately delivers item 2.
+		require.Equal(t, uint64(1), claimPasses(t, cli, lb, "w2"),
+			"InvDispatchNoSpin violated: ClaimWork did not evict the stale sequential-busy pointer in one pass")
 		for period := 0; period < 3; period++ {
-			require.Equal(t, uint64(1), claimPasses(t, cli, lb, "w2"),
-				"InvDispatchNoSpin violated: ClaimWork made more than one ClaimBatch on the sequential-busy pointer in one transient wait (period %d)", period)
 			clk.Advance(11 * time.Millisecond)
+			require.Equal(t, uint64(0), claimPasses(t, cli, lb, "w2"),
+				"InvDispatchNoSpin violated: ClaimWork spun on the evicted sequential-busy pointer (period %d)", period)
 		}
+		require.NoError(t, cli.AckLease(context.Background(), stqueue.AckLeaseReq{
+			ItemIDHash:   c1.Items[0].ItemIDHash,
+			LeaseToken:   c1.Items[0].LeaseToken,
+			LogicalToken: c1.Items[0].LogicalToken,
+			ClientID:     "w1",
+		}))
+		c2, err := cli.ClaimWork(context.Background(), ClaimWorkReq{
+			MaxItems:   1,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w2",
+			Timeout:    100 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.Len(t, c2.Items, 1, "item 2 must become immediately claimable after item 1 is acked")
 	})
 }
 

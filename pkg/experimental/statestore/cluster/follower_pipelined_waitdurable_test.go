@@ -9,11 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -195,7 +194,7 @@ func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Fol
 
 func TestAllProductionShardKindsImplementStagedFollowerStore(t *testing.T) {
 	var (
-		_ stagedFollowerStore = (*QueueShard)(nil)
+		_ stagedFollowerStore = (*QueueGroup)(nil)
 		_ stagedFollowerStore = (*KVGroup)(nil)
 		_ stagedFollowerStore = (*IdemStore)(nil)
 		_ stagedFollowerStore = (*engine.Engine)(nil)
@@ -282,53 +281,51 @@ func TestFollowerPipelinedWaitDurableCoalescesFsyncs(t *testing.T) {
 	f.mu.Unlock()
 }
 
-func TestFollowerPipelinedWaitDurableQueueShardCoalescesFsyncs(t *testing.T) {
+func TestFollowerPipelinedWaitDurableQueueGroupCoalescesFsyncs(t *testing.T) {
 	clk := sys.NewRealClock()
 	gateFS := newFollowerSyncGateFS(sim.NewSimFS(sim.NewRand(8801)))
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	coldFS := sim.NewSimFS(sim.NewRand(8802))
-	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
-	coldStore, err := coldqueue.Open(coldqueue.Options{
-		FS:                    coldFS,
-		Clock:                 clk,
-		SyncIO:                true,
-		PromoteThresholdBytes: 64 << 10,
-		MaxStagingBytes:       256 << 10,
+	pebbleVFS := vfs.NewMem()
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:    "pebble",
+		FS:     pebbleVFS,
+		NumDBs: 1,
+		Class:  pebblepool.ClassQueue,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = coldStore.Close() })
+	t.Cleanup(func() { _ = pool.Close() })
 
-	qs, err := OpenQueueShard(QueueShardConfig{
-		ShardID:                 21,
-		VShard:                  coldqueue.VShardID(21),
-		Clock:                   clk,
-		WALCoord:                coord,
-		ColdStore:               coldStore,
-		ColdIndex:               queueengine.NewMemColdIndex(),
-		StartFenced:             true,
-		CommitTracking:          true,
-		DeferApply:              true,
-		OverlayBytes:            4 << 20,
-		MaxKHot:                 16,
-		MinKHot:                 4,
-		L0SlotMaxBytes:          1024,
-		DefaultProvisionalTTLMS: 2000,
-		DefaultLeaseTTLMS:       5000,
+	qs, err := OpenQueueGroup(QueueGroupConfig{
+		GroupID:          21,
+		Clock:            clk,
+		WAL:              w,
+		WALCoord:         coord,
+		PebbleDB:         pool.DBForGroup(21),
+		PebbleFS:         pebbleVFS,
+		SnapshotDir:      "pebble-snap",
+		StartFenced:      true,
+		CommitTracking:   true,
+		DeferEngineApply: true,
+		OverlayBytes:     4 << 20,
+		ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+			return sim.NewSimFS(sim.NewRand(8802 + uint64(pid))), nil
+		},
 	})
 	require.NoError(t, err)
+	require.NoError(t, syncTestDefaultQueuePartition(qs))
 	qs.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = qs.Close()
-		_ = w.Close()
+		_ = coord.Close()
 	})
 
 	f := NewFollower(21, qs, clk)
 	f.SetWAL(w)
 	require.NotNil(t, f.stagedStore)
 
-	// Build 4 contiguous QueueShard enqueue batches.
+	// Build 4 contiguous QueueGroup enqueue batches.
 	ptr := queueTestPtr(7, 21, 2101)
 	nowMS := clk.NowMS()
 	body := makeDeterministicVal(128, 7)

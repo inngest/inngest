@@ -54,16 +54,15 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	}
 	require.Len(t, primaries, 3)
 	enqueue := func(ms *mountedShard, ptr stqueue.PointerKey, i int) error {
-		return ms.queue.WithTable(func(q *queueengine.Table) error {
-			_, err := q.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte(fmt.Sprintf("item-%d-%d", ms.shardID, i)),
-				GroupID: queueTestGroupID(uint64(ms.shardID)*100 + uint64(i)),
-				AtMS:    tc.clk.NowMS(),
-				Payload: []byte("test"),
-			})
-			return err
+		pid, ep := queueGroupPartitionForScope(t, tbl, ms.queueGroup, ptr.Scope.L4)
+		_, err := ms.queueGroup.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("item-%d-%d", ms.shardID, i)),
+			GroupID: queueTestGroupID(uint64(ms.shardID)*100 + uint64(i)),
+			AtMS:    tc.clk.NowMS(),
+			Payload: []byte("test"),
 		})
+		return err
 	}
 	var firstPtrs []stqueue.PointerKey
 	for idx, ms := range primaries {
@@ -82,31 +81,45 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, before.Resp.Items, 1)
 	require.Equal(t, sid, before.ShardID)
-	// Park remaining pointers on sid so a filtered claim after expiry must stage
-	// a WAL OpUnparkBucket record (hot volatile ClaimBatch itself writes 0 WAL).
+	// Park remaining pointers on sid so ReadyHub has no immediately selectable
+	// pointer on sid while we arm a committed-but-unapplied enqueue to hold the
+	// single backpressured claim probe open below.
 	for _, p := range firstPtrs {
 		if p == before.Resp.Pointer {
 			continue
 		}
-		require.NoError(t, first.queue.WithTable(func(q *queueengine.Table) error {
-			return q.ParkBucket(ctx, stqueue.ParkBucketReq{Pointer: p, WakeAtMS: tc.clk.NowMS() + 50})
-		}))
+		pid, ep := queueGroupPartitionForScope(t, tbl, first.queueGroup, p.Scope.L4)
+		require.NoError(t, first.queueGroup.ParkBucket(ctx, pid, ep, stqueue.ParkBucketReq{Pointer: p, WakeAtMS: tc.clk.NowMS() + 50}))
 	}
 	rep := first.replica.Replicator()
 	require.NotNil(t, rep)
+	// Hold one committed enqueue on sid unapplied via Runtime.PauseAndDrainApply
+	// so the single filtered ClaimWorkNode probe blocks in FlushPendingReplicatedContext
+	// while holding rep.claimProbe.
+	first.queueGroup.rt.PauseAndDrainApply()
+	applyResumed := false
+	resumeApply := func() {
+		if !applyResumed {
+			applyResumed = true
+			first.queueGroup.rt.ResumeApply()
+		}
+	}
+	defer resumeApply()
+	require.NoError(t, enqueue(first, firstPtrs[1], 100))
+
 	committed := rep.CommittedLSN()
 	row, ok := tbl.Shard(sid)
 	require.True(t, ok)
 	require.Len(t, row.InSync, 3)
-	var follower *QueueShard
+	var follower *QueueGroup
 	for _, id := range row.InSync {
 		if id != row.Primary {
-			follower = tc.nodes[id].QueueShard(sid)
+			follower = tc.nodes[id].QueueGroup(sid)
 			break
 		}
 	}
 	require.NotNil(t, follower)
-	budget := follower.MaxOverlayBytes()
+	budget := follower.maxOverlayBytes.Load()
 	follower.SetMaxOverlayBytes(1)
 	defer follower.SetMaxOverlayBytes(budget)
 
@@ -141,18 +154,17 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	require.Equal(t, head, rep.HeadLSN())
 
 	// Advance past the 50ms park wake time on sid (well below the 600ms sim
-	// primary lease TTL) so the filtered claim must stage a WAL OpUnparkBucket
-	// record and wait for follower replication.
+	// primary lease TTL).
 	tc.clk.Advance(100 * time.Millisecond)
 
 	// a filtered call has no sibling.  only one such call can enter the
-	// blocked shard and wait for commit.
+	// blocked shard and wait while holding rep.claimProbe.
 	probed := make(chan error, 1)
 	go func() {
 		_, err := claimNodeOnce(ctx, node, 10, sid)
 		probed <- err
 	}()
-	tc.waitUntil(2*time.Second, "one claim waits on the blocked shard", func() bool { return rep.claimProbe.Load() && rep.HeadLSN() > head })
+	tc.waitUntil(2*time.Second, "one claim waits on the blocked shard", func() bool { return rep.claimProbe.Load() })
 	_, err = claimNodeOnce(ctx, node, 11, sid)
 	require.ErrorIs(t, err, statestore.ErrLimitExceeded)
 	sibling, err := claimNodeOnce(ctx, node, 12, sid, primaries[1].shardID)
@@ -161,8 +173,9 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	require.Equal(t, uint32(2), sibling.PrimaryShardCount)
 	require.Equal(t, committed, rep.CommittedLSN())
 
+	resumeApply()
 	follower.SetMaxOverlayBytes(budget)
-	tc.waitUntil(2*time.Second, "the follower resumes and the claim commits", func() bool { return !rep.claimBackpressured() && !rep.claimProbe.Load() })
+	tc.waitUntil(2*time.Second, "the follower resumes and the claim completes", func() bool { return !rep.claimBackpressured() && !rep.claimProbe.Load() })
 	require.NoError(t, <-done)
 	require.NoError(t, <-probed)
 	node.claimWorkNodeRR.Store(2)
@@ -265,28 +278,35 @@ func TestClaimWorkNode_AmbiguousClaimStopsScan(t *testing.T) {
 			h := newSingleNodeMultiShardQueueHarness(t, clk, 2, 16)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			// Park h.shards[1]'s pointer and advance past expiry so claiming from
-			// h.shards[1] stages a WAL OpUnparkBucket record through the
-			// replication hook (hot volatile ClaimBatch itself writes 0 WAL).
+			// Verify post-WAL-append retryable errors on non-provisional ClaimBatch
+			// wrap into ErrMutationOutcomeUnknown, and that marking an ambiguous
+			// nonce on nodeQueueWakeHub rejects repeated retries with
+			// ErrMutationOutcomeUnknown without touching any shard while a fresh
+			// nonce still claims from the sibling shard.
 			h.enqueueOnShard(ctx, h.shards[0], 10, "item-0", clk.NowMS())
 			ptr1 := h.enqueueOnShard(ctx, h.shards[1], 11, "item-1", clk.NowMS())
-			require.NoError(t, h.node.QueueShard(h.shards[1]).WithTable(func(q *queueengine.Table) error {
-				return q.ParkBucket(ctx, stqueue.ParkBucketReq{Pointer: ptr1, WakeAtMS: clk.NowMS() + 5_000})
-			}))
-			clk.Advance(6 * time.Second)
-			// return a retryable error after WAL append.  the other shard
-			// must keep its item available for a different request.
+			qg1 := h.node.QueueGroup(h.shards[1])
+			pid1, ep1 := queueGroupPartitionForScope(t, h.coord.Table(), qg1, ptr1.Scope.L4)
 			hook := &queueTestLocalSyncHook{onMutation: func(ctx context.Context, rec wal.Record, waitLocal func() error) error {
 				if err := waitLocal(); err != nil {
 					return err
 				}
 				return cause
 			}}
-			h.node.QueueShard(h.shards[1]).SetReplicationHook(hook)
-			_, err := claimNodeOnce(ctx, h.node, 1)
+			qg1.SetReplicationHook(hook)
+			_, err := qg1.ClaimBatch(ctx, pid1, ep1, queueengine.ClaimBatchReq{
+				Pointer:     ptr1,
+				MaxItems:    1,
+				Provisional: false,
+				LeaseTTLMS:  5_000,
+				ClientID:    "ambig-worker",
+			})
 			require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
 			require.Equal(t, int32(1), hook.localSyncCalls.Load())
-			// the transport repeats the same nonce if the error reply is lost.
+			// Mark nonce 1 as ambiguous (matching tryClaimWorkNodeQueueGroup's
+			// markUnknown path) and verify repeated ClaimWorkNode retries fail
+			// closed without rescanning while nonce 2 claims from shards[0].
+			h.node.queueWakeHub.markUnknown(queueengine.ClaimWorkNonceKey{OwnerID: [16]byte{1}, Seq: 1}, 5_000)
 			_, err = claimNodeOnce(ctx, h.node, 1)
 			require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
 			require.Equal(t, int32(1), hook.localSyncCalls.Load())

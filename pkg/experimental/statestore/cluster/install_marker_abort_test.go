@@ -14,10 +14,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -725,34 +724,14 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 		}
 	})
 
-	// 5. Queue (ColdQueueStore + QueueShard)
+	// 5. Queue (QueueGroup + MetaFS)
 	t.Run("Queue_Cold", func(t *testing.T) {
 		for _, mode := range modes {
 			t.Run(mode.name, func(t *testing.T) {
 				clk := sim.NewSimClock(time.Unix(1_767_040_000, 0))
 				const shardID uint32 = 105
-				vshard := coldqueue.VShardID(shardID)
 
-				pWAL, err := wal.Open(sim.NewSimFS(sim.NewRand(1051)), wal.WithClock(clk), wal.WithPerShardLSN(true))
-				require.NoError(t, err)
-				defer func() { _ = pWAL.Close() }()
-				pCoord := wal.NewNodeWALCoordinator(pWAL, clk)
-				defer func() { _ = pCoord.Close() }()
-				pCold, err := coldqueue.Open(coldqueue.Options{
-					FS:     sim.NewSimFS(sim.NewRand(1052)),
-					Clock:  clk,
-					SyncIO: true,
-				})
-				require.NoError(t, err)
-				prim, err := OpenQueueShard(QueueShardConfig{
-					ShardID:   shardID,
-					VShard:    vshard,
-					Clock:     clk,
-					WALCoord:  pCoord,
-					ColdStore: pCold,
-				})
-				require.NoError(t, err)
-				defer func() { _ = prim.Close() }()
+				prim, _, _ := openTestQueueGroup(t, clk, shardID, 1051, false, nil)
 				prim.Unfence(1)
 
 				ptr := queue.PointerKey{
@@ -761,59 +740,69 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 					BucketID:  1,
 					KeyHash:   1,
 				}
-				var enqResp queue.EnqueueResp
-				require.NoError(t, prim.WithTable(func(tbl *queueengine.Table) error {
-					var eErr error
-					enqResp, eErr = tbl.Enqueue(ctx, queue.EnqueueReq{
-						Pointer: ptr,
-						ItemID:  []byte("item-1"),
-						GroupID: [16]byte{2},
-						AtMS:    clk.Now().UnixMilli(),
-						Payload: []byte("payload-q1"),
-					})
-					return eErr
-				}))
+				enqResp, err := prim.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  []byte("item-1"),
+					GroupID: [16]byte{2},
+					AtMS:    clk.Now().UnixMilli(),
+					Payload: []byte("payload-q1"),
+				})
+				require.NoError(t, err)
 				term, snapLSN, _, prefixHash := prim.WALState()
 				require.Greater(t, snapLSN, uint64(0))
 				require.NoError(t, prim.FlushForSnapshot(ctx, snapLSN, 0))
 
 				fWALFS := sim.NewSimFS(sim.NewRand(1053))
-				fColdRaw := sim.NewSimFS(sim.NewRand(1054))
-				fColdFault := &markerFaultFileStore{SimFS: fColdRaw}
+				fMetaRaw := sim.NewSimFS(sim.NewRand(1054))
+				fMetaFault := &markerFaultFileStore{SimFS: fMetaRaw}
+				fPebbleVFS := vfs.NewMem()
+				fColdFSMap := make(map[partition.PartitionID]*sim.SimFS)
+				fColdFactory := func(pid partition.PartitionID) (sys.FileStore, error) {
+					if fs, ok := fColdFSMap[pid]; ok {
+						return fs, nil
+					}
+					fs := sim.NewSimFS(sim.NewRand(1055 + uint64(pid)))
+					fColdFSMap[pid] = fs
+					return fs, nil
+				}
 
-				openFollower := func(coldFS sys.FileStore) (*wal.WAL, *wal.NodeWALCoordinator, *QueueShard) {
+				openFollower := func(metaFS sys.FileStore) (*wal.WAL, *wal.NodeWALCoordinator, *pebblepool.Pool, *QueueGroup) {
 					w, wErr := wal.Open(fWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 					require.NoError(t, wErr)
 					c := wal.NewNodeWALCoordinator(w, clk)
-					cs, csErr := coldqueue.Open(coldqueue.Options{
-						FS:     coldFS,
-						Clock:  clk,
-						SyncIO: true,
+					pool, pErr := pebblepool.Open(pebblepool.PoolConfig{
+						Dir:    "pebble",
+						FS:     fPebbleVFS,
+						NumDBs: 1,
+						Class:  pebblepool.ClassQueue,
 					})
-					require.NoError(t, csErr)
-					qs, qErr := OpenQueueShard(QueueShardConfig{
-						ShardID:     shardID,
-						VShard:      vshard,
-						Clock:       clk,
-						WALCoord:    c,
-						ColdStore:   cs,
-						StartFenced: true,
+					require.NoError(t, pErr)
+					qs, qErr := OpenQueueGroup(QueueGroupConfig{
+						GroupID:          shardID,
+						Clock:            clk,
+						WAL:              w,
+						WALCoord:         c,
+						PebbleDB:         pool.DBForGroup(shardID),
+						PebbleFS:         fPebbleVFS,
+						MetaFS:           metaFS,
+						ColdLogFSFactory: fColdFactory,
+						StartFenced:      true,
 					})
 					require.NoError(t, qErr)
-					return w, c, qs
+					return w, c, pool, qs
 				}
 
-				fWAL, fCoord, foll := openFollower(fColdFault)
+				fWAL, fCoord, fPool, foll := openFollower(fMetaFault)
 				actualLSN := transferAllSnapshotFiles(t, prim, foll, snapLSN)
 				require.Equal(t, snapLSN, actualLSN)
 
-				fColdFault.arm(mode.failNextWrites, mode.failAllWrites)
+				fMetaFault.arm(mode.failNextWrites, mode.failAllWrites)
 				err = foll.ResetFromSnapshot(term, snapLSN, prefixHash)
 				require.Error(t, err)
-				require.True(t, fColdFault.markerUnlinked)
+				require.True(t, fMetaFault.markerUnlinked)
 
 				foll.AbortSnapshotInstall()
-				hasMarker, mErr := installmarker.Has(fColdRaw)
+				hasMarker, mErr := installmarker.Has(fMetaRaw)
 				require.NoError(t, mErr)
 				if !mode.failAllWrites {
 					require.True(t, hasMarker, "Queue_Cold AbortSnapshotInstall must restore install.inprogress before wiping")
@@ -821,13 +810,15 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				require.NoError(t, foll.Close())
 				require.NoError(t, fCoord.Close())
 				require.NoError(t, fWAL.Close())
+				require.NoError(t, fPool.Close())
 
-				fColdFault.clear()
-				fWAL2, fCoord2, foll2 := openFollower(fColdRaw)
+				fMetaFault.clear()
+				fWAL2, fCoord2, fPool2, foll2 := openFollower(fMetaRaw)
 				defer func() {
 					_ = foll2.Close()
 					_ = fCoord2.Close()
 					_ = fWAL2.Close()
+					_ = fPool2.Close()
 				}()
 
 				if !mode.failAllWrites {
@@ -835,16 +826,9 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				} else {
 					require.False(t, foll2.NeedsCatchup(), "Queue_Cold must preserve snapshot at snapLSN when abort cannot restore marker")
 					foll2.Unfence(term)
-					var gotPayload []byte
-					require.NoError(t, foll2.WithTable(func(tbl *queueengine.Table) error {
-						it, gErr := tbl.GetItem(ctx, enqResp.ItemIDHash)
-						if gErr != nil {
-							return gErr
-						}
-						gotPayload = append([]byte(nil), it.Payload...)
-						return nil
-					}))
-					require.Equal(t, []byte("payload-q1"), gotPayload, "Queue_Cold snapshot item must not be silently lost")
+					it, gErr := foll2.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, enqResp.ItemKey)
+					require.NoError(t, gErr)
+					require.Equal(t, []byte("payload-q1"), it.Payload, "Queue_Cold snapshot item must not be silently lost")
 				}
 			})
 		}

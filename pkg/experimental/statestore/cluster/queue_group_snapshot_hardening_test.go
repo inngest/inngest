@@ -21,7 +21,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -219,7 +219,7 @@ func openOSColdDirQGroupNode(
 		StartFenced:        opts.startFenced,
 		InitialRole:        opts.initialRole,
 		ReadyHub:           opts.readyHub,
-		ArenaBudget:        queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 64 << 20}),
+		ArenaBudget:        queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{TotalBytes: 64 << 20}),
 		ReadBufferPool:     readPool,
 	}
 
@@ -370,7 +370,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	// Single-Cut overlay (activeCut / PendingCutSize) holds deferred deletes,
 	// requeues, CancelGroup (preserving ItemFlagFinalize), and CancelPointer.
 	clk.Advance(130 * time.Second)
-	claimResp, err := src.group.ClaimBatch(ctx, partID, srcEpoch, queuev2.ClaimBatchReq{
+	claimResp, err := src.group.ClaimBatch(ctx, partID, srcEpoch, queueengine.ClaimBatchReq{
 		Pointer:    ptr1,
 		MaxItems:   10,
 		LeaseTTLMS: 30_000,
@@ -381,7 +381,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	for i, ci := range claimResp.Items {
 		id := string(ci.ItemID)
 		if i < 6 {
-			require.NoError(t, src.group.AckLease(ctx, partID, srcEpoch, queuev2.AckLeaseReq{
+			require.NoError(t, src.group.AckLease(ctx, partID, srcEpoch, queueengine.AckLeaseReq{
 				ItemKey:  ci.ItemKey,
 				Token:    ci.Token,
 				ClientID: "worker-src",
@@ -389,7 +389,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 			delete(expected, id)
 		} else {
 			newPayload := bytes.Repeat([]byte{'R'}, 1024)
-			require.NoError(t, src.group.Requeue(ctx, partID, srcEpoch, queuev2.RequeueReq{
+			require.NoError(t, src.group.Requeue(ctx, partID, srcEpoch, queueengine.RequeueReq{
 				ItemKey:        ci.ItemKey,
 				Token:          ci.Token,
 				NewAtMS:        clk.NowMS() + 300_000 + int64(i*10),
@@ -404,7 +404,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	// Claim one FinalizeOnEmpty item of grp2 to arm FinalizeOnEmpty run tracking,
 	// then CancelGroup grp2 (cancels all remaining normal grp2 items and triggers
 	// a system ItemFlagFinalize item on FinalizePointer(ptr2.Scope)) and CancelPointer ptr3.
-	grp2StartResp, err := src.group.ClaimBatch(ctx, partID, srcEpoch, queuev2.ClaimBatchReq{
+	grp2StartResp, err := src.group.ClaimBatch(ctx, partID, srcEpoch, queueengine.ClaimBatchReq{
 		Pointer:    ptr2,
 		MaxItems:   1,
 		LeaseTTLMS: 30_000,
@@ -502,7 +502,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	// Phase 4B: Perform new cold mutations on MoveDst (populating MoveDst's Single-Cut overlay
 	// WITHOUT calling Checkpoint / CommitCheckpointCut), then crash & reopen MoveDst!
 	clk.Advance(10 * time.Second)
-	dstClaimResp, err := dst.group.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+	dstClaimResp, err := dst.group.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 		Pointer:    ptr1,
 		MaxItems:   8,
 		LeaseTTLMS: 30_000,
@@ -513,7 +513,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	for i, ci := range dstClaimResp.Items {
 		id := string(ci.ItemID)
 		if i%2 == 0 {
-			require.NoError(t, dst.group.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+			require.NoError(t, dst.group.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 				ItemKey:  ci.ItemKey,
 				Token:    ci.Token,
 				ClientID: "worker-dst-1",
@@ -521,7 +521,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 			delete(expected, id)
 		} else {
 			newPayload := bytes.Repeat([]byte{'D'}, 1024)
-			require.NoError(t, dst.group.Requeue(ctx, partID, dstEpoch, queuev2.RequeueReq{
+			require.NoError(t, dst.group.Requeue(ctx, partID, dstEpoch, queueengine.RequeueReq{
 				ItemKey:        ci.ItemKey,
 				Token:          ci.Token,
 				NewAtMS:        clk.NowMS() + 400_000 + int64(i*10),
@@ -551,7 +551,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 	sawFinalize := false
 	for _, ptr := range []stqueue.PointerKey{ptr1, ptr2, ptr3, finPtr} {
 		for {
-			resp, cerr := dst.group.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+			resp, cerr := dst.group.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 				Pointer:    ptr,
 				MaxItems:   16,
 				LeaseTTLMS: 30_000,
@@ -575,7 +575,7 @@ func TestQueueGroupSingleCutLiveMoveSnapshotAndDstCrash(t *testing.T) {
 					require.Equal(t, wantPayload, ci.Payload, "payload mismatch for %s", id)
 					seen[id] = ci.Payload
 				}
-				require.NoError(t, dst.group.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+				require.NoError(t, dst.group.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 					ItemKey:  ci.ItemKey,
 					Token:    ci.Token,
 					ClientID: "worker-drain",
@@ -1137,7 +1137,7 @@ func TestQueueGroupFollowerSnapshotExportOffApplyPause(t *testing.T) {
 			directColdLeadMS:   opts.directColdLeadMS,
 			hotHeadMaxItems:    opts.hotHeadMaxItems,
 			commitTracking:     false,
-			initialRole:        queuev2.RoleFollower,
+			initialRole:        queueengine.RoleFollower,
 		})
 		defer dst.close()
 
@@ -1172,7 +1172,7 @@ func TestQueueGroupFollowerSnapshotExportOffApplyPause(t *testing.T) {
 		dstPart := dst.group.partition(partID)
 		require.NotNil(t, dstPart)
 		requireRawPebbleColdBijection(t, dstPart)
-		dstPart.qv2.SetRole(queuev2.RolePrimary)
+		dstPart.qv2.SetRole(queueengine.RolePrimary)
 		for id := range expectedPreCut {
 			_, gerr := dstPart.qv2.GetItem(ctx, stqueue.HashItemID([]byte(id)))
 			require.NoError(t, gerr, "snapshot missing pre-cut item %s", id)
@@ -1182,7 +1182,7 @@ func TestQueueGroupFollowerSnapshotExportOffApplyPause(t *testing.T) {
 			_, gerr := dstPart.qv2.GetItem(ctx, stqueue.HashItemID([]byte(postID)))
 			require.Error(t, gerr, "post-cut item %s leaked into point-in-time snapshot", postID)
 		}
-		dstPart.qv2.SetRole(queuev2.RoleFollower)
+		dstPart.qv2.SetRole(queueengine.RoleFollower)
 
 		// Replay the post-cut WAL suffix (pinnedLSN, latestLSN] onto Follower and
 		// assert exact Rule #3 Primary == Follower logical state parity.
@@ -1209,7 +1209,7 @@ func TestQueueGroupFollowerSnapshotExportOffApplyPause(t *testing.T) {
 			got := make(map[string][]byte)
 			for _, ptr := range []stqueue.PointerKey{ptr1, ptr2} {
 				for {
-					resp, cerr := g.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+					resp, cerr := g.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 						Pointer:    ptr,
 						MaxItems:   32,
 						LeaseTTLMS: 30_000,
@@ -1224,7 +1224,7 @@ func TestQueueGroupFollowerSnapshotExportOffApplyPause(t *testing.T) {
 						_, dup := got[id]
 						require.False(t, dup, "duplicate item %s", id)
 						got[id] = bytes.Clone(ci.Payload)
-						require.NoError(t, g.AckLease(ctx, partID, epoch, queuev2.AckLeaseReq{
+						require.NoError(t, g.AckLease(ctx, partID, epoch, queueengine.AckLeaseReq{
 							ItemKey:  ci.ItemKey,
 							Token:    ci.Token,
 							ClientID: "parity-drain",
@@ -1420,7 +1420,7 @@ func TestQueueGroupSustainedColdDrainPendingCutTriggerRF3(t *testing.T) {
 	clk.Advance(200 * time.Second)
 	acked := 0
 	for round := 0; acked < ptr1Jobs; round++ {
-		resp, err := pri.group.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		resp, err := pri.group.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 			Pointer:    ptr1,
 			MaxItems:   25,
 			LeaseTTLMS: 30_000,
@@ -1429,7 +1429,7 @@ func TestQueueGroupSustainedColdDrainPendingCutTriggerRF3(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, resp.Items)
 		for _, ci := range resp.Items {
-			require.NoError(t, pri.group.AckLease(ctx, partID, epoch, queuev2.AckLeaseReq{
+			require.NoError(t, pri.group.AckLease(ctx, partID, epoch, queueengine.AckLeaseReq{
 				ItemKey:  ci.ItemKey,
 				Token:    ci.Token,
 				ClientID: "drain-worker",
@@ -1489,7 +1489,7 @@ func TestQueueGroupSustainedColdDrainPendingCutTriggerRF3(t *testing.T) {
 	rf3.failoverTo(1)
 	newPri := rf3.primaryNode()
 	for _, ptr := range []stqueue.PointerKey{ptr1, ptr2} {
-		resp, err := newPri.group.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		resp, err := newPri.group.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 			Pointer:    ptr,
 			MaxItems:   10,
 			LeaseTTLMS: 30_000,
@@ -1651,7 +1651,7 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 					coldLogSegmentSize: opts.coldLogSegmentSize,
 					directColdLeadMS:   opts.directColdLeadMS,
 					hotHeadMaxItems:    opts.hotHeadMaxItems,
-					initialRole:        queuev2.RoleFollower,
+					initialRole:        queueengine.RoleFollower,
 				})
 				transferGroupSnapshotToFollower(t, src, fol, pinID, pinnedLSN, files)
 				folPart := fol.group.partition(partID)
@@ -1915,7 +1915,7 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 			coldLogSegmentSize: opts.coldLogSegmentSize,
 			directColdLeadMS:   opts.directColdLeadMS,
 			hotHeadMaxItems:    opts.hotHeadMaxItems,
-			initialRole:        queuev2.RoleFollower,
+			initialRole:        queueengine.RoleFollower,
 		})
 		defer fol.close()
 		transferGroupSnapshotToFollower(t, src, fol, pinID, pinnedLSN, files)
@@ -2187,8 +2187,8 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 		pFrozen := src.group.partition(partFrozen)
 		require.NotNil(t, pFrozen)
 		require.Equal(t, pebblepool.StateFrozen, pFrozen.poolMeta().State)
-		pFrozen.qv2.SetRole(queuev2.RoleFollower)
-		pFrozen.qv2.SetRole(queuev2.RolePrimary)
+		pFrozen.qv2.SetRole(queueengine.RoleFollower)
+		pFrozen.qv2.SetRole(queueengine.RolePrimary)
 
 		// Confirm a direct qv2.Checkpoint(ctx) fails with ErrPartitionFrozen
 		// (proving dirtyCheckpoint == true bypassed clean-skip!).
@@ -2217,7 +2217,7 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 			coldLogSegmentSize: opts.coldLogSegmentSize,
 			directColdLeadMS:   opts.directColdLeadMS,
 			hotHeadMaxItems:    opts.hotHeadMaxItems,
-			initialRole:        queuev2.RoleFollower,
+			initialRole:        queueengine.RoleFollower,
 		})
 		defer fol.close()
 		transferGroupSnapshotToFollower(t, src, fol, pinID, pinnedLSN, files)
@@ -2227,13 +2227,13 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 		require.Equal(t, pebblepool.StateFrozen, folFrozen.poolMeta().State)
 		stats := requireRawPebbleColdBijection(t, folFrozen)
 		require.Equal(t, len(expected), stats.liveExactKeys)
-		folFrozen.qv2.SetRole(queuev2.RolePrimary)
+		folFrozen.qv2.SetRole(queueengine.RolePrimary)
 		for id, wantPayload := range expected {
 			it, gerr := folFrozen.qv2.GetItem(ctx, stqueue.HashItemID([]byte(id)))
 			require.NoError(t, gerr)
 			require.Equal(t, wantPayload, it.Payload)
 		}
-		folFrozen.qv2.SetRole(queuev2.RoleFollower)
+		folFrozen.qv2.SetRole(queueengine.RoleFollower)
 		folEmpty := fol.group.partition(partEmpty)
 		require.NotNil(t, folEmpty)
 		require.Equal(t, pebblepool.StateFrozen, folEmpty.poolMeta().State)
@@ -2376,7 +2376,7 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 				coldLogSegmentSize: opts.coldLogSegmentSize,
 				directColdLeadMS:   opts.directColdLeadMS,
 				hotHeadMaxItems:    opts.hotHeadMaxItems,
-				initialRole:        queuev2.RoleFollower,
+				initialRole:        queueengine.RoleFollower,
 			})
 			defer fol.close()
 			transferGroupSnapshotToFollower(t, dst, fol, pinID, pinnedLSN, files)
@@ -2385,13 +2385,13 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 			require.NotNil(t, folPart)
 			stats := requireRawPebbleColdBijection(t, folPart)
 			require.Equal(t, len(gen1Expected), stats.liveExactKeys)
-			folPart.qv2.SetRole(queuev2.RolePrimary)
+			folPart.qv2.SetRole(queueengine.RolePrimary)
 			for id, wantPayload := range gen1Expected {
 				it, gerr := folPart.qv2.GetItem(ctx, stqueue.HashItemID([]byte(id)))
 				require.NoError(t, gerr, "follower snapshot missing gen-1 item %s", id)
 				require.Equal(t, wantPayload, it.Payload)
 			}
-			folPart.qv2.SetRole(queuev2.RoleFollower)
+			folPart.qv2.SetRole(queueengine.RoleFollower)
 
 			// Unpin -> deferred close of oldPart.coldLog + os.RemoveAll(oldDir) must run!
 			unpin()
@@ -3096,7 +3096,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	backing := newTestQGroupBacking(98901)
 	coldDir := t.TempDir()
 
-	openWithArenaCap := func(arenaMaxBytes int64) (*testQGroupNode, *queuev2.ElasticArenaBudget) {
+	openWithArenaCap := func(arenaMaxBytes int64) (*testQGroupNode, *queueengine.ElasticArenaBudget) {
 		t.Helper()
 		w, err := wal.Open(backing.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		require.NoError(t, err)
@@ -3104,7 +3104,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 
 		readPool, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{MaxNodeBytes: 4 << 20})
 		require.NoError(t, err)
-		budget := queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 64 << 20})
+		budget := queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{TotalBytes: 64 << 20})
 
 		pool, err := pebblepool.Open(pebblepool.PoolConfig{
 			Dir:           fmt.Sprintf("qpool-frozen-lowmem-%d", groupID),
@@ -3176,7 +3176,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 
 	// Lease 2 hot items on P1 so inProgs restore is also exercised under low memory.
 	clk.Advance(100 * time.Millisecond)
-	claim1, err := n1.group.ClaimBatch(ctx, partFrozen, epoch1, queuev2.ClaimBatchReq{
+	claim1, err := n1.group.ClaimBatch(ctx, partFrozen, epoch1, queueengine.ClaimBatchReq{
 		Pointer:     ptr1,
 		MaxItems:    2,
 		LeaseTTLMS:  60_000,
@@ -3192,7 +3192,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	var p1Leased []leasedRec
 	for _, ci := range claim1.Items {
 		require.False(t, ci.IsCold)
-		conf, cerr := n1.group.ConfirmLease(ctx, partFrozen, epoch1, queuev2.ConfirmLeaseReq{
+		conf, cerr := n1.group.ConfirmLease(ctx, partFrozen, epoch1, queueengine.ConfirmLeaseReq{
 			ItemKey:    ci.ItemKey,
 			Token:      ci.Token,
 			LeaseTTLMS: 60_000,
@@ -3271,7 +3271,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, n2.group.FlushPendingReplicatedContext(ctx))
 	clk.Advance(200 * time.Millisecond)
-	p2Claim, err := n2.group.ClaimBatch(ctx, partActive, epoch1, queuev2.ClaimBatchReq{
+	p2Claim, err := n2.group.ClaimBatch(ctx, partActive, epoch1, queueengine.ClaimBatchReq{
 		Pointer:     ptr2,
 		MaxItems:    10,
 		LeaseTTLMS:  30_000,
@@ -3281,14 +3281,14 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, p2Claim.Items, 5)
 	for _, ci := range p2Claim.Items {
-		conf, cerr := n2.group.ConfirmLease(ctx, partActive, epoch1, queuev2.ConfirmLeaseReq{
+		conf, cerr := n2.group.ConfirmLease(ctx, partActive, epoch1, queueengine.ConfirmLeaseReq{
 			ItemKey:    ci.ItemKey,
 			Token:      ci.Token,
 			LeaseTTLMS: 30_000,
 			ClientID:   "w-p2",
 		})
 		require.NoError(t, cerr)
-		require.NoError(t, n2.group.AckLease(ctx, partActive, epoch1, queuev2.AckLeaseReq{
+		require.NoError(t, n2.group.AckLease(ctx, partActive, epoch1, queueengine.AckLeaseReq{
 			ItemKey:  ci.ItemKey,
 			Token:    conf.Token,
 			ClientID: "w-p2",
@@ -3326,7 +3326,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	require.False(t, p1After.coldStore.IsFrozen())
 
 	for _, lr := range p1Leased {
-		require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queuev2.AckLeaseReq{
+		require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queueengine.AckLeaseReq{
 			ItemKey:  lr.itemKey,
 			Token:    lr.token,
 			ClientID: "w-p1",
@@ -3336,7 +3336,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	clk.Advance(130 * time.Second)
 	drained := 0
 	for drained < 10 {
-		cb, cerr := n2.group.ClaimBatch(ctx, partFrozen, epoch2, queuev2.ClaimBatchReq{
+		cb, cerr := n2.group.ClaimBatch(ctx, partFrozen, epoch2, queueengine.ClaimBatchReq{
 			Pointer:     ptr1,
 			MaxItems:    16,
 			LeaseTTLMS:  30_000,
@@ -3346,14 +3346,14 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 		require.NoError(t, cerr)
 		require.NotEmpty(t, cb.Items, "expected remaining items on unfrozen P1 (drained=%d)", drained)
 		for _, ci := range cb.Items {
-			conf, cerr := n2.group.ConfirmLease(ctx, partFrozen, epoch2, queuev2.ConfirmLeaseReq{
+			conf, cerr := n2.group.ConfirmLease(ctx, partFrozen, epoch2, queueengine.ConfirmLeaseReq{
 				ItemKey:    ci.ItemKey,
 				Token:      ci.Token,
 				LeaseTTLMS: 30_000,
 				ClientID:   "w-p1-drain",
 			})
 			require.NoError(t, cerr)
-			require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queuev2.AckLeaseReq{
+			require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queueengine.AckLeaseReq{
 				ItemKey:  ci.ItemKey,
 				Token:    conf.Token,
 				ClientID: "w-p1-drain",

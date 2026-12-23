@@ -133,7 +133,7 @@ var forbiddenInterfaceWALMethods = map[string]bool{
 // clusterWALOwnerAllowlist lists the explicit non-KV/Queue/Idem files in
 // cluster/ that legitimately own or manage shared WAL/coordinator
 // infrastructure. Every other non-test cluster/*.go file — including
-// kv_shard*.go, queue_shard*.go, idem_*.go, follower.go, replicator.go, and any
+// kv_shard*.go, queue_group*.go, idem_*.go, follower.go, replicator.go, and any
 // newly added helper file — is automatically guarded against direct WAL
 // lifecycle calls.
 var clusterWALOwnerAllowlist = map[string]string{
@@ -142,6 +142,7 @@ var clusterWALOwnerAllowlist = map[string]string{
 	"metrics.go":    "node-level metrics collector reading NodeWALCoordinator stats",
 	"node.go":       "node-level shared WAL and NodeWALCoordinator lifecycle owner",
 	"node_queue.go": "node-level Queue shared-WAL wiring passing WAL handle to shard constructor",
+	"node_wal.go":   "node-level multi-stripe WAL coordinator reclamation helper",
 	"replica.go":    "cluster replica actor delegating AppendTermBarrier and reading shared WAL",
 }
 
@@ -160,6 +161,19 @@ var clusterFileWALMethodAllowlist = map[string]fileWALMethodAllowlist{
 		},
 		coordMethods: map[string]bool{
 			"WAL": true,
+		},
+	},
+	"cluster/node_queue_reopen.go": {
+		coordMethods: map[string]bool{
+			"DiskBelowReopenReserve": true,
+		},
+	},
+	"cluster/queue_group.go": {
+		coordMethods: map[string]bool{
+			"DiskFull":            true,
+			"DiskNearlyExhausted": true,
+			"MaxWALPendingBytes":  true,
+			"WALPendingBytes":     true,
 		},
 	},
 }

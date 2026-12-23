@@ -36,18 +36,19 @@ func TestQueueWakeGroup_FastPathFencingAndLeaseRecheck(t *testing.T) {
 	ptr0 := makeQueuePointerForGroup(g0, 1, 10)
 	primaryNode := tc.nodes[sr0.Primary]
 	followerNode := tc.nodes[followerID]
-	primaryTbl := primaryNode.QueueShard(sid0).Table()
-	followerTbl := followerNode.QueueShard(sid0).Table()
+	primaryQG := primaryNode.QueueGroup(sid0)
+	followerQG := followerNode.QueueGroup(sid0)
+	pid0, ep0 := queueGroupPartitionForScope(t, tbl, primaryQG, g0)
 
 	// 1. Healthy primary with nothing parked takes the zero-WAL fast path.
-	lsnBefore := primaryTbl.AppliedLSN()
+	lsnBefore := primaryQG.AppliedLSN()
 	require.NoError(t, c.QueueWakeGroup(ctx, stqueue.WakeGroupReq{GroupScope: g0}))
 	require.NoError(t, c.QueueWakeGroup(ctx, stqueue.WakeGroupReq{GroupScope: g0, Pointer: &ptr0}))
-	require.Equal(t, lsnBefore, primaryTbl.AppliedLSN(), "idle WakeGroup on healthy primary must write 0 WAL records")
+	require.Equal(t, lsnBefore, primaryQG.AppliedLSN(), "idle WakeGroup on healthy primary must write 0 WAL records")
 
-	// 2. Direct Table.WakeGroup on follower's QueueShard must fail with ErrFenced
-	// (via runtimeWriteGate.checkPrimaryWrite), never silently return nil.
-	require.ErrorIs(t, followerTbl.WakeGroup(ctx, stqueue.WakeGroupReq{GroupScope: g0}), stqueue.ErrFenced)
+	// 2. Direct QueueGroup.WakeGroup on follower must fail with ErrFenced
+	// (via runtime write gate), never silently return nil.
+	require.ErrorIs(t, followerQG.WakeGroup(ctx, pid0, ep0, stqueue.WakeGroupReq{GroupScope: g0}), stqueue.ErrFenced)
 
 	// 3. Direct MsgQueueWakeGroup RPC to follower must reject with *NotPrimaryError.
 	rawReq, err := EncodeQueueWakeGroupReq(QueueWakeGroupReq{
@@ -77,17 +78,17 @@ func TestQueueWakeGroup_FastPathFencingAndLeaseRecheck(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorAs(t, DecodeWireError(revokedResp.Err), &npErr, "lease-revoked primary MsgQueueWakeGroup must return NotPrimaryError")
 
-	// Restore valid lease on primary, then fence the underlying queue shard store
-	// to prove both runtimeWriteGate.checkPrimaryWrite() and recheckRead() reject
-	// a fenced primary on the zero-WAL fast path.
+	// Restore valid lease on primary, then fence the underlying queue group store
+	// to prove both write gate and recheckRead() reject a fenced primary on the
+	// zero-WAL fast path.
 	rep.lease.RecordRenewal(tc.clk.MonoNow(), 5*time.Second)
 	primaryNode.mu.RLock()
 	primaryMS := primaryNode.replicas[sid0]
 	primaryNode.mu.RUnlock()
 	require.NotNil(t, primaryMS)
-	primaryMS.queue.Fence()
+	_, _, _, _ = primaryMS.queueGroup.Fence()
 	t.Cleanup(func() {
-		primaryMS.queue.Unfence(sr0.Epoch)
+		primaryMS.queueGroup.Unfence(sr0.Epoch)
 	})
 
 	respID, respBytes, err = primaryNode.HandleRPC(ctx, MsgQueueWakeGroup, rawReq)
@@ -100,7 +101,7 @@ func TestQueueWakeGroup_FastPathFencingAndLeaseRecheck(t *testing.T) {
 	// Unfence and confirm validateQueueShardByGroup(..., false) (used by
 	// MsgQueueWakeGroup) returns a non-zero live termBefore so recheckRead
 	// rejects Term 1->2->3 ABA even when WakeGroup takes the zero-WAL fast path.
-	primaryMS.queue.Unfence(sr0.Epoch)
+	primaryMS.queueGroup.Unfence(sr0.Epoch)
 	validatedMS, _, termBefore, err := primaryNode.validateQueueShardByGroup(ClientHeader{
 		ShardID:      sid0,
 		TableVersion: tbl.Version,

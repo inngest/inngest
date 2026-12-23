@@ -1,355 +1,501 @@
-------------------------- MODULE QueueColdTombstoneGC -------------------------
+----------------------- MODULE QueueColdTombstoneGC -----------------------
 (*
- * Tombstone GC and lock-free cold reads while physical ColdIndex deletes are
- * still queued.  this module adds these parts to QueueColdCopies.tla:
+ * Queue V2 cold tombstone GC, exact 0x78 run cancel, time-windowed BulkCancel
+ * disk reclamation, off-stripe-lock cold reader vs checkpoint pruning, same-ID
+ * re-enqueue + double-cancel before SST ingest, and 3-family cut identity
+ * (ckpt.bin + Pebble + ColdLog).
  *
- *   - GC removes tombstones and coldSuperseded entries (sup).  MaintainCold in
- *     table_maint.go reads the limits with coldGateMu locked, unlocks it for
- *     the delete steps, and removes tombstones later, so GC is two actions.
- *   - while keys are queued, GC also obeys ckptTombSafeLSN (frozen), the lowest
- *     LSN in cold storage at the last checkpoint.
- *   - a reader (lookupLiveColdItemErrAt in table.go) takes a ColdIndex record
- *     without coldGateMu and checks the tombstones later.  a checkpoint that
- *     commits after the read makes the reader start again.
- *   - a restore from the last checkpoint can run between the two GC actions.
- *     restoreGen then stops the GC.
- *   - a crash can lose the ColdIndex writes after the last flush, including
- *     physical deletes.
- *   - a scrub removes the hidden records that a crash left without a queue.
- *   - with CkptOffColdGate the checkpoint is three steps (see
- *     QueueColdCopies.tla).  CutAndFlush flushes the ColdIndex and copies the
- *     cold safe LSN.  WriteStep makes the 0x13 durable.  CommitAndFreeze sets
- *     committedEpoch, ckptTombSafeLSN and the WAL floor from the cut.  GC, the
- *     reader, the scrub and the delete steps run between the steps.
- *   - DropClearance adds MaintainCold step 4 (O(1) unscrubbed drop clearance
- *     in table_maint.go).  it marks every epoch up to curEpoch aborted, and
- *     the scrub then deletes the records in those epochs up to committedEpoch.
- *     the step runs only when ckptCutPending is 0.  a checkpoint that is cut
- *     and not committed can list a cold item in an aborted epoch, and a
- *     restart from it then finds no ColdIndex record for the item.
- *     QueueColdTombstoneGC_BugDropClearanceIgnoresPendingCut.cfg removes the
- *     guard and fails.  the Go test is checkpoint_maint_race_test.go.
- *   - RestoreDuringCkpt lets a restore run between the cut and the commit.
- *     production code never does this.  both restore sites run on a new Table
- *     before the adapter publishes it (shard_adapter.go:1385, :1918), and the
- *     runtime locks r.reclaimMu around them (runtime_recover.go:16,
- *     runtime_install.go:187) and around the checkpoint (runtime_reclaim.go:303).
- *     Table.RestoreFromCheckpoint and Table.SpillAndCheckpoint both lock
- *     t.reclaimMu (SpillAndCheckpoint, RestoreFromCheckpoint).  only a test that mixes
- *     Table.RestoreFromCheckpoint with the runtime checkpoint can overlap.
- *     when they overlap, the restore changes restoreGen, the write is dropped
- *     and the commit does nothing.  WriteIgnoresRestore,
- *     CommitEpochIgnoresRestore, CommitSeqIgnoresRestore and
- *     BugCommitTombSafeAfterRestore each run one effect anyway.  Go checks
- *     restoreGen before every Table effect of the commit
- *     (commitCheckpointUnderColdGateLocked).  the cold store write and commit
- *     check only its own resetGen (checkpointCut.Write and Commit in
- *     cold/checkpoint.go, raised by resetInMemoryLocked at
- *     cold/recovery.go:570).
- *     QueueColdTombstoneGC_RestoreUngatedCommit.cfg runs the write, the epoch
- *     and the seq after a restore and passes.
- *     QueueColdTombstoneGC_BugCommitTombSafeAfterRestore.cfg also runs the
- *     ckptTombSafeLSN store and fails.  the cut saw a block that a pop freed,
- *     the restore brings the block and its dead copy back, and the stale
- *     limit lets GC remove the tombstone of that copy.  this module does not
- *     model a restore from a 0x13 older than the newest one.
+ * Ports QueueColdTombstoneGC.tla + QueueCutIdentity.tla to Queue V2 and models
+ * WHAT WE EXPECT:
+ *   - Point-in-time cancels (CancelBlocksEnqueue = FALSE): canceling an item,
+ *     pointer, run, or bulk time window never blocks a subsequent re-enqueue
+ *     of the same ItemKey with enqSeq > cancelSeq.
+ *   - Exact Run Cancel (0x78, A11): full 16-byte run ID exact deletion on
+ *     CancelGroup with ZERO 64-bit hash collision and ZERO retained per-run
+ *     cancel tombstones. Two runs r1, r2 share Hash64(r1) = Hash64(r2);
+ *     canceling r1 NEVER hides or deletes r2's job.
+ *   - Time-windowed BulkCancel(StartMS, EndMS) (C6): lazy tombstone swept by
+ *     GC to reclaim both Pebble SST rows and ColdLog payloads.
+ *   - CancelItem (with shadowOnly persistence across double-cancel) and
+ *     CancelPointer pruning at Checkpoint only when no unswept cold row remains,
+ *     paired with a coldMutateGen bump before pruning so concurrent off-lock
+ *     ClaimBatch cold readers (ReaderTake / ReaderConfirmClaim) never claim a
+ *     canceled item whose tombstone was pruned after GC sweep.
+ *   - 3-family cut identity validation across ckpt.bin, Pebble StoreMeta, and
+ *     ColdLog manifest on Checkpoint and Restore.
  *
- * Model check with everystate:
- *   everystate -workers 12 -deadlock -config QueueColdTombstoneGC.cfg QueueColdTombstoneGC.tla
- *   everystate -workers 12 -deadlock -config QueueColdTombstoneGC_Bug<Name>.cfg QueueColdTombstoneGC.tla
+ * Run model checks with everystate:
+ *   everystate -workers 2 -deadlock -config QueueColdTombstoneGC.cfg QueueColdTombstoneGC.tla
+ *   everystate -workers 2 -deadlock -config QueueColdTombstoneGC_Bug<Name>.cfg QueueColdTombstoneGC.tla
  *)
-EXTENDS QueueColdCopies
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-  BugGCWithoutFrozenLimit,   \* GC with queued keys uses only its own limits
-  BugFrozenLimitMoves,       \* the limit follows cold storage after the checkpoint
-  BugGCAfterRestore,         \* GC runs with limits from before a restore
-  BugDeleteBeforeCheckpoint, \* a delete step ignores committedEpoch
-  BugRestoreKeepsQueue,      \* a restore keeps the queued keys
-  BugScrubMarkerFirst,       \* the scrub removes a delete marker before its records
-  BugTombSafeAtCommit,       \* CkptOffColdGate: ckptTombSafeLSN is read at the commit, not at the cut
-  RestoreDuringCkpt,         \* CkptOffColdGate: a restore can run between the cut and the commit
-  WriteIgnoresRestore,          \* RestoreDuringCkpt: the 0x13 write runs after the restore
-  CommitEpochIgnoresRestore,    \* RestoreDuringCkpt: the commit sets committedEpoch after the restore
-  BugCommitTombSafeAfterRestore, \* RestoreDuringCkpt: the commit sets ckptTombSafeLSN after the restore
-  CommitSeqIgnoresRestore,      \* RestoreDuringCkpt: the commit sets the cold store ckptSeq after the restore
-  DropClearance,                     \* turns on the unscrubbed drop and MaintainCold step 4
-  BugDropClearanceIgnoresPendingCut  \* DropClearance: step 4 runs while a cut is not yet committed
+    Items,
+    Pointers,
+    Runs,
+    MaxSeq,
+    MaxCheckpoints,
+    \* Negative-control bug switches (all FALSE in clean/conformance configs)
+    BugPruneCancelWhileColdRowUnSwept,
+    BugReaderRacesPrune,
+    BugSecondCancelClearsHiddenMark,
+    BugGroupHashCollisionHidesSiblingRun,
+    BugMismatchedCutIDRestore,
+    BugBulkCancelLeaksColdLog
+
+ASSUME Items # {}
+ASSUME Pointers # {}
+ASSUME Runs # {}
+ASSUME MaxSeq >= 4
+ASSUME MaxCheckpoints >= 1
+
+Seqs == 0..MaxSeq
+PosSeqs == 1..MaxSeq
+CutIDs == {"none", "cutA", "cutB"}
+ValidCutIDs == {"cutA", "cutB"}
+Timestamps == {1, 2}
+
+Max2(a, b) == IF a >= b THEN a ELSE b
+
+\* Deliberate 64-bit hash collision between r1 and r2 to test exact 0x78 vs
+\* legacy 64-bit hash tombstones (A11).
+Hash64(r) == 1
+
+\* Distinct run creation timestamps for time-windowed BulkCancel(StartMS, EndMS).
+RunTS(r) == IF r = "r1" THEN 1 ELSE 2
+
+NoItemCancel == [seq |-> 0, shadowOnly |-> FALSE]
+NoReader == [active |-> FALSE, item |-> "none", ptr |-> "none",
+             run |-> "none", enqSeq |-> 0, genBumped |-> FALSE]
+NoRestore == [valid |-> FALSE, ckpt |-> "none", pebble |-> "none", coldLog |-> "none"]
 
 VARIABLES
-  durIdx,    \* ColdIndex records that a crash keeps
-  supLSN,    \* LSN of the record that set sup, 0 after a restore
-  walFloor,  \* first LSN that a restart replays
-  frozen,    \* ckptTombSafeLSN, 0 before the first checkpoint of this process
-  gc,        \* limits of a started GC
-  rd,        \* record a reader took before it checks the tombstones
-  drop,      \* unscrubbedDropLSN, 0 = no drop waits for the scrub
-  dropHi,    \* LSN of the newest drop, which bounds the number of drops
-  ckLSN,     \* checkpointLSN of the last committed checkpoint
-  ckLive,    \* ckptColdItemCount > 0 at the last committed checkpoint
-  cutLive    \* coldItemCount > 0 at the cut in flight
+    seq,                 \* Monotonic partition sequence counter (0..MaxSeq)
+    ckpts,               \* Number of completed checkpoints (0..MaxCheckpoints)
+    enqLog,              \* Set of historical enqueue records: [item, ptr, run, enqSeq, canceled]
+    hotRows,             \* Live hot rows: set of [item, ptr, run, enqSeq]
+    pendingDelta,        \* Unflushed cold rows in memory awaiting SST ingest
+    sstRows,             \* Cold rows persisted in Pebble SSTs (0x79 + 0x7B + 0x78)
+    coldLogRows,         \* Payloads retained in ColdLog segments: set of [item, enqSeq]
+    itemCancels,         \* [Items -> [seq, shadowOnly]]
+    pointerCancels,      \* [Pointers -> 0..MaxSeq]
+    bulkCancels,         \* Set of [startTS, endTS, maxSeq]
+    groupHashCancels,    \* Legacy 64-bit hash tombstones (only populated under BugGroupHashCollisionHidesSiblingRun)
+    reader,              \* Active off-stripe-lock ClaimBatch cold scan
+    readerClaimedCanceled, \* Ghost: TRUE iff reader completed a claim for a canceled item
+    ckptCutID,           \* Current durable cutID in ckpt.bin
+    pebbleCutID,         \* Current durable cutID in Pebble StoreMeta
+    coldLogCutID,        \* Current durable cutID in ColdLog manifest
+    restoredCut          \* Result of 3-family cut identity restore attempt
 
-dropVars == <<drop, dropHi, ckLSN, ckLive, cutLive>>
-gcVars == <<durIdx, supLSN, walFloor, frozen, gc, rd, dropVars>>
-allVars == <<vars, gcVars>>
-
-\* the configurations replace MergeRetireEpochs with this value.
-NeverMerge == FALSE
-
-NoGC == [active |-> FALSE, seg |-> 0, wal |-> 0, stale |-> FALSE]
-NoReader == [item |-> 0, mut |-> 0, maxValid |-> 0]
-Min(a, b) == IF a <= b THEN a ELSE b
-
-MaxEpoch(recs) == IF recs = {} THEN 0
-                  ELSE CHOOSE e \in {r.ep : r \in recs} : \A r \in recs : r.ep <= e
-
-InitGC ==
-  /\ Init
-  /\ durIdx = {} /\ supLSN = [i \in Items |-> 0] /\ walFloor = 1 /\ frozen = 0 /\ gc = NoGC /\ rd = NoReader
-  /\ drop = 0 /\ dropHi = 0 /\ ckLSN = 0 /\ ckLive = FALSE /\ cutLive = FALSE
-
-\* a cold copy that is not read and not dead.  the cut counts these in
-\* checkpointCut.coldItemCount.
-HasLiveCold(s) ==
-  \E b \in Blocks : ~s.freed[b] /\ \E c \in s.slots[b] : ~IsCopyDead(s, c)
-
-\* checkpointLSN of the 0x13 a restart reads.  wal holds the records after it.
-DurableLSN == lsn - Len(wal)
+vars == <<seq, ckpts, enqLog, hotRows, pendingDelta, sstRows, coldLogRows,
+          itemCancels, pointerCancels, bulkCancels, groupHashCancels,
+          reader, readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+          restoredCut>>
 
 -----------------------------------------------------------------------------
-\* the part of a QueueColdCopies step that changes the variables of this module.
-BaseStep ==
-  /\ supLSN' = [i \in Items |-> IF st'.sup[i] = st.sup[i] THEN supLSN[i] ELSE st'.logicalMut[i]]
-  /\ UNCHANGED <<durIdx, walFloor, frozen, gc, rd, dropVars>>
+(* Helpers *)
 
-\* every action of QueueColdCopies except Checkpoint and Crash.  each one has a
-\* name because a trace selects an action by its name.
-EnqueueStep(i, d)     == Enqueue(i, d) /\ BaseStep
-MutateStep(i, k, d)   == Mutate(i, k, d) /\ BaseStep
-SpillStep(i, b)       == Spill(i, b) /\ BaseStep
-PopStep(p, b)         == Pop(p, b) /\ BaseStep
-PromoteStep(b)        == Promote(b) /\ BaseStep
-TrimDeadHeadStep(p, b) == TrimDeadHead(p, b) /\ BaseStep
-TrimDeadWheelStep(b)  == TrimDeadWheel(b) /\ BaseStep
-DrainStep             == DrainIdxDeletes /\ BaseStep
-ReplayStep            == Replay /\ BaseStep
+AllColdRows == pendingDelta \cup sstRows
 
-DeleteBeforeCheckpoint ==
-  /\ BugDeleteBeforeCheckpoint /\ Running
-  /\ \E due \in SUBSET st.pendDel : due /= {} /\ DeleteDueIdx(due)
-  /\ UNCHANGED gcVars
+\* Whether item k is currently live (not canceled) in ground-truth oracle.
+ItemLiveInOracle(k) ==
+    \E e \in enqLog : e.item = k /\ ~e.canceled
 
-\* the ColdIndex is flushed before the checkpoint is written.
-CheckpointAndFreeze ==
-  /\ Checkpoint
-  /\ durIdx' = idxRecs
-  /\ walFloor' = lsn + 1
-  /\ frozen' = ColdSafeLSN(st)
-  /\ ckLSN' = IF DropClearance THEN lsn ELSE ckLSN
-  /\ ckLive' = (DropClearance /\ HasLiveCold(st))
-  /\ UNCHANGED <<supLSN, gc, rd, drop, dropHi, cutLive>>
+\* Whether a specific (item, enqSeq) is marked canceled in ground-truth oracle.
+IsCanceledInOracle(k, eSeq) ==
+    \E e \in enqLog : e.item = k /\ e.enqSeq = eSeq /\ e.canceled
 
-\* the cut flushes the ColdIndex with coldGateMu locked
-\* (cutCheckpointUnderColdGateLocked).
-CutAndFlush ==
-  /\ CheckpointCut
-  /\ durIdx' = idxRecs
-  /\ cutLive' = (DropClearance /\ HasLiveCold(st))
-  /\ UNCHANGED <<supLSN, walFloor, frozen, gc, rd, drop, dropHi, ckLSN, ckLive>>
+\* Whether a specific (item, enqSeq) is live (not canceled) in ground-truth oracle.
+IsLiveInOracle(k, eSeq) ==
+    \E e \in enqLog : e.item = k /\ e.enqSeq = eSeq /\ ~e.canceled
 
-\* a restore after the cut drops the write (the restoreGen check before the
-\* footer).  WriteIgnoresRestore writes the cut anyway.
-WriteStep ==
-  /\ CheckpointWriteWith(~cp.stale \/ WriteIgnoresRestore)
-  /\ UNCHANGED gcVars
+\* Whether a cold row r is covered by a bulk cancel rule bc.
+MatchesBulkCancel(r, bc) ==
+    /\ RunTS(r.run) >= bc.startTS
+    /\ RunTS(r.run) <= bc.endTS
+    /\ r.enqSeq <= bc.maxSeq
 
-\* the commit sets ckptTombSafeLSN to the value of the cut.  the runtime moves
-\* the WAL floor after the checkpoint returns, so the floor moves here or
-\* later.  after a restore each effect is skipped unless its Commit*IgnoresRestore
-\* constant is TRUE.
-CommitAndFreeze ==
-  /\ LET live    == ~cp.stale
-         epochOK == live \/ CommitEpochIgnoresRestore
-         seqOK   == live \/ CommitSeqIgnoresRestore
-         tombOK  == live \/ BugCommitTombSafeAfterRestore
-         safe    == IF BugTombSafeAtCommit THEN ColdSafeLSN(st) ELSE cp.tombSafe
-     IN /\ CheckpointCommitWith(epochOK, seqOK)
-        /\ frozen' = IF tombOK THEN safe ELSE frozen
-        /\ walFloor' = IF live /\ cp.written THEN Max(walFloor, cp.lsn + 1) ELSE walFloor
-        /\ ckLSN' = IF live /\ DropClearance THEN Max(ckLSN, cp.lsn) ELSE ckLSN
-        /\ ckLive' = IF live THEN cutLive ELSE ckLive
-  /\ UNCHANGED <<durIdx, supLSN, gc, rd, drop, dropHi, cutLive>>
+\* Whether a cold row r is currently hidden by any active cancel tombstone.
+IsRowHiddenByCancel(r) ==
+    \/ (itemCancels[r.item].seq > 0 /\ r.enqSeq <= itemCancels[r.item].seq)
+    \/ (pointerCancels[r.ptr] > 0 /\ r.enqSeq <= pointerCancels[r.ptr])
+    \/ (\E bc \in bulkCancels : MatchesBulkCancel(r, bc))
+    \/ (groupHashCancels[Hash64(r.run)] > 0 /\ r.enqSeq <= groupHashCancels[Hash64(r.run)])
 
-RecycleStep(b) == RecycleBlock(b) /\ UNCHANGED gcVars
+BumpColdMutateGen ==
+    IF reader.active
+    THEN reader' = [reader EXCEPT !.genBumped = TRUE]
+    ELSE UNCHANGED reader
 
-\* the ColdIndex can write its memtable to disk at any time.
-FlushIdx ==
-  /\ durIdx /= idxRecs /\ crashes < MaxCrashes
-  /\ durIdx' = idxRecs
-  /\ UNCHANGED <<vars, supLSN, walFloor, frozen, gc, rd, dropVars>>
+-----------------------------------------------------------------------------
+(* Initial State *)
 
-GCReadLimits ==
-  /\ Running /\ ~gc.active
-  /\ gc' = [active |-> TRUE, seg |-> ColdSafeLSN(st), wal |-> walFloor, stale |-> FALSE]
-  /\ UNCHANGED <<vars, durIdx, supLSN, walFloor, frozen, rd, dropVars>>
+Init ==
+    /\ seq = 0
+    /\ ckpts = 0
+    /\ enqLog = {}
+    /\ hotRows = {}
+    /\ pendingDelta = {}
+    /\ sstRows = {}
+    /\ coldLogRows = {}
+    /\ itemCancels = [k \in Items |-> NoItemCancel]
+    /\ pointerCancels = [p \in Pointers |-> 0]
+    /\ bulkCancels = {}
+    /\ groupHashCancels = [h \in {1} |-> 0]
+    /\ reader = NoReader
+    /\ readerClaimedCanceled = FALSE
+    /\ ckptCutID = "none"
+    /\ pebbleCutID = "none"
+    /\ coldLogCutID = "none"
+    /\ restoredCut = NoRestore
 
-\* GC removes a tombstone only below every limit.  it can remove fewer.
-GCRemove ==
-  /\ Running /\ gc.active
-  /\ gc' = NoGC
-  /\ LET limit == IF BugFrozenLimitMoves THEN ColdSafeLSN(st) ELSE frozen
-         bound == IF st.pendDel = {} \/ BugGCWithoutFrozenLimit THEN Unlimited ELSE limit
-         safe == Min(Min(gc.seg, gc.wal), bound)
-         old == {i \in Items : st.sup[i] > 0 /\ Max(st.sup[i], supLSN[i]) < safe}
-     IN IF gc.stale /\ ~BugGCAfterRestore
-        THEN UNCHANGED st
-        ELSE \E gone \in SUBSET old :
-               st' = WithIdxView(
-                       [st EXCEPT !.sup = [i \in Items |-> IF i \in gone THEN 0 ELSE @[i]]],
-                       idxRecs)
-  /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, idxRecs, maxWrittenEp,
-                 seqVars, durIdx, supLSN, walFloor, frozen, rd, dropVars>>
+-----------------------------------------------------------------------------
+(* Enqueue (Hot or Direct-Cold into pendingDelta) *)
 
-\* the reader found a record that is not queued for deletion.  only a record
-\* that is dead by its tombstone can make the later check fail.
-ReaderTake(i) ==
-  /\ Running /\ rd = NoReader
-  /\ UnmaskedPutRecs(idxRecs, st, i) /= {}
-  /\ LET best == CHOOSE r \in UnmaskedPutRecs(idxRecs, st, i) :
-                   \A r2 \in UnmaskedPutRecs(idxRecs, st, i) : r.ep >= r2.ep
-     IN /\ ~IsRetiredInMem(st, best)
-        /\ IsCopyDead(st, <<i, best.mut>>)
-        /\ rd' = [item |-> i, mut |-> best.mut, maxValid |-> st.curEpoch]
-  /\ UNCHANGED <<vars, durIdx, supLSN, walFloor, frozen, gc, dropVars>>
+\* Point-in-time cancels (CancelBlocksEnqueue = FALSE): enqueue is always allowed
+\* whenever k is not currently live in oracle, even if prior cancels exist for k,
+\* p, or r!
+EnqueueHot(k, p, r) ==
+    /\ seq < MaxSeq
+    /\ ~ItemLiveInOracle(k)
+    /\ LET s == seq + 1
+           row == [item |-> k, ptr |-> p, run |-> r, enqSeq |-> s]
+       IN /\ seq' = s
+          /\ enqLog' = enqLog \cup {[item |-> k, ptr |-> p, run |-> r,
+                                     enqSeq |-> s, canceled |-> FALSE]}
+          /\ hotRows' = hotRows \cup {row}
+    /\ UNCHANGED <<ckpts, pendingDelta, sstRows, coldLogRows, itemCancels,
+                   pointerCancels, bulkCancels, groupHashCancels, reader,
+                   readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
+
+EnqueueDirectCold(k, p, r) ==
+    /\ seq < MaxSeq
+    /\ ~ItemLiveInOracle(k)
+    /\ LET s == seq + 1
+           row == [item |-> k, ptr |-> p, run |-> r, enqSeq |-> s]
+       IN /\ seq' = s
+          /\ enqLog' = enqLog \cup {[item |-> k, ptr |-> p, run |-> r,
+                                     enqSeq |-> s, canceled |-> FALSE]}
+          /\ pendingDelta' = pendingDelta \cup {row}
+          /\ coldLogRows' = coldLogRows \cup {[item |-> k, enqSeq |-> s]}
+    /\ UNCHANGED <<ckpts, hotRows, sstRows, itemCancels, pointerCancels,
+                   bulkCancels, groupHashCancels, reader, readerClaimedCanceled,
+                   ckptCutID, pebbleCutID, coldLogCutID, restoredCut>>
+
+\* FlushPendingSST: bulk-ingest pendingDelta into Pebble SSTs.
+FlushPendingSST ==
+    /\ pendingDelta # {}
+    /\ sstRows' = sstRows \cup pendingDelta
+    /\ pendingDelta' = {}
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, coldLogRows, itemCancels,
+                   pointerCancels, bulkCancels, groupHashCancels, reader,
+                   readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
+
+-----------------------------------------------------------------------------
+(* Point-in-Time Cancels: Item, Pointer, Exact 0x78 Group, Time-Window Bulk *)
+
+\* CancelItem(k):
+\*   - If k is in hotRows: removes hot copy immediately (shadow = FALSE).
+\*   - If k has a cold row in pendingDelta \cup sstRows: records shadowOnly = TRUE
+\*     (lazy cold cancel, leaving the cold row in storage until GCSweep!).
+\*   - Clean: merges shadowOnly' = shadow \/ cur.shadowOnly so a later hot cancel
+\*     of a re-enqueued copy of k NEVER clears the hidden mark for an older
+\*     unswept cold row!
+\*   - BugSecondCancelClearsHiddenMark: overwrites shadowOnly with just `shadow`.
+CancelItem(k) ==
+    /\ seq < MaxSeq
+    /\ ItemLiveInOracle(k)
+    /\ LET s == seq + 1
+           hasHot == \E r \in hotRows : r.item = k
+           hasCold == \E r \in AllColdRows : r.item = k /\ IsLiveInOracle(k, r.enqSeq)
+           shadow == hasCold /\ ~hasHot
+           cur == itemCancels[k]
+           newShadow == IF BugSecondCancelClearsHiddenMark
+                        THEN shadow
+                        ELSE (shadow \/ cur.shadowOnly)
+       IN /\ seq' = s
+          /\ enqLog' = {IF e.item = k /\ e.enqSeq <= s
+                        THEN [e EXCEPT !.canceled = TRUE]
+                        ELSE e : e \in enqLog}
+          /\ hotRows' = {r \in hotRows : r.item # k}
+          /\ itemCancels' = [itemCancels EXCEPT ![k] =
+                               [seq |-> s, shadowOnly |-> newShadow]]
+    /\ UNCHANGED <<ckpts, pendingDelta, sstRows, coldLogRows, pointerCancels,
+                   bulkCancels, groupHashCancels, reader, readerClaimedCanceled,
+                   ckptCutID, pebbleCutID, coldLogCutID, restoredCut>>
+
+\* CancelPointer(p): lazy pointer cancel (cold rows remain until GCSweep).
+CancelPointer(p) ==
+    /\ seq < MaxSeq
+    /\ \E e \in enqLog : e.ptr = p /\ ~e.canceled
+    /\ LET s == seq + 1
+       IN /\ seq' = s
+          /\ enqLog' = {IF e.ptr = p /\ e.enqSeq <= s
+                        THEN [e EXCEPT !.canceled = TRUE]
+                        ELSE e : e \in enqLog}
+          /\ hotRows' = {r \in hotRows : r.ptr # p}
+          /\ pointerCancels' = [pointerCancels EXCEPT ![p] = s]
+    /\ UNCHANGED <<ckpts, pendingDelta, sstRows, coldLogRows, itemCancels,
+                   bulkCancels, groupHashCancels, reader, readerClaimedCanceled,
+                   ckptCutID, pebbleCutID, coldLogCutID, restoredCut>>
+
+\* Exact Run Cancel (0x78, A11):
+\*   - Clean: uses full 16-byte run ID exact index (0x78) to directly delete all
+\*     cold rows of run r from pendingDelta and sstRows and reclaim coldLogRows,
+\*     retaining ZERO per-run cancel tombstone and causing ZERO hash collision!
+\*   - BugGroupHashCollisionHidesSiblingRun: falls back to legacy 64-bit hash
+\*     tombstone (0x7C|0x02|Hash64(r)), colliding with sibling run sharing Hash64!
+CancelGroup(r) ==
+    /\ seq < MaxSeq
+    /\ \E e \in enqLog : e.run = r /\ ~e.canceled
+    /\ LET s == seq + 1
+       IN /\ seq' = s
+          /\ enqLog' = {IF e.run = r /\ e.enqSeq <= s
+                        THEN [e EXCEPT !.canceled = TRUE]
+                        ELSE e : e \in enqLog}
+          /\ hotRows' = {row \in hotRows : row.run # r}
+          /\ IF BugGroupHashCollisionHidesSiblingRun
+             THEN /\ groupHashCancels' = [groupHashCancels EXCEPT ![Hash64(r)] = s]
+                  /\ UNCHANGED <<pendingDelta, sstRows, coldLogRows, reader>>
+             ELSE LET delRows == {row \in AllColdRows : row.run = r /\ row.enqSeq <= s}
+                      delPairs == {[item |-> row.item, enqSeq |-> row.enqSeq] : row \in delRows}
+                  IN /\ pendingDelta' = pendingDelta \ delRows
+                     /\ sstRows' = sstRows \ delRows
+                     /\ coldLogRows' = coldLogRows \ delPairs
+                     /\ UNCHANGED groupHashCancels
+                     /\ BumpColdMutateGen
+    /\ UNCHANGED <<ckpts, itemCancels, pointerCancels, bulkCancels,
+                   readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
+
+\* Time-windowed BulkCancel(startTS, endTS) (C6): lazy tombstone swept by GC.
+BulkCancel(startTS, endTS) ==
+    /\ seq < MaxSeq
+    /\ startTS \in Timestamps
+    /\ endTS \in Timestamps
+    /\ startTS <= endTS
+    /\ \E e \in enqLog : ~e.canceled /\ RunTS(e.run) >= startTS /\ RunTS(e.run) <= endTS
+    /\ LET s == seq + 1
+       IN /\ seq' = s
+          /\ enqLog' = {IF ~e.canceled /\ RunTS(e.run) >= startTS /\
+                           RunTS(e.run) <= endTS /\ e.enqSeq <= s
+                        THEN [e EXCEPT !.canceled = TRUE]
+                        ELSE e : e \in enqLog}
+          /\ hotRows' = {row \in hotRows :
+                           ~(RunTS(row.run) >= startTS /\ RunTS(row.run) <= endTS)}
+          /\ bulkCancels' = bulkCancels \cup
+                            {[startTS |-> startTS, endTS |-> endTS, maxSeq |-> s]}
+    /\ UNCHANGED <<ckpts, pendingDelta, sstRows, coldLogRows, itemCancels,
+                   pointerCancels, groupHashCancels, reader,
+                   readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
+
+-----------------------------------------------------------------------------
+(* GC Sweep of Canceled Cold Rows & Off-Lock Cold Reader *)
+
+\* GCSweepCanceledCold: physically deletes a canceled SST row and reclaims its
+\* ColdLog payload (unless BugBulkCancelLeaksColdLog omits ColdLog reclamation).
+GCSweepCanceledCold(row) ==
+    /\ row \in sstRows
+    /\ IsRowHiddenByCancel(row)
+    /\ sstRows' = sstRows \ {row}
+    /\ IF BugBulkCancelLeaksColdLog /\ (\E bc \in bulkCancels : MatchesBulkCancel(row, bc))
+       THEN UNCHANGED coldLogRows
+       ELSE coldLogRows' = coldLogRows \ {[item |-> row.item, enqSeq |-> row.enqSeq]}
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, pendingDelta, itemCancels,
+                   pointerCancels, bulkCancels, groupHashCancels, reader,
+                   readerClaimedCanceled, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
+
+\* Off-stripe-lock ClaimBatch cold scan takes a visible cold row without holding
+\* commitMu, snapshotting coldMutateGen (genBumped = FALSE).
+ReaderTake(row) ==
+    /\ ~reader.active
+    /\ row \in AllColdRows
+    /\ ~IsRowHiddenByCancel(row)
+    /\ reader' = [active |-> TRUE, item |-> row.item, ptr |-> row.ptr,
+                  run |-> row.run, enqSeq |-> row.enqSeq, genBumped |-> FALSE]
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, pendingDelta, sstRows,
+                   coldLogRows, itemCancels, pointerCancels, bulkCancels,
+                   groupHashCancels, readerClaimedCanceled, ckptCutID,
+                   pebbleCutID, coldLogCutID, restoredCut>>
+
+\* ReaderConfirmClaim: runs dropStaleClaimsLocked under commitMu.
+\* Checks tombstones first; only re-reads the exact cold index (AllColdRows)
+\* when coldMutateGen changed (reader.genBumped = TRUE)!
+ReaderConfirmClaim ==
+    /\ reader.active
+    /\ LET row == [item |-> reader.item, ptr |-> reader.ptr,
+                   run |-> reader.run, enqSeq |-> reader.enqSeq]
+           tombOK == ~IsRowHiddenByCancel(row)
+           indexOK == ~reader.genBumped \/ (row \in AllColdRows)
+           accepted == tombOK /\ indexOK
+       IN /\ readerClaimedCanceled' =
+               (readerClaimedCanceled \/
+                (accepted /\ IsCanceledInOracle(row.item, row.enqSeq)))
+          /\ reader' = NoReader
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, pendingDelta, sstRows,
+                   coldLogRows, itemCancels, pointerCancels, bulkCancels,
+                   groupHashCancels, ckptCutID, pebbleCutID, coldLogCutID,
+                   restoredCut>>
 
 ReaderDone ==
-  /\ rd /= NoReader /\ rd' = NoReader
-  /\ UNCHANGED <<vars, durIdx, supLSN, walFloor, frozen, gc, dropVars>>
-
-\* a committed marker hides older records with no tombstone.  the scrub removes
-\* those records first and the marker after them.  the scrub deletes the
-\* aborted versions of one key in one batch (scrubGroupVersions in
-\* cold_index_mem.go), so an aborted marker also goes after the aborted
-\* records it hides.
-Scrub(r) ==
-  /\ Running /\ r \in idxRecs
-  /\ r.ep <= st.committedEpoch
-  /\ LET hidden(p, d) ==
-           /\ p.kind = "Put" /\ p.item = d.item /\ p.ep < d.ep
-           /\ (d.maxMut = 0 \/ p.mut <= d.maxMut)
-     IN \/ /\ r.ep \in st.aborted
-           /\ (r.kind = "Del" /\ ~BugScrubMarkerFirst) =>
-                ~\E p \in idxRecs : p.ep \in st.aborted /\ hidden(p, r)
-        \/ /\ r.kind = "Put"
-           /\ \E d \in ValidDelRecs(idxRecs, st, r.item) :
-                d.ep <= st.committedEpoch /\ hidden(r, d)
-        \/ /\ r.kind = "Del"
-           /\ BugScrubMarkerFirst \/ ~\E p \in idxRecs : hidden(p, r)
-  /\ idxRecs' = idxRecs \ {r}
-  /\ st' = WithIdxView(st, idxRecs \ {r})
-  /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, maxWrittenEp, seqVars, gcVars>>
-
-\* a restore sets checkpointLSN, ckptColdItemCount and unscrubbedDropLSN from
-\* the 0x13 it reads.  the 0x13 has a drop LSN that is not above its own LSN.
-RestoreDropStep ==
-  /\ IF DropClearance
-     THEN \E d \in 0..DurableLSN : drop' = d /\ dropHi' = Max(dropHi, d)
-     ELSE UNCHANGED <<drop, dropHi>>
-  /\ ckLSN' = IF DropClearance THEN DurableLSN ELSE ckLSN
-  /\ ckLive' = (DropClearance /\ HasLiveCold(ckpt))
-
-\* a restart loses the delete queue, the readers, the GC and every ColdIndex
-\* write after the last flush.
-CrashLosesMemory ==
-  /\ crashes < MaxCrashes
-  /\ CrashWith(durIdx, Max(MaxEpoch(durIdx), ckpt.committedEpoch), {})
-  /\ CrashSeqStep
-  /\ supLSN' = [i \in Items |-> 0]
-  /\ frozen' = 0 /\ gc' = NoGC /\ rd' = NoReader
-  /\ RestoreDropStep
-  /\ cutLive' = FALSE
-  /\ UNCHANGED <<durIdx, walFloor>>
-
-\* RestoreFromCheckpoint in the same process.  a started GC continues after it.
-\* it waits for a checkpoint in flight unless RestoreDuringCkpt.  the cold
-\* store is not reset, so its seq variables stay.
-Restore ==
-  /\ crashes < MaxCrashes
-  /\ (~cp.active \/ RestoreDuringCkpt)
-  /\ CrashWith(idxRecs, maxWrittenEp, IF BugRestoreKeepsQueue THEN st.pendDel ELSE {})
-  /\ cp' = IF cp.active THEN [cp EXCEPT !.stale = TRUE] ELSE cp
-  /\ UNCHANGED <<allocSeq, comSeq, durSeq, needSeq, recycled>>
-  /\ supLSN' = [i \in Items |-> 0]
-  /\ frozen' = 0 /\ rd' = NoReader
-  /\ gc' = [gc EXCEPT !.stale = gc.active]
-  /\ RestoreDropStep
-  /\ UNCHANGED <<durIdx, walFloor, cutLive>>
-
-\* a cold drop (DropPointerFIFO and the other drops in cold_ops.go) raises
-\* unscrubbedDropLSN to the LSN of the drop.  the drop itself is not modeled.
-\* the value can be any LSN up to lsn that is newer than the last drop.
-RaiseDrop ==
-  /\ DropClearance /\ Running
-  /\ \E d \in (dropHi + 1)..lsn : drop' = d /\ dropHi' = d
-  /\ UNCHANGED <<vars, durIdx, supLSN, walFloor, frozen, gc, rd, ckLSN, ckLive, cutLive>>
-
-\* ckptCutPending > 0.  a cut copied the cold counts and its commit did not
-\* run yet.
-CutPending == cp.active /\ ~cp.committed
-
-\* MaintainCold step 4 in table_maint.go runs with coldGateMu locked.  when
-\* cold storage is empty now and at the last committed checkpoint, it marks
-\* every epoch up to curEpoch aborted and moves curEpoch past them.  the scrub
-\* then deletes the ColdIndex records in aborted epochs up to committedEpoch.
-\* the step waits until ckptCutPending is 0.  a cut that is not committed can
-\* list cold items in an epoch that this step aborts.
-MaintainDropClearance ==
-  /\ DropClearance /\ Running
-  /\ drop > 0
-  /\ ~CutPending \/ BugDropClearanceIgnoresPendingCut
-  /\ \A b \in Blocks : st.slots[b] = {}
-  /\ ~ckLive
-  /\ ckLSN >= drop
-  /\ LET maxEp == st.curEpoch
-     IN st' = WithIdxView([st EXCEPT !.aborted = @ \cup (1..maxEp),
-                                     !.curEpoch = maxEp + 1], idxRecs)
-  /\ drop' = 0
-  /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, idxRecs, maxWrittenEp,
-                 seqVars, durIdx, supLSN, walFloor, frozen, gc, rd, dropHi, ckLSN, ckLive, cutLive>>
-
-NextGC ==
-  \/ \E i \in Items, d \in ValidDues : EnqueueStep(i, d)
-  \/ \E i \in Items, k \in MutateKinds, d \in ValidDues : MutateStep(i, k, d)
-  \/ \E i \in Items, b \in Blocks : SpillStep(i, b)
-  \/ \E p \in Pointers, b \in FifoBlocks : PopStep(p, b)
-  \/ \E b \in WheelBlocks : PromoteStep(b)
-  \/ \E p \in Pointers, b \in FifoBlocks : TrimDeadHeadStep(p, b)
-  \/ \E b \in WheelBlocks : TrimDeadWheelStep(b)
-  \/ DrainStep
-  \/ ReplayStep
-  \/ DeleteBeforeCheckpoint
-  \/ CheckpointAndFreeze
-  \/ CutAndFlush
-  \/ WriteStep
-  \/ CommitAndFreeze
-  \/ \E b \in Blocks : RecycleStep(b)
-  \/ FlushIdx
-  \/ GCReadLimits \/ GCRemove
-  \/ \E i \in Items : ReaderTake(i)
-  \/ ReaderDone
-  \/ \E r \in idxRecs : Scrub(r)
-  \/ CrashLosesMemory
-  \/ Restore
-  \/ RaiseDrop
-  \/ MaintainDropClearance
-
-SpecGC == InitGC /\ [][NextGC]_allVars
+    /\ reader.active
+    /\ reader' = NoReader
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, pendingDelta, sstRows,
+                   coldLogRows, itemCancels, pointerCancels, bulkCancels,
+                   groupHashCancels, readerClaimedCanceled, ckptCutID,
+                   pebbleCutID, coldLogCutID, restoredCut>>
 
 -----------------------------------------------------------------------------
-\* a reader that took the record of a canceled item still finds its tombstone,
-\* or it starts again because a newer checkpoint committed.
-InvReaderSeesTombstone ==
-  rd /= NoReader =>
-    \/ IsCopyDead(st, <<rd.item, rd.mut>>)
-    \/ rd.maxValid < st.committedEpoch
+(* Checkpoint Pruning & 3-Family Cut Identity (ckpt.bin + Pebble + ColdLog) *)
+
+NextCutID == IF ckpts = 0 THEN "cutA" ELSE "cutB"
+
+\* Checkpoint flushes pendingDelta -> sstRows, cuts a fresh 3-family cutID
+\* across ckpt.bin, Pebble, and ColdLog, bumps coldMutateGen (unless
+\* BugReaderRacesPrune), and prunes obsolete tombstones.
+Checkpoint ==
+    /\ ckpts < MaxCheckpoints
+    /\ seq > 0
+    /\ LET allRows == sstRows \cup pendingDelta
+           hasUnsweptItem(k, cSeq) ==
+               \E r \in allRows : r.item = k /\ r.enqSeq <= cSeq
+           hasUnsweptPtr(p, cSeq) ==
+               \E r \in allRows : r.ptr = p /\ r.enqSeq <= cSeq
+           hasUnsweptBulk(bc) ==
+               \E r \in allRows : MatchesBulkCancel(r, bc)
+           canPruneItem(k) ==
+               /\ itemCancels[k].seq > 0
+               /\ (BugPruneCancelWhileColdRowUnSwept \/
+                   ~itemCancels[k].shadowOnly \/
+                   ~hasUnsweptItem(k, itemCancels[k].seq))
+           canPrunePtr(p) ==
+               /\ pointerCancels[p] > 0
+               /\ (BugPruneCancelWhileColdRowUnSwept \/
+                   ~hasUnsweptPtr(p, pointerCancels[p]))
+           canPruneBulk(bc) ==
+               BugPruneCancelWhileColdRowUnSwept \/ ~hasUnsweptBulk(bc)
+           prunedAny ==
+               \/ (\E k \in Items : canPruneItem(k))
+               \/ (\E p \in Pointers : canPrunePtr(p))
+               \/ (\E bc \in bulkCancels : canPruneBulk(bc))
+           cut == NextCutID
+       IN /\ ckpts' = ckpts + 1
+          /\ sstRows' = allRows
+          /\ pendingDelta' = {}
+          /\ itemCancels' = [k \in Items |->
+               IF canPruneItem(k) THEN NoItemCancel ELSE itemCancels[k]]
+          /\ pointerCancels' = [p \in Pointers |->
+               IF canPrunePtr(p) THEN 0 ELSE pointerCancels[p]]
+          /\ bulkCancels' = {bc \in bulkCancels : ~canPruneBulk(bc)}
+          /\ ckptCutID' = cut
+          /\ pebbleCutID' = cut
+          /\ coldLogCutID' = cut
+          /\ IF prunedAny /\ ~BugReaderRacesPrune
+             THEN BumpColdMutateGen
+             ELSE UNCHANGED reader
+    /\ UNCHANGED <<seq, enqLog, hotRows, coldLogRows, groupHashCancels,
+                   readerClaimedCanceled, restoredCut>>
+
+\* 3-family cut identity restore validation across ckpt.bin (cCut), Pebble
+\* StoreMeta (pCut), and ColdLog manifest (lCut), when metadata counts match.
+\* Clean: accepts ONLY when all 3 families carry the identical non-zero cutID.
+\* BugMismatchedCutIDRestore: validates ckpt.bin vs Pebble only, ignoring ColdLog!
+AttemptRestore(cCut, pCut, lCut) ==
+    /\ ~restoredCut.valid
+    /\ ckpts > 0
+    /\ cCut \in CutIDs /\ pCut \in CutIDs /\ lCut \in CutIDs
+    /\ LET accepted ==
+             IF BugMismatchedCutIDRestore
+             THEN (cCut \in ValidCutIDs /\ cCut = pCut)
+             ELSE (cCut \in ValidCutIDs /\ cCut = pCut /\ pCut = lCut)
+       IN /\ accepted
+          /\ restoredCut' = [valid |-> TRUE, ckpt |-> cCut,
+                             pebble |-> pCut, coldLog |-> lCut]
+    /\ UNCHANGED <<seq, ckpts, enqLog, hotRows, pendingDelta, sstRows,
+                   coldLogRows, itemCancels, pointerCancels, bulkCancels,
+                   groupHashCancels, reader, readerClaimedCanceled,
+                   ckptCutID, pebbleCutID, coldLogCutID>>
+
+-----------------------------------------------------------------------------
+(* Next-State Relation *)
+
+Next ==
+    \/ \E k \in Items, p \in Pointers, r \in Runs : EnqueueHot(k, p, r)
+    \/ \E k \in Items, p \in Pointers, r \in Runs : EnqueueDirectCold(k, p, r)
+    \/ FlushPendingSST
+    \/ \E k \in Items : CancelItem(k)
+    \/ \E p \in Pointers : CancelPointer(p)
+    \/ \E r \in Runs : CancelGroup(r)
+    \/ \E s \in Timestamps, e \in Timestamps : BulkCancel(s, e)
+    \/ \E row \in sstRows : GCSweepCanceledCold(row)
+    \/ \E row \in AllColdRows : ReaderTake(row)
+    \/ ReaderConfirmClaim
+    \/ ReaderDone
+    \/ Checkpoint
+    \/ \E c \in CutIDs, p \in CutIDs, l \in CutIDs : AttemptRestore(c, p, l)
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+(* Safety Invariants *)
+
+TypeOK ==
+    /\ seq \in Seqs
+    /\ ckpts \in 0..MaxCheckpoints
+    /\ readerClaimedCanceled \in BOOLEAN
+    /\ ckptCutID \in CutIDs
+    /\ pebbleCutID \in CutIDs
+    /\ coldLogCutID \in CutIDs
+    /\ restoredCut.valid \in BOOLEAN
+
+\* 1. An off-stripe-lock ClaimBatch cold reader NEVER claims a canceled item,
+\* even when racing Cancel + GCSweep + Checkpoint tombstone pruning.
+InvReaderNeverClaimsCanceledItem ==
+    ~readerClaimedCanceled
+
+\* 2. Pruning tombstones at Checkpoint NEVER resurrects an unswept canceled
+\* cold row in pendingDelta or sstRows (including across same-ID re-enqueue +
+\* double-cancel before SST ingest).
+InvPruneNeverResurrectsUnSweptColdRow ==
+    \A row \in AllColdRows :
+        IsCanceledInOracle(row.item, row.enqSeq) => IsRowHiddenByCancel(row)
+
+\* 3. A11: Exact 0x78 run cancel has ZERO 64-bit hash collision: canceling r1
+\* NEVER hides or deletes r2's live job even though Hash64(r1) = Hash64(r2).
+InvExactRunCancelNoHashCollision ==
+    \A row \in AllColdRows :
+        IsLiveInOracle(row.item, row.enqSeq) => ~IsRowHiddenByCancel(row)
+
+\* 4. C6: Time-windowed BulkCancel (and all cold cancels) reclaim ColdLog disk
+\* payloads when GC sweeps SST rows; no orphaned ColdLog payload outlives its
+\* swept SST row.
+InvTimeWindowBulkCancelReclaimsDisk ==
+    \A cl \in coldLogRows :
+        \E row \in AllColdRows :
+            row.item = cl.item /\ row.enqSeq = cl.enqSeq
+
+\* 5. 3-family cut identity (ckpt.bin + Pebble + ColdLog) matches on every
+\* live checkpoint and every accepted RestoreFromCheckpoint.
+InvMultiFamilyCutIdentityMatches ==
+    /\ ckptCutID = pebbleCutID
+    /\ pebbleCutID = coldLogCutID
+    /\ restoredCut.valid =>
+         /\ restoredCut.ckpt \in ValidCutIDs
+         /\ restoredCut.ckpt = restoredCut.pebble
+         /\ restoredCut.pebble = restoredCut.coldLog
+
+Safety ==
+    /\ TypeOK
+    /\ InvReaderNeverClaimsCanceledItem
+    /\ InvPruneNeverResurrectsUnSweptColdRow
+    /\ InvExactRunCancelNoHashCollision
+    /\ InvTimeWindowBulkCancelReclaimsDisk
+    /\ InvMultiFamilyCutIdentityMatches
+
 =============================================================================

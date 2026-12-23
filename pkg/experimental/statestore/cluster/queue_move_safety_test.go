@@ -13,7 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
 )
@@ -368,7 +368,7 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 		clk.Advance(15 * time.Minute)
 		gotLive := make(map[string][]byte)
 		for range 10 {
-			claimed, cerr := dst.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+			claimed, cerr := dst.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 				Pointer:    ptrLive,
 				MaxItems:   10,
 				LeaseTTLMS: 30_000,
@@ -379,7 +379,7 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 			}
 			for _, it := range claimed.Items {
 				gotLive[string(it.ItemID)] = bytes.Clone(it.Payload)
-				require.NoError(t, dst.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+				require.NoError(t, dst.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 					ItemKey: it.ItemKey,
 					Token:   it.Token,
 				}))
@@ -388,7 +388,7 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 		require.Equal(t, expectedLive, gotLive)
 
 		for _, pCanceled := range []stqueue.PointerKey{ptrGroupCancel, ptrBulkCancel} {
-			claimed, cerr := dst.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+			claimed, cerr := dst.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 				Pointer:    pCanceled,
 				MaxItems:   10,
 				LeaseTTLMS: 30_000,

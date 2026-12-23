@@ -26,7 +26,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -299,7 +299,6 @@ func (fc *rf3FuzzCluster) createNodeLocked(id, bootID string, reportInterval tim
 		KVMinBlockCacheBytes:        4 << 20,
 		KVMemTableBytes:             2 << 20,
 		KVPebblePoolDBs:             1,
-		QueueV2:                     true,
 		QueuePebblePoolDBs:          1,
 		QueueColdIndexMemTableBytes: 2 << 20,
 		QueueUseMemColdIndex:        false,
@@ -428,7 +427,7 @@ func (fc *rf3FuzzCluster) waitAllRF3Healthy(timeout time.Duration, desc string) 
 			rep := pn.Replica(sid)
 			qg := pn.QueueGroup(sid)
 			if rep == nil || !rep.IsOpen() || rep.Mode() != cluster.ModePrimary ||
-				qg == nil || qg.IsFenced() || qg.Role() != queuev2.RolePrimary {
+				qg == nil || qg.IsFenced() || qg.Role() != queueengine.RolePrimary {
 				return false
 			}
 			for _, peer := range sr.InSync {
@@ -486,7 +485,7 @@ func (fc *rf3FuzzCluster) waitAllShardsHavePrimary(timeout time.Duration, exclud
 			rep := pn.Replica(sid)
 			qg := pn.QueueGroup(sid)
 			if rep == nil || !rep.IsOpen() || rep.Mode() != cluster.ModePrimary ||
-				qg == nil || qg.IsFenced() || qg.Role() != queuev2.RolePrimary {
+				qg == nil || qg.IsFenced() || qg.Role() != queueengine.RolePrimary {
 				return false
 			}
 		}
@@ -1598,7 +1597,7 @@ func (d *rf3FuzzDriver) faultPlannedTransferPrimary() {
 		rep := pn.Replica(sid)
 		qg := pn.QueueGroup(sid)
 		return rep != nil && rep.IsOpen() && rep.Mode() == cluster.ModePrimary &&
-			qg != nil && !qg.IsFenced() && qg.Role() == queuev2.RolePrimary
+			qg != nil && !qg.IsFenced() && qg.Role() == queueengine.RolePrimary
 	})
 	_, _ = d.fc.client.RefreshTable(d.ctx)
 
@@ -1914,7 +1913,7 @@ func (d *rf3FuzzDriver) allReplicasAtZeroPostDrainBaseline() bool {
 					return false
 				}
 			}
-			m := qg.V2MetricsSnapshot()
+			m := qg.MetricsSnapshot()
 			if m.ColdLogActiveSegments != 0 || m.ColdLogSealedSegments != 0 || m.ColdLogDiskBytes != 0 {
 				return false
 			}
@@ -1933,8 +1932,8 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 
 	totalQueuedInStore := 0
 	totalLeasedInStore := 0
-	storeQueuedByKey := make(map[stqueue.ItemKey]queuev2.LogicalItemSnapshot)
-	storeLeasedByKey := make(map[stqueue.ItemKey]queuev2.LogicalLeaseSnapshot)
+	storeQueuedByKey := make(map[stqueue.ItemKey]queueengine.LogicalItemSnapshot)
+	storeLeasedByKey := make(map[stqueue.ItemKey]queueengine.LogicalLeaseSnapshot)
 	storePausedL4 := make(map[uuid.UUID]bool)
 
 	queuePartIDs := make([]partition.PartitionID, 0, len(tbl.Partitions))
@@ -1957,8 +1956,8 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 		// Retry briefly if a background QueueLeaderLoop tick advances AppliedSeq
 		// between primary and follower snapshot calls.
 		var (
-			priSnap   queuev2.LogicalStateSnapshot
-			folSnaps  []queuev2.LogicalStateSnapshot
+			priSnap   queueengine.LogicalStateSnapshot
+			folSnaps  []queueengine.LogicalStateSnapshot
 			folIDs    []string
 			matchedOK bool
 		)
@@ -2001,7 +2000,7 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 			})
 
 			var err error
-			priSnap, err = priQG.SnapshotLogicalState(d.ctx, partRow.PartitionID, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+			priSnap, err = priQG.SnapshotLogicalState(d.ctx, partRow.PartitionID, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 			require.NoError(d.t, err, "Primary SnapshotLogicalState shard=%d part=%d", sid, partRow.PartitionID)
 
 			folSnaps = folSnaps[:0]
@@ -2009,7 +2008,7 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 			for _, fid := range folIDs {
 				fqg := d.fc.node(fid).QueueGroup(sid)
 				require.NoError(d.t, fqg.FlushPendingReplicatedContext(d.ctx))
-				fs, ferr := fqg.SnapshotLogicalState(d.ctx, partRow.PartitionID, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+				fs, ferr := fqg.SnapshotLogicalState(d.ctx, partRow.PartitionID, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 				require.NoError(d.t, ferr, "Follower %s SnapshotLogicalState shard=%d part=%d", fid, sid, partRow.PartitionID)
 				if fs.AppliedSeq != priSnap.AppliedSeq {
 					allSeqMatch = false
@@ -2028,7 +2027,7 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 
 		// Option C exact logical parity across Primary + both Followers!
 		for i, fid := range folIDs {
-			diffs := queuev2.CompareLogicalState(priSnap, folSnaps[i])
+			diffs := queueengine.CompareLogicalState(priSnap, folSnaps[i])
 			require.Empty(d.t, diffs,
 				"RF3 Option C parity drift [%s] shard=%d part=%d primary=%s vs follower=%s:\n%s",
 				label, sid, partRow.PartitionID, sr.Primary, fid, strings.Join(diffs, "\n"))
@@ -2036,7 +2035,7 @@ func (d *rf3FuzzDriver) verifyRF3ParityAndOracle(label string) {
 
 		// Assert zero storage health anomalies on all 3 replicas.
 		for _, nid := range sr.InSync {
-			m := d.fc.node(nid).QueueGroup(sid).V2MetricsSnapshot()
+			m := d.fc.node(nid).QueueGroup(sid).MetricsSnapshot()
 			require.False(d.t, m.ColdLogHalted, "node %s shard %d ColdLogHalted: %s", nid, sid, m.ColdLogHaltErr)
 			require.Zero(d.t, m.ApplyErrorsTotal, "node %s shard %d ApplyErrorsTotal", nid, sid)
 			require.Zero(d.t, m.ColdSegmentMissingTotal, "node %s shard %d ColdSegmentMissingTotal", nid, sid)
@@ -2230,7 +2229,7 @@ func (d *rf3FuzzDriver) drainAndAssertResourceReturn() {
 					nid, sid, part.PartitionID())
 			}
 
-			m := qg.V2MetricsSnapshot()
+			m := qg.MetricsSnapshot()
 			require.False(d.t, m.ColdLogHalted, "node=%s shard=%d ColdLogHalted: %s", nid, sid, m.ColdLogHaltErr)
 			require.Zero(d.t, m.ApplyErrorsTotal, "node=%s shard=%d ApplyErrorsTotal", nid, sid)
 			require.Zero(d.t, m.ColdSegmentMissingTotal, "node=%s shard=%d ColdSegmentMissingTotal", nid, sid)

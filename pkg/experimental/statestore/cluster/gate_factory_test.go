@@ -21,7 +21,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -85,7 +87,7 @@ func gateNodeStore(n *cluster.Node, kind cluster.ShardKind, sid uint32) gateShar
 			return kvs
 		}
 	case cluster.ShardKindQueue:
-		if qs := n.QueueShard(sid); qs != nil {
+		if qs := n.QueueGroup(sid); qs != nil {
 			return qs
 		}
 	}
@@ -2276,7 +2278,7 @@ func (w *queueGateWorkload) tombGCd(t *testing.T, o *queueGateOracleEntry) bool 
 	sr, ok := w.gc.coord.Table().RouteQueueGroup(o.ptr.Scope.L4)
 	require.True(t, ok, "queue scope has no shard")
 	tombs := w.linTombs[sr.ShardID]
-	got := w.gc.nodes[sr.Primary].QueueShard(sr.ShardID).Table().Stats().CanceledItems
+	got := w.gc.nodes[sr.Primary].QueueGroup(sr.ShardID).GroupStats().CanceledItems
 	require.LessOrEqual(t, got, int64(len(tombs)),
 		"shard %d primary %s has item tombstones that no cancel created", sr.ShardID, sr.Primary)
 	idx := slices.Index(tombs, o.itemKey)
@@ -2525,7 +2527,11 @@ func (w *queueGateWorkload) WriteDirectPrimary(ctx context.Context, primaryNode 
 	key := fmt.Sprintf("qi-direct-%d-%d", w.seed, seq)
 	ptr, groupID := w.makePointer(seq)
 	payload := gateDeterministicPayload(w.seed, seq, 128)
-	_, err := primaryNode.QueueShard(shardID).Table().Enqueue(ctx, stqueue.EnqueueReq{
+	pr, _, ok := w.gc.coord.Table().RouteQueueGroupPartition(ptr.Scope.L4)
+	if !ok {
+		return "", fmt.Errorf("route queue partition for %x failed", ptr.Scope.L4)
+	}
+	_, err := primaryNode.QueueGroup(shardID).Enqueue(ctx, pr.PartitionID, pr.OwnershipEpoch, stqueue.EnqueueReq{
 		Pointer: ptr,
 		ItemID:  []byte(key),
 		GroupID: groupID,
@@ -2556,14 +2562,28 @@ func (w *queueGateWorkload) Read(ctx context.Context, key string) (gateReadResul
 }
 
 func (w *queueGateWorkload) ReadReplica(ctx context.Context, n *cluster.Node, shardID uint32, key string) (gateReadResult, error) {
-	it, err := n.QueueShard(shardID).Table().GetItem(ctx, stqueue.HashItemID([]byte(key)))
-	if errors.Is(err, stqueue.ErrNotFound) {
-		return gateReadResult{Present: false}, nil
+	qg := n.QueueGroup(shardID)
+	if qg == nil {
+		return gateReadResult{}, fmt.Errorf("queue group %d not mounted", shardID)
 	}
-	if err != nil {
-		return gateReadResult{}, err
+	itemKey := stqueue.HashItemID([]byte(key))
+	for pid := range qg.PartitionCountersSnapshot() {
+		snap, err := qg.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{})
+		if err != nil {
+			return gateReadResult{}, err
+		}
+		for i := range snap.Items {
+			if snap.Items[i].ItemKey == itemKey {
+				return gateReadResult{Present: true}, nil
+			}
+		}
+		for i := range snap.Leases {
+			if snap.Leases[i].ItemKey == itemKey {
+				return gateReadResult{Present: true}, nil
+			}
+		}
 	}
-	return gateReadResult{Present: true, Payload: it.Payload}, nil
+	return gateReadResult{Present: false}, nil
 }
 
 func (w *queueGateWorkload) VerifyState(t *testing.T, ctx context.Context, stage string, runWithClock func(func())) {
@@ -2597,33 +2617,29 @@ func (w *queueGateWorkload) VerifyState(t *testing.T, ctx context.Context, stage
 func (w *queueGateWorkload) VerifyReplicaParity(t *testing.T, ctx context.Context, stage string) {
 	t.Helper()
 	tbl := w.gc.coord.Table()
-	w.mu.Lock()
-	keys := slices.Clone(w.order)
-	w.mu.Unlock()
-	for _, key := range keys {
-		ent := w.entries[key]
-		sr, ok := tbl.RouteQueueGroup(ent.ptr.Scope.L4)
-		require.True(t, ok, "%s: RouteQueueGroup(%s)", stage, key)
-		pIt, pErr := w.gc.nodes[sr.Primary].QueueShard(sr.ShardID).Table().GetItem(ctx, ent.itemKey)
-		for _, peer := range sr.InSync {
-			if peer == sr.Primary {
-				continue
+	for _, sid := range tbl.QueueShardIDs {
+		sr, ok := tbl.Shard(sid)
+		require.True(t, ok, "%s: shard %d missing", stage, sid)
+		primQG := w.gc.nodes[sr.Primary].QueueGroup(sid)
+		require.NotNil(t, primQG)
+		for pid := range primQG.PartitionCountersSnapshot() {
+			pSnap, pErr := primQG.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
+			require.NoError(t, pErr, "%s: primary SnapshotLogicalState(shard=%d part=%d)", stage, sid, pid)
+			for _, peer := range sr.InSync {
+				if peer == sr.Primary {
+					continue
+				}
+				fSnap, fErr := w.gc.nodes[peer].QueueGroup(sid).SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
+				require.NoError(t, fErr, "%s: follower SnapshotLogicalState(shard=%d part=%d peer=%s)", stage, sid, pid, peer)
+				require.Equal(t, pSnap, fSnap, "%s: parity Queue LogicalStateSnapshot(shard=%d part=%d peer=%s)", stage, sid, pid, peer)
 			}
-			fIt, fErr := w.gc.nodes[peer].QueueShard(sr.ShardID).Table().GetItem(ctx, ent.itemKey)
-			if errors.Is(pErr, stqueue.ErrNotFound) {
-				require.ErrorIs(t, fErr, stqueue.ErrNotFound, "%s: parity QueueGetItem(%s) peer=%s", stage, key, peer)
-				continue
-			}
-			require.NoError(t, pErr)
-			require.NoError(t, fErr, "%s: parity QueueGetItem(%s) peer=%s", stage, key, peer)
-			require.Equal(t, pIt.Payload, fIt.Payload, "%s: parity Queue payload(%s) peer=%s", stage, key, peer)
 		}
 	}
 }
 
 func (w *queueGateWorkload) FlushForReclaim(ctx context.Context, n *cluster.Node, shardID uint32) {
 	_ = n.PersistKVCommitsNow()
-	if qs := n.QueueShard(shardID); qs != nil {
+	if qs := n.QueueGroup(shardID); qs != nil {
 		_, durLSN, _, _ := qs.WALState()
 		if durLSN > 0 {
 			_ = qs.FlushForSnapshot(ctx, durLSN, 0)
@@ -2636,7 +2652,7 @@ func (w *queueGateWorkload) DrainAllReplicas(t *testing.T, _ context.Context, st
 	tbl := w.gc.coord.Table()
 	for _, sid := range tbl.QueueShardIDs {
 		sr, _ := tbl.Shard(sid)
-		want := w.gc.nodes[sr.Primary].QueueShard(sid).CommittedLSN()
+		want := w.gc.nodes[sr.Primary].QueueGroup(sid).CommittedLSN()
 		waitUntil(t, 5*time.Second, stage+": queue replicas persist+apply", func() bool {
 			w.gc.advanceClock(2 * time.Millisecond)
 			for _, nid := range sr.InSync {
@@ -2645,7 +2661,7 @@ func (w *queueGateWorkload) DrainAllReplicas(t *testing.T, _ context.Context, st
 					return false
 				}
 				_ = n.PersistKVCommitsNow()
-				qs := n.QueueShard(sid)
+				qs := n.QueueGroup(sid)
 				if qs == nil || qs.CommittedLSN() < want || qs.AppliedLSN() < want || qs.HasPendingApply() {
 					return false
 				}
@@ -2680,7 +2696,7 @@ func (w *queueGateWorkload) ExerciseTinyLimits(t *testing.T, ctx context.Context
 	follAddr := w.gc.nodeSpecs[foll].Addr
 	w.gc.mt.Partition(primAddr, follAddr)
 
-	primQ := w.gc.nodes[prim].QueueShard(sid)
+	primQ := w.gc.nodes[prim].QueueGroup(sid)
 	inFlightCtx, cancelInFlight := context.WithCancel(ctx)
 	defer cancelInFlight()
 
@@ -2694,30 +2710,34 @@ func (w *queueGateWorkload) ExerciseTinyLimits(t *testing.T, ctx context.Context
 		key := fmt.Sprintf("q-tiny-lease-%d", seq)
 		inKeys[i] = key
 		ptr, gid := w.makePointer(seq)
+		pr, _, ok := tbl.RouteQueueGroupPartition(ptr.Scope.L4)
+		require.True(t, ok)
 		payload := gateDeterministicPayload(w.seed, seq, 2200)
 		inFlightWG.Add(1)
-		go func(idx int) {
+		go func(idx int, pid partition.PartitionID, ep partition.OwnershipEpoch) {
 			defer inFlightWG.Done()
-			_, inFlight[idx] = primQ.Table().Enqueue(inFlightCtx, stqueue.EnqueueReq{
+			_, inFlight[idx] = primQ.Enqueue(inFlightCtx, pid, ep, stqueue.EnqueueReq{
 				Pointer: ptr,
 				ItemID:  []byte(key),
 				GroupID: gid,
 				AtMS:    w.gc.clk.NowMS() + 60_000,
 				Payload: payload,
 			})
-		}(i)
+		}(i, pr.PartitionID, pr.OwnershipEpoch)
 	}
 
 	// Wait until both staged writes occupy the tiny overlay (leaving < 4 KiB free).
 	waitUntil(t, 3*time.Second, "queue staged writes fill tiny overlay", func() bool {
-		return primQ.OverlayBytes() >= 8<<10
+		return primQ.OverlayBytes() >= 4<<10
 	})
 
 	// Next enqueue exceeding the remaining tiny overlay budget must reject with ErrOverlayFull!
 	const overKey = "q-tiny-overflow"
 	ptrOver, gidOver := w.makePointer(99)
-	overPayload := gateDeterministicPayload(w.seed, 99, 2500)
-	_, rejectErr := primQ.Table().Enqueue(ctx, stqueue.EnqueueReq{
+	prOver, _, ok := tbl.RouteQueueGroupPartition(ptrOver.Scope.L4)
+	require.True(t, ok)
+	overPayload := gateDeterministicPayload(w.seed, 99, 7500)
+	_, rejectErr := primQ.Enqueue(ctx, prOver.PartitionID, prOver.OwnershipEpoch, stqueue.EnqueueReq{
 		Pointer: ptrOver,
 		ItemID:  []byte(overKey),
 		GroupID: gidOver,
@@ -2751,10 +2771,10 @@ func (w *queueGateWorkload) ExerciseTinyLimits(t *testing.T, ctx context.Context
 	require.Zero(t, primQ.OverlayBytes(), "queue overlay must release to 0 after commit+apply")
 
 	// Rejected item q-tiny-overflow MUST NOT have leaked onto any replica.
-	overItemKey := stqueue.HashItemID([]byte(overKey))
 	for _, nid := range sr.InSync {
-		_, getErr := w.gc.nodes[nid].QueueShard(sid).Table().GetItem(ctx, overItemKey)
-		require.ErrorIs(t, getErr, stqueue.ErrNotFound,
+		res, rErr := w.ReadReplica(ctx, w.gc.nodes[nid], sid, overKey)
+		require.NoError(t, rErr)
+		require.False(t, res.Present,
 			"rejected overflow item %s must be absent on replica %s before retry", overKey, nid)
 	}
 
@@ -2999,29 +3019,28 @@ func (w *queueGateWorkload) VerifyLinearizabilityQuiescence(t *testing.T, ctx co
 	for _, sid := range w.gc.coord.Table().QueueShardIDs {
 		sr, _ := tbl.Shard(sid)
 		for _, nid := range sr.InSync {
-			got := w.gc.nodes[nid].QueueShard(sid).Table().Stats().CanceledItems
+			got := w.gc.nodes[nid].QueueGroup(sid).GroupStats().CanceledItems
 			require.LessOrEqual(t, got, int64(len(w.linTombs[sid])),
 				"queue shard %d replica %s keeps item tombstones that no cancel created", sid, nid)
 		}
 	}
 	for _, key := range w.linKeys {
 		o := w.oracle[key]
-		sr, ok := tbl.RouteQueueGroup(o.ptr.Scope.L4)
+		pr, sr, ok := tbl.RouteQueueGroupPartition(o.ptr.Scope.L4)
 		require.True(t, ok)
-		for _, nid := range sr.InSync {
-			it, err := w.gc.nodes[nid].QueueShard(sr.ShardID).Table().GetItem(ctx, o.itemKey)
-			if !o.present {
-				require.ErrorIs(t, err, stqueue.ErrNotFound, "queue %s node %s expected absent", key, nid)
-			} else {
-				require.NoError(t, err, "queue %s node %s expected present", key, nid)
-				require.Equal(t, o.payload, it.Payload)
-				require.Equal(t, o.claimed, it.InProgress, "queue %s node %s InProgress mismatch", key, nid)
-				if o.claimed {
-					require.Equal(t, o.leaseToken, it.LeaseToken, "queue %s node %s LeaseToken mismatch", key, nid)
-				}
+		it, err := w.gc.nodes[sr.Primary].QueueGroup(sr.ShardID).GetItem(ctx, pr.PartitionID, pr.OwnershipEpoch, o.itemKey)
+		if !o.present {
+			require.ErrorIs(t, err, stqueue.ErrNotFound, "queue %s primary %s expected absent", key, sr.Primary)
+		} else {
+			require.NoError(t, err, "queue %s primary %s expected present", key, sr.Primary)
+			require.Equal(t, o.payload, it.Payload)
+			require.Equal(t, o.claimed, it.InProgress, "queue %s primary %s InProgress mismatch", key, sr.Primary)
+			if o.claimed {
+				require.Equal(t, o.leaseToken, it.LeaseToken, "queue %s primary %s LeaseToken mismatch", key, sr.Primary)
 			}
 		}
 	}
+	w.VerifyReplicaParity(t, ctx, "queue lin quiescence")
 }
 
 func (w *queueGateWorkload) TrackedLiveKeys() []string {

@@ -7,34 +7,27 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLocalBackend_AllowZeroMinKHotForwardingAndSyncReadyHubErr(t *testing.T) {
+func TestLocalBackend_DirectColdCheckpointAndReopen(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
 	dir := t.TempDir()
 
-	// Open durable LocalBackend with AllowZeroMinKHot = true and MinKHot = 0.
-	lb, err := OpenLocal(ctx, dir, LocalOptions{
-		Clock:               clk,
-		MaintenanceInterval: time.Hour,
-		ShardID:             1,
-		TableOptions: &queueengine.TableOptions{
-			MaxKHot:          4,
-			MinKHot:          0,
-			AllowZeroMinKHot: true,
-			ArenaMaxBytes:    64 << 10,
-			MaxHotDRAMBytes:  256,
-		},
-	})
-	require.NoError(t, err)
-	defer func() { _ = lb.Close() }()
+	openLB := func() *LocalBackend {
+		lb, err := OpenLocal(ctx, dir, LocalOptions{
+			Clock:               clk,
+			MaintenanceInterval: time.Hour,
+			ShardID:             1,
+			DirectColdLeadMS:    100,
+		})
+		require.NoError(t, err)
+		return lb
+	}
 
-	// Verify AllowZeroMinKHot + MinKHot = 0 was forwarded to the durable Shard/Table
-	// (AdaptiveKHot under Arena pressure can reach 0, and checkpoint spills to 0 + evicts).
+	lb := openLB()
 	baseMS := clk.NowMS()
 	ptr := stqueue.PointerKey{
 		Scope:    stqueue.ScopePath{L1: [16]byte{1}, L2: [16]byte{2}, L3: [16]byte{3}, L4: [16]byte{4}},
@@ -43,27 +36,27 @@ func TestLocalBackend_AllowZeroMinKHotForwardingAndSyncReadyHubErr(t *testing.T)
 	}
 	var gid [16]byte
 	gid[15] = 1
-	_, err = lb.Enqueue(ctx, stqueue.EnqueueReq{
+	_, err := lb.Enqueue(ctx, stqueue.EnqueueReq{
 		Pointer: ptr,
 		GroupID: gid,
-		ItemID:  []byte("zero-khot-item"),
-		AtMS:    baseMS - 10,
+		ItemID:  []byte("cold-item"),
+		AtMS:    baseMS + 500,
 		Payload: []byte("payload"),
 	})
 	require.NoError(t, err)
 
-	// FlushAndCheckpoint triggers SpillAndCheckpoint with MinKHot == 0 -> spills and evicts pointer!
 	_, err = lb.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
+	require.NoError(t, lb.Close())
 
-	stats, err := lb.Stats(ctx)
+	// Reopen from disk, advance clock past due time, promote and claim.
+	lb = openLB()
+	defer func() { _ = lb.Close() }()
+
+	clk.Advance(time.Second)
+	_, err = lb.PromoteDue(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(0), stats.HotItemCount, "AllowZeroMinKHot must be forwarded so MinKHot=0 spills to cold")
-	require.Equal(t, int64(1), stats.ColdItemCount)
-	require.Equal(t, int64(1), stats.ReadyPointerCount)
-	require.True(t, lb.Table().HasEvictedReadyPointers())
 
-	// ClaimWork claims the evicted ready pointer cleanly.
 	cl, err := lb.ClaimWork(ctx, ClaimWorkReq{
 		MaxItems: 1,
 		Timeout:  0,
@@ -71,29 +64,14 @@ func TestLocalBackend_AllowZeroMinKHotForwardingAndSyncReadyHubErr(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Len(t, cl.Items, 1)
-	require.Equal(t, "zero-khot-item", string(cl.Items[0].ItemID))
+	require.Equal(t, "cold-item", string(cl.Items[0].ItemID))
+	require.Equal(t, "payload", string(cl.Items[0].Payload))
 
-	// Verify SyncReadyHubErr propagates ColdIndex read errors cleanly.
 	require.NoError(t, lb.AckLease(ctx, stqueue.AckLeaseReq{
-		ItemIDHash: cl.Items[0].ItemIDHash,
-		LeaseToken: cl.Items[0].LeaseToken,
+		ItemIDHash:   cl.Items[0].ItemIDHash,
+		LeaseToken:   cl.Items[0].LeaseToken,
+		LogicalToken: cl.Items[0].LogicalToken,
 	}))
-	_, err = lb.Enqueue(ctx, stqueue.EnqueueReq{
-		Pointer: ptr,
-		GroupID: gid,
-		ItemID:  []byte("sync-err-item"),
-		AtMS:    baseMS - 5,
-		Payload: []byte("payload2"),
-	})
-	require.NoError(t, err)
-	_, err = lb.FlushAndCheckpoint(ctx)
-	require.NoError(t, err)
-	require.True(t, lb.Table().HasEvictedReadyPointers())
-
-	// Closing the underlying ColdIndex causes SyncReadyHubErr to surface ErrColdIndexClosed.
-	require.NoError(t, lb.coldIdx.Close())
-	syncErr := lb.Table().SyncReadyHubErr(lb.ReadyHub())
-	require.Error(t, syncErr)
 }
 
 func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
@@ -110,13 +88,6 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 		ReadyHubMaxEntriesPerL1:          12,
 		ReadyHubOverflowProbeInterval:    8,
 		ReadyHubRotationDispatchInterval: 4,
-		TableOptions: &queueengine.TableOptions{
-			MaxKHot:          2,
-			MinKHot:          0,
-			AllowZeroMinKHot: true,
-			ArenaMaxBytes:    64 << 10,
-			MaxHotDRAMBytes:  256,
-		},
 	})
 	require.NoError(t, err)
 	defer func() { _ = lb.Close() }()
@@ -126,9 +97,6 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 	require.Equal(t, 12, lb.ReadyHub().MaxEntriesPerL1())
 	require.Equal(t, uint64(8), lb.ReadyHub().OverflowProbeInterval())
 	require.Equal(t, uint64(4), lb.ReadyHub().RotationDispatchInterval())
-	ptrBound, scopeBound := lb.ReadyHub().HasPriorityResolvers()
-	require.True(t, ptrBound)
-	require.True(t, scopeBound)
 
 	baseMS := clk.NowMS()
 	var gid [16]byte
@@ -156,11 +124,8 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 		require.LessOrEqual(t, lb.ReadyHub().Len(), 16)
 	}
 
-	// Spill & evict all pointers to disk via checkpoint, then verify ReadyPointers is complete
-	// while ReadyHub remains bounded and ClaimWork drains 100%.
 	_, err = lb.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
-	require.True(t, lb.Table().HasEvictedReadyPointers())
 
 	allReady, err := lb.ReadyPointers(ctx)
 	require.NoError(t, err)
@@ -178,16 +143,12 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 		require.Len(t, cl.Items, 1)
 		claimed[string(cl.Items[0].ItemID)] = true
 		require.NoError(t, lb.AckLease(ctx, stqueue.AckLeaseReq{
-			ItemIDHash: cl.Items[0].ItemIDHash,
-			LeaseToken: cl.Items[0].LeaseToken,
+			ItemIDHash:   cl.Items[0].ItemIDHash,
+			LeaseToken:   cl.Items[0].LeaseToken,
+			LogicalToken: cl.Items[0].LogicalToken,
 		}))
 	}
 	require.Len(t, claimed, total)
 	require.NoError(t, lb.ReadyHub().VerifyInvariants())
-
-	// Closing LocalBackend must detach ReadyHub priority resolvers before closing the hub.
 	require.NoError(t, lb.Close())
-	ptrBound, scopeBound = lb.ReadyHub().HasPriorityResolvers()
-	require.False(t, ptrBound)
-	require.False(t, scopeBound)
 }

@@ -18,7 +18,6 @@ import (
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	runcold "github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -58,7 +57,6 @@ var engineErrorPackages = []string{
 	"kvstore/engine/kvpebble",
 	"queue",
 	"queue/engine",
-	"queue/engine/cold",
 	"cluster",
 }
 
@@ -144,24 +142,13 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"queue.ErrRunNotTracked":          ClassCallerValidation,
 
 	// queue/engine
-	"queue/engine.ErrRunTrackerCorrupt":         ClassFatalStorage,
-	"queue/engine.ErrRunTrackerUndercount":      ClassTransient,
-	"queue/engine.ErrBadPayload":                ClassFatalStorage,
-	"queue/engine.ErrColdIndexDraining":         ClassTransient,
-	"queue/engine.ErrColdIndexCorrupt":          ClassFatalStorage,
-	"queue/engine.ErrColdIndexInvalidArg":       ClassCallerValidation,
-	"queue/engine.ErrColdIndexInstallNotActive": ClassCallerValidation,
-	"queue/engine.ErrColdIndexStaleEpoch":       ClassTransient,
-	"queue/engine.ErrWaitTimeout":               ClassTransient,
-
-	// queue/engine/cold
-	"queue/engine/cold.ErrCorruptData":                ClassFatalStorage,
-	"queue/engine/cold.ErrInvalidArg":                 ClassCallerValidation,
-	"queue/engine/cold.ErrItemTooLarge":               ClassCallerValidation,
-	"queue/engine/cold.ErrSnapshotNotFound":           ClassCallerValidation,
-	"queue/engine/cold.ErrInstallMarkerIndeterminate": ClassFatalStorage,
-	"queue/engine/cold.ErrOutOfBlocks":                ClassFatalStorage,
-	"queue/engine/cold.ErrSnapshotTooNew":             ClassTransient,
+	"queue/engine.ErrEpochStale":         ClassCallerValidation,
+	"queue/engine.ErrCorruptOp":          ClassFatalStorage,
+	"queue/engine.ErrCorruptCheckpoint":  ClassFatalStorage,
+	"queue/engine.ErrColdSegmentMissing": ClassFatalStorage,
+	"queue/engine.ErrApplyIncomplete":    ClassFatalStorage,
+	"queue/engine.ErrReplayIncomplete":   ClassFatalStorage,
+	"queue/engine.ErrWaitTimeout":        ClassTransient,
 
 	// cluster
 	"cluster.ErrNoIdemShards":           ClassCallerValidation,
@@ -214,7 +201,6 @@ var controlFlowSentinels = map[string]string{
 	"wal.ErrStaleTerm":                          "the writer is a deposed primary and steps down",
 	"wal.ErrReplayLimit":                        "the catchup range is too large to scan and the follower gets a full snapshot",
 	"wal.ErrReplayPaused":                       "the replay callback stopped the scan and the cursor reads the next batch later",
-	"queue/engine/cold.ErrCheckpointSuperseded": "a checkpoint with a higher seq committed first and the store discards this one",
 	"record/engine.ErrEngineClosed":             "the engine is closed",
 	"record/engine.ErrIndexClosed":              "the run index is closed",
 	"record/engine.ErrArenaClosed":              "the slab arena is closed",
@@ -230,10 +216,11 @@ var controlFlowSentinels = map[string]string{
 	"queue.ErrMutationOutcomeUnknown":           "the runtime cannot tell the caller if the write committed",
 	"queue.ErrNeedCatchup":                      "the shard starts a full catchup",
 	"queue.ErrSuffixAlreadyApplied":             "truncation anchor already applied",
-	"queue/engine.ErrColdIndexClosed":           "the cold index is closed",
+	"queue/engine.ErrNotPrimary":                "the replica is not the active partition primary",
+	"queue/engine.ErrPreStageAbort":             "the mutation aborted before staging any WAL record",
+	"queue/engine.ErrCheckpointCutDiverged":     "checkpoint ahead of durable coldstore cut; catchup required",
+	"queue/engine.ErrMissingColdRow":            "leased cold row missing from index; catchup required",
 	"queue/engine.ErrWaitAborted":               "a fence closed the abort channel of the ready wait",
-	"queue/engine/cold.ErrStoreClosed":          "the cold queue store is closed",
-	"queue/engine/cold.ErrNeedsCatchup":         "the shard starts a full catchup",
 	"cluster.ErrNotLeader":                      "the call goes to the coordinator leader",
 	"cluster.ErrNotPrimary":                     "the call goes to the shard primary",
 	"cluster.ErrReplicaClosed":                  "the replica is closed",
@@ -275,6 +262,10 @@ var classifiedEngineErrorTypes = map[string]ErrorTypeClass{
 	"record/engine.MaintenanceError": {
 		WrapsInner: true,
 		Note:       "transparent stage wrapper; Unwrap() returns inner Err for Classify(err)",
+	},
+	"queue/engine.PreStageAbortError": {
+		WrapsInner: true,
+		Note:       "marks pre-stage OnEnvelope aborts while unwrapping inner Err",
 	},
 	"cluster.NotLeaderError": {
 		WrapsInner: true,
@@ -515,7 +506,6 @@ var runtimePackages = []string{
 	"kvstore/engine",
 	"queue",
 	"queue/engine",
-	"queue/engine/cold",
 	"record",
 	"record/engine",
 	"record/engine/cold",
@@ -588,29 +578,18 @@ var runtimeSentinelValues = map[string]error{
 	"queue.ErrNeedCatchup":            queue.ErrNeedCatchup,
 
 	// queue/engine
-	"queue/engine.ErrRunTrackerCorrupt":         queueengine.ErrRunTrackerCorrupt,
-	"queue/engine.ErrRunTrackerUndercount":      queueengine.ErrRunTrackerUndercount,
-	"queue/engine.ErrBadPayload":                queueengine.ErrBadPayload,
-	"queue/engine.ErrColdIndexDraining":         queueengine.ErrColdIndexDraining,
-	"queue/engine.ErrColdIndexCorrupt":          queueengine.ErrColdIndexCorrupt,
-	"queue/engine.ErrColdIndexInvalidArg":       queueengine.ErrColdIndexInvalidArg,
-	"queue/engine.ErrColdIndexInstallNotActive": queueengine.ErrColdIndexInstallNotActive,
-	"queue/engine.ErrColdIndexStaleEpoch":       queueengine.ErrColdIndexStaleEpoch,
-	"queue/engine.ErrWaitTimeout":               queueengine.ErrWaitTimeout,
-	"queue/engine.ErrColdIndexClosed":           queueengine.ErrColdIndexClosed,
-	"queue/engine.ErrWaitAborted":               queueengine.ErrWaitAborted,
-
-	// queue/engine/cold
-	"queue/engine/cold.ErrCorruptData":                coldqueue.ErrCorruptData,
-	"queue/engine/cold.ErrInvalidArg":                 coldqueue.ErrInvalidArg,
-	"queue/engine/cold.ErrItemTooLarge":               coldqueue.ErrItemTooLarge,
-	"queue/engine/cold.ErrSnapshotNotFound":           coldqueue.ErrSnapshotNotFound,
-	"queue/engine/cold.ErrInstallMarkerIndeterminate": coldqueue.ErrInstallMarkerIndeterminate,
-	"queue/engine/cold.ErrOutOfBlocks":                coldqueue.ErrOutOfBlocks,
-	"queue/engine/cold.ErrSnapshotTooNew":             coldqueue.ErrSnapshotTooNew,
-	"queue/engine/cold.ErrStoreClosed":                coldqueue.ErrStoreClosed,
-	"queue/engine/cold.ErrNeedsCatchup":               coldqueue.ErrNeedsCatchup,
-	"queue/engine/cold.ErrCheckpointSuperseded":       coldqueue.ErrCheckpointSuperseded,
+	"queue/engine.ErrEpochStale":            queueengine.ErrEpochStale,
+	"queue/engine.ErrNotPrimary":            queueengine.ErrNotPrimary,
+	"queue/engine.ErrCorruptOp":             queueengine.ErrCorruptOp,
+	"queue/engine.ErrCorruptCheckpoint":     queueengine.ErrCorruptCheckpoint,
+	"queue/engine.ErrColdSegmentMissing":    queueengine.ErrColdSegmentMissing,
+	"queue/engine.ErrCheckpointCutDiverged": queueengine.ErrCheckpointCutDiverged,
+	"queue/engine.ErrMissingColdRow":        queueengine.ErrMissingColdRow,
+	"queue/engine.ErrPreStageAbort":         queueengine.ErrPreStageAbort,
+	"queue/engine.ErrApplyIncomplete":       queueengine.ErrApplyIncomplete,
+	"queue/engine.ErrReplayIncomplete":      queueengine.ErrReplayIncomplete,
+	"queue/engine.ErrWaitTimeout":           queueengine.ErrWaitTimeout,
+	"queue/engine.ErrWaitAborted":           queueengine.ErrWaitAborted,
 
 	// record
 	"record.ErrNotFound":          record.ErrNotFound,
@@ -681,7 +660,7 @@ func expectedShardErrorClass(t *testing.T, key string) shard.ErrorClass {
 // TestShardClassifyMatchesTable cross-checks production shard.Classify(err)
 // against the authoritative table for every exported Err* sentinel in all
 // packages that use shard.Runtime (shard, wal, kvstore, kvstore/engine, queue,
-// queue/engine, queue/engine/cold, record, record/engine, record/engine/cold),
+// queue/engine, record, record/engine, record/engine/cold),
 // both directly and when wrapped.
 func TestShardClassifyMatchesTable(t *testing.T) {
 	root := statestoreRootDir(t)

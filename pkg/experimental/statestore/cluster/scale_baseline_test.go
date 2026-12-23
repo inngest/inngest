@@ -44,9 +44,8 @@ type scaleNodeConfig struct {
 	numKV                     int
 	numQueue                  int
 	diskMode                  bool
-	pureInMemory              bool
-	seed                      uint64
-	queueFinalizePoolMaxBytes int64
+	pureInMemory bool
+	seed         uint64
 }
 
 type scaleNodeHarness struct {
@@ -136,7 +135,6 @@ func newScaleNode(tb testing.TB, cfg scaleNodeConfig) *scaleNodeHarness {
 		nc.KVMinBlockCacheBytes = 16 << 20
 		nc.KVMemTableBytes = 1 << 20
 		nc.QueueColdIndexMemTableBytes = 1 << 20
-		nc.QueueFinalizePoolMaxBytes = 256 << 10
 	} else if cfg.pureInMemory {
 		nc.InMemory = true
 		nc.KeyTTL = 10 * time.Millisecond
@@ -148,7 +146,6 @@ func newScaleNode(tb testing.TB, cfg scaleNodeConfig) *scaleNodeHarness {
 		nc.KVUseMemEngine = true
 		nc.QueueUseMemCold = true
 		nc.QueueUseMemColdIndex = true
-		nc.QueueFinalizePoolMaxBytes = 64 << 10
 	} else {
 		seed := cfg.seed
 		if seed == 0 {
@@ -169,10 +166,6 @@ func newScaleNode(tb testing.TB, cfg scaleNodeConfig) *scaleNodeHarness {
 		nc.KVUseMemEngine = true
 		nc.QueueUseMemCold = true
 		nc.QueueUseMemColdIndex = true
-		nc.QueueFinalizePoolMaxBytes = 64 << 10
-	}
-	if cfg.queueFinalizePoolMaxBytes != 0 {
-		nc.QueueFinalizePoolMaxBytes = cfg.queueFinalizePoolMaxBytes
 	}
 
 	node, err := NewNode(nc)
@@ -305,11 +298,7 @@ func sampleNodeOffHeapBytes(n *Node, kind ShardKind) int64 {
 				total += int64(slabSt.TotalSlabs)*int64(engine.SlabSize) + idxSt.AllocatedBytes
 			}
 		case ShardKindQueue:
-			if ms.queue != nil {
-				if tbl := ms.queue.Table(); tbl != nil {
-					total += tbl.ArenaAllocatedBytes() + tbl.FinalizePoolAllocatedBytes()
-				}
-			}
+			// Queue engine arena lives on the Go heap (no off-heap mmap slabs).
 		}
 	}
 	return total
@@ -589,13 +578,12 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	activePerKind := max(1, perKind/100) // 1% active per kind, minimum 1
 
 	h := newScaleNode(tb, scaleNodeConfig{
-		numRun:                    perKind,
-		numIdem:                   perKind,
-		numKV:                     perKind,
-		numQueue:                  perKind,
-		diskMode:                  false,
-		seed:                      500_000 + uint64(totalShards),
-		queueFinalizePoolMaxBytes: queueengine.MinFinalizePoolMaxBytes,
+		numRun:   perKind,
+		numIdem:  perKind,
+		numKV:    perKind,
+		numQueue: perKind,
+		diskMode: false,
+		seed:     500_000 + uint64(totalShards),
 	})
 	defer h.close()
 
@@ -650,84 +638,11 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	kvVal := bytes.Repeat([]byte("k"), 256)
 	qPayload := bytes.Repeat([]byte("q"), 256)
 
-	// Arm a FinalizeOnEmpty run and cancel its pointer so a finalize job is emitted.
-	armAndCancelFOE := func(tbl *queueengine.Table, ptr stqueue.PointerKey, gid [16]byte, itemID string, nowMS int64) {
-		res, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-			Pointer:         ptr,
-			GroupID:         gid,
-			ItemID:          []byte(itemID),
-			AtMS:            nowMS,
-			Payload:         qPayload,
-			FinalizeOnEmpty: true,
-		})
-		if err != nil {
-			tb.Fatalf("FOE Enqueue(%s): %v", itemID, err)
-		}
-		cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-			Pointer:    ptr,
-			MaxItems:   1,
-			LeaseTTLMS: 5_000,
-			ClientID:   "scale-foe",
-		})
-		if err != nil || len(cl.Items) != 1 || cl.Items[0].ItemIDHash != res.ItemIDHash {
-			tb.Fatalf("FOE ClaimBatch(%s): err=%v len=%d", itemID, err, len(cl.Items))
-		}
-		if err := tbl.Requeue(ctx, stqueue.RequeueReq{
-			ItemIDHash: res.ItemIDHash,
-			LeaseToken: cl.Items[0].LeaseToken,
-			NewAtMS:    nowMS + 30_000,
-			ClientID:   "scale-foe",
-		}); err != nil {
-			tb.Fatalf("FOE Requeue(%s): %v", itemID, err)
-		}
-		if err := tbl.CancelPointer(ctx, ptr); err != nil {
-			tb.Fatalf("FOE CancelPointer(%s): %v", itemID, err)
-		}
-	}
-
 	queueScope := func(shardID uint32) stqueue.ScopePath {
 		var scope stqueue.ScopePath
 		scope.L1[0] = 1
 		scope.L4[0] = byte(shardID & 0xff)
 		return scope
-	}
-
-	// Pin the 1-slot finalize pool on each active queue shard with a sleeping
-	// future finalize retry so subsequent FinalizeOnEmpty cancellations stage
-	// into pendingFinalizes and exercise MaterializePendingFinalizes on every
-	// runQueueLeaderPass tick.
-	initNowMS := h.clk.NowMS()
-	for i, ms := range activeQueues {
-		tbl := ms.queue.Table()
-		scope := queueScope(ms.shardID)
-		pinPtr := stqueue.PointerKey{
-			Scope:    scope,
-			BucketID: uint64(ms.shardID),
-			KeyHash:  uint64(ms.shardID) | (1 << 40),
-		}
-		var pinGID [16]byte
-		binary.BigEndian.PutUint64(pinGID[:8], 0xF100_0000+uint64(ms.shardID))
-		binary.BigEndian.PutUint64(pinGID[8:], uint64(i+1))
-		armAndCancelFOE(tbl, pinPtr, pinGID, fmt.Sprintf("q-pin-foe-%d", ms.shardID), initNowMS)
-
-		finPtr := stqueue.FinalizePointer(scope)
-		cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-			Pointer:    finPtr,
-			MaxItems:   1,
-			LeaseTTLMS: 5_000,
-			ClientID:   "scale-foe-pin",
-		})
-		if err != nil || len(cl.Items) != 1 {
-			tb.Fatalf("claim pinned finalize job shard %d: err=%v len=%d", ms.shardID, err, len(cl.Items))
-		}
-		if err := tbl.Requeue(ctx, stqueue.RequeueReq{
-			ItemIDHash: cl.Items[0].ItemIDHash,
-			LeaseToken: cl.Items[0].LeaseToken,
-			NewAtMS:    initNowMS + 3_600_000, // sleep 1h so anti-starvation slot activates for pending finalizes
-			ClientID:   "scale-foe-pin",
-		}); err != nil {
-			tb.Fatalf("requeue pinned finalize job shard %d: %v", ms.shardID, err)
-		}
 	}
 
 	var roundSeq uint64
@@ -768,9 +683,11 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 				tb.Fatalf("active kv Set shard %d: %v", ms.shardID, err)
 			}
 		}
+		curTbl := h.coord.Table()
 		for i, ms := range activeQueues {
-			tbl := ms.queue.Table()
+			qg := ms.queueGroup
 			scope := queueScope(ms.shardID)
+			pid, ep := queueGroupPartitionForScope(tb, curTbl, qg, scope.L4)
 			ptr := stqueue.PointerKey{
 				Scope:    scope,
 				BucketID: uint64(ms.shardID),
@@ -779,8 +696,8 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 			var gid [16]byte
 			binary.BigEndian.PutUint64(gid[8:], roundSeq*10_000+uint64(i+1))
 			// Schedule >5s ahead (outside L0ImmediateHorizonMS) so the item enters
-			// the L0 timing wheel and exercises PromoteDue on the measured tick.
-			if _, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+			// the timing wheel and exercises PromoteDue on the measured tick.
+			if _, err := qg.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(fmt.Sprintf("q-%d-%d", roundSeq, i)),
@@ -789,28 +706,17 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 			}); err != nil {
 				tb.Fatalf("active queue Enqueue shard %d: %v", ms.shardID, err)
 			}
-
-			// Seed a pending finalization (staged because the 1-slot finalize pool
-			// is pinned by the sleeping future finalize job).
-			pendPtr := stqueue.PointerKey{
-				Scope:    scope,
-				BucketID: uint64(ms.shardID),
-				KeyHash:  uint64(ms.shardID) | (2 << 40) | (roundSeq << 20),
-			}
-			var pendGID [16]byte
-			binary.BigEndian.PutUint64(pendGID[:8], 0xF200_0000+uint64(ms.shardID))
-			binary.BigEndian.PutUint64(pendGID[8:], roundSeq*10_000+uint64(i+1))
-			armAndCancelFOE(tbl, pendPtr, pendGID, fmt.Sprintf("q-pend-foe-%d-%d", roundSeq, i), nowMS)
 		}
 	}
 
-	sumActiveQueueWork := func() (l0Total, pendingFinTotal int64) {
+	sumActiveQueueWork := func() (dueReady int64) {
+		nowMS := h.clk.NowMS()
 		for _, ms := range activeQueues {
-			st := ms.queue.Table().Stats()
-			l0Total += st.L0ItemCount
-			pendingFinTotal += st.PendingFinalizeCount
+			if ms.queueGroup.ReadyHub().HasDueWork(nowMS, 0) {
+				dueReady++
+			}
 		}
-		return l0Total, pendingFinTotal
+		return dueReady
 	}
 
 	cursors := make(map[uint32][]byte, perKind)
@@ -826,7 +732,7 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 	// Warm-up round + numTicks measured rounds.
 	for round := 0; round <= numTicks; round++ {
 		dirtyActiveShards()
-		h.clk.Advance(12 * time.Second) // expire short-TTL KV keys and make +10s L0 queue items due
+		h.clk.Advance(12 * time.Second) // expire short-TTL KV keys and make +10s queue items due
 
 		t0 := time.Now()
 		if err := n.PersistKVCommitsNow(); err != nil {
@@ -838,28 +744,14 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 		n.sweepMountedKVShards(ctx, cursors, initialized)
 		dSweep := time.Since(t1)
 
-		l0Before, pendBefore := sumActiveQueueWork()
-		if l0Before < int64(len(activeQueues)) {
-			tb.Fatalf("round %d: expected >= %d L0 queue items before runQueueLeaderPass, got %d",
-				round, len(activeQueues), l0Before)
-		}
-		if pendBefore < int64(len(activeQueues)) {
-			tb.Fatalf("round %d: expected >= %d pending finalizations before runQueueLeaderPass, got %d",
-				round, len(activeQueues), pendBefore)
-		}
-
 		t2 := time.Now()
 		n.runQueueLeaderPass(ctx)
 		dQLeader := time.Since(t2)
 
-		l0After, pendAfter := sumActiveQueueWork()
-		if l0After >= l0Before {
-			tb.Fatalf("round %d: runQueueLeaderPass promoted 0 L0 items (before=%d after=%d)",
-				round, l0Before, l0After)
-		}
-		if pendAfter >= pendBefore {
-			tb.Fatalf("round %d: runQueueLeaderPass materialized 0 pending finalizations (before=%d after=%d)",
-				round, pendBefore, pendAfter)
+		dueAfter := sumActiveQueueWork()
+		if dueAfter < int64(len(activeQueues)) {
+			tb.Fatalf("round %d: runQueueLeaderPass left < %d active queue shards with due work (got %d)",
+				round, len(activeQueues), dueAfter)
 		}
 
 		t3 := time.Now()
@@ -872,28 +764,33 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 		}
 		dReclaim := time.Since(t4)
 
-		// Drain the due finalize jobs materialized by runQueueLeaderPass so the
-		// sleeping pinned finalize job remains the sole occupant of the 1-slot pool
-		// for the next round.
+		// Drain the promoted items so each round starts cleanly.
+		curTbl := h.coord.Table()
 		for _, ms := range activeQueues {
-			tbl := ms.queue.Table()
-			finPtr := stqueue.FinalizePointer(queueScope(ms.shardID))
-			cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:    finPtr,
+			qg := ms.queueGroup
+			scope := queueScope(ms.shardID)
+			pid, ep := queueGroupPartitionForScope(tb, curTbl, qg, scope.L4)
+			ptr := stqueue.PointerKey{
+				Scope:    scope,
+				BucketID: uint64(ms.shardID),
+				KeyHash:  uint64(ms.shardID),
+			}
+			cl, err := qg.ClaimBatch(ctx, pid, ep, queueengine.ClaimBatchReq{
+				Pointer:    ptr,
 				MaxItems:   4,
 				LeaseTTLMS: 5_000,
-				ClientID:   "scale-foe-drain",
+				ClientID:   "scale-drain",
 			})
 			if err != nil {
-				tb.Fatalf("drain materialized finalize shard %d: %v", ms.shardID, err)
+				tb.Fatalf("drain promoted items shard %d: %v", ms.shardID, err)
 			}
 			for _, it := range cl.Items {
-				if err := tbl.AckLease(ctx, stqueue.AckLeaseReq{
-					ItemIDHash: it.ItemIDHash,
-					LeaseToken: it.LeaseToken,
-					ClientID:   "scale-foe-drain",
+				if err := qg.AckLease(ctx, pid, ep, queueengine.AckLeaseReq{
+					ItemKey:  it.ItemKey,
+					Token:    it.Token,
+					ClientID: "scale-drain",
 				}); err != nil {
-					tb.Fatalf("ack materialized finalize shard %d: %v", ms.shardID, err)
+					tb.Fatalf("ack promoted item shard %d: %v", ms.shardID, err)
 				}
 			}
 		}

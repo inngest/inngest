@@ -8,7 +8,7 @@
 // Use NewEmbedded for single-node local or test setups:
 //
 //	shard, err := ssqueue.NewEmbedded("")        // zero-disk in-memory
-//	shard, err := ssqueue.NewEmbedded(dataDir)   // durable WAL + coldqueue
+//	shard, err := ssqueue.NewEmbedded(dataDir)   // durable WAL + coldlog/coldstore
 //
 // use NewCluster with a replicated queue client that implements QueueClient
 // and a store that implements KVBackend.
@@ -31,7 +31,7 @@
 // Shard is a thin, stateless adapter with zero per-item Go heap maps:
 //   - LeaseID packs (expiresAtMS [48b], slot [16b], leaseToken [64b]) so
 //     ExtendLease, Dequeue, and Requeue operate directly on ItemIDHash +
-//     LeaseToken with zero local lease caches.  a lease from Queue v2 packs its
+//     LeaseToken with zero local lease caches. A lease packs its
 //     LogicalLeaseToken in the last 80 bits instead, so it stays usable after
 //     the partition moves to another shard.
 //   - Provisional leases (AwaitingConfirm / ProvisionalLeaseUntilMS) are owned atomically

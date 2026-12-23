@@ -17,8 +17,8 @@ type ackRouteKey struct {
 }
 
 // ackRouteKeyForReq returns the independent backend routing unit for req,
-// matching ClusterClient.AckLeaseBatch's grouping (v2 LogicalToken.PartitionID
-// or legacy v1 top-20-bit ShardID from LeaseToken). LocalBackend and synthetic
+// matching ClusterClient.AckLeaseBatch's grouping (LogicalToken.PartitionID
+// or top-20-bit ShardID from LeaseToken). LocalBackend and synthetic
 // unit-test tokens without shard/partition bits all map to the same zero key.
 func ackRouteKeyForReq(req stqueue.AckLeaseReq) ackRouteKey {
 	if req.LogicalToken.PartitionID != 0 || req.LogicalToken.OwnershipEpoch != 0 || req.LogicalToken.Token != 0 {

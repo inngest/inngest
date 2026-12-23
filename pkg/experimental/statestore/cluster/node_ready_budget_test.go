@@ -99,7 +99,7 @@ func TestNodeElasticReadyHubBudgetIntegration(t *testing.T) {
 		require.NotNil(t, rep)
 		rep.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
 		require.True(t, rep.IsOpen())
-		qs := node.QueueShard(qid)
+		qs := node.QueueGroup(qid)
 		require.NotNil(t, qs)
 		hub := qs.ReadyHub()
 		require.NotNil(t, hub)
@@ -124,7 +124,7 @@ func TestNodeElasticReadyHubBudgetIntegration(t *testing.T) {
 
 	// Drive active shard 0 with 1024 distinct ready pointers while shards 1..7
 	// stay idle: active shard must borrow the full 1024 (8x rigid 128).
-	hub0 := node.QueueShard(queueIDs[0]).ReadyHub()
+	hub0 := node.QueueGroup(queueIDs[0]).ReadyHub()
 	for k := uint64(1); k <= totalEntries; k++ {
 		hub0.OnPointerReady(makePtr(1, 1, k), nowMS+int64(k), 1)
 	}
@@ -134,7 +134,7 @@ func TestNodeElasticReadyHubBudgetIntegration(t *testing.T) {
 	require.Zero(t, budget.Stats().FreeEntries)
 
 	// Wake idle shard 1: reclamation must promptly return its guaranteed floor (128).
-	hub1 := node.QueueShard(queueIDs[1]).ReadyHub()
+	hub1 := node.QueueGroup(queueIDs[1]).ReadyHub()
 	hub1.OnPointerReady(makePtr(2, 2, 1), nowMS, 1)
 	require.Eventually(t, func() bool {
 		return hub1.BudgetGranted() >= int64(rigidShare)
@@ -241,7 +241,7 @@ func TestNodeElasticReadyHubNodeWideL1Cap(t *testing.T) {
 	for _, qid := range queueIDs {
 		rep := node.Replica(qid)
 		rep.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
-		qs := node.QueueShard(qid)
+		qs := node.QueueGroup(qid)
 		hub := qs.ReadyHub()
 		queueWaitUntil(t, 5*time.Second, nil, func() bool {
 			return !qs.IsFenced() && !hub.IsResyncing()
@@ -262,20 +262,20 @@ func TestNodeElasticReadyHubNodeWideL1Cap(t *testing.T) {
 
 	// Tenant 1 floods all 8 shards with 100 entries each (800 attempted).
 	for i, qid := range queueIDs {
-		hub := node.QueueShard(qid).ReadyHub()
+		hub := node.QueueGroup(qid).ReadyHub()
 		for k := uint64(1); k <= 100; k++ {
 			hub.OnPointerReady(makePtr(1, uint64(i+1), k), nowMS+int64(k), 1)
 		}
 	}
 	var totalT1 int
 	for _, qid := range queueIDs {
-		totalT1 += node.QueueShard(qid).ReadyHub().Len()
+		totalT1 += node.QueueGroup(qid).ReadyHub().Len()
 	}
 	require.LessOrEqual(t, totalT1, maxEntriesPerL1,
 		"Tenant 1 across all 8 shards must be bounded by node-wide QueueReadyHubMaxEntriesPerL1")
 
 	// Tenant 2 on shard 7 must admit 100/100 entries cleanly.
-	hubLast := node.QueueShard(queueIDs[numQueueShards-1]).ReadyHub()
+	hubLast := node.QueueGroup(queueIDs[numQueueShards-1]).ReadyHub()
 	beforeLast := hubLast.Len()
 	for k := uint64(1); k <= 100; k++ {
 		hubLast.OnPointerReady(makePtr(2, 99, k), nowMS+int64(k), 1)

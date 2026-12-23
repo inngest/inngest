@@ -4,7 +4,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/experimental/statestore/latency"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 )
 
@@ -73,42 +72,19 @@ func (n *Node) queueLatency(scope queue.ScopePath, level uint8, shardID int) *Qu
 	}
 	var out *QueueLatency
 	for _, ms := range n.localPrimaryQueueShards(filter) {
-		if ms.queue == nil && ms.queueGroup == nil {
+		if ms.queueGroup == nil {
 			continue
 		}
 		if out == nil {
 			out = &QueueLatency{}
 		}
 		term := ms.replica.CurrentTerm()
-		if ms.queueGroup != nil {
-			shardLat, err := ms.queueGroup.QueueLatencySnapshot(n.clock.NowMS(), scope, level)
-			if recheckRead(ms, term, err) != nil {
-				out.Partial = true
-				continue
-			}
-			out.Merge(shardLat)
-			continue
-		}
-		var row queue.ScopeLatency
-		var shard QueueLatency
-		err := ms.queue.WithTable(func(t *queueengine.Table) error {
-			if level == 0 {
-				row, shard.WindowSeconds, shard.Partial = t.QueueLatencySnapshot(n.clock.NowMS())
-			} else {
-				row, shard.WindowSeconds, shard.Partial = t.ScopeLatencySnapshot(n.clock.NowMS(), scope, level)
-			}
-			return nil
-		})
+		shardLat, err := ms.queueGroup.QueueLatencySnapshot(n.clock.NowMS(), scope, level)
 		if recheckRead(ms, term, err) != nil {
 			out.Partial = true
 			continue
 		}
-		shard.SystemWait = row.SystemWait
-		shard.SojournWait = row.SojournWait
-		shard.QueueWait = row.QueueWait
-		shard.Execution = row.Execution
-		shard.OldestEligibleAgeMS = row.OldestEligibleAgeMS
-		out.Merge(shard)
+		out.Merge(shardLat)
 	}
 	return out
 }

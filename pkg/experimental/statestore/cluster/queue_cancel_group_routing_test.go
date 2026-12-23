@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -97,13 +98,15 @@ func TestQueueCancelGroupMultiScopeRoutingAndDedup(t *testing.T) {
 			recs, _ := rep.Tail().Range(1, 16<<20)
 			cancelOps := 0
 			for _, rec := range recs {
-				if rec.Type != wal.RecQueueOp {
+				if rec.Type != wal.RecPartitionBatch {
 					continue
 				}
-				muts, err := queueengine.DecodeMutations(nil, rec.Payload)
+				env, err := partition.DecodeEnvelope(rec.Payload, false)
 				require.NoError(t, err)
-				for _, m := range muts {
-					if m.Op == queueengine.OpCancelGroup {
+				ops, err := queueengine.DecodeBatchOps(env.Payload)
+				require.NoError(t, err)
+				for _, op := range ops {
+					if op.Kind == queueengine.OpCancelGroup {
 						cancelOps++
 					}
 				}

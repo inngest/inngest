@@ -16,7 +16,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -1281,8 +1280,8 @@ func TestKVSweepBatchExecutesDeferredPacingWait(t *testing.T) {
 
 func TestQueueMutationReleasesTableBeforePacing(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
-	s, _, _ := openTestQueueShard(t, clk, 93, 93_001, false, func(c *QueueShardConfig) {
-		c.DeferApply = false
+	s, _, _ := openTestQueueGroup(t, clk, 93, 93_001, false, func(c *QueueGroupConfig) {
+		c.DeferEngineApply = false
 		c.CommitTracking = false
 	})
 	s.Unfence(1)
@@ -1310,16 +1309,14 @@ func TestQueueMutationReleasesTableBeforePacing(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- s.withMutation(ctx, func(ctx context.Context, tbl *queueengine.Table) error {
-			_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: queueTestPtr(1, 10, 93),
-				GroupID: queueTestGroupID(93),
-				ItemID:  []byte("q-pace-1"),
-				AtMS:    clk.NowMS(),
-				Payload: []byte("value"),
-			})
-			return err
+		_, err := s.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
+			Pointer: queueTestPtr(1, 10, 93),
+			GroupID: queueTestGroupID(93),
+			ItemID:  []byte("q-pace-1"),
+			AtMS:    clk.NowMS(),
+			Payload: []byte("value"),
 		})
+		done <- err
 	}()
 
 	select {

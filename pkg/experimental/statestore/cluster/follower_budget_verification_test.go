@@ -77,7 +77,7 @@ func openFollowerBudgetFixture(t *testing.T, kind string, overlayBytes int64) fo
 
 	case "queue":
 		const sid uint32 = 132
-		sh, w, _ := openTestQueueShard(t, clk, sid, 9401, false, func(c *QueueShardConfig) {
+		sh, w, _ := openTestQueueGroup(t, clk, sid, 9401, false, func(c *QueueGroupConfig) {
 			c.CommitTracking = true
 			c.OverlayBytes = overlayBytes
 		})
@@ -522,7 +522,7 @@ func TestCatchupApplyBatchWithDrainHandlesQueueOverlayFull(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	const sid uint32 = 133
 
-	sh, _, _ := openTestQueueShard(t, clk, sid, 9402, false, func(c *QueueShardConfig) {
+	sh, _, _ := openTestQueueGroup(t, clk, sid, 9402, false, func(c *QueueGroupConfig) {
 		c.CommitTracking = true
 		c.OverlayBytes = 4 << 10
 	})
@@ -956,18 +956,18 @@ func TestCatchupZeroHashRejectedLiveAndDelta(t *testing.T) {
 	}
 }
 
-// TestCatchupReplayBatcherBoundsQueueShardOverlayBudget verifies that
-// newCatchupReplayBatcher sizes maxBatchBytes from QueueShard.OverlayBudget()/2
+// TestCatchupReplayBatcherBoundsQueueGroupOverlayBudget verifies that
+// newCatchupReplayBatcher sizes maxBatchBytes from QueueGroup.OverlayBudget()/2
 // (and KVShard.Table().OverlayBudget()/2) rather than falling back to the 8 MiB
 // default.
-func TestCatchupReplayBatcherBoundsQueueShardOverlayBudget(t *testing.T) {
+func TestCatchupReplayBatcherBoundsQueueGroupOverlayBudget(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 
 	t.Run("queue", func(t *testing.T) {
 		const sid uint32 = 134
 		const tightBudget int64 = 32 << 10
-		sh, _, _ := openTestQueueShard(t, clk, sid, 9403, false, func(c *QueueShardConfig) {
+		sh, _, _ := openTestQueueGroup(t, clk, sid, 9403, false, func(c *QueueGroupConfig) {
 			c.CommitTracking = true
 			c.OverlayBytes = tightBudget
 		})

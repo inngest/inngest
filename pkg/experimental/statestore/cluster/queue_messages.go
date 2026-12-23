@@ -5,7 +5,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 )
 
 // MaxQueueBulkResponseBytes is the maximum encoded wire payload size (32 MiB)
@@ -34,7 +34,7 @@ const queueClaimRespMaxHeaderBytes = 2 + 4 + 8 + 4 + queuePointerKeyWireSize + 8
 // boundClaimResponse limits a claim to the items that fit in one bulk response.
 // without the limit, a pointer with many large jobs builds a response that
 // cannot be sent, and no job on that pointer is delivered.
-func boundClaimResponse(req *queuev2.ClaimBatchReq) {
+func boundClaimResponse(req *queueengine.ClaimBatchReq) {
 	budget := int64(max(1, queueBulkResponseMaxBytes()-queueClaimRespMaxHeaderBytes))
 	if req.MaxBytes <= 0 || req.MaxBytes > budget {
 		req.MaxBytes = budget

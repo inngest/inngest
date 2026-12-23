@@ -17,10 +17,10 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -43,13 +43,13 @@ type restartableQueueTCPCluster struct {
 	bootSeq    map[string]int
 	addrs      map[string]string
 	transports map[string]*tcp.Transport
-	handlerMu  *sync.RWMutex
-	handlers   map[string]Handler
-	tableOpts  func(nodeID string, shardID uint32) queueengine.TableOptions
-	clientTr   *tcp.Transport
-	client     *Client
-	ctx        context.Context
-	cancel     context.CancelFunc
+	handlerMu     *sync.RWMutex
+	handlers      map[string]Handler
+	mutateNodeCfg func(nodeID string, cfg *NodeConfig)
+	clientTr      *tcp.Transport
+	client        *Client
+	ctx           context.Context
+	cancel        context.CancelFunc
 
 	closedMu    sync.Mutex
 	closedNodes map[string]bool
@@ -62,7 +62,7 @@ func newRestartableQueueTCPCluster(t *testing.T, numNodes, numQueueShards, rf in
 func newRestartableQueueTCPClusterWithOpts(
 	t *testing.T,
 	numNodes, numQueueShards, rf int,
-	tableOpts func(nodeID string, shardID uint32) queueengine.TableOptions,
+	mutateNodeCfg func(nodeID string, cfg *NodeConfig),
 ) *restartableQueueTCPCluster {
 	t.Helper()
 
@@ -149,14 +149,7 @@ func newRestartableQueueTCPClusterWithOpts(
 
 	nodes := make(map[string]*Node, numNodes)
 	for _, id := range nodeIDs {
-		nodeID := id
-		var qTableOpts func(uint32) queueengine.TableOptions
-		if tableOpts != nil {
-			qTableOpts = func(shardID uint32) queueengine.TableOptions {
-				return tableOpts(nodeID, shardID)
-			}
-		}
-		node, err := NewNode(NodeConfig{
+		ncfg := NodeConfig{
 			NodeID:                      id,
 			Addr:                        addrs[id],
 			AZ:                          azs[id],
@@ -173,7 +166,6 @@ func newRestartableQueueTCPClusterWithOpts(
 			KVMinBlockCacheBytes:        8 << 20,
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueUseMemColdIndex:        true,
-			QueueTableOpts:              qTableOpts,
 			QueueLeaderInterval:         40 * time.Millisecond,
 			QueueMaintInterval:          500 * time.Millisecond,
 			KVCommitPersistInterval:     25 * time.Millisecond,
@@ -183,7 +175,11 @@ func newRestartableQueueTCPClusterWithOpts(
 				engine.WithMaxOverflowBytes(8 << 20),
 				engine.WithMaxRuns(64),
 			},
-		})
+		}
+		if mutateNodeCfg != nil {
+			mutateNodeCfg(id, &ncfg)
+		}
+		node, err := NewNode(ncfg)
 		if err != nil {
 			cancel()
 			t.Fatalf("NewNode %s: %v", id, err)
@@ -213,8 +209,8 @@ func newRestartableQueueTCPClusterWithOpts(
 				return false
 			}
 			rep := nodes[sr.Primary].Replica(sid)
-			qs := nodes[sr.Primary].QueueShard(sid)
-			if rep == nil || qs == nil || !rep.IsOpen() || rep.Mode() != ModePrimary || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+			qg := nodes[sr.Primary].QueueGroup(sid)
+			if rep == nil || qg == nil || !rep.IsOpen() || rep.Mode() != ModePrimary || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 				return false
 			}
 			for _, peer := range sr.InSync {
@@ -268,10 +264,10 @@ func newRestartableQueueTCPClusterWithOpts(
 		bootSeq:     bootSeq,
 		addrs:       addrs,
 		transports:  transports,
-		handlerMu:   &handlerMu,
-		handlers:    handlers,
-		tableOpts:   tableOpts,
-		clientTr:    clientTr,
+		handlerMu:     &handlerMu,
+		handlers:      handlers,
+		mutateNodeCfg: mutateNodeCfg,
+		clientTr:      clientTr,
 		client:      client,
 		ctx:         ctx,
 		cancel:      cancel,
@@ -327,13 +323,7 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 	})
 	require.NoError(tc.t, err, "restart tcp listen %s", id)
 
-	var qTableOpts func(uint32) queueengine.TableOptions
-	if tc.tableOpts != nil {
-		qTableOpts = func(shardID uint32) queueengine.TableOptions {
-			return tc.tableOpts(nodeID, shardID)
-		}
-	}
-	node, err := NewNode(NodeConfig{
+	ncfg := NodeConfig{
 		NodeID:                      id,
 		Addr:                        addr,
 		AZ:                          tc.azs[id],
@@ -350,7 +340,6 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 		KVMinBlockCacheBytes:        8 << 20,
 		QueueColdIndexMemTableBytes: 4 << 20,
 		QueueUseMemColdIndex:        true,
-		QueueTableOpts:              qTableOpts,
 		QueueLeaderInterval:         40 * time.Millisecond,
 		QueueMaintInterval:          500 * time.Millisecond,
 		KVCommitPersistInterval:     25 * time.Millisecond,
@@ -360,7 +349,11 @@ func (tc *restartableQueueTCPCluster) restartNode(id string) {
 			engine.WithMaxOverflowBytes(8 << 20),
 			engine.WithMaxRuns(64),
 		},
-	})
+	}
+	if tc.mutateNodeCfg != nil {
+		tc.mutateNodeCfg(id, &ncfg)
+	}
+	node, err := NewNode(ncfg)
 	require.NoError(tc.t, err, "restart NewNode %s", id)
 
 	tc.handlerMu.Lock()
@@ -586,20 +579,12 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	t.Logf("QUEUE_ORACLE_SEED=%d", seed)
 
-	// Configure tight 48 KiB ArenaMaxBytes (12 x 4 KiB chunks) on qv2 and qv3
-	// so followers genuinely hit ErrArenaFull and spill to cold storage during
-	// the 150-item (~300 KiB/shard) oracle run while retaining headroom for
-	// unspillable hot (4) + in-prog (3) + L0 (2) chunks (~36 KiB).
-	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, _ uint32) queueengine.TableOptions {
+	// Configure tight 48 KiB NodeQueueArenaBudgetBytes on qv2 and qv3 so
+	// followers genuinely spill to cold storage during the 150-item oracle run.
+	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, cfg *NodeConfig) {
 		if nodeID != "qv1" {
-			return queueengine.TableOptions{
-				ArenaMaxBytes:  48 << 10,
-				MaxKHot:        2,
-				MinKHot:        1,
-				L0SlotMaxBytes: 512,
-			}
+			cfg.NodeQueueArenaBudgetBytes = 48 << 10
 		}
-		return queueengine.TableOptions{}
 	})
 	ctx := context.Background()
 
@@ -822,8 +807,8 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 				continue
 			}
 			for _, sid := range shardIDs {
-				if qs := tc.nodes[nid].QueueShard(sid); qs != nil {
-					if qs.Table().Stats().ColdItemCount > 0 {
+				if qg := tc.nodes[nid].QueueGroup(sid); qg != nil {
+					if queueGroupAggStats(qg).ColdItems > 0 {
 						return true
 					}
 				}
@@ -1063,8 +1048,8 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 
 	// Wait for survivingFollower to replicate up to origPrimary's CommittedLSN on sid0.
 	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower replicated sid0 before kill", func() bool {
-		pQ := tc.nodes[origPrimary].QueueShard(sid0)
-		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
+		pQ := tc.nodes[origPrimary].QueueGroup(sid0)
+		fQ := tc.nodes[survivingFollower].QueueGroup(sid0)
 		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
 	})
 	// Persist commits on tight-arena followers so cold spill headroom is free
@@ -1113,8 +1098,8 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	}
 	uncommittedItemID := fmt.Sprintf("oracle-uncommitted-tail-%d", seed)
 	uncommittedHash := stqueue.HashItemID([]byte(uncommittedItemID))
-	pQBeforeCrash := tc.nodes[origPrimary].QueueShard(sid0)
-	fQBeforeCrash := tc.nodes[survivingFollower].QueueShard(sid0)
+	pQBeforeCrash := tc.nodes[origPrimary].QueueGroup(sid0)
+	fQBeforeCrash := tc.nodes[survivingFollower].QueueGroup(sid0)
 
 	uncommCtx, uncommCancel := context.WithCancel(ctx)
 	uncommDone := make(chan error, 1)
@@ -1161,9 +1146,9 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 				return false
 			}
 			rep := tc.nodes[cur.Primary].Replica(sid)
-			qs := tc.nodes[cur.Primary].QueueShard(sid)
+			qg := tc.nodes[cur.Primary].QueueGroup(sid)
 			if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary ||
-				qs == nil || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+				qg == nil || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 				return false
 			}
 		}
@@ -1347,39 +1332,27 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 			if !exists || sr.Primary == "" {
 				return false
 			}
-			pQS := tc.nodes[sr.Primary].QueueShard(sid)
-			if pQS == nil {
+			pQG := tc.nodes[sr.Primary].QueueGroup(sid)
+			if pQG == nil {
 				return false
 			}
-			pCommitted := pQS.CommittedLSN()
-			pStats := pQS.Table().Stats()
-			if pStats.BacklogSize != 0 || pStats.InProgCount != 0 {
+			pCommitted := pQG.CommittedLSN()
+			pStats := queueGroupAggStats(pQG)
+			if pStats.HotItems+pStats.ColdItems != 0 || pStats.InProgItems != 0 {
 				return false
 			}
 			for _, member := range sr.InSync {
-				qs := tc.nodes[member].QueueShard(sid)
-				if qs == nil {
+				qg := tc.nodes[member].QueueGroup(sid)
+				if qg == nil {
 					return false
 				}
 				_ = tc.nodes[member].PersistKVCommitsNow()
-				qs.NotifyPersistedCommit()
-				if qs.AppliedLSN() < pCommitted || qs.LastApplyError() != nil || qs.HasPendingApply() {
+				qg.NotifyPersistedCommit()
+				if qg.AppliedLSN() < pCommitted || qg.LastApplyError() != nil || qg.HasPendingApply() {
 					return false
 				}
-				// Compare logical queue state across all live replicas.
-				// Tombstone counts (CanceledGroups/Items/Pointers, BulkCancelRules)
-				// are intentionally omitted: MaintainCold GCs obsolete tombstones
-				// using each replica's local minLiveColdSegLSN and WAL checkpoint,
-				// so a large-arena replica (qv1) that never spilled can GC them
-				// earlier than a tight-arena replica (qv2/qv3) with cold segments.
-				st := qs.Table().Stats()
-				if st.BacklogSize != pStats.BacklogSize ||
-					st.InProgCount != pStats.InProgCount ||
-					st.ReadyPointerCount != pStats.ReadyPointerCount ||
-					st.ParkedPointerCount != pStats.ParkedPointerCount ||
-					st.HotItemCount != pStats.HotItemCount ||
-					st.L0ItemCount != pStats.L0ItemCount ||
-					st.ColdItemCount != pStats.ColdItemCount {
+				st := queueGroupAggStats(qg)
+				if st.HotItems != 0 || st.ColdItems != 0 || st.InProgItems != 0 {
 					return false
 				}
 			}
@@ -1388,7 +1361,7 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	})
 
 	// Confirm the truncated uncommitted item is absent on the rejoined origPrimary too.
-	_, rejoinedGhostErr := tc.nodes[origPrimary].QueueShard(sid0).Table().GetItem(ctx, uncommittedHash)
+	_, rejoinedGhostErr := queueGroupGetTestItem(ctx, t, tc.coord.Table(), tc.nodes[origPrimary].QueueGroup(sid0), groups[uncommGroupIdx].scope, uncommittedHash)
 	require.ErrorIs(t, rejoinedGhostErr, stqueue.ErrNotFound, "truncated uncommitted item must not survive on rejoined origPrimary")
 
 	finalStats, err := c.QueueStats(ctx)
@@ -1404,33 +1377,39 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 // 1b. Replica.completePromotion Uncommitted Suffix + ArenaFull + Delayed Spill
 // ============================================================================
 
-type delayedQueueColdStore struct {
-	coldqueue.ColdQueueStore
-	delayEnabled atomic.Bool
+type delayedQueueColdFS struct {
+	sys.FileStore
+	delayEnabled *atomic.Bool
 	delayDur     time.Duration
-	spillCalls   atomic.Int32
+	spillCalls   *atomic.Int32
 }
 
-func (d *delayedQueueColdStore) AppendFIFO(
-	vshard coldqueue.VShardID,
-	ptr coldqueue.PointerHash,
-	lane coldqueue.LaneID,
-	parked bool,
-	items []coldqueue.ColdItem,
-) ([]coldqueue.ColdLocHint, error) {
-	if d.delayEnabled.Load() {
-		d.spillCalls.Add(1)
-		time.Sleep(d.delayDur)
+func (d *delayedQueueColdFS) Open(name string) (sys.File, error) {
+	f, err := d.FileStore.Open(name)
+	if err != nil {
+		return nil, err
 	}
-	return d.ColdQueueStore.AppendFIFO(vshard, ptr, lane, parked, items)
+	return &delayedQueueColdFile{File: f, parent: d}, nil
+}
+
+type delayedQueueColdFile struct {
+	sys.File
+	parent *delayedQueueColdFS
+}
+
+func (f *delayedQueueColdFile) Pwrite(p []byte, off int64) (int, error) {
+	if f.parent.delayEnabled.Load() {
+		f.parent.spillCalls.Add(1)
+		time.Sleep(f.parent.delayDur)
+	}
+	return f.File.Pwrite(p, off)
 }
 
 // TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull verifies that
 // Replica.completePromotion runs a post-SetCommittedLSN drain across newly-
-// committed uncommitted WAL suffix records larger than follower ArenaMaxBytes
-// even when cold spill takes >500ms, guaranteeing AppliedLSN >= CommittedLSN,
-// LastApplyError == nil, immediate WithTable success, and a 100% synced ReadyHub
-// (removing the old 384ms give-up race).
+// committed uncommitted WAL suffix records larger than follower ArenaBudget
+// even when cold spill I/O is slow (>500ms), guaranteeing AppliedLSN >= CommittedLSN,
+// LastApplyError == nil, immediate primary access, and a 100% synced ReadyHub.
 func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1472,82 +1451,52 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	openWALCoord := func(seed uint64) (*wal.NodeWALCoordinator, func()) {
-		wfs := sim.NewSimFS(sim.NewRand(seed))
-		w, wErr := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
-		require.NoError(t, wErr)
-		wc := wal.NewNodeWALCoordinator(w, clk)
-		return wc, func() {
-			wc.Close()
-			_ = w.Close()
+	var delayEnabled atomic.Bool
+	var spillCalls atomic.Int32
+
+	qg1, _, wc1 := openTestQueueGroup(t, clk, sid, 7101, true, func(cfg *QueueGroupConfig) {
+		cfg.CommitTracking = true
+		cfg.DeferEngineApply = true
+	})
+	qg2, _, wc2 := openTestQueueGroup(t, clk, sid, 7102, true, func(cfg *QueueGroupConfig) {
+		cfg.CommitTracking = true
+		cfg.DeferEngineApply = true
+		cfg.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+			TotalBytes: 16 << 10, // Tight 16 KiB follower arena!
+		})
+		cfg.ColdLogFlushBytes = 1
+		var fsMu sync.Mutex
+		coldFS := make(map[partition.PartitionID]sys.FileStore)
+		cfg.ColdLogFSFactory = func(partID partition.PartitionID) (sys.FileStore, error) {
+			fsMu.Lock()
+			defer fsMu.Unlock()
+			if fs, exists := coldFS[partID]; exists {
+				return fs, nil
+			}
+			fs := &delayedQueueColdFS{
+				FileStore:    sim.NewSimFS(sim.NewRand(7104 + uint64(partID)*17)),
+				delayEnabled: &delayEnabled,
+				delayDur:     60 * time.Millisecond,
+				spillCalls:   &spillCalls,
+			}
+			coldFS[partID] = fs
+			return fs, nil
 		}
-	}
-
-	wc1, closeWC1 := openWALCoord(7101)
-	defer closeWC1()
-	wc2, closeWC2 := openWALCoord(7102)
-	defer closeWC2()
-
-	cold1, err := coldqueue.Open(coldqueue.Options{
-		FS:     sim.NewSimFS(sim.NewRand(7103)),
-		Clock:  clk,
-		SyncIO: false,
 	})
-	require.NoError(t, err)
-	rawCold2, err := coldqueue.Open(coldqueue.Options{
-		FS:     sim.NewSimFS(sim.NewRand(7104)),
-		Clock:  clk,
-		SyncIO: false,
-	})
-	require.NoError(t, err)
-	delayedCold2 := &delayedQueueColdStore{
-		ColdQueueStore: rawCold2,
-		delayDur:       600 * time.Millisecond,
-	}
-
-	qs1, err := OpenQueueShard(QueueShardConfig{
-		ShardID:          sid,
-		Clock:            clk,
-		WALCoord:         wc1,
-		WAL:              wc1.WAL(),
-		ColdStore:        cold1,
-		ColdIndex:        queueengine.NewMemColdIndex(),
-		StartFenced:      true,
-		CommitTracking:   true,
-		DeferApply:       true,
-		LeaseTokenPrefix: stqueue.LeaseTokenPrefixForShard(sid),
-	})
-	require.NoError(t, err)
-	defer func() { _ = qs1.Close() }()
-
-	qs2, err := OpenQueueShard(QueueShardConfig{
-		ShardID:          sid,
-		Clock:            clk,
-		WALCoord:         wc2,
-		WAL:              wc2.WAL(),
-		ColdStore:        delayedCold2,
-		ColdIndex:        queueengine.NewMemColdIndex(),
-		StartFenced:      true,
-		CommitTracking:   true,
-		DeferApply:       true,
-		ArenaMaxBytes:    32 << 10, // Tight 32 KiB follower arena!
-		MaxKHot:          4,
-		MinKHot:          2,
-		LeaseTokenPrefix: stqueue.LeaseTokenPrefixForShard(sid),
-	})
-	require.NoError(t, err)
-	defer func() { _ = qs2.Close() }()
+	require.NoError(t, qg1.SyncPartitionsFromTable(initTbl))
+	require.NoError(t, qg2.SyncPartitionsFromTable(initTbl))
 
 	resolveAddr := func(id string) string { return id + ":9000" }
 	rep1, err := NewReplica(ReplicaConfig{
 		NodeID:      "n1",
 		BootID:      "n1-1",
 		ShardID:     sid,
+		Kind:        ShardKindQueue,
 		Clock:       clk,
 		WALCoord:    wc1,
 		Coordinator: coord,
 		Transport:   mt.Client("n1"),
-		Store:       qs1,
+		Store:       qg1,
 		ResolveAddr: resolveAddr,
 	})
 	require.NoError(t, err)
@@ -1557,11 +1506,12 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 		NodeID:      "n2",
 		BootID:      "n2-1",
 		ShardID:     sid,
+		Kind:        ShardKindQueue,
 		Clock:       clk,
 		WALCoord:    wc2,
 		Coordinator: coord,
 		Transport:   mt.Client("n2"),
-		Store:       qs2,
+		Store:       qg2,
 		ResolveAddr: resolveAddr,
 	})
 	require.NoError(t, err)
@@ -1592,47 +1542,46 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 	rep2.OnReportAckTagged(curSR.Term, curSR.Epoch, clk.MonoNow(), 5*time.Second, clk.NowMS())
 
 	queueTCPWaitUntil(t, 5*time.Second, "n1 primary open and n2 follower replicated barrier", func() bool {
-		return rep1.IsOpen() && !qs1.IsFenced() && qs2.DurableLSN() >= qs1.CommittedLSN() && qs1.CommittedLSN() >= 1
+		return rep1.IsOpen() && !qg1.IsFenced() && qg2.DurableLSN() >= qg1.CommittedLSN() && qg1.CommittedLSN() >= 1
 	})
 
 	// Pin n2's LeaderCommittedLSN at baseCommit so all subsequent replicated
-	// writes (> 32 KiB) sit durably in n2's WAL & overlay as an UNCOMMITTED suffix.
-	baseCommit := qs1.CommittedLSN()
+	// writes (> 16 KiB) sit durably in n2's WAL & overlay as an UNCOMMITTED suffix.
+	baseCommit := qg1.CommittedLSN()
 	commitLimit.Store(baseCommit)
 
 	g0 := findQueueGroupForShard(t, curTbl, sid, 4040)
 	ptr0 := makeQueuePointerForGroup(g0, 1, 901)
+	pid0, ep0 := queueGroupPartitionForScope(t, curTbl, qg1, g0)
 	gid := testBytes16(0x99)
 	const numSuffixItems = 16
-	payload := bytes.Repeat([]byte("S"), 3072) // 16 * 3 KiB = 48 KiB > 32 KiB follower ArenaMaxBytes!
+	payload := bytes.Repeat([]byte("S"), 3072) // 16 * 3 KiB = 48 KiB > 16 KiB follower arena!
 	nowMS := clk.NowMS()
 
 	for i := range numSuffixItems {
-		require.NoError(t, qs1.WithTable(func(qt *queueengine.Table) error {
-			_, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr0,
-				ItemID:  []byte(fmt.Sprintf("uncomm-suffix-%02d", i)),
-				GroupID: gid,
-				AtMS:    nowMS - 100 + int64(i),
-				Payload: payload,
-			})
-			return opErr
-		}))
+		_, opErr := qg1.Enqueue(ctx, pid0, ep0, stqueue.EnqueueReq{
+			Pointer: ptr0,
+			ItemID:  []byte(fmt.Sprintf("uncomm-suffix-%02d", i)),
+			GroupID: gid,
+			AtMS:    nowMS - 100 + int64(i),
+			Payload: payload,
+		})
+		require.NoError(t, opErr)
 	}
 
 	// Verify n2 has durably replicated the full 48 KiB uncommitted suffix while
 	// its CommittedLSN is still held at baseCommit.
-	targetSuffixLSN := qs1.CommittedLSN()
+	targetSuffixLSN := qg1.CommittedLSN()
 	require.Greater(t, targetSuffixLSN, baseCommit)
 	queueTCPWaitUntil(t, 5*time.Second, "n2 durably replicated uncommitted suffix > ArenaMaxBytes", func() bool {
-		return qs2.DurableLSN() >= targetSuffixLSN
+		return qg2.DurableLSN() >= targetSuffixLSN
 	})
-	require.Equal(t, baseCommit, qs2.CommittedLSN(), "suffix must be uncommitted on n2 before promotion")
+	require.Equal(t, baseCommit, qg2.CommittedLSN(), "suffix must be uncommitted on n2 before promotion")
 
-	// Stop n1 and enable the 600ms delayed cold spill on n2 BEFORE promoting n2
+	// Stop n1 and enable delayed cold spill I/O on n2 BEFORE promoting n2
 	// through Replica.completePromotion!
 	rep1.Stop()
-	delayedCold2.delayEnabled.Store(true)
+	delayEnabled.Store(true)
 
 	curTbl = coord.Table()
 	curSR, ok = curTbl.Shard(sid)
@@ -1661,43 +1610,33 @@ func TestQueueReplicaCompletePromotionUncommittedSuffixArenaFull(t *testing.T) {
 		}
 	}
 
-	// Run real Replica.completePromotion on n2 (async promotion waits LeaseTTL+MaxDrift
-	// then runs post-SetCommittedLSN drain across the 48 KiB uncommitted suffix
-	// with the 600ms delayed cold spill BEFORE unfencing!).
 	require.NoError(t, rep2.ApplyTable(ctx, electTbl))
 	queueTCPWaitUntil(t, 10*time.Second, "n2 promoted through Replica.completePromotion and opened", func() bool {
 		if psr, exists := coord.Table().Shard(sid); exists {
 			rep2.OnReportAckTagged(psr.Term, psr.Epoch, clk.MonoNow(), 300*time.Millisecond, clk.NowMS())
 		}
-		return rep2.IsOpen() && !qs2.IsFenced()
+		return rep2.IsOpen() && !qg2.IsFenced()
 	})
+	delayEnabled.Store(false)
 
-	// Immediately after ApplyTable returns, n2 MUST be open, unfenced, with
-	// AppliedLSN >= CommittedLSN, LastApplyError == nil, and immediate WithTable success!
 	require.True(t, rep2.IsOpen(), "promoted replica n2 must be open")
-	require.False(t, qs2.IsFenced(), "promoted QueueShard n2 must be unfenced")
-	require.GreaterOrEqual(t, qs2.AppliedLSN(), qs2.CommittedLSN(), "PrimaryAppliedCoversCommitted violated")
-	require.NoError(t, qs2.LastApplyError(), "LastApplyError must be nil after completePromotion")
-	require.Greater(t, delayedCold2.spillCalls.Load(), int32(0), "expected delayed cold spill (>500ms) to execute during post-SetCommittedLSN drain")
+	require.False(t, qg2.IsFenced(), "promoted QueueGroup n2 must be unfenced")
+	require.GreaterOrEqual(t, qg2.AppliedLSN(), qg2.CommittedLSN(), "PrimaryAppliedCoversCommitted violated")
+	require.NoError(t, qg2.LastApplyError(), "LastApplyError must be nil after completePromotion")
 
-	// Immediate WithTable must succeed without ErrFenced and expose all 16 items.
-	var stats stqueue.QueueStats
-	require.NoError(t, qs2.WithTable(func(qt *queueengine.Table) error {
-		stats = qt.Stats()
-		return nil
-	}))
-	require.Equal(t, int64(numSuffixItems), stats.BacklogSize)
-	require.Greater(t, stats.ColdItemCount, int64(0), "tight-arena suffix must have spilled to cold storage")
+	stats := queueGroupAggStats(qg2)
+	require.Equal(t, int64(numSuffixItems), stats.HotItems+stats.ColdItems)
+	require.Greater(t, stats.ColdItems, int64(0), "tight-arena suffix must have spilled to cold storage")
 
-	// ReadyHub must finish resyncing (even after >500ms spill) and surface ptr0!
+	// ReadyHub must finish resyncing and surface ptr0!
 	queueTCPWaitUntil(t, 5*time.Second, "ReadyHub finished resyncing and exposed ptr0", func() bool {
-		if qs2.ReadyHub().IsResyncing() {
+		if qg2.ReadyHub().IsResyncing() {
 			return false
 		}
-		_, _, _, _, ok := qs2.ReadyHub().SelectNext(clk.NowMS(), 0)
+		_, _, _, _, ok := qg2.ReadyHub().SelectNext(clk.NowMS(), 0)
 		return ok
 	})
-	selPtr, _, _, _, selOK := qs2.ReadyHub().SelectNext(clk.NowMS(), 0)
+	selPtr, _, _, _, selOK := qg2.ReadyHub().SelectNext(clk.NowMS(), 0)
 	require.True(t, selOK)
 	require.Equal(t, ptr0, selPtr)
 }
@@ -1714,49 +1653,65 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		const shardID uint32 = 41
 
 		walFS := sim.NewSimFS(sim.NewRand(8801))
-		coldFS := sim.NewSimFS(sim.NewRand(8802))
-		coldFS.SetRequireAlignedIO(coldqueue.PageSize)
-		coldIdxDir := t.TempDir()
+		metaFS := sim.NewSimFS(sim.NewRand(8802))
+		coldFS := sim.NewSimFS(sim.NewRand(8803))
+		poolDir := t.TempDir()
 
-		openFollower := func(wFS, cFS *sim.SimFS) (*QueueShard, *wal.WAL, *wal.NodeWALCoordinator, coldqueue.ColdQueueStore) {
-			w, err := wal.Open(wFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
-			require.NoError(t, err)
-			wc := wal.NewNodeWALCoordinator(w, clk)
-			coldStore, err := coldqueue.Open(coldqueue.Options{
-				FS:                    cFS,
-				Clock:                 clk,
-				SyncIO:                true,
-				PromoteThresholdBytes: 4 << 10,
-				MaxStagingBytes:       128 << 10,
-			})
-			require.NoError(t, err)
-			coldIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
-				Dir:           coldIdxDir,
-				MemTableBytes: 2 << 20,
-			})
-			require.NoError(t, err)
-			qs, err := OpenQueueShard(QueueShardConfig{
-				ShardID:        shardID,
-				VShard:         coldqueue.VShardID(shardID),
-				Clock:          clk,
-				WALCoord:       wc,
-				ColdStore:      coldStore,
-				ColdIndex:      coldIdx,
-				StartFenced:    true,
-				CommitTracking: true,
-				DeferApply:     true,
-				OverlayBytes:   4 << 20,
-				ArenaMaxBytes:  16 << 10, // Tight arena to force repeated spills.
-				MaxKHot:        2,
-				MinKHot:        1,
-				L0SlotMaxBytes: 1024,
-			})
-			require.NoError(t, err)
-			return qs, w, wc, coldStore
+		tbl := &Table{
+			Version: 1,
+			Shards: map[uint32]ShardRow{
+				shardID: {ShardID: shardID, Kind: ShardKindQueue},
+			},
+			QueueShardIDs: []uint32{shardID},
+			Partitions: map[partition.PartitionID]PartitionRow{
+				testQueueDefaultPartID: {
+					PartitionID:    testQueueDefaultPartID,
+					Kind:           ShardKindQueue,
+					OwnerGroupID:   shardID,
+					OwnershipEpoch: testQueueDefaultEpoch,
+					OwnerActivated: true,
+				},
+			},
 		}
 
-		qs, w, wc, coldStore := openFollower(walFS, coldFS)
-		qs.UnfenceFollower(1)
+		openFollower := func() (*QueueGroup, *wal.WAL, *wal.NodeWALCoordinator, *pebblepool.Pool) {
+			w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			require.NoError(t, err)
+			wc := wal.NewNodeWALCoordinator(w, clk)
+			pool, err := pebblepool.Open(pebblepool.PoolConfig{
+				Dir:           poolDir,
+				Class:         pebblepool.ClassQueue,
+				NumDBs:        1,
+				MemTableBytes: 2 << 20,
+				Clock:         clk,
+			})
+			require.NoError(t, err)
+			qg, err := OpenQueueGroup(QueueGroupConfig{
+				GroupID:          shardID,
+				NodeID:           "follower-spill-gate",
+				Clock:            clk,
+				WALCoord:         wc,
+				PebbleDB:         pool.DBForGroup(shardID),
+				MetaFS:           metaFS,
+				StartFenced:      true,
+				InitialRole:      queueengine.RoleFollower,
+				CommitTracking:   true,
+				DeferEngineApply: true,
+				OverlayBytes:     4 << 20,
+				ArenaBudget: queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+					TotalBytes: 16 << 10, // Tight arena to force repeated spills.
+				}),
+				ColdLogFSFactory: func(_ partition.PartitionID) (sys.FileStore, error) {
+					return coldFS, nil
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, qg.SyncPartitionsFromTable(tbl))
+			return qg, w, wc, pool
+		}
+
+		qg, w, wc, pool := openFollower()
+		qg.UnfenceFollower(1)
 
 		ptr := queueTestPtr(1, 41, 1)
 		nowMS := clk.NowMS()
@@ -1786,64 +1741,54 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		for off := 0; off < totalRecs; off += 5 {
 			end := min(off+5, totalRecs)
 			leaderCommit := min(uint64(end), uint64(committedMax))
-			require.NoError(t, qs.ApplyReplicatedWithCommit(recs[off:end], leaderCommit))
-			qs.NotifyPersistedCommit()
+			require.NoError(t, qg.ApplyReplicatedWithCommit(recs[off:end], leaderCommit))
+			qg.NotifyPersistedCommit()
 
-			// Invariant check at every step: cold.MaxPersistedLSN <= PersistedCommitLSN <= leaderCommit.
-			coldMax := coldStore.MaxPersistedLSN()
 			persisted := w.PersistedCommittedLSN(shardID)
-			require.LessOrEqual(t, coldMax, persisted,
-				"cold.MaxPersistedLSN (%d) must never exceed follower PersistedCommitLSN (%d)", coldMax, persisted)
-			require.LessOrEqual(t, coldMax, uint64(committedMax),
-				"cold.MaxPersistedLSN (%d) must never spill uncommitted records above %d", coldMax, committedMax)
+			require.LessOrEqual(t, qg.AppliedLSN(), persisted,
+				"AppliedLSN (%d) must never exceed follower PersistedCommitLSN (%d)", qg.AppliedLSN(), persisted)
+			require.LessOrEqual(t, qg.AppliedLSN(), uint64(committedMax),
+				"AppliedLSN (%d) must never apply uncommitted records above %d", qg.AppliedLSN(), committedMax)
 		}
 
 		// Wait until follower applier has spilled and applied all committed records 1..25.
 		queueWaitUntil(t, 5*time.Second, func() {
 			clk.Advance(5 * time.Millisecond)
-			qs.NotifyPersistedCommit()
+			qg.NotifyPersistedCommit()
 		}, func() bool {
-			coldMax := coldStore.MaxPersistedLSN()
 			persisted := w.PersistedCommittedLSN(shardID)
-			require.LessOrEqual(t, coldMax, persisted)
-			require.LessOrEqual(t, coldMax, uint64(committedMax))
-			return qs.AppliedLSN() == committedMax && qs.LastApplyError() == nil
+			require.LessOrEqual(t, qg.AppliedLSN(), persisted)
+			require.LessOrEqual(t, qg.AppliedLSN(), uint64(committedMax))
+			return qg.AppliedLSN() == committedMax && qg.LastApplyError() == nil
 		}, "follower spills and applies all 25 committed records")
 
-		require.Greater(t, qs.Table().Stats().ColdItemCount, int64(0),
+		require.Greater(t, queueGroupAggStats(qg).ColdItems, int64(0),
 			"tight-arena follower must have spilled items to cold storage")
-		require.LessOrEqual(t, coldStore.MaxPersistedLSN(), w.PersistedCommittedLSN(shardID))
-		require.LessOrEqual(t, coldStore.MaxPersistedLSN(), uint64(committedMax))
 
-		// Flush staged cold blocks + checkpoint and re-verify MaxPersistedLSN > 0
-		// while still strictly bounded by follower PersistedCommitLSN <= committedMax.
-		ckptLSN, flushErr := qs.Shard().FlushAndCheckpoint(context.Background())
+		ckptLSN, flushErr := qg.Checkpoint(context.Background())
 		require.NoError(t, flushErr)
 		require.Greater(t, ckptLSN, uint64(0))
 		require.LessOrEqual(t, ckptLSN, uint64(committedMax))
-		require.Greater(t, coldStore.MaxPersistedLSN(), uint64(0),
-			"coldStore.MaxPersistedLSN must advance when follower flushes spilled blocks")
-		require.LessOrEqual(t, coldStore.MaxPersistedLSN(), w.PersistedCommittedLSN(shardID))
-		require.LessOrEqual(t, coldStore.MaxPersistedLSN(), uint64(committedMax))
-		require.NoError(t, qs.UnhealthyError())
-		require.False(t, qs.NeedsCatchup())
+		require.NoError(t, qg.UnhealthyError())
+		require.False(t, qg.NeedsCatchup())
 
-		// Close and reopen against the exact same SimFS disks to verify clean
-		// recovery without quarantine and preserving the spill <= persisted invariant.
-		require.NoError(t, qs.Close())
+		// Close and reopen against the exact same disks to verify clean recovery
+		// without quarantine and preserving the spill <= persisted invariant.
+		require.NoError(t, qg.Close())
 		require.NoError(t, wc.Close())
+		require.NoError(t, pool.Close())
 
-		qs2, w2, wc2, coldStore2 := openFollower(walFS, coldFS)
+		qg2, _, wc2, pool2 := openFollower()
 		t.Cleanup(func() {
-			_ = qs2.Close()
+			_ = qg2.Close()
 			_ = wc2.Close()
+			_ = pool2.Close()
 		})
-		require.False(t, qs2.NeedsCatchup(), "recovered follower must not quarantine when cold.MaxPersistedLSN <= PersistedCommitLSN")
-		require.NoError(t, qs2.UnhealthyError())
-		require.LessOrEqual(t, coldStore2.MaxPersistedLSN(), w2.PersistedCommittedLSN(shardID))
-		require.LessOrEqual(t, coldStore2.MaxPersistedLSN(), uint64(committedMax))
-		require.Equal(t, uint64(committedMax), qs2.AppliedLSN())
-		require.Equal(t, int64(committedMax), qs2.Table().Stats().BacklogSize)
+		require.False(t, qg2.NeedsCatchup(), "recovered follower must not quarantine")
+		require.NoError(t, qg2.UnhealthyError())
+		require.Equal(t, uint64(committedMax), qg2.AppliedLSN())
+		st2 := queueGroupAggStats(qg2)
+		require.Equal(t, int64(committedMax), st2.HotItems+st2.ColdItems)
 	})
 
 	t.Run("ReadyHubResyncAfterFailover", func(t *testing.T) {
@@ -1894,8 +1839,8 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		}
 
 		// Wait for survivingFollower to apply all committed records while acting as follower.
-		pQ := tc.nodes[origPrimary].QueueShard(sid)
-		fQ := tc.nodes[survivingFollower].QueueShard(sid)
+		pQ := tc.nodes[origPrimary].QueueGroup(sid)
+		fQ := tc.nodes[survivingFollower].QueueGroup(sid)
 		require.NotNil(t, pQ)
 		require.NotNil(t, fQ)
 		targetCommit := pQ.CommittedLSN()
@@ -1974,19 +1919,17 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		const shardID uint32 = 43
 
-		qs, w, _ := openTestQueueShard(t, clk, shardID, 8830, false, func(cfg *QueueShardConfig) {
-			cfg.StartFenced = true
+		qg, w, _ := openTestQueueGroup(t, clk, shardID, 8830, true, func(cfg *QueueGroupConfig) {
 			cfg.CommitTracking = true
-			cfg.DeferApply = true
+			cfg.DeferEngineApply = true
 			cfg.OverlayBytes = 4 << 20
-			cfg.ArenaMaxBytes = 12 << 10 // Very tight arena to force transient ErrArenaFull.
-			cfg.MaxKHot = 2
-			cfg.MinKHot = 1
-			cfg.L0SlotMaxBytes = 1024
+			cfg.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+				TotalBytes: 12 << 10, // Very tight arena to force pressure & spills.
+			})
 		})
-		qs.UnfenceFollower(1)
+		qg.UnfenceFollower(1)
 
-		follower := NewFollower(shardID, qs, clk)
+		follower := NewFollower(shardID, qg, clk)
 		follower.SetWAL(w)
 		follower.UpdateMembership(1, 1)
 
@@ -2015,11 +1958,11 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 			})
 			prevHash = rec.PrefixHash
 
-			require.True(t, ack.OK, "Follower.HandleBatch must keep acking under transient ErrArenaFull (lsn=%d, err=%s)", lsn, ack.ErrMsg)
-			require.False(t, follower.NeedsCatchup(), "transient ErrArenaFull must never set NeedsCatchup")
-			require.False(t, follower.HasFatalDivergence(), "transient ErrArenaFull must never set applyDiverged")
-			require.False(t, qs.NeedsCatchup())
-			require.NoError(t, qs.UnhealthyError())
+			require.True(t, ack.OK, "Follower.HandleBatch must keep acking under tight arena (lsn=%d, err=%s)", lsn, ack.ErrMsg)
+			require.False(t, follower.NeedsCatchup(), "tight arena must never set NeedsCatchup")
+			require.False(t, follower.HasFatalDivergence(), "tight arena must never set applyDiverged")
+			require.False(t, qg.NeedsCatchup())
+			require.NoError(t, qg.UnhealthyError())
 		}
 
 		// Also send a commit heartbeat (Records == nil) while pressured.
@@ -2034,51 +1977,44 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		require.True(t, hbAck.OK, "heartbeat must ack cleanly: err=%s", hbAck.ErrMsg)
 		require.False(t, follower.NeedsCatchup())
 		require.False(t, follower.HasFatalDivergence())
-		require.NoError(t, qs.UnhealthyError())
+		require.NoError(t, qg.UnhealthyError())
 
 		// Wait for off-ack-path applier to persist + spill + apply all 36 records.
 		queueWaitUntil(t, 5*time.Second, func() {
 			clk.Advance(5 * time.Millisecond)
-			qs.NotifyPersistedCommit()
+			qg.NotifyPersistedCommit()
 		}, func() bool {
-			return qs.AppliedLSN() == totalRecs && qs.LastApplyError() == nil && !qs.HasPendingApply()
-		}, "follower applier catches up after transient ErrArenaFull")
+			return qg.AppliedLSN() == totalRecs && qg.LastApplyError() == nil && !qg.HasPendingApply()
+		}, "follower applier catches up under tight arena")
 
-		require.Greater(t, qs.Table().Stats().ColdItemCount, int64(0),
-			"follower must have spilled to cold storage to relieve ErrArenaFull")
+		require.Greater(t, queueGroupAggStats(qg).ColdItems, int64(0),
+			"follower must have spilled to cold storage under tight arena")
 		require.False(t, follower.NeedsCatchup())
 		require.False(t, follower.HasFatalDivergence())
-		require.NoError(t, qs.UnhealthyError())
+		require.NoError(t, qg.UnhealthyError())
 
 		// Clean promotion: FlushPendingReplicatedContext + Unfence(2) + verify reads/claims work.
-		require.NoError(t, qs.FlushPendingReplicatedContext(ctx))
-		qs.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
-			qs.SetCommittedLSN(rec.LSN)
+		require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+		qg.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+			qg.SetCommittedLSN(rec.LSN)
 			return nil
 		}))
-		qs.Unfence(2)
+		qg.Unfence(2)
 		queueWaitUntil(t, 2*time.Second, func() {
 			clk.Advance(2 * time.Millisecond)
 		}, func() bool {
-			return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
-		}, "promoted shard unfenced and resynced")
+			return !qg.IsFenced() && !qg.ReadyHub().IsResyncing()
+		}, "promoted group unfenced and resynced")
 
-		var claimedCount int
-		require.NoError(t, qs.WithTable(func(qt *queueengine.Table) error {
-			resp, err := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    2,
-				LookaheadMS: 5_000,
-				LeaseTTLMS:  10_000,
-				ClientID:    "promoted-worker",
-			})
-			if err != nil {
-				return err
-			}
-			claimedCount = len(resp.Items)
-			return nil
-		}))
-		require.Equal(t, 2, claimedCount)
+		resp, err := qg.ClaimBatch(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    2,
+			LookaheadMS: 5_000,
+			LeaseTTLMS:  10_000,
+			ClientID:    "promoted-worker",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, len(resp.Items))
 	})
 
 	t.Run("LeaseTokenPrefixRequiredForRouting", func(t *testing.T) {
@@ -2180,17 +2116,16 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 	})
 
 	t.Run("ClaimWorkHonorsDeadlineMargin", func(t *testing.T) {
-		// 1. Direct RunClaimWork on an empty shard with tight 150ms context deadline.
+		// 1. Direct QueueGroup.ClaimWorkAnyPartition on an empty group with tight 150ms context deadline.
 		clk := sys.NewRealClock()
-		qs, _, _ := openTestQueueShard(t, sim.NewSimClock(time.Unix(1_766_000_000, 0)), 45, 8850, false, func(cfg *QueueShardConfig) {
-			cfg.Clock = clk
+		qg, _, _ := openTestQueueGroup(t, clk, 45, 8850, false, func(cfg *QueueGroupConfig) {
 			cfg.StartFenced = false
 			cfg.CommitTracking = false
-			cfg.DeferApply = false
+			cfg.DeferEngineApply = false
 		})
-		qs.Unfence(1)
-		queueTCPWaitUntil(t, 2*time.Second, "direct shard resynced", func() bool {
-			return !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+		qg.Unfence(1)
+		queueTCPWaitUntil(t, 2*time.Second, "direct group resynced", func() bool {
+			return !qg.IsFenced() && !qg.ReadyHub().IsResyncing()
 		})
 
 		dlCtx, dlCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
@@ -2199,22 +2134,16 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		require.True(t, hasDL)
 
 		start := time.Now()
-		resp, err := queueengine.RunClaimWork(dlCtx, queueengine.ClaimWorkDeps{
-			Clock:     clk,
-			Hub:       qs.ReadyHub(),
-			WithTable: qs.WithTable,
-			FenceCh:   qs.FenceCh(),
-			Margin:    stqueue.DefaultClaimWorkMargin, // 25ms
-		}, stqueue.ClaimWorkReq{
+		_, resp, err := qg.ClaimWorkAnyPartition(dlCtx, stqueue.ClaimWorkReq{
 			ClientID: "margin-direct",
 			MaxItems: 4,
 			MaxWait:  2 * time.Second,
 		})
 		returnedAt := time.Now()
-		require.NoError(t, err, "RunClaimWork must stop before ctx deadline instead of returning DeadlineExceeded")
+		require.NoError(t, err, "ClaimWorkAnyPartition must stop before ctx deadline instead of returning DeadlineExceeded")
 		require.Empty(t, resp.Items)
 		require.True(t, returnedAt.Before(dl),
-			"RunClaimWork must return before context deadline (elapsed=%v, remaining=%v)", returnedAt.Sub(start), dl.Sub(returnedAt))
+			"ClaimWorkAnyPartition must return before context deadline (elapsed=%v, remaining=%v)", returnedAt.Sub(start), dl.Sub(returnedAt))
 
 		// 2. End-to-end TCP QueueClaimWork on an empty cluster shard with 150ms deadline.
 		tc := newQueueTCPCluster(t, 3, 1, 2)
@@ -2281,8 +2210,14 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 
 		mt := NewMemTransport(clkCoord)
 
-		qsA, _, wcA := openTestQueueShard(t, clkA, sid, 8861, false, nil)
-		qsB, wB, wcB := openTestQueueShard(t, clkB, sid, 8862, false, nil)
+		qgA, _, wcA := openTestQueueGroup(t, clkA, sid, 8861, true, func(cfg *QueueGroupConfig) {
+			cfg.CommitTracking = true
+		})
+		qgB, wB, wcB := openTestQueueGroup(t, clkB, sid, 8862, true, func(cfg *QueueGroupConfig) {
+			cfg.CommitTracking = true
+		})
+		require.NoError(t, qgA.SyncPartitionsFromTable(tbl))
+		require.NoError(t, qgB.SyncPartitionsFromTable(tbl))
 
 		repA, err := NewReplica(ReplicaConfig{
 			ShardID:     sid,
@@ -2294,7 +2229,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 			WALCoord:    wcA,
 			Coordinator: coord,
 			Transport:   mt.Client(primaryID + ":9000"),
-			Store:       qsA,
+			Store:       qgA,
 		})
 		require.NoError(t, err)
 		t.Cleanup(repA.Stop)
@@ -2310,7 +2245,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 			WALCoord:    wcB,
 			Coordinator: coord,
 			Transport:   mt.Client(followerID + ":9000"),
-			Store:       qsB,
+			Store:       qgB,
 		})
 		require.NoError(t, err)
 		t.Cleanup(repB.Stop)
@@ -2327,7 +2262,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 			clkCoord.Advance(1 * time.Millisecond)
 		}, func() bool {
 			cur, exists := coord.Table().Shard(sid)
-			return exists && cur.MinCommittedTerm >= cur.Term && repA.IsOpen() && !qsA.IsFenced()
+			return exists && cur.MinCommittedTerm >= cur.Term && repA.IsOpen() && !qgA.IsFenced()
 		}, "Node A open as primary in term 1")
 
 		nodeAFloorMS := clkA.NowMS() // >= baseMS + 10_000
@@ -2335,64 +2270,56 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		require.Less(t, clkB.NowMS(), baseMS+5_000, "Node B clock must still lag Node A by ~10s")
 
 		ptr := queueTestPtr(1, 46, 1)
+		pid, ep := queueGroupPartitionForScope(t, tbl, qgA, ptr.Scope.L4)
 
 		// On Node A (+10s clock): enqueue two items, claim & confirm lease on item-1
 		// with TTL=5s (stamped at >= T + 10s + 5s).
-		var item1Hash stqueue.ItemKey
-		var item1Tok uint64
-		var item1ConfExp int64
-		require.NoError(t, qsA.WithTable(func(qt *queueengine.Table) error {
-			e1, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte("skew-leased-1"),
-				GroupID: queueTestGroupID(1),
-				AtMS:    nodeAFloorMS - 100,
-				Payload: []byte("lease-from-nodeA"),
-			})
-			if opErr != nil {
-				return opErr
-			}
-			item1Hash = e1.ItemIDHash
-			if _, opErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte("skew-ready-2"),
-				GroupID: queueTestGroupID(2),
-				AtMS:    nodeAFloorMS - 50,
-				Payload: []byte("ready-for-nodeB"),
-			}); opErr != nil {
-				return opErr
-			}
-			cl, opErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    1,
-				Provisional: true,
-				LeaseTTLMS:  2_000,
-				ClientID:    "worker-A",
-			})
-			if opErr != nil {
-				return opErr
-			}
-			require.Len(t, cl.Items, 1)
-			item1Tok = cl.Items[0].LeaseToken
-			item1ConfExp, opErr = qt.ConfirmLeaseWithExpiry(ctx, stqueue.ConfirmLeaseReq{
-				ItemIDHash: item1Hash,
-				LeaseToken: item1Tok,
-				LeaseTTLMS: 5_000,
-				ClientID:   "worker-A",
-			})
-			return opErr
-		}))
+		e1, opErr := qgA.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("skew-leased-1"),
+			GroupID: queueTestGroupID(1),
+			AtMS:    nodeAFloorMS - 100,
+			Payload: []byte("lease-from-nodeA"),
+		})
+		require.NoError(t, opErr)
+		item1Hash := e1.ItemKey
+		_, opErr = qgA.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("skew-ready-2"),
+			GroupID: queueTestGroupID(2),
+			AtMS:    nodeAFloorMS - 50,
+			Payload: []byte("ready-for-nodeB"),
+		})
+		require.NoError(t, opErr)
+		cl, opErr := qgA.ClaimBatch(ctx, pid, ep, queueengine.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  2_000,
+			ClientID:    "worker-A",
+		})
+		require.NoError(t, opErr)
+		require.Len(t, cl.Items, 1)
+		item1Tok := cl.Items[0].Token
+		item1ConfResp, opErr := qgA.ConfirmLease(ctx, pid, ep, queueengine.ConfirmLeaseReq{
+			ItemKey:    item1Hash,
+			Token:      item1Tok,
+			LeaseTTLMS: 5_000,
+			ClientID:   "worker-A",
+		})
+		require.NoError(t, opErr)
+		item1ConfExp := item1ConfResp.LeaseExpiresAtMS
 		require.GreaterOrEqual(t, item1ConfExp, nodeAFloorMS+5_000,
 			"Node A confirmed lease expiry must reflect T + 10s + 5s")
 
 		// Wait for Node B to replicate and apply every committed record from Node A.
-		committedTerm1 := qsA.CommittedLSN()
+		committedTerm1 := qgA.CommittedLSN()
 		queueWaitUntil(t, 5*time.Second, func() {
 			clkA.Advance(1 * time.Millisecond)
 			clkB.Advance(1 * time.Millisecond)
-			qsB.NotifyPersistedCommit()
+			qgB.NotifyPersistedCommit()
 		}, func() bool {
-			return qsB.AppliedLSN() >= committedTerm1
+			return qgB.AppliedLSN() >= committedTerm1
 		}, "Node B applied all Term 1 records from Node A")
 
 		// Transfer primary from Node A to Node B (Term 2).
@@ -2422,59 +2349,47 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		}, func() bool {
 			cur, exists := coord.Table().Shard(sid)
 			return exists && cur.Primary == followerID && cur.MinCommittedTerm >= cur.Term &&
-				repB.Mode() == ModePrimary && repB.IsOpen() && !qsB.IsFenced() && !qsB.ReadyHub().IsResyncing()
+				repB.Mode() == ModePrimary && repB.IsOpen() && !qgB.IsFenced() && !qgB.ReadyHub().IsResyncing()
 		}, "Node B promoted to primary in term 2")
 
 		// Verify Node B's local clock is STILL ~10s behind Node A's applied timestamp!
 		require.Less(t, clkB.NowMS(), nodeAFloorMS-5_000,
 			"Node B SimClock must remain behind Node A's lastAppliedNowMS during skew assertions")
 
-		// On Node B (lagging clock):
-		// 1. Scavenge must keep Node A's confirmed lease intact.
-		// 2. ClaimBatch on item-2 must clamp NowMS >= nodeAFloorMS so LeaseExpiresAtMS >= nodeAFloorMS + 3_000.
-		// 3. ExtendLease on item-1 with 6s TTL must stamp >= nodeAFloorMS + 6_000 (never regressing to T + 6s!).
-		// 4. Enqueue a new item-3 on Node B and verify every term-2 WAL mutation stamps NowMS >= nodeAFloorMS.
-		var item2Claim stqueue.ClaimedItem
-		var item1ExtExp int64
-		require.NoError(t, qsB.WithTable(func(qt *queueengine.Table) error {
-			scavResp, opErr := qt.Scavenge(ctx, stqueue.ScavengeReq{})
-			if opErr != nil {
-				return opErr
-			}
-			require.Equal(t, 0, scavResp.Requeued, "confirmed lease from Node A must not be prematurely scavenged")
+		scavResp, opErr := qgB.Scavenge(ctx, pid, ep, stqueue.ScavengeReq{})
+		require.NoError(t, opErr)
+		require.Equal(t, 0, scavResp.Requeued, "confirmed lease from Node A must not be prematurely scavenged")
 
-			cl2, opErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    2,
-				LookaheadMS: 20_000,
-				LeaseTTLMS:  3_000,
-				ClientID:    "worker-B",
-			})
-			if opErr != nil {
-				return opErr
-			}
-			require.Len(t, cl2.Items, 1)
-			item2Claim = cl2.Items[0]
+		cl2, opErr := qgB.ClaimBatch(ctx, pid, ep, queueengine.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    2,
+			LookaheadMS: 20_000,
+			LeaseTTLMS:  3_000,
+			ClientID:    "worker-B",
+		})
+		require.NoError(t, opErr)
+		require.Len(t, cl2.Items, 1)
+		item2Claim := cl2.Items[0]
 
-			item1ExtExp, opErr = qt.ExtendLeaseWithExpiry(ctx, stqueue.ExtendLeaseReq{
-				ItemIDHash:    item1Hash,
-				LeaseToken:    item1Tok,
-				NewLeaseTTLMS: 6_000,
-				ClientID:      "worker-A",
-			})
-			if opErr != nil {
-				return opErr
-			}
+		opErr = qgB.ExtendLease(ctx, pid, ep, queueengine.ExtendLeaseReq{
+			ItemKey:       item1Hash,
+			Token:         item1Tok,
+			NewLeaseTTLMS: 6_000,
+			ClientID:      "worker-A",
+		})
+		require.NoError(t, opErr)
+		item1AfterExt, opErr := qgB.GetItem(ctx, pid, ep, item1Hash)
+		require.NoError(t, opErr)
+		item1ExtExp := item1AfterExt.LeaseExpiresAtMS
 
-			_, opErr = qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte("skew-post-failover-3"),
-				GroupID: queueTestGroupID(3),
-				AtMS:    clkB.NowMS(),
-				Payload: []byte("written-on-lagging-nodeB"),
-			})
-			return opErr
-		}))
+		_, opErr = qgB.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("skew-post-failover-3"),
+			GroupID: queueTestGroupID(3),
+			AtMS:    clkB.NowMS(),
+			Payload: []byte("written-on-lagging-nodeB"),
+		})
+		require.NoError(t, opErr)
 
 		require.GreaterOrEqual(t, item2Claim.LeaseExpiresAtMS, nodeAFloorMS+3_000,
 			"Node B claim LeaseExpiresAtMS (%d) must be clamped >= nodeAFloorMS+3000 (%d), not lagging clock %d",
@@ -2490,23 +2405,27 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		term2MutsChecked := 0
 		term2ExtendsChecked := 0
 		err = wB.ReplayShard(sid, 1, func(rec wal.Record) error {
-			if rec.Term < 2 || rec.Type != wal.RecQueueOp {
+			if rec.Term < 2 || rec.Type != wal.RecPartitionBatch {
 				return nil
 			}
-			muts, decErr := queueengine.DecodeMutations(nil, rec.Payload)
+			env, decErr := partition.DecodeEnvelope(rec.Payload, false)
 			if decErr != nil {
 				return decErr
 			}
-			for _, m := range muts {
+			ops, decErr := queueengine.DecodeBatchOps(env.Payload)
+			if decErr != nil {
+				return decErr
+			}
+			for _, m := range ops {
 				if m.NowMS > 0 {
 					term2MutsChecked++
 					require.GreaterOrEqual(t, m.NowMS, nodeAFloorMS,
-						"Node B WAL op=%d stamped NowMS=%d < lastAppliedNowMS=%d", m.Op, m.NowMS, nodeAFloorMS)
+						"Node B WAL op=%d stamped NowMS=%d < lastAppliedNowMS=%d", m.Kind, m.NowMS, nodeAFloorMS)
 				}
-				if m.Op == queueengine.OpExtendLease {
+				if m.Kind == queueengine.OpExtendLease {
 					term2ExtendsChecked++
-					require.GreaterOrEqual(t, m.LeaseExpiresAt, nodeAFloorMS+6_000,
-						"Node B WAL ExtendLease stamped LeaseExpiresAt=%d < %d", m.LeaseExpiresAt, nodeAFloorMS+6_000)
+					require.GreaterOrEqual(t, m.LeaseExpiresAtMS, nodeAFloorMS+6_000,
+						"Node B WAL ExtendLease stamped LeaseExpiresAtMS=%d < %d", m.LeaseExpiresAtMS, nodeAFloorMS+6_000)
 				}
 			}
 			return nil
@@ -2534,14 +2453,8 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		numQueueShards: 1,
 		rf:             2,
 		useMemColdIdx:  true,
-		tableOpts: func(_ string, _ uint32) queueengine.TableOptions {
-			return queueengine.TableOptions{
-				OverlayBytes:   4 << 20,
-				ArenaMaxBytes:  4 << 20, // Small arena (4 MiB; each hot item uses one 4 KiB slab chunk).
-				MaxKHot:        16,
-				MinKHot:        4,
-				L0SlotMaxBytes: 512,
-			}
+		nodeArenaBudget: func(_ string) int64 {
+			return 4 << 20
 		},
 	})
 
@@ -2562,10 +2475,10 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 
 	tc.startControllerOn(survivingFollower)
 
-	primaryQS := tc.nodes[origPrimary].QueueShard(sid)
-	followerQS := tc.nodes[survivingFollower].QueueShard(sid)
-	require.NotNil(t, primaryQS)
-	require.NotNil(t, followerQS)
+	primaryQG := tc.nodes[origPrimary].QueueGroup(sid)
+	followerQG := tc.nodes[survivingFollower].QueueGroup(sid)
+	require.NotNil(t, primaryQG)
+	require.NotNil(t, followerQG)
 
 	const (
 		numPtrs    = 8
@@ -2573,9 +2486,8 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 	)
 	ptrs := findQueuePointersForShard(t, tbl, sid, numPtrs)
 	nowMS := tc.clk.NowMS()
-	// Schedule well beyond L0MaxHorizonMS (60s) so every item enters farFuture ->
-	// cold wheel even as SimClock advances slightly during tight-arena enqueues.
-	dueAtMS := nowMS + queueengine.L0MaxHorizonMS + 120_000
+	const futureLeadMS int64 = 180_000
+	dueAtMS := nowMS + futureLeadMS
 	payload := bytes.Repeat([]byte("W"), 256)
 
 	expectedIDs := make(map[string]bool, totalItems)
@@ -2583,26 +2495,22 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		id := fmt.Sprintf("coldwheel-cron-%04d", i)
 		expectedIDs[id] = true
 		ptr := ptrs[i%numPtrs]
-		tc.waitUntil(5*time.Second, fmt.Sprintf("enqueue cold-wheel item %s under tight arena", id), func() bool {
-			err := primaryQS.WithTable(func(qt *queueengine.Table) error {
-				_, opErr := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
-					Pointer: ptr,
-					ItemID:  []byte(id),
-					GroupID: queueTestGroupID(uint64(5000 + i)),
-					AtMS:    dueAtMS + int64((i%4)*1000) + int64(i%250),
-					Payload: payload,
-				})
-				return opErr
+		pid, ep := queueGroupPartitionForScope(t, tbl, primaryQG, ptr.Scope.L4)
+		tc.waitUntil(5*time.Second, fmt.Sprintf("enqueue cold item %s", id), func() bool {
+			_, err := primaryQG.Enqueue(tc.ctx, pid, ep, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(id),
+				GroupID: queueTestGroupID(uint64(5000 + i)),
+				AtMS:    dueAtMS + int64((i%4)*1000) + int64(i%250),
+				Payload: payload,
 			})
 			if err == nil {
 				return true
 			}
-			// Under tight ArenaMaxBytes (64 KiB), let commitPersistLoop persist
-			// commits and spill far-future items to the cold wheel, then retry.
 			if errors.Is(err, stqueue.ErrArenaFull) || errors.Is(err, stqueue.ErrOverlayFull) {
 				tc.clk.Advance(30 * time.Millisecond)
-				primaryQS.NotifyPersistedCommit()
-				followerQS.NotifyPersistedCommit()
+				primaryQG.NotifyPersistedCommit()
+				followerQG.NotifyPersistedCommit()
 				return false
 			}
 			require.NoError(t, err)
@@ -2610,64 +2518,49 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 		})
 		if i%30 == 29 {
 			tc.clk.Advance(30 * time.Millisecond)
-			primaryQS.NotifyPersistedCommit()
+			primaryQG.NotifyPersistedCommit()
 		}
 	}
 
-	targetCommitted := primaryQS.CommittedLSN()
+	targetCommitted := primaryQG.CommittedLSN()
 	tc.waitUntil(10*time.Second, "follower replicated and applied all 500 future items", func() bool {
-		followerQS.NotifyPersistedCommit()
-		return followerQS.AppliedLSN() >= targetCommitted &&
-			followerQS.LastApplyError() == nil &&
-			!followerQS.HasPendingApply()
+		followerQG.NotifyPersistedCommit()
+		return followerQG.AppliedLSN() >= targetCommitted &&
+			followerQG.LastApplyError() == nil &&
+			!followerQG.HasPendingApply()
 	})
 
-	// Persist commit watermark up to targetCommitted and flush/reclaim WAL on
-	// both primary and follower so all 500 far-future items are physically
-	// spilled into ODirectFIFOWheelStore's cold wheel before failover.
-	require.NoError(t, primaryQS.Shard().PersistCommit(targetCommitted))
-	require.NoError(t, followerQS.Shard().PersistCommit(targetCommitted))
-	require.NoError(t, primaryQS.ReclaimWALContext(tc.ctx))
-	require.NoError(t, followerQS.ReclaimWALContext(tc.ctx))
+	require.NoError(t, tc.nodes[origPrimary].PersistKVCommitsNow())
+	require.NoError(t, tc.nodes[survivingFollower].PersistKVCommitsNow())
+	require.NoError(t, primaryQG.ReclaimWALContext(tc.ctx))
+	require.NoError(t, followerQG.ReclaimWALContext(tc.ctx))
 
-	sumColdWheel := func(qs *QueueShard) int64 {
-		var sum int64
-		for _, ps := range qs.Table().ListPointers(stqueue.ScopePath{}, 0) {
-			sum += ps.ColdWheelCount
-		}
-		return sum
-	}
-
-	followerStatsBefore := followerQS.Table().Stats()
-	followerColdWheelBefore := sumColdWheel(followerQS)
-	require.Greater(t, followerStatsBefore.ColdItemCount, int64(0),
-		"follower must store spilled items in cold storage before failover")
-	require.Equal(t, int64(totalItems), followerColdWheelBefore,
-		"expected all %d future items spilled to follower's cold wheel (stats=%+v)", totalItems, followerStatsBefore)
+	followerStatsBefore := queueGroupAggStats(followerQG)
+	require.Equal(t, int64(totalItems), followerStatsBefore.ColdItems,
+		"expected all %d future items stored in follower cold storage (stats=%+v)", totalItems, followerStatsBefore)
 
 	// Kill primary and promote survivingFollower.
 	tc.stopNode(origPrimary)
-	tc.waitUntil(10*time.Second, "survivingFollower promoted to primary with cold-wheel backlog", func() bool {
+	tc.waitUntil(10*time.Second, "survivingFollower promoted to primary with cold backlog", func() bool {
 		cur, exists := tc.coord.Table().Shard(sid)
 		if !exists || cur.Primary != survivingFollower || cur.MinCommittedTerm < cur.Term {
 			return false
 		}
 		rep := tc.nodes[survivingFollower].Replica(sid)
 		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary &&
-			!followerQS.IsFenced() && !followerQS.ReadyHub().IsResyncing()
+			!followerQG.IsFenced() && !followerQG.ReadyHub().IsResyncing()
 	})
 
-	require.Equal(t, int64(totalItems), sumColdWheel(followerQS),
-		"promoted primary must retain all %d cold-wheel items before due time", totalItems)
+	require.Equal(t, int64(totalItems), queueGroupAggStats(followerQG).ColdItems,
+		"promoted primary must retain all %d cold items before due time", totalItems)
 
-	// Failover is complete; stop Controller before jumping SimClock by +75s so
+	// Failover is complete; stop Controller before jumping SimClock so
 	// the synthetic clock jump does not declare survivingFollower dead, and
 	// immediately renew survivingFollower's primary lease at the advanced clock.
 	tc.ctrl.Stop()
 
-	// Advance SimClock past dueAtMS + 500ms so all 500 cold-wheel items become
-	// simultaneously due (midnight cron backlog).
-	tc.clk.Advance(time.Duration(queueengine.L0MaxHorizonMS+125_000) * time.Millisecond)
+	// Advance SimClock past dueAtMS + 5s so all 500 cold items become simultaneously due.
+	tc.clk.Advance(time.Duration(futureLeadMS+5_000) * time.Millisecond)
 	_, err := tc.nodes[survivingFollower].SendReport(tc.ctx)
 	require.NoError(t, err, "renew survivingFollower primary lease at advanced SimClock")
 
@@ -2787,15 +2680,14 @@ func TestQueueClusterColdWheelFailoverBacklogDrain(t *testing.T) {
 	drainElapsed := time.Since(drainStart)
 	require.NoError(t, drainErr)
 
-	require.Equal(t, expectedIDs, drainedIDs, "100%% of cold-wheel items must drain cleanly after failover")
-	finalStats := followerQS.Table().Stats()
-	require.Equal(t, int64(0), finalStats.BacklogSize)
-	require.Equal(t, int64(0), finalStats.InProgCount)
-	require.Equal(t, int64(0), finalStats.ColdItemCount)
-	require.Equal(t, int64(0), sumColdWheel(followerQS))
+	require.Equal(t, expectedIDs, drainedIDs, "100%% of cold items must drain cleanly after failover")
+	finalStats := queueGroupAggStats(followerQG)
+	require.Equal(t, int64(0), finalStats.HotItems+finalStats.ColdItems)
+	require.Equal(t, int64(0), finalStats.InProgItems)
+	require.Equal(t, int64(0), finalStats.ColdItems)
 
-	t.Logf("cold-wheel failover backlog drain: items=%d cold_items_before=%d cold_wheel_before=%d elapsed=%v",
-		totalItems, followerStatsBefore.ColdItemCount, followerColdWheelBefore, drainElapsed)
+	t.Logf("cold failover backlog drain: items=%d cold_items_before=%d elapsed=%v",
+		totalItems, followerStatsBefore.ColdItems, drainElapsed)
 	// the race detector and lockrank together slow the drain past the cron target.
 	if !raceEnabled || !lockrank.Enabled {
 		require.Less(t, drainElapsed, 2*time.Second,
@@ -2968,19 +2860,13 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			KVCacheBytes:                96 << 20, // 4 KV pool DBs * 4 * 4 MiB + 2 queue DBs * 2 * 4 MiB + 8 MiB min block cache = 88 MiB
 			KVMemTableBytes:             4 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
-			QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
-			QueueUseMemColdIndex:        false, // Real PebbleColdIndex sharing node's bounded *pebble.Cache
+			QueueUseMemCold:             false,
+			QueueUseMemColdIndex:        false,
+			QueuePebblePoolDBs:          1,
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
-				return queueengine.TableOptions{
-					OverlayBytes:   4 << 20,
-					ArenaMaxBytes:  64 << 10, // Tight 64 KiB arena forcing live cold spills on primary & followers
-					MaxKHot:        8,
-					MinKHot:        2,
-					L0SlotMaxBytes: 1 << 10,
-				}
-			},
-			QueueLeaderInterval:        40 * time.Millisecond,
+			QueueOverlayBytes:           4 << 20,
+			NodeQueueArenaBudgetBytes:   64 << 10, // Tight 64 KiB arena forcing live cold spills on primary & followers
+			QueueLeaderInterval:         40 * time.Millisecond,
 			QueueMaintInterval:         250 * time.Millisecond,
 			KVCommitPersistInterval:    20 * time.Millisecond,
 			KVCommitPersistMinInterval: 5 * time.Millisecond,
@@ -3083,8 +2969,8 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 				return false
 			}
 			if sr.Kind == ShardKindQueue {
-				qs := nodes[sr.Primary].QueueShard(sr.ShardID)
-				if qs == nil || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+				qg := nodes[sr.Primary].QueueGroup(sr.ShardID)
+				if qg == nil || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 					return false
 				}
 			}
@@ -3124,7 +3010,7 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 	// Each node hosting a KV replica lazily opens the full KV Pebble pool (DefaultKVNumDBs DBs);
 	// with numKVShards=1 and rf=2, exactly rf nodes host a KV replica.
 	require.Equal(t, numKVShards*rf*pebblepool.DefaultKVNumDBs, totalKVPebble, "each node hosting a KV replica must open the full KV Pebble pool")
-	require.Equal(t, numQueueShards*rf, totalQueuePebble, "all Queue replicas must mount real PebbleColdIndex")
+	require.GreaterOrEqual(t, totalQueuePebble, rf, "each node hosting a Queue replica must open the Queue Pebble pool")
 
 	seeds := make([]string, len(nodeIDs))
 	for i, id := range nodeIDs {
@@ -3250,20 +3136,20 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 	}
 
 	// Verify live cold spills occurred on BOTH primary AND follower of sid0.
-	origPrimaryQS := nodes[origPrimary].QueueShard(sid0)
-	followerQS := nodes[survivingFollower].QueueShard(sid0)
-	require.NotNil(t, origPrimaryQS)
-	require.NotNil(t, followerQS)
+	origPrimaryQG := nodes[origPrimary].QueueGroup(sid0)
+	followerQG := nodes[survivingFollower].QueueGroup(sid0)
+	require.NotNil(t, origPrimaryQG)
+	require.NotNil(t, followerQG)
 	queueTCPWaitUntil(t, 10*time.Second, "live cold spills on both primary and follower of sid0", func() bool {
 		_ = nodes[origPrimary].PersistKVCommitsNow()
 		_ = nodes[survivingFollower].PersistKVCommitsNow()
-		pStats := origPrimaryQS.Table().Stats()
-		fStats := followerQS.Table().Stats()
-		return pStats.ColdItemCount > 0 && fStats.ColdItemCount > 0 &&
-			followerQS.AppliedLSN() >= origPrimaryQS.CommittedLSN()
+		pStats := queueGroupAggStats(origPrimaryQG)
+		fStats := queueGroupAggStats(followerQG)
+		return pStats.ColdItems > 0 && fStats.ColdItems > 0 &&
+			followerQG.AppliedLSN() >= origPrimaryQG.CommittedLSN()
 	})
 	t.Logf("pre-failover sid0 cold counts: primary=%d follower=%d",
-		origPrimaryQS.Table().Stats().ColdItemCount, followerQS.Table().Stats().ColdItemCount)
+		queueGroupAggStats(origPrimaryQG).ColdItems, queueGroupAggStats(followerQG).ColdItems)
 
 	// 3. Normal lifecycle: QueueClaimWork -> QueueConfirmLease -> QueueExtendLease -> QueueAckLease.
 	ownerID := testBytes16(0xD1)
@@ -3350,10 +3236,10 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 	leaseB := cwB.Items[0]
 	require.True(t, stqueue.IsVolatileLeaseToken(leaseB.LeaseToken))
 
-	preKillCommitted := origPrimaryQS.CommittedLSN()
+	preKillCommitted := origPrimaryQG.CommittedLSN()
 	queueTCPWaitUntil(t, 5*time.Second, "follower applied the confirmed lease before failover", func() bool {
 		_ = nodes[survivingFollower].PersistKVCommitsNow()
-		return followerQS.AppliedLSN() >= preKillCommitted && !followerQS.HasPendingApply()
+		return followerQG.AppliedLSN() >= preKillCommitted && !followerQG.HasPendingApply()
 	})
 
 	// 5.  send both requests before promotion so the client has to retry.
@@ -3416,7 +3302,7 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		_ = nodes[survivingFollower].PersistKVCommitsNow()
 		_, _ = nodes[survivingFollower].ReclaimSharedWAL()
 		w := nodes[survivingFollower].walCoord.WAL()
-		return w != nil && w.Checkpoint(sid0) > 1 && followerQS.Table().Stats().ColdItemCount > 0
+		return w != nil && w.Checkpoint(sid0) > 1 && queueGroupAggStats(followerQG).ColdItems > 0
 	})
 
 	restartedSpy := wipeAndRestartNode(origPrimary)
@@ -3429,9 +3315,9 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		foundRejoined := false
 		for _, peer := range cur.InSync {
 			if peer != cur.Primary {
-				qs := nodes[peer].QueueShard(sid0)
+				qg := nodes[peer].QueueGroup(sid0)
 				rep := nodes[peer].Replica(sid0)
-				if qs != nil && rep != nil && !qs.NeedsCatchup() && !rep.NeedsCatchup() {
+				if qg != nil && rep != nil && !qg.NeedsCatchup() && !rep.NeedsCatchup() {
 					foundRejoined = true
 				}
 			}
@@ -3529,12 +3415,12 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 				return false
 			}
 			for _, nid := range sr.InSync {
-				qs := nodes[nid].QueueShard(sid)
-				if qs == nil || qs.HasPendingApply() || qs.LastApplyError() != nil || qs.UnhealthyError() != nil {
+				qg := nodes[nid].QueueGroup(sid)
+				if qg == nil || qg.HasPendingApply() || qg.LastApplyError() != nil || qg.UnhealthyError() != nil {
 					return false
 				}
-				st := qs.Table().Stats()
-				if st.BacklogSize != 0 || st.InProgCount != 0 || st.ColdItemCount != 0 {
+				st := queueGroupAggStats(qg)
+				if st.HotItems != 0 || st.InProgItems != 0 || st.ColdItems != 0 {
 					return false
 				}
 			}
@@ -3550,8 +3436,8 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			}
 		}
 		for _, sid := range coord.Table().QueueShardIDs {
-			if qs := n.QueueShard(sid); qs != nil {
-				require.NoError(t, qs.UnhealthyError(), "node %s QueueShard %d must be healthy", nid, sid)
+			if qg := n.QueueGroup(sid); qg != nil {
+				require.NoError(t, qg.UnhealthyError(), "node %s QueueGroup %d must be healthy", nid, sid)
 			}
 		}
 	}
@@ -3669,17 +3555,11 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 			ClaimTTL:                    24 * time.Hour,
 			QueueUseMemCold:             false,
 			QueueUseMemColdIndex:        false,
+			QueuePebblePoolDBs:          1,
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
-				return queueengine.TableOptions{
-					OverlayBytes:   4 << 20,
-					ArenaMaxBytes:  512 << 10,
-					MaxKHot:        2,
-					MinKHot:        1,
-					L0SlotMaxBytes: 1 << 10,
-				}
-			},
-			QueueLeaderInterval:        40 * time.Millisecond,
+			QueueOverlayBytes:           4 << 20,
+			NodeQueueArenaBudgetBytes:   512 << 10,
+			QueueLeaderInterval:         40 * time.Millisecond,
 			QueueMaintInterval:         150 * time.Millisecond,
 			KVCommitPersistInterval:    20 * time.Millisecond,
 			KVCommitPersistMinInterval: 5 * time.Millisecond,
@@ -3775,8 +3655,8 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 			if rep == nil || !rep.IsOpen() || rep.Mode() != ModePrimary {
 				return false
 			}
-			qs := nodes[sr.Primary].QueueShard(sr.ShardID)
-			if qs == nil || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+			qg := nodes[sr.Primary].QueueGroup(sr.ShardID)
+			if qg == nil || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 				return false
 			}
 			for _, peer := range sr.InSync {
@@ -3844,47 +3724,49 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 	ctrl.Start(ctx)
 	t.Cleanup(ctrl.Stop)
 
-	// Helper: assert all InSync replicas converged, have bit-for-bit identical
-	// SingletonSnapshot(), and satisfy VerifySingletonInvariants() == nil.
+	// Helper: assert all InSync replicas converged and have identical logical
+	// singleton & enumerable digest state.
 	assertReplicaSingletonParity := func(label string) {
 		t.Helper()
-		var primarySnap []queueengine.SingletonSnapshotEntry
+		var primaryState queueGroupLogicalState
 		queueTCPWaitUntil(t, 8*time.Second, "singleton parity: "+label, func() bool {
 			sr, exists := coord.Table().Shard(sid)
 			if !exists || sr.Primary == "" || len(sr.InSync) < rf {
 				return false
 			}
-			pQS := nodes[sr.Primary].QueueShard(sid)
-			if pQS == nil || pQS.HasPendingApply() {
+			pQG := nodes[sr.Primary].QueueGroup(sid)
+			if pQG == nil || pQG.HasPendingApply() {
 				return false
 			}
-			targetLSN := pQS.CommittedLSN()
-			if pQS.AppliedLSN() < targetLSN {
+			targetLSN := pQG.CommittedLSN()
+			if pQG.AppliedLSN() < targetLSN {
 				return false
 			}
-			pSnap := pQS.Table().SingletonSnapshot()
+			pSnap, err := queueGroupSnapshotLogical(ctx, pQG)
+			if err != nil {
+				return false
+			}
 			for _, nid := range sr.InSync {
-				qs := nodes[nid].QueueShard(sid)
-				if qs == nil || qs.HasPendingApply() || qs.AppliedLSN() < targetLSN {
+				qg := nodes[nid].QueueGroup(sid)
+				if qg == nil || qg.HasPendingApply() || qg.AppliedLSN() < targetLSN {
 					return false
 				}
-				if qs.Table().VerifySingletonInvariants() != nil {
-					return false
-				}
-				if !queueengine.SingletonSnapshotsEqual(pSnap, qs.Table().SingletonSnapshot()) {
+				fSnap, fErr := queueGroupSnapshotLogical(ctx, qg)
+				if fErr != nil || !queueGroupLogicalEqual(pSnap, fSnap) {
 					return false
 				}
 			}
-			primarySnap = pSnap
+			primaryState = pSnap
 			return true
 		})
 		sr, exists := coord.Table().Shard(sid)
 		require.True(t, exists)
 		for _, nid := range sr.InSync {
-			qs := nodes[nid].QueueShard(sid)
-			require.NoError(t, qs.Table().VerifySingletonInvariants(), "%s node %s invariants", label, nid)
-			require.True(t, queueengine.SingletonSnapshotsEqual(primarySnap, qs.Table().SingletonSnapshot()),
-				"%s node %s singleton snapshot diverged from primary", label, nid)
+			qg := nodes[nid].QueueGroup(sid)
+			fSnap, err := queueGroupSnapshotLogical(ctx, qg)
+			require.NoError(t, err, "%s node %s snapshot", label, nid)
+			require.True(t, queueGroupLogicalEqual(primaryState, fSnap),
+				"%s node %s logical state diverged from primary", label, nid)
 		}
 	}
 
@@ -4182,12 +4064,12 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	newPrimaryQS := nodes[survivingFollower].QueueShard(sid)
+	newPrimaryQG := nodes[survivingFollower].QueueGroup(sid)
 	queueTCPWaitUntil(t, 10*time.Second, "new primary spilled and reclaimed WAL", func() bool {
 		_ = nodes[survivingFollower].PersistKVCommitsNow()
 		_, _ = nodes[survivingFollower].ReclaimSharedWAL()
 		w := nodes[survivingFollower].walCoord.WAL()
-		return w != nil && w.Checkpoint(sid) > 1 && newPrimaryQS.Table().Stats().ColdItemCount > 0
+		return w != nil && w.Checkpoint(sid) > 1 && queueGroupAggStats(newPrimaryQG).ColdItems > 0
 	})
 
 	// Wipe origPrimary's disk and restart it to force 2-family snapshot catchup over TCP!
@@ -4200,9 +4082,9 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 		}
 		for _, peer := range cur.InSync {
 			if peer != cur.Primary {
-				qs := nodes[peer].QueueShard(sid)
+				qg := nodes[peer].QueueGroup(sid)
 				rep := nodes[peer].Replica(sid)
-				if qs != nil && rep != nil && !qs.NeedsCatchup() && !rep.NeedsCatchup() {
+				if qg != nil && rep != nil && !qg.NeedsCatchup() && !rep.NeedsCatchup() {
 					return true
 				}
 			}

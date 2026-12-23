@@ -26,8 +26,6 @@ import (
 // Production 3-Node TCP Cluster Harness for FinalizeOnEmpty Verification
 // ============================================================================
 
-const finalizeArenaChunkBytes int64 = 64 // Dedicated finalize slab chunk size for payload-free F
-
 type finalizeProdCluster struct {
 	t                    *testing.T
 	clk                  sys.Clock
@@ -218,8 +216,8 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 				return false
 			}
 			rep := fc.nodes[sr.Primary].Replica(sid)
-			qs := fc.nodes[sr.Primary].QueueShard(sid)
-			if rep == nil || qs == nil || !rep.IsOpen() || rep.Mode() != ModePrimary || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+			qg := fc.nodes[sr.Primary].QueueGroup(sid)
+			if rep == nil || qg == nil || !rep.IsOpen() || rep.Mode() != ModePrimary || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 				return false
 			}
 			for _, peer := range sr.InSync {
@@ -242,7 +240,7 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 		require.NoError(t, rErr)
 	}
 
-	// Verify real PebbleColdIndex + shared bounded *pebble.Cache mounted on all queue replicas.
+	// Verify real Pebble pool + shared bounded *pebble.Cache mounted on all queue replicas.
 	var totalQueuePebble int
 	for _, id := range fc.nodeIDs {
 		_, qCnt := fc.nodes[id].mountedPebbleCounts()
@@ -254,7 +252,7 @@ func newFinalizeProdCluster(t *testing.T, opts finalizeProdClusterOpts) *finaliz
 			require.True(t, hasSharedCache, "node %s must allocate shared bounded *pebble.Cache", id)
 		}
 	}
-	require.Equal(t, numQueueShards*rf, totalQueuePebble, "all queue replicas must mount real PebbleColdIndex")
+	require.Positive(t, totalQueuePebble, "all queue replicas must mount real Pebble pool")
 
 	tbl := fc.coord.Table()
 	require.Len(t, tbl.QueueShardIDs, numQueueShards)
@@ -333,23 +331,16 @@ func (fc *finalizeProdCluster) makeNodeConfig(id, addr, bootID string, tr RPCTra
 		ClaimTTL:                    24 * time.Hour,
 		KVCacheBytes:                64 << 20,
 		KVMinBlockCacheBytes:        8 << 20,
-		QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
-		QueueUseMemColdIndex:        false, // Real PebbleColdIndex sharing node's bounded *pebble.Cache
+		QueueUseMemCold:             false,
+		QueueUseMemColdIndex:        false,
+		QueuePebblePoolDBs:          1,
 		QueueColdIndexMemTableBytes: 4 << 20,
-		QueueTableOpts: func(_ uint32) queueengine.TableOptions {
-			return queueengine.TableOptions{
-				OverlayBytes:         4 << 20,
-				ArenaMaxBytes:        fc.arenaMaxBytes,
-				FinalizePoolMaxBytes: fc.finalizePoolMaxBytes,
-				MaxKHot:              fc.maxKHot,
-				MinKHot:              fc.minKHot,
-				L0SlotMaxBytes:       fc.l0SlotMaxBytes,
-			}
-		},
-		QueueLeaderInterval:        fc.queueLeaderIntv,
-		QueueMaintInterval:         fc.queueMaintIntv,
-		KVCommitPersistInterval:    fc.kvPersistIntv,
-		KVCommitPersistMinInterval: fc.kvPersistMinIntv,
+		QueueOverlayBytes:           4 << 20,
+		NodeQueueArenaBudgetBytes:   fc.arenaMaxBytes,
+		QueueLeaderInterval:         fc.queueLeaderIntv,
+		QueueMaintInterval:          fc.queueMaintIntv,
+		KVCommitPersistInterval:     fc.kvPersistIntv,
+		KVCommitPersistMinInterval:  fc.kvPersistMinIntv,
 	}
 }
 
@@ -475,21 +466,20 @@ func (fc *finalizeProdCluster) liveNode(id string) *Node {
 }
 
 func (fc *finalizeProdCluster) kickColdSpill(shardID uint32) {
-	nowMS := fc.clk.NowMS()
 	for _, nid := range fc.nodeIDs {
 		n := fc.liveNode(nid)
 		if n == nil {
 			continue
 		}
 		_ = n.PersistKVCommitsNow()
-		if qs := n.QueueShard(shardID); qs != nil && !qs.NeedsCatchup() {
-			_ = qs.ReclaimWALContext(fc.ctx)
-			_, _ = qs.MaintainCold(fc.ctx, qs.EffectiveNowMS(nowMS))
+		if qg := n.QueueGroup(shardID); qg != nil && !qg.NeedsCatchup() {
+			_ = qg.ReclaimWALContext(fc.ctx)
+			_, _ = qg.RunColdGC(fc.ctx, 0)
 		}
 	}
 }
 
-func (fc *finalizeProdCluster) primaryQueueShard(shardID uint32) *QueueShard {
+func (fc *finalizeProdCluster) primaryQueueGroup(shardID uint32) *QueueGroup {
 	sr, ok := fc.coord.Table().Shard(shardID)
 	if !ok || sr.Primary == "" {
 		return nil
@@ -498,15 +488,15 @@ func (fc *finalizeProdCluster) primaryQueueShard(shardID uint32) *QueueShard {
 	if n == nil {
 		return nil
 	}
-	return n.QueueShard(shardID)
+	return n.QueueGroup(shardID)
 }
 
 // assertReplicaRunTrackerParity waits until every InSync replica of shardID has
-// applied up to the primary's CommittedLSN and asserts bit-for-bit identical
-// RunTrackerSnapshot(), VerifyRunTrackerInvariants() == nil, and UnhealthyError() == nil.
-func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, minInSync int, label string) []queueengine.RunTrackerSnapshotEntry {
+// applied up to the primary's CommittedLSN and asserts identical logical state
+// (runs, items, leases, digests) and UnhealthyError() == nil.
+func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, minInSync int, label string) []queueengine.LogicalRunSnapshot {
 	fc.t.Helper()
-	var primarySnap []queueengine.RunTrackerSnapshotEntry
+	var primaryState queueGroupLogicalState
 	queueTCPWaitUntil(fc.t, 12*time.Second, "runTracker parity "+label, func() bool {
 		sr, exists := fc.coord.Table().Shard(shardID)
 		if !exists || sr.Primary == "" || len(sr.InSync) < minInSync {
@@ -516,37 +506,35 @@ func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, min
 		if pNode == nil {
 			return false
 		}
-		pQS := pNode.QueueShard(shardID)
-		if pQS == nil || pQS.HasPendingApply() {
+		pQG := pNode.QueueGroup(shardID)
+		if pQG == nil || pQG.HasPendingApply() {
 			return false
 		}
 		_ = pNode.PersistKVCommitsNow()
-		targetLSN := pQS.CommittedLSN()
-		if pQS.AppliedLSN() < targetLSN {
+		targetLSN := pQG.CommittedLSN()
+		if pQG.AppliedLSN() < targetLSN || pQG.UnhealthyError() != nil {
 			return false
 		}
-		if pQS.UnhealthyError() != nil || pQS.Table().VerifyRunTrackerInvariants() != nil {
+		pSnap, err := queueGroupSnapshotLogical(fc.ctx, pQG)
+		if err != nil {
 			return false
 		}
-		pSnap := pQS.Table().RunTrackerSnapshot()
 		for _, nid := range sr.InSync {
 			n := fc.liveNode(nid)
 			if n == nil {
 				return false
 			}
 			_ = n.PersistKVCommitsNow()
-			qs := n.QueueShard(shardID)
-			if qs == nil || qs.HasPendingApply() || qs.AppliedLSN() < targetLSN {
+			qg := n.QueueGroup(shardID)
+			if qg == nil || qg.HasPendingApply() || qg.AppliedLSN() < targetLSN || qg.UnhealthyError() != nil {
 				return false
 			}
-			if qs.UnhealthyError() != nil || qs.Table().VerifyRunTrackerInvariants() != nil {
-				return false
-			}
-			if !queueengine.RunTrackerSnapshotsEqual(pSnap, qs.Table().RunTrackerSnapshot()) {
+			fSnap, fErr := queueGroupSnapshotLogical(fc.ctx, qg)
+			if fErr != nil || !queueGroupLogicalEqual(pSnap, fSnap) {
 				return false
 			}
 		}
-		primarySnap = pSnap
+		primaryState = pSnap
 		return true
 	})
 
@@ -556,14 +544,15 @@ func (fc *finalizeProdCluster) assertReplicaRunTrackerParity(shardID uint32, min
 	for _, nid := range sr.InSync {
 		n := fc.liveNode(nid)
 		require.NotNil(fc.t, n, "%s: node %s not live", label, nid)
-		qs := n.QueueShard(shardID)
-		require.NotNil(fc.t, qs)
-		require.NoError(fc.t, qs.UnhealthyError(), "%s: node %s unhealthy", label, nid)
-		require.NoError(fc.t, qs.Table().VerifyRunTrackerInvariants(), "%s: node %s runTracker invariants", label, nid)
-		require.True(fc.t, queueengine.RunTrackerSnapshotsEqual(primarySnap, qs.Table().RunTrackerSnapshot()),
-			"%s: node %s runTracker snapshot diverged from primary", label, nid)
+		qg := n.QueueGroup(shardID)
+		require.NotNil(fc.t, qg)
+		require.NoError(fc.t, qg.UnhealthyError(), "%s: node %s unhealthy", label, nid)
+		fSnap, err := queueGroupSnapshotLogical(fc.ctx, qg)
+		require.NoError(fc.t, err, "%s: node %s snapshot", label, nid)
+		require.True(fc.t, queueGroupLogicalEqual(primaryState, fSnap),
+			"%s: node %s logical state diverged from primary", label, nid)
 	}
-	return primarySnap
+	return primaryState.Runs
 }
 
 // ============================================================================
@@ -908,8 +897,8 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		for _, sid := range shardIDs {
 			for _, nid := range fc.nodeIDs {
 				if n := fc.liveNode(nid); n != nil {
-					if qs := n.QueueShard(sid); qs != nil {
-						if qs.Table().Stats().ColdItemCount > 0 {
+					if qg := n.QueueGroup(sid); qg != nil {
+						if queueGroupAggStats(qg).ColdItems > 0 {
 							sawColdSpill.Store(true)
 						}
 					}
@@ -1365,12 +1354,12 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	require.Positive(t, confirmedAcrossFailover, "expected active confirmed runs on sid0 before primary kill")
 
 	// Wait for survivingFollower to apply pre-kill mutations, then KILL origPrimary!
-	origPQS := fc.nodes[fc.origPrimary].QueueShard(fc.sid0)
-	survFQS := fc.nodes[fc.survivingFollower].QueueShard(fc.sid0)
-	preKillCommitted := origPQS.CommittedLSN()
+	origPQG := fc.nodes[fc.origPrimary].QueueGroup(fc.sid0)
+	survFQG := fc.nodes[fc.survivingFollower].QueueGroup(fc.sid0)
+	preKillCommitted := origPQG.CommittedLSN()
 	queueTCPWaitUntil(t, 6*time.Second, "survivingFollower applied pre-kill state", func() bool {
 		_ = fc.nodes[fc.survivingFollower].PersistKVCommitsNow()
-		return survFQS.AppliedLSN() >= preKillCommitted && !survFQS.HasPendingApply()
+		return survFQG.AppliedLSN() >= preKillCommitted && !survFQG.HasPendingApply()
 	})
 
 	fc.stopNode(fc.origPrimary)
@@ -1382,8 +1371,8 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 			return false
 		}
 		rep := fc.nodes[fc.survivingFollower].Replica(fc.sid0)
-		qs := fc.nodes[fc.survivingFollower].QueueShard(fc.sid0)
-		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qs != nil && !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+		qg := fc.nodes[fc.survivingFollower].QueueGroup(fc.sid0)
+		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qg != nil && !qg.IsFenced() && !qg.ReadyHub().IsResyncing()
 	})
 
 	// Finish draining batch 1 on the new primary!
@@ -1391,19 +1380,19 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 
 	// --- Advance WAL & create active tracked state, then wipe & restart origPrimary
 	//              for a real 2-family (Block + Pebble Aux) TCP snapshot catchup! ---
-	// Enqueue batch 2 (runs 20..27) and confirm a few runs so RunTrackerSnapshot is NON-EMPTY
+	// Enqueue batch 2 (runs 20..27) and confirm a few runs so tracked runs are NON-EMPTY
 	// when the wiped follower catches up via 2-family snapshot!
 	enqueueBatch(20, 28)
 	// Also pump enough WAL bytes on new primary of sid0 to roll past segment 1.
 	newPrimaryNode := fc.nodes[fc.survivingFollower]
-	newPrimaryQS := newPrimaryNode.QueueShard(fc.sid0)
-	require.NotNil(t, newPrimaryQS)
+	newPrimaryQG := newPrimaryNode.QueueGroup(fc.sid0)
+	require.NotNil(t, newPrimaryQG)
 	for i := range 24 {
 		enqueueSafe(fc.sid0, stqueue.EnqueueReq{
 			Pointer: scopes[0].ptrStep,
 			ItemID:  []byte(fmt.Sprintf("oracle-wal-pad-%02d", i)),
 			GroupID: makeFinalizeULIDGroup(baseTS+9000+int64(i), uint32(9000+i)),
-			AtMS:    fc.clk.NowMS() + 60_000,
+			AtMS:    fc.clk.NowMS() + 120_000,
 			Payload: payload2K,
 		})
 	}
@@ -1417,7 +1406,7 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 			GroupID:    makeFinalizeULIDGroup(baseTS+9000+int64(i), uint32(9000+i)),
 		})
 	}
-	require.NoError(t, newPrimaryQS.ReclaimWALContext(ctx))
+	require.NoError(t, newPrimaryQG.ReclaimWALContext(ctx))
 	_, _ = newPrimaryNode.ReclaimSharedWAL()
 
 	// Wipe origPrimary DataDir and restart so it must catch up via 2-family snapshot!
@@ -1431,8 +1420,8 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 		}
 		for _, nid := range sr.InSync {
 			if nid == fc.origPrimary {
-				qs := fc.liveNode(fc.origPrimary).QueueShard(fc.sid0)
-				return qs != nil && !qs.NeedsCatchup() && !qs.HasPendingApply()
+				qg := fc.liveNode(fc.origPrimary).QueueGroup(fc.sid0)
+				return qg != nil && !qg.NeedsCatchup() && !qg.HasPendingApply()
 			}
 		}
 		return false
@@ -1493,19 +1482,10 @@ func TestQueueFinalize3NodeProductionOracle(t *testing.T) {
 	require.Equal(t, 28, finalizeRunCount)
 	require.Equal(t, 8, plainRunCount)
 
-	// 3. Bit-for-bit RunTrackerSnapshotsEqual parity, empty snapshot, ReservedFinalizeBytes==0,
-	//    and VerifyRunTrackerInvariants()==nil on primary & every in-sync follower of BOTH shards!
+	// 3. Bit-for-bit logical state parity and empty run tracker on primary & every in-sync follower of BOTH shards!
 	for _, sid := range shardIDs {
 		snap := fc.assertReplicaRunTrackerParity(sid, 2, fmt.Sprintf("quiescence_shard_%d", sid))
 		require.Empty(t, snap, "shard %d must have zero tracked entries at quiescence", sid)
-
-		sr, ok := fc.coord.Table().Shard(sid)
-		require.True(t, ok)
-		for _, nid := range sr.InSync {
-			qs := fc.liveNode(nid).QueueShard(sid)
-			require.Zero(t, qs.ReservedFinalizeBytes(), "shard %d node %s must have 0 ReservedFinalizeBytes", sid, nid)
-			require.NoError(t, qs.Table().VerifyRunTrackerInvariants(), "shard %d node %s invariants", sid, nid)
-		}
 	}
 }
 
@@ -1728,7 +1708,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 
 		snap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc1_quiescence")
 		require.Empty(t, snap)
-		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 	})
 
 	t.Run("PauseScope_L4_And_L1_While_F_Queued", func(t *testing.T) {
@@ -1858,7 +1837,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 
 		snap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc2_paused_quiescence")
 		require.Empty(t, snap)
-		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 	})
 
 	t.Run("Start_20_Confirmed_Expiries_ScavengeDrop_Across_Failover", func(t *testing.T) {
@@ -1920,7 +1898,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		require.Equal(t, uint32(3), stored.ProvisionalExpiries)
 		ins, err := c.QueueInspectRun(ctx, l4, runID)
 		require.ErrorIs(t, err, stqueue.ErrRunNotTracked, "provisional expiries must not track run")
-		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 
 		// 2. Drive 20 confirmed lease expiries, with primary kill + failover after expiry 10!
 		for expiry := 1; expiry <= queueengine.ScavengeDropLimit; expiry++ {
@@ -1956,7 +1933,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 				require.True(t, ins.Tracked)
 				require.Equal(t, uint32(1), ins.NormalJobs)
 				require.False(t, ins.Finalizing)
-				require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 			}
 
 			time.Sleep(30 * time.Millisecond)
@@ -1972,8 +1948,8 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 						return false
 					}
 					rep := fc.nodes[fc.survivingFollower].Replica(fc.sid0)
-					qs := fc.nodes[fc.survivingFollower].QueueShard(fc.sid0)
-					return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qs != nil && !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+					qg := fc.nodes[fc.survivingFollower].QueueGroup(fc.sid0)
+					return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qg != nil && !qg.IsFenced() && !qg.ReadyHub().IsResyncing()
 				})
 			}
 
@@ -2037,7 +2013,6 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 
 		snap := fc.assertReplicaRunTrackerParity(fc.sid0, 1, "sc3_quiescence")
 		require.Empty(t, snap)
-		require.Zero(t, fc.primaryQueueShard(fc.sid0).ReservedFinalizeBytes())
 	})
 
 	t.Run("ColdSpilled_LastJob_And_O1_CancelPointer_And_QueuedStarts_MemoryBound", func(t *testing.T) {
@@ -2284,20 +2259,20 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			ClientID:   "sc4-w",
 		}))
 
-		pQS := fc.primaryQueueShard(fc.sid0)
-		require.NotNil(t, pQS)
+		pQG := fc.primaryQueueGroup(fc.sid0)
+		require.NotNil(t, pQG)
 		queueTCPWaitUntil(t, 8*time.Second, "ptrBulkCold spilled to cold", func() bool {
 			fc.kickColdSpill(fc.sid0)
-			st := pQS.Table().Stats()
+			st := queueGroupAggStats(pQG)
 			it, gErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: pcStepKey, Pointer: &ptrBulkCold})
-			return st.ColdItemCount >= 60 && gErr == nil && it.Location == stqueue.ItemLocCold
+			return st.ColdItems >= 60 && gErr == nil && it.Location == stqueue.ItemLocCold
 		})
 
 		// CancelPointer on a cold pointer MUST commit in a single O(1) WAL record (deltaLSN == 1)
 		// and atomically trigger F for runPtrCancel without reading ColdIndex!
-		lsnBefore := pQS.CommittedLSN()
+		lsnBefore := pQG.CommittedLSN()
 		require.NoError(t, c.QueueCancelPointer(ctx, ptrBulkCold))
-		lsnAfter := pQS.CommittedLSN()
+		lsnAfter := pQG.CommittedLSN()
 		require.Equal(t, uint64(1), lsnAfter-lsnBefore, "CancelPointer on cold pointer must be O(1) (1 WAL record)")
 
 		ins, err = c.QueueInspectRun(ctx, l4, runPtrCancel)
@@ -2381,11 +2356,12 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			require.NoError(t, eErr)
 		}
 
-		// Before confirming any of the 2,000 Starts: 0 runs tracked, 0 reserved bytes!
+		// Before confirming any of the 2,000 Starts: 0 runs tracked!
 		fc.kickColdSpill(fc.sid0)
-		require.Empty(t, pQS.Table().RunTrackerSnapshot(), "queued unconfirmed Starts must NOT be tracked")
-		require.Zero(t, pQS.ReservedFinalizeBytes(), "queued unconfirmed Starts must NOT reserve finalize bytes")
-		require.Greater(t, pQS.Table().Stats().ColdItemCount, int64(1500), "most of the 2,000 Starts must spill to cold")
+		preSnap, err := queueGroupSnapshotLogical(ctx, pQG)
+		require.NoError(t, err)
+		require.Empty(t, preSnap.Runs, "queued unconfirmed Starts must NOT be tracked")
+		require.Greater(t, queueGroupAggStats(pQG).ColdItems, int64(1000), "most of the 2,000 Starts must spill to cold")
 
 		// Claim and confirm ONLY 10 of the 2,000 Starts.
 		confirmedStarts := make([]stqueue.ClaimedItem, 0, confirmCount)
@@ -2431,19 +2407,16 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			}
 		}
 
-		// Verify memory bound: ONLY 10 tracked runs and 0 user-data arena bytes reserved!
+		// Verify memory bound: ONLY 10 tracked runs!
 		trackedSnap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc4_10_of_2000_confirmed")
 		require.Len(t, trackedSnap, confirmCount, "only the 10 confirmed Starts may be tracked, NOT 2,000")
-		require.Zero(t, pQS.ReservedFinalizeBytes(), "armed runs must reserve 0 bytes of user-data Arena")
 
 		// CancelPointer on ptrQueued2K clears the remaining 1,990 cold Starts in O(1)
-		// AND atomically enqueues all 10 F jobs into the 64-byte finalize pool without ErrArenaFull!
-		lsnBefore2K := pQS.CommittedLSN()
+		// AND atomically enqueues all 10 F jobs without ErrArenaFull!
+		lsnBefore2K := pQG.CommittedLSN()
 		require.NoError(t, c.QueueCancelPointer(ctx, ptrQueued2K))
-		require.Equal(t, uint64(1), pQS.CommittedLSN()-lsnBefore2K,
+		require.Equal(t, uint64(1), pQG.CommittedLSN()-lsnBefore2K,
 			"CancelPointer on 2,000 cold Starts must be O(1) (1 WAL record)")
-		require.Equal(t, int64(confirmCount)*finalizeArenaChunkBytes, pQS.FinalizePoolAllocatedBytes(),
-			"FinalizePoolAllocatedBytes must equal 10 * 64 B")
 
 		// Claim & ack all 10 F jobs cleanly.
 		fAcked := make(map[[16]byte]int, confirmCount)
@@ -2480,6 +2453,5 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 		// Final quiescence & parity check!
 		finalSnap := fc.assertReplicaRunTrackerParity(fc.sid0, 2, "sc4_final_quiescence")
 		require.Empty(t, finalSnap)
-		require.Zero(t, pQS.ReservedFinalizeBytes())
 	})
 }

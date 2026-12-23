@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +23,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/util/errs"
@@ -909,7 +907,7 @@ func TestDurableCrashRecovery(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	require.NoFileExists(t, filepath.Join(dir, "wal", "wal.ckpt"))
+	require.Zero(t, shard1.LocalBackend().QueueGroup().LastCheckpointLSN())
 	ckptLSN, err := shard1.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
 	require.Greater(t, ckptLSN, uint64(0))
@@ -997,25 +995,24 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	fnA, fnB := uuid.New(), uuid.New()
 	now := clk.Now()
 
-	// Part 1: awaitingConfirm defers ptrA during a 10ms constraint check while
-	// another worker immediately grabs ptrB; ConfirmLease releases the deferral.
-	for i := range 2 {
-		_, err := shard.EnqueueItem(ctx, queue.QueueItem{
-			ID:          fmt.Sprintf("a-%d", i),
-			FunctionID:  fnA,
-			WorkspaceID: envID,
-			Data:        makeItem(acctID, envID, fnA, ulid.Make(), fmt.Sprintf("a-%d", i), queue.KindStart),
-		}, now.Add(-time.Millisecond), queue.EnqueueOpts{})
-		require.NoError(t, err)
+	// Part 1: awaitingConfirm defers ptrA while its unreserved items are
+	// provisionally claimed (e.g. during a 10ms constraint check) so another
+	// worker immediately grabs ptrB; ConfirmLease releases the deferral.
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "a-0",
+		FunctionID:  fnA,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnA, ulid.Make(), "a-0", queue.KindStart),
+	}, now.Add(-time.Millisecond), queue.EnqueueOpts{})
+	require.NoError(t, err)
 
-		_, err = shard.EnqueueItem(ctx, queue.QueueItem{
-			ID:          fmt.Sprintf("b-%d", i),
-			FunctionID:  fnB,
-			WorkspaceID: envID,
-			Data:        makeItem(acctID, envID, fnB, ulid.Make(), fmt.Sprintf("b-%d", i), queue.KindStart),
-		}, now, queue.EnqueueOpts{})
-		require.NoError(t, err)
-	}
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "b-0",
+		FunctionID:  fnB,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnB, ulid.Make(), "b-0", queue.KindStart),
+	}, now, queue.EnqueueOpts{})
+	require.NoError(t, err)
 
 	claim1, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: true, Timeout: 50 * time.Millisecond})
 	require.NoError(t, err)
@@ -1030,14 +1027,23 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	require.Len(t, claim2.Items, 1)
 	require.NotEqual(t, ptr1, claim2.Pointer, "worker 2 must grab another pointer while ptr1 is awaitingConfirm")
 
-	// ConfirmLease immediately clears awaitingConfirm on ptr1 so its 2nd item
-	// becomes claimable right away.
+	// ConfirmLease immediately clears awaitingConfirm on ptr1 so newly arrived
+	// work on ptr1 becomes claimable right away.
 	_, err = lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
-		ItemIDHash: claim1.Items[0].ItemIDHash,
-		LeaseToken: claim1.Items[0].LeaseToken,
+		ItemIDHash:   claim1.Items[0].ItemIDHash,
+		LeaseToken:   claim1.Items[0].LeaseToken,
+		LogicalToken: claim1.Items[0].LogicalToken,
 	})
 	require.NoError(t, err)
 	require.False(t, hub.IsAwaitingConfirm(ptr1), "ConfirmLease must immediately release awaitingConfirm deferral")
+
+	_, err = shard.EnqueueItem(ctx, queue.QueueItem{
+		ID:          "a-1",
+		FunctionID:  fnA,
+		WorkspaceID: envID,
+		Data:        makeItem(acctID, envID, fnA, ulid.Make(), "a-1", queue.KindStart),
+	}, now.Add(-time.Millisecond), queue.EnqueueOpts{})
+	require.NoError(t, err)
 
 	claim3, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: false, Timeout: 50 * time.Millisecond})
 	require.NoError(t, err)
@@ -1046,14 +1052,17 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 
 	// Clean up part 1 leases.
 	_, err = lb.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
-		ItemIDHash: claim2.Items[0].ItemIDHash,
-		LeaseToken: claim2.Items[0].LeaseToken,
+		ItemIDHash:   claim2.Items[0].ItemIDHash,
+		LeaseToken:   claim2.Items[0].LeaseToken,
+		LogicalToken: claim2.Items[0].LogicalToken,
 	})
 	require.NoError(t, err)
-	claim4, err := lb.ClaimWork(ctx, ssqueue.ClaimWorkReq{MaxItems: 1, Provisional: false, Timeout: 50 * time.Millisecond})
-	require.NoError(t, err)
-	for _, it := range append(append(claim1.Items, claim2.Items...), append(claim3.Items, claim4.Items...)...) {
-		require.NoError(t, lb.AckLease(ctx, stqueue.AckLeaseReq{ItemIDHash: it.ItemIDHash, LeaseToken: it.LeaseToken}))
+	for _, it := range append(append(claim1.Items, claim2.Items...), claim3.Items...) {
+		require.NoError(t, lb.AckLease(ctx, stqueue.AckLeaseReq{
+			ItemIDHash:   it.ItemIDHash,
+			LeaseToken:   it.LeaseToken,
+			LogicalToken: it.LogicalToken,
+		}))
 	}
 
 	// Part 2: 25% earliest-due prevents starvation of low-priority oldest work,
@@ -1419,10 +1428,6 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 	shard, err := ssqueue.NewEmbedded(dir,
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
-		ssqueue.WithTableOptions(queueengine.TableOptions{
-			MaxKHot: 4,
-			MinKHot: 4,
-		}),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard.Close()) })
@@ -1444,6 +1449,9 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 		it := makeItem(acctID, envID, fnID, runID, jid, queue.KindEdge)
 		it.GroupID = fmt.Sprintf("payload-tag-%02d", i)
 		at := baseAt.Add(time.Duration(i) * time.Millisecond)
+		if i >= 6 {
+			at = baseAt.Add(2*time.Minute + time.Duration(i)*time.Millisecond)
+		}
 		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
 			ID:          jid,
 			FunctionID:  fnID,
@@ -1454,7 +1462,7 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 		enqueued = append(enqueued, qi)
 	}
 
-	// Advance clock so all 25 items are due, then flush & checkpoint to spill >KHot=4 into coldqueue.
+	// Flush & checkpoint so cold-routed items are durable on disk.
 	clk.Advance(time.Second)
 	ckptLSN, err := shard.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
@@ -1462,7 +1470,7 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 
 	st, err := shard.Client().Stats(ctx)
 	require.NoError(t, err)
-	require.Greater(t, st.ColdItemCount, int64(0), "expected items beyond MaxKHot=4 to spill to coldqueue")
+	require.Greater(t, st.ColdItemCount, int64(0), "expected far-future items in cold storage")
 	require.Equal(t, int64(total), st.BacklogSize)
 
 	// Locate at least one confirmed cold-spilled item and verify LoadQueueItem + ItemExists.
@@ -1563,6 +1571,12 @@ func TestSSQueue_ColdGetItemAndPeekPointer(t *testing.T) {
 	enqueued[0].LeaseID = lid
 	require.NoError(t, shard.Dequeue(ctx, enqueued[0]))
 
+	// Advance clock past the 2m direct-to-cold lead and promote due cold items
+	// before draining all remaining 24 items.
+	clk.Advance(3 * time.Minute)
+	_, err = shard.PromoteDue(ctx)
+	require.NoError(t, err)
+
 	drained := 1
 	for drained < total {
 		cw, err := shard.Client().ClaimWork(ctx, ssqueue.ClaimWorkReq{
@@ -1595,10 +1609,6 @@ func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
 	shard, err := ssqueue.NewEmbedded(dir,
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
-		ssqueue.WithTableOptions(queueengine.TableOptions{
-			MaxKHot: 4,
-			MinKHot: 4,
-		}),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard.Close()) })
@@ -1615,17 +1625,21 @@ func TestSSQueue_UnleasedMutateItemByID_HotAndCold(t *testing.T) {
 		it := makeItem(acctID, envID, fnID, ulid.Make(), rawIDs[i], queue.KindEdge)
 		it.Attempt = 2
 		it.GroupID = rawIDs[i]
+		at := baseAt.Add(time.Duration(i) * time.Millisecond)
+		if i >= 6 {
+			at = baseAt.Add(2*time.Minute + time.Duration(i)*time.Millisecond)
+		}
 		qi, err := shard.EnqueueItem(ctx, queue.QueueItem{
 			ID:          rawIDs[i],
 			FunctionID:  fnID,
 			WorkspaceID: envID,
 			Data:        it,
-		}, baseAt.Add(time.Duration(i)*time.Millisecond), queue.EnqueueOpts{})
+		}, at, queue.EnqueueOpts{})
 		require.NoError(t, err)
 		items[i] = qi
 	}
 
-	clk.Advance(time.Second)
+	clk.Advance(3 * time.Minute)
 	_, err = shard.FlushAndCheckpoint(ctx)
 	require.NoError(t, err)
 

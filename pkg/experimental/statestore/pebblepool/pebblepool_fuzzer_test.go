@@ -376,7 +376,7 @@ func newPebblePoolFuzzHarness(t *testing.T, seed int64) *pebblePoolFuzzHarness {
 }
 
 func (h *pebblePoolFuzzHarness) buildKeySpace() {
-	// Mix Queue v2 key families (0x79, 0x7A, 0x7B, 0x7C), legacy queue prefixes
+	// Mix Queue key families (0x79, 0x7A, 0x7B, 0x7C), legacy queue prefixes
 	// ('i', 'l'), and adversarial boundary keys (all-0x00, all-0xff, short ASCII).
 	keys := [][]byte{
 		{0x00},
@@ -391,17 +391,17 @@ func (h *pebblePoolFuzzHarness) buildKeySpace() {
 		[]byte("k-006"),
 		[]byte("k-007"),
 		[]byte("k-008"),
-		makeQueueV2OrderKey(1, 100, 1),
-		makeQueueV2OrderKey(1, 200, 2),
-		makeQueueV2OrderKey(2, 100, 3),
-		makeQueueV2OrderKey(math.MaxUint64, 50, 4),
-		makeQueueV2EligibilityKey(100, 1),
-		makeQueueV2EligibilityKey(200, 2),
-		makeQueueV2ItemKey(1, 10, 1),
-		makeQueueV2ItemKey(1, 10, 2),
-		makeQueueV2ItemKey(2, 20, 1),
-		makeQueueV2MetaKey(1),
-		makeQueueV2MetaKey(2),
+		makeQueueOrderKey(1, 100, 1),
+		makeQueueOrderKey(1, 200, 2),
+		makeQueueOrderKey(2, 100, 3),
+		makeQueueOrderKey(math.MaxUint64, 50, 4),
+		makeQueueEligibilityKey(100, 1),
+		makeQueueEligibilityKey(200, 2),
+		makeQueueItemKey(1, 10, 1),
+		makeQueueItemKey(1, 10, 2),
+		makeQueueItemKey(2, 20, 1),
+		makeQueueMetaKey(1),
+		makeQueueMetaKey(2),
 		append([]byte{'i'}, bytes.Repeat([]byte{0x11}, 24)...),
 		append([]byte{'l'}, bytes.Repeat([]byte{0xff}, 32)...),
 		{0xff, 0xfe},
@@ -2257,7 +2257,7 @@ func TestPebblePoolConcurrentIngestApplyReclaimRace(t *testing.T) {
 	const resKeyCount = 256
 	resKeys := make([][]byte, resKeyCount)
 	for i := range resKeyCount {
-		resKeys[i] = makeQueueV2ItemKey(1, uint64(i+1), uint64(i+1))
+		resKeys[i] = makeQueueItemKey(1, uint64(i+1), uint64(i+1))
 	}
 
 	// Goroutine 1: IngestSortedSST on pResA with PostBuildExcludeKeys racing Apply(Delete).
@@ -2361,7 +2361,7 @@ func TestPebblePoolConcurrentIngestApplyReclaimRace(t *testing.T) {
 			if rng.Intn(2) == 0 {
 				target = hB
 			}
-			k := makeQueueV2OrderKey(uint64(1+rng.Intn(8)), uint64(rng.Intn(500)), seq)
+			k := makeQueueOrderKey(uint64(1+rng.Intn(8)), uint64(rng.Intn(500)), seq)
 			v := fmt.Appendf(nil, "v-%d", seq)
 			err := target.Apply(func(w *PartitionWriter) error {
 				if rng.Intn(4) == 0 {
@@ -2632,38 +2632,38 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 			var pfx [DataPrefixLen]byte
 			copy(pfx[:], lo)
 
-			// Queue v2 0x79 (short, exact prefix, full, all-0x00, all-0xff, trailing-0xff carry).
+			// Queue 0x79 (short, exact prefix, full, all-0x00, all-0xff, trailing-0xff carry).
 			keys = append(keys,
-				EncodeDataKey(nil, pfx, []byte{QueueV2OrderFamily}),
-				EncodeDataKey(nil, pfx, []byte{QueueV2OrderFamily, 0xff, 0xff}),
-				EncodeDataKey(nil, pfx, append([]byte{QueueV2OrderFamily}, bytes.Repeat([]byte{0x00}, 8)...)),
-				EncodeDataKey(nil, pfx, append([]byte{QueueV2OrderFamily}, bytes.Repeat([]byte{0xff}, 8)...)),
-				EncodeDataKey(nil, pfx, makeQueueV2OrderKey(0, 0, 0)),
-				EncodeDataKey(nil, pfx, makeQueueV2OrderKey(math.MaxUint64, math.MaxUint64, math.MaxUint64)),
-				EncodeDataKey(nil, pfx, makeQueueV2OrderKey(0x01020304050607ff, 100, 1)),
+				EncodeDataKey(nil, pfx, []byte{QueueOrderFamily}),
+				EncodeDataKey(nil, pfx, []byte{QueueOrderFamily, 0xff, 0xff}),
+				EncodeDataKey(nil, pfx, append([]byte{QueueOrderFamily}, bytes.Repeat([]byte{0x00}, 8)...)),
+				EncodeDataKey(nil, pfx, append([]byte{QueueOrderFamily}, bytes.Repeat([]byte{0xff}, 8)...)),
+				EncodeDataKey(nil, pfx, makeQueueOrderKey(0, 0, 0)),
+				EncodeDataKey(nil, pfx, makeQueueOrderKey(math.MaxUint64, math.MaxUint64, math.MaxUint64)),
+				EncodeDataKey(nil, pfx, makeQueueOrderKey(0x01020304050607ff, 100, 1)),
 			)
-			// Queue v2 0x7A (Eligibility).
+			// Queue 0x7A (Eligibility).
 			keys = append(keys,
-				EncodeDataKey(nil, pfx, makeQueueV2EligibilityKey(0, 0)),
-				EncodeDataKey(nil, pfx, makeQueueV2EligibilityKey(math.MaxUint64, math.MaxUint64)),
+				EncodeDataKey(nil, pfx, makeQueueEligibilityKey(0, 0)),
+				EncodeDataKey(nil, pfx, makeQueueEligibilityKey(math.MaxUint64, math.MaxUint64)),
 			)
-			// Queue v2 0x7B (Item: short, exact prefix, full, all-0x00, all-0xff).
+			// Queue 0x7B (Item: short, exact prefix, full, all-0x00, all-0xff).
 			allFFItem := make([]byte, 1+16+8)
-			allFFItem[0] = QueueV2ItemFamily
+			allFFItem[0] = QueueItemFamily
 			for i := 1; i < len(allFFItem); i++ {
 				allFFItem[i] = 0xff
 			}
 			keys = append(keys,
-				EncodeDataKey(nil, pfx, []byte{QueueV2ItemFamily, 0x00}),
-				EncodeDataKey(nil, pfx, makeQueueV2ItemPrefix(0, 0)),
-				EncodeDataKey(nil, pfx, makeQueueV2ItemKey(0, 0, 0)),
+				EncodeDataKey(nil, pfx, []byte{QueueItemFamily, 0x00}),
+				EncodeDataKey(nil, pfx, makeQueueItemPrefix(0, 0)),
+				EncodeDataKey(nil, pfx, makeQueueItemKey(0, 0, 0)),
 				EncodeDataKey(nil, pfx, allFFItem[:1+16]),
 				EncodeDataKey(nil, pfx, allFFItem),
 			)
-			// Queue v2 0x7C (Meta).
+			// Queue 0x7C (Meta).
 			keys = append(keys,
-				EncodeDataKey(nil, pfx, makeQueueV2MetaKey(0)),
-				EncodeDataKey(nil, pfx, makeQueueV2MetaKey(math.MaxUint64)),
+				EncodeDataKey(nil, pfx, makeQueueMetaKey(0)),
+				EncodeDataKey(nil, pfx, makeQueueMetaKey(math.MaxUint64)),
 			)
 			// Legacy 'l' singleton lock & 'i'..'x' prefixes (short, exact, full, all-0xff).
 			keys = append(keys,
@@ -2696,13 +2696,13 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 			}
 			keys = append(keys, k)
 		case 1:
-			// Random Queue v2 0x79 / 0x7A / 0x7B / 0x7C under random part/inc.
+			// Random Queue 0x79 / 0x7A / 0x7B / 0x7C under random part/inc.
 			pid := partIDs[rng.Intn(len(partIDs))]
 			inc := incs[rng.Intn(len(incs))]
 			lo, _ := DataLowerBound(pid, inc)
 			var pfx [DataPrefixLen]byte
 			copy(pfx[:], lo)
-			fams := []byte{QueueV2GroupFamily, QueueV2OrderFamily, QueueV2EligibilityFamily, QueueV2ItemFamily, QueueV2MetaFamily}
+			fams := []byte{QueueGroupFamily, QueueOrderFamily, QueueEligibilityFamily, QueueItemFamily, QueueMetaFamily}
 			fam := fams[rng.Intn(len(fams))]
 			lk := make([]byte, 1+rng.Intn(40))
 			lk[0] = fam
@@ -2868,12 +2868,12 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 	logicalSample := [][]byte{
 		{},
 		{0x00},
-		makeQueueV2OrderKey(1, 10, 1),
-		makeQueueV2OrderKey(math.MaxUint64, math.MaxUint64, 2),
-		makeQueueV2EligibilityKey(10, 1),
-		makeQueueV2ItemKey(1, 1, 1),
-		makeQueueV2ItemKey(math.MaxUint64, math.MaxUint64, 9),
-		makeQueueV2MetaKey(1),
+		makeQueueOrderKey(1, 10, 1),
+		makeQueueOrderKey(math.MaxUint64, math.MaxUint64, 2),
+		makeQueueEligibilityKey(10, 1),
+		makeQueueItemKey(1, 1, 1),
+		makeQueueItemKey(math.MaxUint64, math.MaxUint64, 9),
+		makeQueueMetaKey(1),
 		append([]byte{'i'}, bytes.Repeat([]byte{0xff}, 24)...),
 		append([]byte{'l'}, bytes.Repeat([]byte{0xff}, 40)...),
 		{0xff, 0xff, 0xff, 0xff},
@@ -2939,13 +2939,13 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 			// SeekPrefixGE on 0x79 and 0x7B prefixes.
 			if len(exp) > 0 {
 				var pfx79 [1 + 8]byte
-				pfx79[0] = QueueV2OrderFamily
+				pfx79[0] = QueueOrderFamily
 				binary.BigEndian.PutUint64(pfx79[1:9], 1)
 				require.True(t, it.SeekPrefixGE(pfx79[:]))
-				require.Equal(t, exp[string(makeQueueV2OrderKey(1, 10, 1))], it.Value())
+				require.Equal(t, exp[string(makeQueueOrderKey(1, 10, 1))], it.Value())
 
-				require.True(t, it.SeekPrefixGE(makeQueueV2ItemPrefix(1, 1)))
-				require.Equal(t, exp[string(makeQueueV2ItemKey(1, 1, 1))], it.Value())
+				require.True(t, it.SeekPrefixGE(makeQueueItemPrefix(1, 1)))
+				require.Equal(t, exp[string(makeQueueItemKey(1, 1, 1))], it.Value())
 			}
 			require.NoError(t, it.Close())
 		}

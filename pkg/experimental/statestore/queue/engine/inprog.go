@@ -1,474 +1,522 @@
 package engine
 
 import (
+	"container/heap"
+	"math"
+	"slices"
+	"sync/atomic"
+
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
-// InProgEntry tracks one actively leased queue item in DRAM.
+// InProgEntry tracks one actively leased queue item in DRAM using strictly
+// logical identity. It never stores physical coldlog PayloadRefs so followers
+// replay lease state with zero cold payload reads and zero exact-index probes.
 type InProgEntry struct {
+	QueueID             uint64
 	Pointer             queue.PointerKey
-	ItemIDHash          queue.ItemKey
+	ItemKey             queue.ItemKey
+	EnqueueSeq          uint64
+	LastMutSeq          uint64
 	GroupID             [16]byte
 	AtMS                int64
-	EnqueueLSN          uint64
-	LastMutLSN          uint64
 	Flags               uint16
 	Attempt             uint32
 	ScavengeCount       uint32
 	ProvisionalExpiries uint32
-	ArenaHandle         ArenaHandle
 	EncodedLen          uint32
-	LeaseToken          uint64
-	LeaseVersion        uint32
-	ClaimedAtMS         int64
-	LeaseExpiresAtMS    int64
-	OwnerID             [16]byte
-	ClientIDLen         uint8
-	ClientID            [queue.MaxClientIDBytes]byte
-
-	heapIdx int          // 0-based index in inProgStore.expHeap, or -1 if not present
-	ptrPrev *InProgEntry // intrusive doubly-linked list for inProgStore.byPtrHead[Pointer]
-	ptrNext *InProgEntry // intrusive doubly-linked list for inProgStore.byPtrHead[Pointer]
-}
-
-// clientKey is a fixed-size, comparable, zero-allocation key for per-client
-// active lease and death tracking.
-type clientKey struct {
-	buf [queue.MaxClientIDBytes]byte
-	n   uint8
-}
-
-func clientKeyFromString(s string) clientKey {
-	var k clientKey
-	n := min(len(s), queue.MaxClientIDBytes)
-	copy(k.buf[:n], s[:n])
-	k.n = uint8(n)
-	return k
-}
-
-func (k clientKey) isEmpty() bool {
-	return k.n == 0
-}
-
-func (k clientKey) String() string {
-	if k.n == 0 {
-		return ""
-	}
-	return string(k.buf[:k.n])
-}
-
-func (e *InProgEntry) clientKey() clientKey {
-	return clientKey{buf: e.ClientID, n: e.ClientIDLen}
-}
-
-func (e *InProgEntry) clientIDString() string {
-	if e.ClientIDLen == 0 {
-		return ""
-	}
-	return string(e.ClientID[:e.ClientIDLen])
-}
-
-func setFixedClientID(dst *[queue.MaxClientIDBytes]byte, src []byte) uint8 {
-	n := min(len(src), queue.MaxClientIDBytes)
-	copy(dst[:n], src[:n])
-	clear(dst[n:])
-	return uint8(n)
-}
-
-// ExpiredLease is the pure read result of DetectExpiredLeases.
-type ExpiredLease struct {
-	Pointer          queue.PointerKey
-	ItemIDHash       queue.ItemKey
-	GroupID          [16]byte
-	LeaseToken       uint64
-	LeaseVersion     uint32
+	Token               queue.LogicalLeaseToken
+	// ProvToken optionally records the original uint64 volatile provisional token
+	// when this confirmed lease originated from OpConfirmLease so batch RPCs
+	// (ConfirmLeaseBatch retry, AckLeaseBatch, UnclaimAndPark) carrying the
+	// caller's uint64 token validate identically across replicas and failovers.
+	ProvToken        uint64
+	ClaimedAtMS      int64
 	LeaseExpiresAtMS int64
-	AtMS             int64
-	EnqueueLSN       uint64
-	LastMutLSN       uint64
-	Attempt          uint32
 	ClientID         string
+	HotHandle        ArenaHandle // 0 for cold items
+	IsCold           bool
+	// BodyDirty is true when an in-place metadata mutation (such as
+	// MutateItemByID with ResetAttempt) updated InProgEntry fields without
+	// rewriting the backing Arena/coldlog body, so subsequent UnclaimAndPark
+	// or Requeue must carry the full body into the WAL.
+	BodyDirty bool
+	// Primary-local cached ItemID and ConstraintKeys populated at Claim/Confirm
+	// time so Requeue(ReplacePayload: true) skips reading old cold payloads.
+	CachedItemID         []byte
+	CachedConstraintKeys []byte
+	HasCachedMeta        bool
+	// SkipGroupRemove is set for transient recovery-only inProg leases whose
+	// earlier OpEnqueue was skipped via a future tombstone and therefore never
+	// incremented tracker.groupPtrs.
+	SkipGroupRemove bool
+	// RecoveryPreDeleted is true when applyClaimLocked reconstructed this cold
+	// lease without decrementing ColdCount because Pebble already deleted or
+	// rewrote the item ahead of checkpoint.bin.
+	RecoveryPreDeleted bool
 }
 
-// inProgStore manages InProgMap + an intrusive expiry min-heap + an intrusive
-// per-pointer doubly-linked list under QueueInProg.
-// Maintaining an exact min-heap ordered by (LeaseExpiresAtMS, ItemIDHash) lets
-// DetectExpiredLeases return nil in O(1) whenever no lease is due and visit
-// only expired leases in O(k) when leases are due.
-// Maintaining per-pointer intrusive doubly-linked lists in byPtrHead lets
-// RemoveByPointer run in O(leases_on_ptr) instead of scanning all active leases
-// on the shard.
-type inProgStore struct {
-	mu lockrank.Mutex[lockrank.QueueInProg]
+type inProgNode struct {
+	entry   InProgEntry
+	heapIdx int
+}
 
-	byID      map[queue.ItemKey]*InProgEntry
-	byPtrHead map[queue.PointerKey]*InProgEntry
-	expHeap   []*InProgEntry
+type inProgExpiryHeap []*inProgNode
+
+func (h inProgExpiryHeap) Len() int { return len(h) }
+
+func (h inProgExpiryHeap) Less(i, j int) bool {
+	if h[i].entry.LeaseExpiresAtMS != h[j].entry.LeaseExpiresAtMS {
+		return h[i].entry.LeaseExpiresAtMS < h[j].entry.LeaseExpiresAtMS
+	}
+	return h[i].entry.ItemKey.Less(h[j].entry.ItemKey)
+}
+
+func (h inProgExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+
+func (h *inProgExpiryHeap) Push(x any) {
+	n := x.(*inProgNode)
+	n.heapIdx = len(*h)
+	*h = append(*h, n)
+}
+
+func (h *inProgExpiryHeap) Pop() any {
+	last := len(*h) - 1
+	n := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	n.heapIdx = -1
+	return n
+}
+
+// inProgStore manages replicated active leases guarded by lockrank.QueueInProg.
+type inProgStore struct {
+	mu      lockrank.Mutex[lockrank.QueueInProg]
+	byID    map[queue.ItemKey]*inProgNode
+	byPtr   map[queue.PointerKey]map[queue.ItemKey]*inProgNode
+	byGroup map[[16]byte]map[queue.ItemKey]*inProgNode
+	expHeap inProgExpiryHeap
+	digest  logicalDigest
+	count   atomic.Int64
 }
 
 func newInProgStore() *inProgStore {
 	return &inProgStore{
-		byID:      make(map[queue.ItemKey]*InProgEntry),
-		byPtrHead: make(map[queue.PointerKey]*InProgEntry),
+		byID:    make(map[queue.ItemKey]*inProgNode),
+		byPtr:   make(map[queue.PointerKey]map[queue.ItemKey]*inProgNode),
+		byGroup: make(map[[16]byte]map[queue.ItemKey]*inProgNode),
 	}
 }
 
-func copyEntryValue(e *InProgEntry) InProgEntry {
-	cp := *e
-	cp.ptrPrev = nil
-	cp.ptrNext = nil
-	return cp
+func (s *inProgStore) Len() int {
+	return int(s.count.Load())
 }
 
-func (s *inProgStore) linkByPtrLocked(e *InProgEntry) {
-	head := s.byPtrHead[e.Pointer]
-	e.ptrPrev = nil
-	e.ptrNext = head
-	if head != nil {
-		head.ptrPrev = e
+func (s *inProgStore) Contains(key queue.ItemKey) bool {
+	if s.count.Load() == 0 {
+		return false
 	}
-	s.byPtrHead[e.Pointer] = e
+	s.mu.Lock()
+	_, ok := s.byID[key]
+	s.mu.Unlock()
+	return ok
 }
 
-func (s *inProgStore) unlinkByPtrLocked(e *InProgEntry) {
-	prev := e.ptrPrev
-	next := e.ptrNext
-	if prev != nil {
-		prev.ptrNext = next
-	} else if s.byPtrHead[e.Pointer] == e {
-		if next != nil {
-			s.byPtrHead[e.Pointer] = next
-		} else {
-			delete(s.byPtrHead, e.Pointer)
-		}
+func (s *inProgStore) Get(key queue.ItemKey) (InProgEntry, bool) {
+	if s.count.Load() == 0 {
+		return InProgEntry{}, false
 	}
-	if next != nil {
-		next.ptrPrev = prev
+	s.mu.Lock()
+	n, ok := s.byID[key]
+	if !ok {
+		s.mu.Unlock()
+		return InProgEntry{}, false
 	}
-	e.ptrPrev = nil
-	e.ptrNext = nil
+	e := n.entry
+	s.mu.Unlock()
+	return e, true
 }
 
-func inProgHeapLess(a, b *InProgEntry) bool {
-	if a.LeaseExpiresAtMS != b.LeaseExpiresAtMS {
-		return a.LeaseExpiresAtMS < b.LeaseExpiresAtMS
+func (s *inProgStore) Validate(key queue.ItemKey, tok queue.LogicalLeaseToken) (InProgEntry, bool) {
+	s.mu.Lock()
+	n, ok := s.byID[key]
+	if !ok || n.entry.Token != tok {
+		s.mu.Unlock()
+		return InProgEntry{}, false
 	}
-	return a.ItemIDHash.Less(b.ItemIDHash)
+	e := n.entry
+	s.mu.Unlock()
+	return e, true
 }
 
-func (s *inProgStore) heapSwapLocked(i, j int) {
-	s.expHeap[i], s.expHeap[j] = s.expHeap[j], s.expHeap[i]
-	s.expHeap[i].heapIdx = i
-	s.expHeap[j].heapIdx = j
+func (s *inProgStore) ValidateRawToken(key queue.ItemKey, rawTok uint64) (InProgEntry, bool) {
+	if rawTok == 0 {
+		return InProgEntry{}, false
+	}
+	s.mu.Lock()
+	n, ok := s.byID[key]
+	if !ok || (n.entry.Token.Token != rawTok && (n.entry.ProvToken == 0 || n.entry.ProvToken != rawTok)) {
+		s.mu.Unlock()
+		return InProgEntry{}, false
+	}
+	e := n.entry
+	s.mu.Unlock()
+	return e, true
 }
 
-func (s *inProgStore) heapUpLocked(i int) {
-	for i > 0 {
-		p := (i - 1) / 2
-		if !inProgHeapLess(s.expHeap[i], s.expHeap[p]) {
-			break
-		}
-		s.heapSwapLocked(i, p)
-		i = p
-	}
-}
-
-func (s *inProgStore) heapDownLocked(i int) bool {
-	i0 := i
-	n := len(s.expHeap)
-	for {
-		left := 2*i + 1
-		if left >= n {
-			break
-		}
-		smallest := left
-		if right := left + 1; right < n && inProgHeapLess(s.expHeap[right], s.expHeap[left]) {
-			smallest = right
-		}
-		if !inProgHeapLess(s.expHeap[smallest], s.expHeap[i]) {
-			break
-		}
-		s.heapSwapLocked(i, smallest)
-		i = smallest
-	}
-	return i > i0
-}
-
-func (s *inProgStore) heapPushLocked(e *InProgEntry) {
-	idx := len(s.expHeap)
-	e.heapIdx = idx
-	s.expHeap = append(s.expHeap, e)
-	s.heapUpLocked(idx)
-}
-
-func (s *inProgStore) heapRemoveLocked(e *InProgEntry) {
-	idx := e.heapIdx
-	n := len(s.expHeap)
-	if idx < 0 || idx >= n || s.expHeap[idx] != e {
-		e.heapIdx = -1
-		return
-	}
-	last := n - 1
-	if idx != last {
-		s.heapSwapLocked(idx, last)
-	}
-	s.expHeap[last] = nil
-	s.expHeap = s.expHeap[:last]
-	e.heapIdx = -1
-	if idx < len(s.expHeap) {
-		if !s.heapDownLocked(idx) {
-			s.heapUpLocked(idx)
-		}
-	}
-}
-
-func (s *inProgStore) heapFixLocked(e *InProgEntry) {
-	idx := e.heapIdx
-	if idx < 0 || idx >= len(s.expHeap) || s.expHeap[idx] != e {
-		return
-	}
-	if !s.heapDownLocked(idx) {
-		s.heapUpLocked(idx)
-	}
-}
-
-// Put inserts or replaces an active lease in InProgMap, the expiry min-heap,
-// and the per-pointer intrusive list.
-func (s *inProgStore) Put(e *InProgEntry) (prev *InProgEntry) {
+func (s *inProgStore) Mutate(key queue.ItemKey, fn func(*InProgEntry)) (InProgEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old, exists := s.byID[e.ItemIDHash]; exists {
-		s.heapRemoveLocked(old)
-		s.unlinkByPtrLocked(old)
-		prev = old
-	}
-	s.byID[e.ItemIDHash] = e
-	s.heapPushLocked(e)
-	s.linkByPtrLocked(e)
-	return prev
-}
-
-// Get returns a value copy of the active lease for itemIDHash if present.
-func (s *inProgStore) Get(itemIDHash queue.ItemKey) (InProgEntry, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
+	n, ok := s.byID[key]
 	if !ok {
 		return InProgEntry{}, false
 	}
-	return copyEntryValue(e), true
-}
-
-// WithEntry invokes fn with a value copy of the active lease for itemIDHash
-// while QueueInProg is locked so concurrent AckLease/Cancel/Requeue cannot remove
-// the entry or free its ArenaHandle before fn finishes reading from the arena.
-func (s *inProgStore) WithEntry(itemIDHash queue.ItemKey, fn func(InProgEntry)) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok {
-		return false
-	}
-	fn(copyEntryValue(e))
-	return true
-}
-
-// WithValidatedEntry invokes fn with QueueInProg locked if itemIDHash is
-// actively leased with leaseToken.
-func (s *inProgStore) WithValidatedEntry(itemIDHash queue.ItemKey, leaseToken uint64, fn func(InProgEntry)) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok || e.LeaseToken != leaseToken {
-		return false
-	}
-	fn(copyEntryValue(e))
-	return true
-}
-
-// Validate checks that itemIDHash is leased with leaseToken and returns a copy.
-func (s *inProgStore) Validate(itemIDHash queue.ItemKey, leaseToken uint64) (InProgEntry, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok || e.LeaseToken != leaseToken {
-		return InProgEntry{}, false
-	}
-	return copyEntryValue(e), true
-}
-
-// Extend updates an active confirmed lease's expiry, LastMutLSN, and
-// LeaseVersion if leaseToken matches.
-func (s *inProgStore) Extend(itemIDHash queue.ItemKey, leaseToken uint64, newExpiresAtMS int64, lsn uint64) (found bool, matched bool, ptr queue.PointerKey) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok {
-		return false, false, queue.PointerKey{}
-	}
-	if e.LeaseToken != leaseToken {
-		return true, false, e.Pointer
-	}
-	e.LeaseExpiresAtMS = newExpiresAtMS
-	e.LeaseVersion++
-	if lsn > e.LastMutLSN {
-		e.LastMutLSN = lsn
-	}
-	s.heapFixLocked(e)
-	return true, true, e.Pointer
-}
-
-// Mutate updates an active lease in place under QueueInProg (for unleased
-// MutateItemByID updates to Attempt/Payload/LastMutLSN). Returns false if not found.
-// Callers must not change ItemIDHash or LeaseExpiresAtMS; if Pointer changes,
-// the per-pointer intrusive list is relinked automatically.
-func (s *inProgStore) Mutate(itemIDHash queue.ItemKey, fn func(*InProgEntry)) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok {
-		return false
-	}
-	oldPtr := e.Pointer
-	fn(e)
-	if e.Pointer != oldPtr {
-		newPtr := e.Pointer
-		e.Pointer = oldPtr
-		s.unlinkByPtrLocked(e)
-		e.Pointer = newPtr
-		s.linkByPtrLocked(e)
-	}
-	return true
-}
-
-// Remove deletes itemIDHash if leaseToken matches (or if requireToken is false).
-// Returns (entry, found, tokenMatched).
-func (s *inProgStore) Remove(itemIDHash queue.ItemKey, leaseToken uint64, requireToken bool) (*InProgEntry, bool, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.byID[itemIDHash]
-	if !ok {
-		return nil, false, false
-	}
-	if requireToken && e.LeaseToken != leaseToken {
-		return nil, true, false
-	}
-	delete(s.byID, itemIDHash)
-	s.heapRemoveLocked(e)
-	s.unlinkByPtrLocked(e)
-	return e, true, true
-}
-
-// RemoveByPointer deletes and returns all in-progress entries belonging to ptr
-// in O(leases_on_ptr) time.
-func (s *inProgStore) RemoveByPointer(ptr queue.PointerKey) []*InProgEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	head := s.byPtrHead[ptr]
-	if head == nil {
-		return nil
-	}
-	delete(s.byPtrHead, ptr)
-	var removed []*InProgEntry
-	for e := head; e != nil; {
-		next := e.ptrNext
-		e.ptrPrev = nil
-		e.ptrNext = nil
-		delete(s.byID, e.ItemIDHash)
-		s.heapRemoveLocked(e)
-		removed = append(removed, e)
-		e = next
-	}
-	return removed
-}
-
-// RemoveMatching atomically deletes and returns all in-progress entries
-// matching pred under a single QueueInProg lock, never exposing transient
-// removal of unrelated live leases.
-func (s *inProgStore) RemoveMatching(pred func(*InProgEntry) bool) []*InProgEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var removed []*InProgEntry
-	for id, e := range s.byID {
-		if pred(e) {
-			delete(s.byID, id)
-			s.heapRemoveLocked(e)
-			s.unlinkByPtrLocked(e)
-			removed = append(removed, e)
+	if fn != nil {
+		oldDigest := inProgEntryDigest(&n.entry)
+		oldExp := n.entry.LeaseExpiresAtMS
+		fn(&n.entry)
+		s.digest.sub(oldDigest)
+		s.digest.add(inProgEntryDigest(&n.entry))
+		if n.entry.LeaseExpiresAtMS != oldExp && n.heapIdx >= 0 && n.heapIdx < len(s.expHeap) {
+			heap.Fix(&s.expHeap, n.heapIdx)
 		}
 	}
-	return removed
+	return n.entry, true
 }
 
-// DetectExpiredLeases is a pure read (no state mutation, no clock read) that
-// returns up to maxItems leases whose LeaseExpiresAtMS <= nowMS.
-func (s *inProgStore) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLease {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := len(s.expHeap)
-	if n == 0 || maxItems <= 0 || s.expHeap[0].LeaseExpiresAtMS > nowMS {
+func (s *inProgStore) ByGroup(groupID [16]byte) []InProgEntry {
+	if groupID == ([16]byte{}) {
 		return nil
 	}
-	var batch [256]int
-	matches := earliestExpired(batch[:0], n, maxItems, func(i, j int) bool {
-		return inProgHeapLess(s.expHeap[i], s.expHeap[j])
-	}, func(i int) bool {
-		return s.expHeap[i].LeaseExpiresAtMS <= nowMS
-	})
-	out := make([]ExpiredLease, len(matches))
-	for i, idx := range matches {
-		e := s.expHeap[idx]
-		out[i] = ExpiredLease{
-			Pointer:          e.Pointer,
-			ItemIDHash:       e.ItemIDHash,
-			GroupID:          e.GroupID,
-			LeaseToken:       e.LeaseToken,
-			LeaseVersion:     e.LeaseVersion,
-			LeaseExpiresAtMS: e.LeaseExpiresAtMS,
-			AtMS:             e.AtMS,
-			EnqueueLSN:       e.EnqueueLSN,
-			LastMutLSN:       e.LastMutLSN,
-			Attempt:          e.Attempt,
-			ClientID:         e.clientIDString(),
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gm := s.byGroup[groupID]
+	if len(gm) == 0 {
+		return nil
+	}
+	out := make([]InProgEntry, 0, len(gm))
+	for _, n := range gm {
+		out = append(out, n.entry)
 	}
 	return out
 }
 
-// Snapshot returns value copies of all currently leased items (for checkpoints).
-func (s *inProgStore) Snapshot() []InProgEntry {
+func (s *inProgStore) RemoveByPointer(ptr queue.PointerKey) []InProgEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	pm := s.byPtr[ptr]
+	if len(pm) == 0 {
+		return nil
+	}
+	removed := make([]InProgEntry, 0, len(pm))
+	for _, n := range pm {
+		removed = append(removed, n.entry)
+	}
+	for i := range removed {
+		if n, ok := s.byID[removed[i].ItemKey]; ok {
+			s.deleteNodeLocked(n)
+		}
+	}
+	return removed
+}
+
+func (s *inProgStore) CountByPointer(ptr queue.PointerKey) int {
+	if s.count.Load() == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	n := len(s.byPtr[ptr])
+	s.mu.Unlock()
+	return n
+}
+
+func (s *inProgStore) CopyKeysByPointer(ptr queue.PointerKey, dst map[queue.ItemKey]struct{}) map[queue.ItemKey]struct{} {
+	if s.count.Load() == 0 {
+		return dst
+	}
+	s.mu.Lock()
+	pm := s.byPtr[ptr]
+	if len(pm) > 0 {
+		if dst == nil {
+			dst = make(map[queue.ItemKey]struct{}, len(pm))
+		}
+		for k := range pm {
+			dst[k] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+	return dst
+}
+
+func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if old, ok := s.byID[e.ItemKey]; ok {
+		prev = old.entry
+		replaced = true
+		s.unlinkNodeLocked(old)
+	}
+	n := &inProgNode{entry: e, heapIdx: -1}
+	s.byID[e.ItemKey] = n
+	pm := s.byPtr[e.Pointer]
+	if pm == nil {
+		pm = make(map[queue.ItemKey]*inProgNode)
+		s.byPtr[e.Pointer] = pm
+	}
+	pm[e.ItemKey] = n
+	if e.GroupID != ([16]byte{}) {
+		gm := s.byGroup[e.GroupID]
+		if gm == nil {
+			gm = make(map[queue.ItemKey]*inProgNode)
+			s.byGroup[e.GroupID] = gm
+		}
+		gm[e.ItemKey] = n
+	}
+	heap.Push(&s.expHeap, n)
+	s.digest.add(inProgEntryDigest(&n.entry))
+	s.count.Store(int64(len(s.byID)))
+	return prev, replaced
+}
+
+func (s *inProgStore) SetCachedMeta(key queue.ItemKey, tok queue.LogicalLeaseToken, itemID, constraintKeys []byte) {
+	s.mu.Lock()
+	if n, ok := s.byID[key]; ok && n.entry.Token == tok {
+		n.entry.CachedItemID = slices.Clone(itemID)
+		n.entry.CachedConstraintKeys = slices.Clone(constraintKeys)
+		n.entry.HasCachedMeta = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *inProgStore) MinEnqueueSeq() uint64 {
+	s.mu.Lock()
+	var minSeq uint64
+	for _, n := range s.byID {
+		if n.entry.EnqueueSeq > 0 && (minSeq == 0 || n.entry.EnqueueSeq < minSeq) {
+			minSeq = n.entry.EnqueueSeq
+		}
+	}
+	s.mu.Unlock()
+	return minSeq
+}
+
+func (s *inProgStore) ClearCachedMetaAll() {
+	s.mu.Lock()
+	for _, n := range s.byID {
+		n.entry.CachedItemID = nil
+		n.entry.CachedConstraintKeys = nil
+		n.entry.HasCachedMeta = false
+	}
+	s.mu.Unlock()
+}
+
+func (s *inProgStore) Extend(key queue.ItemKey, tok queue.LogicalLeaseToken, newExpiresAtMS int64, lastMutSeq uint64) (InProgEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n, ok := s.byID[key]
+	if !ok || n.entry.Token != tok {
+		return InProgEntry{}, false
+	}
+	oldDigest := inProgEntryDigest(&n.entry)
+	n.entry.LeaseExpiresAtMS = newExpiresAtMS
+	if lastMutSeq > n.entry.LastMutSeq {
+		n.entry.LastMutSeq = lastMutSeq
+	}
+	s.digest.sub(oldDigest)
+	s.digest.add(inProgEntryDigest(&n.entry))
+	heap.Fix(&s.expHeap, n.heapIdx)
+	return n.entry, true
+}
+
+func (s *inProgStore) Remove(key queue.ItemKey) (InProgEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n, ok := s.byID[key]
+	if !ok {
+		return InProgEntry{}, false
+	}
+	e := n.entry
+	s.deleteNodeLocked(n)
+	return e, true
+}
+
+func (s *inProgStore) RemoveIfToken(key queue.ItemKey, tok queue.LogicalLeaseToken) (InProgEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n, ok := s.byID[key]
+	if !ok || n.entry.Token != tok {
+		return InProgEntry{}, false
+	}
+	e := n.entry
+	s.deleteNodeLocked(n)
+	return e, true
+}
+
+func (s *inProgStore) RemoveByGroup(groupID [16]byte, maxSeq uint64) []InProgEntry {
+	if groupID == ([16]byte{}) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	gm := s.byGroup[groupID]
+	if len(gm) == 0 {
+		return nil
+	}
+	var removed []InProgEntry
+	for _, n := range gm {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
+		if maxSeq == 0 || n.entry.EnqueueSeq <= maxSeq {
+			removed = append(removed, n.entry)
+		}
+	}
+	for i := range removed {
+		if n, ok := s.byID[removed[i].ItemKey]; ok {
+			s.deleteNodeLocked(n)
+		}
+	}
+	return removed
+}
+
+func (s *inProgStore) RemoveByBulkCancel(scopeL4 [16]byte, startMS, endMS int64, maxSeq uint64) []InProgEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fullRange := startMS <= 0 && endMS == math.MaxInt64
+	var removed []InProgEntry
+	for _, n := range s.byID {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
+		if n.entry.Pointer.Scope.L4 != scopeL4 {
+			continue
+		}
+		if maxSeq > 0 && n.entry.EnqueueSeq > maxSeq {
+			continue
+		}
+		if !fullRange && n.entry.GroupID == ([16]byte{}) {
+			continue
+		}
+		ts := groupTimestampMS(n.entry.GroupID)
+		if ts >= startMS && ts <= endMS {
+			removed = append(removed, n.entry)
+		}
+	}
+	for i := range removed {
+		if n, ok := s.byID[removed[i].ItemKey]; ok {
+			s.deleteNodeLocked(n)
+		}
+	}
+	return removed
+}
+
+// DetectExpired returns up to maxItems leases with LeaseExpiresAtMS <= nowMS
+// in ascending (LeaseExpiresAtMS, ItemKey) order without removing them.
+func (s *inProgStore) DetectExpired(nowMS int64, maxItems int) []InProgEntry {
+	if maxItems <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.expHeap) == 0 || s.expHeap[0].entry.LeaseExpiresAtMS > nowMS {
+		return nil
+	}
+
+	// Pop expired nodes into result and push them back to preserve O(k log n)
+	// exact order without mutating live leases before Scavenge commits.
+	popped := make([]*inProgNode, 0, min(maxItems, len(s.expHeap)))
+	for len(s.expHeap) > 0 && len(popped) < maxItems && s.expHeap[0].entry.LeaseExpiresAtMS <= nowMS {
+		n := heap.Pop(&s.expHeap).(*inProgNode)
+		popped = append(popped, n)
+	}
+	out := make([]InProgEntry, len(popped))
+	for i, n := range popped {
+		out[i] = n.entry
+		heap.Push(&s.expHeap, n)
+	}
+	return out
+}
+
+func (s *inProgStore) SnapshotAll() []InProgEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	out := make([]InProgEntry, 0, len(s.byID))
-	for _, e := range s.byID {
-		out = append(out, copyEntryValue(e))
+	for _, n := range s.byID {
+		out = append(out, n.entry)
 	}
 	return out
 }
 
-// Clear empties the store and returns all removed entries so caller can free
-// their ArenaHandles.
-func (s *inProgStore) Clear() []*InProgEntry {
+func (s *inProgStore) Clear() []InProgEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]*InProgEntry, 0, len(s.byID))
-	for _, e := range s.byID {
-		e.heapIdx = -1
-		e.ptrPrev = nil
-		e.ptrNext = nil
-		out = append(out, e)
+
+	out := make([]InProgEntry, 0, len(s.byID))
+	for _, n := range s.byID {
+		out = append(out, n.entry)
 	}
 	clear(s.byID)
-	clear(s.byPtrHead)
-	clear(s.expHeap)
-	s.expHeap = s.expHeap[:0]
+	clear(s.byPtr)
+	clear(s.byGroup)
+	s.expHeap = nil
+	s.digest = logicalDigest{}
+	s.count.Store(0)
 	return out
 }
 
-// Len returns the number of currently active leases.
-func (s *inProgStore) Len() int64 {
+func (s *inProgStore) Digest() logicalDigest {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return int64(len(s.byID))
+	d := s.digest
+	s.mu.Unlock()
+	return d
+}
+
+func (s *inProgStore) RecomputeDigest() logicalDigest {
+	s.mu.Lock()
+	var d logicalDigest
+	for _, n := range s.byID {
+		d.add(inProgEntryDigest(&n.entry))
+	}
+	s.mu.Unlock()
+	return d
+}
+
+func (s *inProgStore) unlinkNodeLocked(n *inProgNode) {
+	s.digest.sub(inProgEntryDigest(&n.entry))
+	delete(s.byID, n.entry.ItemKey)
+	if pm := s.byPtr[n.entry.Pointer]; pm != nil {
+		delete(pm, n.entry.ItemKey)
+		if len(pm) == 0 {
+			delete(s.byPtr, n.entry.Pointer)
+		}
+	}
+	if n.entry.GroupID != ([16]byte{}) {
+		if gm := s.byGroup[n.entry.GroupID]; gm != nil {
+			delete(gm, n.entry.ItemKey)
+			if len(gm) == 0 {
+				delete(s.byGroup, n.entry.GroupID)
+			}
+		}
+	}
+	if n.heapIdx >= 0 && n.heapIdx < len(s.expHeap) {
+		heap.Remove(&s.expHeap, n.heapIdx)
+	}
+}
+
+func (s *inProgStore) deleteNodeLocked(n *inProgNode) {
+	s.unlinkNodeLocked(n)
+	s.count.Store(int64(len(s.byID)))
 }

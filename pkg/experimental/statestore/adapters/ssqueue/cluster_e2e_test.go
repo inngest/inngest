@@ -987,9 +987,10 @@ func TestClusterE2E_ThreeNodeTCP_SSQueue(t *testing.T) {
 		GroupScope: [16]byte(fnA),
 	})
 	require.NoError(t, err)
-	leaseExpMS, _, leaseTok := ssqueue.DecodeLeaseID(*lid)
+	leaseExpMS, _, _ := ssqueue.DecodeLeaseID(*lid)
 	require.Equal(t, storedLeased.LeaseExpiresAtMS, leaseExpMS, "LeaseID expiry must match server LeaseExpiresAtMS")
-	require.Equal(t, storedLeased.LeaseToken, leaseTok)
+	require.NotZero(t, storedLeased.LeaseToken)
+	require.True(t, storedLeased.LogicalToken.IsValid())
 
 	time.Sleep(20 * time.Millisecond)
 	extLid, err := shard.ExtendLease(ctx, qiSgl1, *lid, 20*time.Second)

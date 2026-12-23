@@ -17,7 +17,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -76,12 +75,12 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		_, statErr := os.Stat(filepath.Join(dataDir, "shard-13"))
 		require.True(t, os.IsNotExist(statErr), "unknown shard kind must not create shard directory")
 
-		// mountShardsParallel mounts a QueueShard with ReadyHub attached (not Engine/KV/Idem).
+		// mountShardsParallel mounts a QueueGroup with ReadyHub attached (not Engine/KV/Idem).
 		mounted, mountErrs, _ := n.mountShardsParallel([]ShardRow{{ShardID: 14, Kind: ShardKindQueue}})
 		require.NoError(t, mountErrs[14])
 		require.NotNil(t, mounted[14])
-		require.NotNil(t, n.QueueShard(14))
-		require.NotNil(t, n.QueueShard(14).ReadyHub())
+		require.NotNil(t, n.QueueGroup(14))
+		require.NotNil(t, n.QueueGroup(14).ReadyHub())
 		require.NotNil(t, n.Replica(14))
 		require.Equal(t, ShardKindQueue, n.Replica(14).Kind())
 		require.Nil(t, n.Engine(14))
@@ -148,9 +147,8 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 
 	t.Run("shared pebble cache between KV and Queue shards on one Node", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
-		// Budget = 32 MiB: fits 1 KV pool DB (4*4 MiB = 16 MiB) + 1 Queue (2*4 MiB = 8 MiB) + 8 MiB min block cache = 32 MiB.
-		// Adding a 2nd Queue (+8 MiB = 40 MiB) exceeds 32 MiB and must fail,
-		// whereas mounting a 2nd KV shard shares the already-open 1-DB KV pool and succeeds.
+		// Budget = 32 MiB: fits 1 KV pool DB (4*4 MiB = 16 MiB) + 1 Queue pool DB (2*4 MiB = 8 MiB) + 8 MiB min block cache = 32 MiB.
+		// Mounting a 2nd KV or Queue shard shares the already-open 1-DB pools and succeeds.
 		n, err := NewNode(NodeConfig{
 			NodeID:                      "n-shared",
 			Addr:                        "n-shared:9000",
@@ -160,6 +158,7 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			KeyTTL:                      time.Hour,
 			ClaimTTL:                    time.Hour,
 			KVPebblePoolDBs:             1,
+			QueuePebblePoolDBs:          1,
 			KVCacheBytes:                32 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
@@ -194,10 +193,10 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		n.kvCacheMu.Unlock()
 		require.Same(t, sharedCache, afterQueueCache, "KV and Queue Pebble shards must share one *pebble.Cache")
 
-		// Mounting a 2nd Queue Pebble shard exceeds combined budget (40 MiB > 32 MiB).
+		// Mounting a 2nd Queue shard shares the existing 1-DB Queue pool (still 32 MiB <= 32 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 3, Kind: ShardKindQueue}})
-		require.ErrorIs(t, mountErrs[3], statestore.ErrInvalidArg)
-		require.Nil(t, n.QueueShard(3))
+		require.NoError(t, mountErrs[3])
+		require.NotNil(t, n.QueueGroup(3))
 
 		// Mounting a 2nd KV shard shares the existing 1-DB KV pool (still 32 MiB <= 32 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 4, Kind: ShardKindKV}})
@@ -207,6 +206,32 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		kvCnt, qCnt = n.mountedPebbleCounts()
 		require.Equal(t, 1, kvCnt)
 		require.Equal(t, 1, qCnt)
+
+		// Verify opening a 2-DB Queue pool alongside a 1-DB KV pool exceeds 32 MiB (40 MiB > 32 MiB) and fails closed.
+		nTight, err := NewNode(NodeConfig{
+			NodeID:                      "n-shared-tight",
+			Addr:                        "n-shared-tight:9000",
+			Clock:                       clk,
+			WALFS:                       sim.NewSimFS(sim.NewRand(8105)),
+			ShardFSFactory:              makeQueueSimShardFSFactory(8105),
+			KeyTTL:                      time.Hour,
+			ClaimTTL:                    time.Hour,
+			KVPebblePoolDBs:             1,
+			QueuePebblePoolDBs:          2,
+			KVCacheBytes:                32 << 20,
+			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebbleFS:                  vfs.NewMem(),
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueuePebbleFS:               vfs.NewMem(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = nTight.Close() })
+		_, mountErrs, _ = nTight.mountShardsParallel([]ShardRow{{ShardID: 1, Kind: ShardKindKV}})
+		require.NoError(t, mountErrs[1])
+		_, mountErrs, _ = nTight.mountShardsParallel([]ShardRow{{ShardID: 2, Kind: ShardKindQueue}})
+		require.ErrorIs(t, mountErrs[2], statestore.ErrInvalidArg)
+		require.Nil(t, nTight.QueueGroup(2))
 	})
 
 	t.Run("reject negative QueueReadyHub limits", func(t *testing.T) {
@@ -298,18 +323,20 @@ func TestSharedPebbleCacheBudgetCountsKVPoolDBs(t *testing.T) {
 			require.NotNil(t, n.KVShard(i), "KV shard %d must be mounted", i)
 		}
 		for i := uint32(17); i <= 20; i++ {
-			require.NotNil(t, n.QueueShard(i), "Queue shard %d must be mounted", i)
+			require.NotNil(t, n.QueueGroup(i), "Queue group %d must be mounted", i)
 		}
 
-		kvDBs, queueCnt := n.mountedPebbleCounts()
+		kvDBs, queueDBs := n.mountedPebbleCounts()
 		require.Equal(t, 4, kvDBs)
-		require.Equal(t, 4, queueCnt)
+		require.Equal(t, 4, queueDBs)
 
-		// A 5th Queue shard still exceeds the exact 104 MiB budget (112 MiB > 104 MiB)
-		// and must fail closed.
+		// A 5th Queue group shares the 4-DB queue pool and mounts cleanly within 104 MiB.
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 21, Kind: ShardKindQueue}})
-		require.ErrorIs(t, mountErrs[21], statestore.ErrInvalidArg)
-		require.Nil(t, n.QueueShard(21))
+		require.NoError(t, mountErrs[21])
+		require.NotNil(t, n.QueueGroup(21))
+		kvDBs, queueDBs = n.mountedPebbleCounts()
+		require.Equal(t, 4, kvDBs)
+		require.Equal(t, 4, queueDBs)
 	})
 
 	t.Run("unopened_kv_pool_never_undercounts_and_caps_at_pool_dbs", func(t *testing.T) {
@@ -449,43 +476,12 @@ func TestSharedPebbleCacheBudgetCountsKVPoolDBs(t *testing.T) {
 	})
 }
 
-func TestNodeConfig_QueueFinalizePoolMaxBytes(t *testing.T) {
-	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
-	for _, bad := range []int64{1, 32, queueengine.MinFinalizePoolMaxBytes - 1} {
-		_, err := NewNode(NodeConfig{
-			NodeID:                    "n-bad-fin-pool",
-			Addr:                      "n-bad-fin-pool:9000",
-			Clock:                     clk,
-			WALFS:                     sim.NewSimFS(sim.NewRand(8110)),
-			ShardFSFactory:            makeQueueSimShardFSFactory(8110),
-			KeyTTL:                    time.Hour,
-			ClaimTTL:                  time.Hour,
-			QueueFinalizePoolMaxBytes: bad,
-		})
-		require.ErrorIs(t, err, statestore.ErrInvalidArg, "QueueFinalizePoolMaxBytes=%d must be rejected", bad)
-	}
-	for _, good := range []int64{0, -1, queueengine.MinFinalizePoolMaxBytes} {
-		n, err := NewNode(NodeConfig{
-			NodeID:                    "n-good-fin-pool",
-			Addr:                      "n-good-fin-pool:9000",
-			Clock:                     clk,
-			WALFS:                     sim.NewSimFS(sim.NewRand(8111)),
-			ShardFSFactory:            makeQueueSimShardFSFactory(8111),
-			KeyTTL:                    time.Hour,
-			ClaimTTL:                  time.Hour,
-			QueueFinalizePoolMaxBytes: good,
-		})
-		require.NoError(t, err, "QueueFinalizePoolMaxBytes=%d must be accepted", good)
-		require.NoError(t, n.Close())
-	}
-}
-
 type queueSimClusterOpts struct {
 	numNodes                         int
 	numQueueShards                   int
 	rf                               int
 	useMemColdIdx                    bool
-	tableOpts                        func(nodeID string, shardID uint32) queueengine.TableOptions
+	nodeArenaBudget                  func(nodeID string) int64
 	readyHubMaxEntries               int
 	readyHubMaxEntriesPerScope       int
 	readyHubOverflowProbeInterval    uint64
@@ -518,9 +514,6 @@ func makeQueueSimShardFSFactory(seedBase uint64) ShardFSFactory {
 			return nil, nil, catchupFS, nil
 		}
 		coldFS := sim.NewSimFS(sim.NewRand(base + 1))
-		if kind == ShardKindQueue {
-			coldFS.SetRequireAlignedIO(coldqueue.PageSize)
-		}
 		auxFS := sim.NewSimFS(sim.NewRand(base + 2))
 		return coldFS, auxFS, catchupFS, nil
 	}
@@ -617,10 +610,8 @@ func newQueueSimTestCluster(t *testing.T, opts queueSimClusterOpts) *queueSimTes
 		if !opts.useMemColdIdx {
 			ncfg.QueuePebbleFS = vfs.NewMem()
 		}
-		if opts.tableOpts != nil {
-			ncfg.QueueTableOpts = func(shardID uint32) queueengine.TableOptions {
-				return opts.tableOpts(nodeID, shardID)
-			}
+		if opts.nodeArenaBudget != nil {
+			ncfg.NodeQueueArenaBudgetBytes = opts.nodeArenaBudget(nodeID)
 		}
 
 		node, err := NewNode(ncfg)
@@ -660,15 +651,15 @@ func newQueueSimTestCluster(t *testing.T, opts queueSimClusterOpts) *queueSimTes
 				return false
 			}
 			rep := nodes[sr.Primary].Replica(sid)
-			qs := nodes[sr.Primary].QueueShard(sid)
-			if rep == nil || qs == nil || !rep.IsOpen() || qs.IsFenced() || qs.ReadyHub().IsResyncing() {
+			qg := nodes[sr.Primary].QueueGroup(sid)
+			if rep == nil || qg == nil || !rep.IsOpen() || qg.IsFenced() || qg.ReadyHub().IsResyncing() {
 				return false
 			}
 			for _, peer := range sr.InSync {
 				if peer == sr.Primary {
 					continue
 				}
-				if nodes[peer].Replica(sid) == nil || nodes[peer].QueueShard(sid) == nil {
+				if nodes[peer].Replica(sid) == nil || nodes[peer].QueueGroup(sid) == nil {
 					return false
 				}
 				if r := rep.Replicator(); r == nil || r.PeerAckedLSN(peer) < 1 {
@@ -795,87 +786,73 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	ptrs := findQueuePointersForShard(t, tbl, targetSID, 2)
 	ptr1, ptr2 := ptrs[0], ptrs[1]
 
-	primaryQS := tc.nodes[origPrimary].QueueShard(targetSID)
-	require.NotNil(t, primaryQS)
+	primaryQG := tc.nodes[origPrimary].QueueGroup(targetSID)
+	require.NotNil(t, primaryQG)
+	pid1, ep1 := queueGroupPartitionForScope(t, tbl, primaryQG, ptr1.Scope.L4)
+	pid2, ep2 := queueGroupPartitionForScope(t, tbl, primaryQG, ptr2.Scope.L4)
 	nowMS := tc.clk.NowMS()
 
 	// Enqueue 3 due items on ptr1, 1 due item on ptr2, and 1 future item on ptr2.
-	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
-		for i := range 3 {
-			if _, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
-				Pointer: ptr1,
-				ItemID:  fmt.Appendf(nil, "p1-item-%d", i),
-				GroupID: queueTestGroupID(uint64(100 + i)),
-				AtMS:    nowMS - 10 + int64(i),
-				Payload: fmt.Appendf(nil, "payload-p1-%d", i),
-			}); err != nil {
-				return err
-			}
-		}
-		if _, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
-			Pointer: ptr2,
-			ItemID:  []byte("p2-due-0"),
-			GroupID: queueTestGroupID(200),
-			AtMS:    nowMS,
-			Payload: []byte("payload-p2-due-0"),
-		}); err != nil {
-			return err
-		}
-		if _, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
-			Pointer: ptr2,
-			ItemID:  []byte("p2-future-1"),
-			GroupID: queueTestGroupID(201),
-			AtMS:    nowMS + 10_000,
-			Payload: []byte("payload-p2-future-1"),
-		}); err != nil {
-			return err
-		}
-		return nil
-	}))
+	for i := range 3 {
+		_, err := primaryQG.Enqueue(tc.ctx, pid1, ep1, stqueue.EnqueueReq{
+			Pointer: ptr1,
+			ItemID:  fmt.Appendf(nil, "p1-item-%d", i),
+			GroupID: queueTestGroupID(uint64(100 + i)),
+			AtMS:    nowMS - 10 + int64(i),
+			Payload: fmt.Appendf(nil, "payload-p1-%d", i),
+		})
+		require.NoError(t, err)
+	}
+	_, err := primaryQG.Enqueue(tc.ctx, pid2, ep2, stqueue.EnqueueReq{
+		Pointer: ptr2,
+		ItemID:  []byte("p2-due-0"),
+		GroupID: queueTestGroupID(200),
+		AtMS:    nowMS,
+		Payload: []byte("payload-p2-due-0"),
+	})
+	require.NoError(t, err)
+	_, err = primaryQG.Enqueue(tc.ctx, pid2, ep2, stqueue.EnqueueReq{
+		Pointer: ptr2,
+		ItemID:  []byte("p2-future-1"),
+		GroupID: queueTestGroupID(201),
+		AtMS:    nowMS + 10_000,
+		Payload: []byte("payload-p2-future-1"),
+	})
+	require.NoError(t, err)
 
 	// Verify primary ReadyHub is not resyncing and reports due ready pointers.
-	require.False(t, primaryQS.ReadyHub().IsResyncing())
-	require.True(t, primaryQS.ReadyHub().HasDueWork(tc.clk.NowMS(), 0))
+	require.False(t, primaryQG.ReadyHub().IsResyncing())
+	require.True(t, primaryQG.ReadyHub().HasDueWork(tc.clk.NowMS(), 0))
 
-	// Claim 2 items provisionally from ptr1, verify LeaseToken >> 44 == shardID,
-	// confirm both, ack the first, and leave the second actively leased.
-	var claimed []stqueue.ClaimedItem
-	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
-		resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
-			Pointer:     ptr1,
-			MaxItems:    2,
-			Provisional: true,
-			LeaseTTLMS:  2_000,
-			ClientID:    "worker-a",
-		})
-		if err != nil {
-			return err
-		}
-		claimed = resp.Items
-		return nil
-	}))
+	// Claim 2 items provisionally from ptr1, confirm both, ack the first, and leave the second actively leased.
+	claimResp, err := primaryQG.ClaimBatch(tc.ctx, pid1, ep1, queueengine.ClaimBatchReq{
+		Pointer:     ptr1,
+		MaxItems:    2,
+		Provisional: true,
+		LeaseTTLMS:  2_000,
+		ClientID:    "worker-a",
+	})
+	require.NoError(t, err)
+	claimed := claimResp.Items
 	require.Len(t, claimed, 2)
 	for _, it := range claimed {
-		require.Equal(t, uint64(targetSID), it.LeaseToken>>44, "LeaseToken top 20 bits must encode shardID")
+		require.NotZero(t, it.Token)
 	}
 
-	require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
-		for _, it := range claimed {
-			if err := qt.ConfirmLease(tc.ctx, stqueue.ConfirmLeaseReq{
-				ItemIDHash: it.ItemIDHash,
-				LeaseToken: it.LeaseToken,
-				LeaseTTLMS: 30_000,
-				ClientID:   "worker-a",
-			}); err != nil {
-				return err
-			}
-		}
-		// Ack item 0; keep item 1 actively leased across primary crash.
-		return qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
-			ItemIDHash: claimed[0].ItemIDHash,
-			LeaseToken: claimed[0].LeaseToken,
+	for _, it := range claimed {
+		_, cErr := primaryQG.ConfirmLease(tc.ctx, pid1, ep1, queueengine.ConfirmLeaseReq{
+			ItemKey:    it.ItemKey,
+			Token:      it.Token,
+			LeaseTTLMS: 30_000,
 			ClientID:   "worker-a",
 		})
+		require.NoError(t, cErr)
+	}
+	// Ack item 0; keep item 1 actively leased across primary crash.
+	require.NoError(t, primaryQG.AckLease(tc.ctx, pid1, ep1, queueengine.AckLeaseReq{
+		ItemKey:  claimed[0].ItemKey,
+		Token:    claimed[0].Token,
+		ClientID: "worker-a",
 	}))
 	activeLease := claimed[1]
 
@@ -888,151 +865,124 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 			return false
 		}
 		rep := tc.nodes[survivingFollower].Replica(targetSID)
-		qs := tc.nodes[survivingFollower].QueueShard(targetSID)
+		qg := tc.nodes[survivingFollower].QueueGroup(targetSID)
 		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary &&
-			qs != nil && !qs.IsFenced() && !qs.ReadyHub().IsResyncing()
+			qg != nil && !qg.IsFenced() && !qg.ReadyHub().IsResyncing()
 	})
 
-	newPrimaryQS := tc.nodes[survivingFollower].QueueShard(targetSID)
-	require.NotNil(t, newPrimaryQS)
-	require.False(t, newPrimaryQS.ReadyHub().IsResyncing())
+	newPrimaryQG := tc.nodes[survivingFollower].QueueGroup(targetSID)
+	require.NotNil(t, newPrimaryQG)
+	require.False(t, newPrimaryQG.ReadyHub().IsResyncing())
 
 	// ReadyHub resynced on promotion and sees due ready work (ptr1 and ptr2).
 	tc.waitUntil(3*time.Second, "new primary ReadyHub reports due work after resync", func() bool {
-		return !newPrimaryQS.ReadyHub().IsResyncing() && newPrimaryQS.ReadyHub().HasDueWork(tc.clk.NowMS(), 0)
+		return !newPrimaryQG.ReadyHub().IsResyncing() && newPrimaryQG.ReadyHub().HasDueWork(tc.clk.NowMS(), 0)
 	})
 
 	// Actively leased item survived failover; ExtendLease and AckLease succeed
 	// with the original LeaseToken on the new primary.
-	require.NoError(t, newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
-		got, err := qt.GetItem(tc.ctx, activeLease.ItemIDHash)
-		if err != nil {
-			return err
-		}
-		require.True(t, got.InProgress, "active lease must survive failover")
-		require.False(t, got.Provisional, "confirmed lease must remain confirmed after failover")
-		require.Equal(t, activeLease.LeaseToken, got.LeaseToken)
+	got, err := newPrimaryQG.GetItem(tc.ctx, pid1, ep1, activeLease.ItemKey)
+	require.NoError(t, err)
+	require.True(t, got.InProgress, "active lease must survive failover")
+	require.False(t, got.Provisional, "confirmed lease must remain confirmed after failover")
+	require.Equal(t, activeLease.Token, got.LogicalToken)
 
-		if err := qt.ExtendLease(tc.ctx, stqueue.ExtendLeaseReq{
-			ItemIDHash:    activeLease.ItemIDHash,
-			LeaseToken:    activeLease.LeaseToken,
-			NewLeaseTTLMS: 30_000,
-			ClientID:      "worker-a",
-		}); err != nil {
-			return err
-		}
-		return qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
-			ItemIDHash: activeLease.ItemIDHash,
-			LeaseToken: activeLease.LeaseToken,
-			ClientID:   "worker-a",
-		})
+	require.NoError(t, newPrimaryQG.ExtendLease(tc.ctx, pid1, ep1, queueengine.ExtendLeaseReq{
+		ItemKey:       activeLease.ItemKey,
+		Token:         activeLease.Token,
+		NewLeaseTTLMS: 30_000,
+		ClientID:      "worker-a",
+	}))
+	require.NoError(t, newPrimaryQG.AckLease(tc.ctx, pid1, ep1, queueengine.AckLeaseReq{
+		ItemKey:  activeLease.ItemKey,
+		Token:    activeLease.Token,
+		ClientID: "worker-a",
 	}))
 
 	// Remaining due items on ptr1 (1 item) and ptr2 (1 item) are claimable and ackable.
-	var rem1, rem2 []stqueue.ClaimedItem
-	require.NoError(t, newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
-		r1, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
-			Pointer:    ptr1,
-			MaxItems:   10,
-			LeaseTTLMS: 10_000,
-			ClientID:   "worker-b",
-		})
-		if err != nil {
-			return err
-		}
-		rem1 = r1.Items
-		r2, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
-			Pointer:    ptr2,
-			MaxItems:   10,
-			LeaseTTLMS: 10_000,
-			ClientID:   "worker-b",
-		})
-		if err != nil {
-			return err
-		}
-		rem2 = r2.Items
-		for _, it := range append(rem1, rem2...) {
-			require.Equal(t, uint64(targetSID), it.LeaseToken>>44)
-			if err := qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
-				ItemIDHash: it.ItemIDHash,
-				LeaseToken: it.LeaseToken,
-				ClientID:   "worker-b",
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
+	r1, err := newPrimaryQG.ClaimBatch(tc.ctx, pid1, ep1, queueengine.ClaimBatchReq{
+		Pointer:    ptr1,
+		MaxItems:   10,
+		LeaseTTLMS: 10_000,
+		ClientID:   "worker-b",
+	})
+	require.NoError(t, err)
+	rem1 := r1.Items
+	r2, err := newPrimaryQG.ClaimBatch(tc.ctx, pid2, ep2, queueengine.ClaimBatchReq{
+		Pointer:    ptr2,
+		MaxItems:   10,
+		LeaseTTLMS: 10_000,
+		ClientID:   "worker-b",
+	})
+	require.NoError(t, err)
+	rem2 := r2.Items
+	for _, it := range rem1 {
+		require.NoError(t, newPrimaryQG.AckLease(tc.ctx, pid1, ep1, queueengine.AckLeaseReq{
+			ItemKey:  it.ItemKey,
+			Token:    it.Token,
+			ClientID: "worker-b",
+		}))
+	}
+	for _, it := range rem2 {
+		require.NoError(t, newPrimaryQG.AckLease(tc.ctx, pid2, ep2, queueengine.AckLeaseReq{
+			ItemKey:  it.ItemKey,
+			Token:    it.Token,
+			ClientID: "worker-b",
+		}))
+	}
 	require.Len(t, rem1, 1)
 	require.Len(t, rem2, 1)
 	require.Equal(t, "p1-item-2", string(rem1[0].ItemID))
 	require.Equal(t, "p2-due-0", string(rem2[0].ItemID))
 
-	// Advance clock past the future item's AtMS (+10s) and verify queueLeaderLoop
-	// promotes it so it becomes claimable on the new primary.
+	// Advance clock past the future item's AtMS (+10s) and verify it becomes
+	// claimable on the new primary.
 	tc.clk.Advance(10 * time.Second)
-	tc.waitUntil(5*time.Second, "queueLeaderLoop promotes future item on new primary", func() bool {
-		var claimedFuture []stqueue.ClaimedItem
-		err := newPrimaryQS.WithTable(func(qt *queueengine.Table) error {
-			resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
-				Pointer:    ptr2,
-				MaxItems:   10,
-				LeaseTTLMS: 10_000,
-				ClientID:   "worker-b",
-			})
-			if err != nil {
-				return err
-			}
-			claimedFuture = resp.Items
-			for _, it := range claimedFuture {
-				if err := qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
-					ItemIDHash: it.ItemIDHash,
-					LeaseToken: it.LeaseToken,
-					ClientID:   "worker-b",
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
+	tc.waitUntil(5*time.Second, "future item becomes claimable on new primary", func() bool {
+		resp, cErr := newPrimaryQG.ClaimBatch(tc.ctx, pid2, ep2, queueengine.ClaimBatchReq{
+			Pointer:    ptr2,
+			MaxItems:   10,
+			LeaseTTLMS: 10_000,
+			ClientID:   "worker-b",
 		})
-		return err == nil && len(claimedFuture) == 1 && string(claimedFuture[0].ItemID) == "p2-future-1"
+		if cErr != nil || len(resp.Items) != 1 || string(resp.Items[0].ItemID) != "p2-future-1" {
+			return false
+		}
+		for _, it := range resp.Items {
+			if aErr := newPrimaryQG.AckLease(tc.ctx, pid2, ep2, queueengine.AckLeaseReq{
+				ItemKey:  it.ItemKey,
+				Token:    it.Token,
+				ClientID: "worker-b",
+			}); aErr != nil {
+				return false
+			}
+		}
+		return true
 	})
 
-	stats := newPrimaryQS.Table().Stats()
-	require.Equal(t, int64(0), stats.BacklogSize)
-	require.Equal(t, int64(0), stats.InProgCount)
+	st := newPrimaryQG.GroupStats()
+	require.Equal(t, int64(0), st.BacklogSize)
+	require.Equal(t, int64(0), st.InProgCount)
 }
 
-// TestQueueCluster3NodeFollowerArenaPressure configures a follower queue shard
-// with a tight ArenaMaxBytes, drives enough enqueues on the primary to trigger
-// transient ErrArenaFull on the follower, and verifies the follower stays
-// healthy (never diverges or enters catchup), persists + spills via the
-// generalized commitPersistLoop + per-shard applier, catches up cleanly, and
-// promotes to primary with every item intact.
+// TestQueueCluster3NodeFollowerArenaPressure configures a follower queue node
+// with a tight NodeQueueArenaBudgetBytes, drives enough enqueues on the primary
+// to trigger spilling on the follower, and verifies the follower stays healthy
+// (never diverges or enters catchup), spills to cold storage, catches up
+// cleanly, and promotes to primary with every item intact.
 func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
-	// Configure tight ArenaMaxBytes on non-n1 nodes (CmdInit places primary of
-	// shard 1 on n1 and follower on n2/n3; we assert the placement below).
+	// Configure tight NodeQueueArenaBudgetBytes on non-n1 nodes (CmdInit places
+	// primary of shard 1 on n1 and follower on n2/n3; we assert placement below).
 	tc := newQueueSimTestCluster(t, queueSimClusterOpts{
 		numNodes:       3,
 		numQueueShards: 1,
 		rf:             2,
 		useMemColdIdx:  true,
-		tableOpts: func(nodeID string, _ uint32) queueengine.TableOptions {
+		nodeArenaBudget: func(nodeID string) int64 {
 			if nodeID == "n1" {
-				return queueengine.TableOptions{
-					OverlayBytes:  4 << 20,
-					ArenaMaxBytes: 8 << 20,
-					MaxKHot:       64,
-					MinKHot:       4,
-				}
+				return 8 << 20
 			}
-			return queueengine.TableOptions{
-				OverlayBytes:   4 << 20,
-				ArenaMaxBytes:  16 << 10, // Tight arena to force ErrArenaFull on follower.
-				MaxKHot:        2,
-				MinKHot:        1,
-				L0SlotMaxBytes: 1024,
-			}
+			return 16 << 10 // Tight arena to force cold spill on follower.
 		},
 	})
 
@@ -1054,15 +1004,16 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 
 	tc.startControllerOn(followerID)
 
-	primaryQS := tc.nodes[sr.Primary].QueueShard(sid)
-	followerQS := tc.nodes[followerID].QueueShard(sid)
+	primaryQG := tc.nodes[sr.Primary].QueueGroup(sid)
+	followerQG := tc.nodes[followerID].QueueGroup(sid)
 	followerRep := tc.nodes[followerID].Replica(sid)
-	require.NotNil(t, primaryQS)
-	require.NotNil(t, followerQS)
+	require.NotNil(t, primaryQG)
+	require.NotNil(t, followerQG)
 	require.NotNil(t, followerRep)
-	require.Equal(t, int64(16<<10), followerQS.Table().ArenaMaxBytes())
+	require.Equal(t, int64(16<<10), tc.nodes[followerID].QueueArenaBudget().TotalBytes())
 
 	ptr := findQueuePointersForShard(t, tbl, sid, 1)[0]
+	pid, ep := queueGroupPartitionForScope(t, tbl, primaryQG, ptr.Scope.L4)
 	nowMS := tc.clk.NowMS()
 
 	// Drive 40 enqueues of 2 KiB payloads (~80 KiB >> 16 KiB follower arena).
@@ -1075,38 +1026,36 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 	for i := range totalItems {
 		itemID := fmt.Sprintf("arena-item-%03d", i)
 		expectedIDs[itemID] = true
-		require.NoError(t, primaryQS.WithTable(func(qt *queueengine.Table) error {
-			_, err := qt.Enqueue(tc.ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte(itemID),
-				GroupID: queueTestGroupID(uint64(1000 + i)),
-				AtMS:    nowMS + int64(i),
-				Payload: payload,
-			})
-			return err
-		}))
+		_, err := primaryQG.Enqueue(tc.ctx, pid, ep, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(itemID),
+			GroupID: queueTestGroupID(uint64(1000 + i)),
+			AtMS:    nowMS + int64(i),
+			Payload: payload,
+		})
+		require.NoError(t, err)
 		if i%5 == 4 {
 			// Advance SimClock periodically so commitPersistLoop & applier tick.
 			tc.clk.Advance(10 * time.Millisecond)
 		}
 	}
 
-	targetCommitted := primaryQS.CommittedLSN()
+	targetCommitted := primaryQG.CommittedLSN()
 	require.GreaterOrEqual(t, targetCommitted, uint64(totalItems))
 
 	// Wait for the follower's applier + generalized commitPersistLoop to persist
 	// commits, spill to cold storage, and catch up AppliedLSN cleanly.
 	tc.waitUntil(10*time.Second, "pressured follower spills and applies all committed records", func() bool {
-		return followerQS.AppliedLSN() >= targetCommitted &&
-			followerQS.LastApplyError() == nil &&
-			!followerQS.HasPendingApply()
+		return followerQG.AppliedLSN() >= targetCommitted &&
+			followerQG.LastApplyError() == nil &&
+			!followerQG.HasPendingApply()
 	})
 
 	// Follower must remain healthy and must NEVER enter catchup / divergence.
-	require.NoError(t, followerQS.UnhealthyError())
-	require.False(t, followerQS.NeedsCatchup())
+	require.NoError(t, followerQG.UnhealthyError())
+	require.False(t, followerQG.NeedsCatchup())
 	require.False(t, followerRep.NeedsCatchup())
-	require.Greater(t, followerQS.Table().Stats().ColdItemCount, int64(0),
+	require.Greater(t, followerQG.GroupStats().ColdItemCount, int64(0),
 		"follower under tight arena pressure must have spilled items to cold storage")
 
 	// Kill the primary and promote the pressured follower to primary.
@@ -1119,46 +1068,41 @@ func TestQueueCluster3NodeFollowerArenaPressure(t *testing.T) {
 		}
 		return followerRep.IsOpen() &&
 			followerRep.Mode() == ModePrimary &&
-			!followerQS.IsFenced() &&
-			!followerQS.ReadyHub().IsResyncing()
+			!followerQG.IsFenced() &&
+			!followerQG.ReadyHub().IsResyncing()
 	})
 
-	// Claim and ack every single item from the newly promoted primary (draining
-	// both hot HeadWindow and cold FIFO refills).
+	// Claim and ack every single item from the newly promoted primary.
 	seenIDs := make(map[string]bool, totalItems)
 	tc.waitUntil(10*time.Second, "all items claimed and acked on promoted follower", func() bool {
 		if len(seenIDs) == totalItems {
 			return true
 		}
-		_ = followerQS.WithTable(func(qt *queueengine.Table) error {
-			resp, err := qt.ClaimBatch(tc.ctx, stqueue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    2,
-				LookaheadMS: 5_000,
-				LeaseTTLMS:  30_000,
-				ClientID:    "worker-after-failover",
-			})
-			if err != nil {
-				return err
-			}
-			for _, it := range resp.Items {
-				require.Equal(t, uint64(sid), it.LeaseToken>>44)
-				seenIDs[string(it.ItemID)] = true
-				if err := qt.AckLease(tc.ctx, stqueue.AckLeaseReq{
-					ItemIDHash: it.ItemIDHash,
-					LeaseToken: it.LeaseToken,
-					ClientID:   "worker-after-failover",
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
+		resp, err := followerQG.ClaimBatch(tc.ctx, pid, ep, queueengine.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    2,
+			LookaheadMS: 5_000,
+			LeaseTTLMS:  30_000,
+			ClientID:    "worker-after-failover",
 		})
+		if err != nil {
+			return false
+		}
+		for _, it := range resp.Items {
+			seenIDs[string(it.ItemID)] = true
+			if err := followerQG.AckLease(tc.ctx, pid, ep, queueengine.AckLeaseReq{
+				ItemKey:  it.ItemKey,
+				Token:    it.Token,
+				ClientID: "worker-after-failover",
+			}); err != nil {
+				return false
+			}
+		}
 		return len(seenIDs) == totalItems
 	})
 
 	require.Equal(t, expectedIDs, seenIDs, "every enqueued item must survive follower arena pressure and promotion")
-	stats := followerQS.Table().Stats()
+	stats := followerQG.GroupStats()
 	require.Equal(t, int64(0), stats.BacklogSize)
 	require.Equal(t, int64(0), stats.InProgCount)
 

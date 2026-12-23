@@ -14,7 +14,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -56,10 +55,6 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 		ssqueue.WithClock(clk),
 		ssqueue.WithMaintenanceInterval(time.Hour),
 		ssqueue.WithBucketCountFunc(free4Buckets),
-		ssqueue.WithTableOptions(queueengine.TableOptions{
-			MaxKHot: 4,
-			MinKHot: 4,
-		}),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, shard.Close()) })
@@ -124,13 +119,13 @@ func TestDiagnostics_NoisyNeighborAcmeFlow(t *testing.T) {
 	}
 
 	// 3. Enqueue 2 jobs for target customer acme under a shared RunID behind the
-	//    whale backlog so both land in real coldqueue.
+	//    whale backlog, scheduled beyond direct-to-cold lead so both land in cold storage.
 	acmeRunID := ulid.Make()
 	var acmeJobs []queue.QueueItem
 	for i := range 2 {
 		enqSeq++
 		qi := makeKeyedQueueItem(acctID, envID, appID, fnID, acmeRunID, fmt.Sprintf("acme-%d", i), acmeKey)
-		enq, err := shard.EnqueueItem(ctx, qi, now.Add(time.Duration(enqSeq)*time.Millisecond), queue.EnqueueOpts{})
+		enq, err := shard.EnqueueItem(ctx, qi, now.Add(2*time.Minute+time.Duration(enqSeq)*time.Millisecond), queue.EnqueueOpts{})
 		require.NoError(t, err)
 		acmeJobs = append(acmeJobs, enq)
 	}

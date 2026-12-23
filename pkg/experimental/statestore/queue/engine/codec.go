@@ -2,1184 +2,1002 @@ package engine
 
 import (
 	"encoding/binary"
-	"errors"
+	"fmt"
+	"math"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// ErrBadPayload is returned by DecodeMutations when a WAL record is empty,
-// truncated, uses an unknown op, or violates size/structural limits.
-var ErrBadPayload = errors.New("statestore/queue: malformed mutation payload")
+// OpKind identifies one deterministic partition-scoped Queue WAL mutation.
+type OpKind uint8
 
 const (
-	mutFlagClaimConfirm      uint8 = 1 << 0
-	mutFlagHasPointer        uint8 = 1 << 2
-	mutFlagHasFlags          uint8 = 1 << 3
-	mutFlagReplacePayload    uint8 = 1 << 4
-	mutFlagSequential        uint8 = 1 << 5
-	mutFlagConfirmedScavenge uint8 = 1 << 7
-
-	// OpEnqueue-specific flags reusing bits unused by OpEnqueue.
-	mutFlagEnqueueHasAttempt      uint8 = 1 << 0
-	mutFlagEnqueueHasSingletonKey uint8 = 1 << 1
-	mutFlagEnqueueTrackSingleton  uint8 = 1 << 2
-	mutFlagEnqueueCanceled        uint8 = 1 << 3
-
-	// OpReleaseSingleton-specific flag.
-	mutFlagReleaseHasExpected uint8 = 1 << 0
-
-	// OpClaim-specific flags reusing bits unused by OpClaim.
-	mutFlagHasExpectedMutLSN uint8 = 1 << 1
-	mutFlagHasLookaheadMS    uint8 = 1 << 2
-
-	// OpRequeue-specific flags (2-byte uint16 bits field).
-	mutFlagIsScavenge              uint8  = 1 << 0
-	mutFlagHasExpectedExpiry       uint8  = 1 << 1
-	mutFlagHasExpectedLeaseVersion uint8  = 1 << 5
-	mutFlagRequeueHasAttempt       uint16 = 1 << 8
-	mutFlagRequeueHasSupersedeLSN  uint16 = 1 << 9
-	mutFlagRequeueDropCanceled     uint16 = 1 << 10
-
-	// opEnqueueSupersedeLSNOffset is the byte offset of SupersedeTombstoneLSN
-	// in an encoded OpEnqueue mutation.  the fields before it are op(1),
-	// ptr(PointerKeyWireLen), groupID(16), itemHash(16), atMS(8) and nowMS(8).
-	opEnqueueSupersedeLSNOffset = 1 + queue.PointerKeyWireLen + 16 + 16 + 8 + 8
-
-	// OpUnparkBucket-specific flag reusing bit 0 (unused by OpUnparkBucket).
-	mutFlagConditionalOnExpiry uint8 = 1 << 0
-
-	// OpAckLease-specific flag reusing bit 1 (unused by OpAckLease).
-	mutFlagHasIdempotencyTTL uint8 = 1 << 1
-
-	// OpSetScopePriority-specific flag.
-	mutFlagExplicit uint8 = 1 << 0
-
-	// OpMutateItemByID-specific flags.
-	mutFlagMutateDelete            uint8 = 1 << 0
-	mutFlagMutateHasAtMS           uint8 = 1 << 1
-	mutFlagMutateResetAttempt      uint8 = 1 << 2
-	mutFlagMutateHasIdempotencyTTL uint8 = 1 << 3
-	mutFlagMutateHasSnapshot       uint8 = 1 << 4
-	mutFlagMutateHasExpectedMutLSN uint8 = 1 << 5
-	mutFlagMutateUnleasedOnly      uint8 = 1 << 6
+	OpEnqueue OpKind = iota + 1
+	OpEnqueueBatch
+	OpClaim
+	OpConfirmLease
+	OpExtendLease
+	OpRequeue
+	OpAckLease
+	OpCommitLease
+	OpCancelItem
+	OpCancelGroup
+	OpBulkCancel
+	OpParkBucket
+	OpWakeGroup
+	OpScavenge
+	OpSetScopePriority
+	OpPauseScope
+	OpUnpauseScope
+	OpUnclaim
+	OpCancelPointer
+	OpMutateItemByID
+	OpReleaseSingleton
+	OpReplicaDigest
 )
 
-// mutationWireLen returns the exact encoded byte length of m.
-func mutationWireLen(m *Mutation) int {
-	switch m.Op {
-	case OpEnqueue:
-		// op(1) + ptr(84) + groupID(16) + itemHash(16) + atMS(8) + nowMS(8) + supersedeTombLSN(8) + flags(2) + bits(1)
-		// + idLen(2) + id + ckLen(4) + ck + plLen(4) + pl
-		// + [attempt(4) if Attempt != 0] + [singletonKeyHash(16) if HasSingletonKey]
-		n := 1 + queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 8 + 2 + 1 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
-		if m.Attempt != 0 {
-			n += 4
-		}
-		if m.HasSingletonKey {
-			n += 16
-		}
-		return n
-	case OpClaim:
-		// op(1) + ptr(84) + itemHash(16) + leaseToken(8) + leaseExp(8) + owner(16) + nowMS(8) + bits(1) + clientIDLen(1) + clientID
-		// + groupID(16) + atMS(8) + enqLSN(8) + flags(2) + attempt(4) + scavCount(4) + provExp(4)
-		// + [expectedMutLSN(8) if ExpectedMutLSN != 0] + [lookaheadMS(8) if LookaheadMS != 0]
-		cidLen := min(len(m.ClientID), queue.MaxClientIDBytes)
-		n := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
-			16 + 8 + 8 + 2 + 4 + 4 + 4
-		if m.ExpectedMutLSN != 0 {
-			n += 8
-		}
-		if m.LookaheadMS != 0 {
-			n += 8
-		}
-		return n
-	case OpExtendLease:
-		// op(1) + itemHash(16) + leaseToken(8) + leaseExp(8) + bits(1)
-		return 1 + 16 + 8 + 8 + 1
-	case OpAckLease:
-		// op(1) + itemHash(16) + leaseToken(8) + nowMS(8) + bits(1) + [idempotencyTTLMS(8) if > 0]
-		n := 1 + 16 + 8 + 8 + 1
-		if m.IdempotencyTTLMS > 0 {
-			n += 8
-		}
-		return n
-	case OpUnclaim:
-		// op(1) + ptr(84) + itemHash(16) + leaseToken(8) + atMS(8) + nowMS(8)
-		return 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 8
-	case OpRequeue:
-		// op(1) + itemHash(16) + leaseToken(8) + atMS(8) + nowMS(8) + bits(2)
-		// + [ptr(84) if HasPointer] + [flags(2) if HasFlags] + [plLen(4)+pl if ReplacePayload]
-		// + [expectedExpiresAtMS(8) if ExpectedExpiresAtMS != 0]
-		// + [expectedLeaseVersion(4) if HasExpectedLeaseVersion]
-		// + [attempt(4) if HasAttempt]
-		n := 1 + 16 + 8 + 8 + 8 + 2
-		if m.HasPointer {
-			n += queue.PointerKeyWireLen
-		}
-		if m.HasFlags {
-			n += 2
-		}
-		if m.ReplacePayload {
-			n += 4 + len(m.Payload)
-		}
-		if m.ExpectedExpiresAtMS != 0 {
-			n += 8
-		}
-		if m.HasExpectedLeaseVersion {
-			n += 4
-		}
-		if m.HasAttempt {
-			n += 4
-		}
-		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
-			n += 8
-		}
-		return n
-	case OpCancelGroup:
-		// op(1) + groupID(16)
-		return 1 + 16
-	case OpCancelItem:
-		// op(1) + ptr(84) + itemHash(16) + groupID(16)
-		return 1 + queue.PointerKeyWireLen + 16 + 16
-	case OpCancelPointer:
-		// op(1) + ptr(84)
-		return 1 + queue.PointerKeyWireLen
-	case OpBulkCancel:
-		// op(1) + groupScope(16) + startMS(8) + endMS(8)
-		return 1 + 16 + 8 + 8
-	case OpParkBucket:
-		// op(1) + ptr(84) + wakeAtMS(8) + nowMS(8)
-		return 1 + queue.PointerKeyWireLen + 8 + 8
-	case OpUnparkBucket:
-		// op(1) + groupScope(16) + nowMS(8) + bits(1) + [ptr(84) if HasPointer]
-		n := 1 + 16 + 8 + 1
-		if m.HasPointer {
-			n += queue.PointerKeyWireLen
-		}
-		return n
-	case OpSetScopePriority:
-		// op(1) + level(1) + priority(2) + version(8) + bits(1) + (ptr(84) | scopeID(16))
-		n := 1 + 1 + 2 + 8 + 1
-		if m.ScopeLevel == queue.ScopeLevelPointer {
-			n += queue.PointerKeyWireLen
-		} else {
-			n += 16
-		}
-		return n
-	case OpPauseScope, OpUnpauseScope:
-		// op(1) + level(1) + scopeID(16) + version(8)
-		return 1 + 1 + 16 + 8
-	case OpMutateItemByID:
-		// op(1) + itemHash(16) + nowMS(8) + bits(1) + [atMS(8)] + [idemTTL(8)] + [expectedMutLSN(8)] + [snapshot]
-		n := 1 + 16 + 8 + 1
-		if m.MutateHasAtMS {
-			n += 8
-		}
-		if m.IdempotencyTTLMS > 0 {
-			n += 8
-		}
-		if m.ExpectedMutLSN != 0 {
-			n += 8
-		}
-		if m.MutateHasSnapshot {
-			n += queue.PointerKeyWireLen + 16 + 8 + 2 + 4 + 4 + 4 + 2 + len(m.ItemID) + 4 + len(m.ConstraintKeys) + 4 + len(m.Payload)
-		}
-		return n
-	case OpReleaseSingleton:
-		// op(1) + scopeL4(16) + keyHash(16) + bits(1) + [expectedGroupID(16) if non-zero]
-		n := 1 + 16 + 16 + 1
-		var zero [16]byte
-		if m.GroupID != zero {
-			n += 16
-		}
-		return n
-	case OpReconcileRun:
-		// op(1) + kind(1) + groupID(16) + ptr(84) + nowMS(8) + keyCount(2) + keys(16 each)
-		return 1 + 1 + 16 + queue.PointerKeyWireLen + 8 + 2 + len(m.Payload)
-	case OpTrackerDigest:
-		// op(1) + digestLSN(8) + digest(16)
-		return 1 + 8 + 16
-	default:
-		return 1
-	}
+const (
+	walBatchVersion uint8 = 1
+	itemBodyVersion uint8 = 2
+	itemBodyHdrLen        = 1 + 2 + 4 + 4 + 4 + 16 + 2 + 2 + 4 // 39 bytes
+)
+
+// WALOp represents one logical partition-scoped queue mutation replicated inside
+// a partition.MutationEnvelope (wal.RecPartitionBatch). It carries strictly
+// logical identity and never embeds physical coldlog PayloadRefs.
+type WALOp struct {
+	Kind OpKind
+
+	NowMS int64
+
+	Pointer        queue.PointerKey
+	HasWakePointer bool
+	WakePointer    queue.PointerKey
+
+	ItemID         []byte
+	ItemKey        queue.ItemKey
+	GroupID        [16]byte
+	AtMS           int64
+	EnqueueSeq     uint64
+	Flags          uint16
+	HasFlags       bool
+	Attempt        uint32
+	HasAttempt     bool
+	PointerFlags   uint16
+	Sequential     bool
+	ConstraintKeys []byte
+	Payload        []byte
+
+	ReplacePayload    bool
+	HasCarriedPayload bool
+
+	HasToken         bool
+	Token            queue.LogicalLeaseToken
+	TokenEpoch       partition.OwnershipEpoch
+	LeaseExpiresAtMS int64
+	ClientID         string
+
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	IsScavenge          bool
+	DropItem            bool
+
+	ParkWakeAtMS int64
+
+	ScopeLevel uint8
+	ScopeID    [16]byte
+	Priority   uint16
+	Version    uint64
+	Explicit   bool
+
+	StartMS int64
+	EndMS   int64
+
+	// Extension fields encoded conditionally via opBitHasExt.
+	SingletonKeyHash   [16]byte
+	HasSingletonKey    bool
+	TrackSingleton     bool
+	FinalizeOnEmpty    bool
+	IdempotencyTTLMS   int64
+	MutateDelete       bool
+	MutateHasAtMS      bool
+	MutateResetAttempt bool
+	MutateUnleasedOnly bool
+	OldAtMS            int64
+	HasOldAtMS         bool
+	PriorityHint       uint16
+	PriorityVersion    uint64
+	PriorityScopeLevel uint8
+
+	// Items stores child OpEnqueue records for OpEnqueueBatch and OpCommitLease.
+	Items []WALOp
 }
 
-// AppendMutations encodes muts sequentially onto dst with zero allocations when
-// dst has sufficient capacity.
-func AppendMutations(dst []byte, muts []Mutation) []byte {
-	for i := range muts {
-		dst = AppendMutation(dst, &muts[i])
+// EncodeBatchOps encodes a non-empty slice of WALOp values into deterministic
+// binary format.
+func EncodeBatchOps(ops []WALOp) ([]byte, error) {
+	if len(ops) == 0 {
+		return nil, fmt.Errorf("%w: empty op batch", ErrCorruptOp)
 	}
-	return dst
+	if len(ops) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: too many ops", ErrCorruptOp)
+	}
+	estimate := 5
+	for i := range ops {
+		estimate += estimateWALOpSize(&ops[i])
+		for j := range ops[i].Items {
+			estimate += estimateWALOpSize(&ops[i].Items[j])
+		}
+	}
+	out := make([]byte, 0, estimate)
+	out = append(out, walBatchVersion)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(ops)))
+	for i := range ops {
+		var err error
+		out, err = appendWALOp(out, &ops[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-// AppendMutation encodes a single Mutation onto dst with zero allocations when
-// dst has sufficient capacity.
-func AppendMutation(dst []byte, m *Mutation) []byte {
-	var ptrBuf [queue.PointerKeyWireLen]byte
-	dst = append(dst, byte(m.Op))
-	switch m.Op {
-	case OpEnqueue:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = append(dst, m.GroupID[:]...)
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		dst = binary.LittleEndian.AppendUint64(dst, m.SupersedeTombstoneLSN)
-		dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
-		var enqBits uint8
-		if m.Sequential {
-			enqBits |= mutFlagSequential
-		}
-		if m.Attempt != 0 {
-			enqBits |= mutFlagEnqueueHasAttempt
-		}
-		if m.HasSingletonKey {
-			enqBits |= mutFlagEnqueueHasSingletonKey
-		}
-		if m.TrackSingleton {
-			enqBits |= mutFlagEnqueueTrackSingleton
-		}
-		if m.DropCanceled {
-			enqBits |= mutFlagEnqueueCanceled
-		}
-		dst = append(dst, enqBits)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.ItemID)))
-		dst = append(dst, m.ItemID...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.ConstraintKeys)))
-		dst = append(dst, m.ConstraintKeys...)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
-		dst = append(dst, m.Payload...)
-		if m.Attempt != 0 {
-			dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
-		}
-		if m.HasSingletonKey {
-			dst = append(dst, m.SingletonKeyHash[:]...)
-		}
-	case OpClaim:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LeaseExpiresAt))
-		dst = append(dst, m.OwnerID[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint8
-		if m.Confirm {
-			bits |= mutFlagClaimConfirm
-		}
-		if m.Sequential {
-			bits |= mutFlagSequential
-		}
-		if m.ExpectedMutLSN != 0 {
-			bits |= mutFlagHasExpectedMutLSN
-		}
-		if m.LookaheadMS != 0 {
-			bits |= mutFlagHasLookaheadMS
-		}
-		dst = append(dst, bits)
-		cidLen := min(len(m.ClientID), queue.MaxClientIDBytes)
-		dst = append(dst, uint8(cidLen))
-		dst = append(dst, m.ClientID[:cidLen]...)
-		dst = append(dst, m.GroupID[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, m.EnqueueLSN)
-		dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
-		dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
-		dst = binary.LittleEndian.AppendUint32(dst, m.ScavengeCount)
-		dst = binary.LittleEndian.AppendUint32(dst, m.ProvisionalExpiries)
-		if m.ExpectedMutLSN != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, m.ExpectedMutLSN)
-		}
-		if m.LookaheadMS != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LookaheadMS))
-		}
-	case OpExtendLease:
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LeaseExpiresAt))
-		dst = append(dst, 0)
-	case OpAckLease:
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint8
-		if m.IsScavenge {
-			bits |= mutFlagIsScavenge
-		}
-		if m.IdempotencyTTLMS > 0 {
-			bits |= mutFlagHasIdempotencyTTL
-		}
-		dst = append(dst, bits)
-		if m.IdempotencyTTLMS > 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.IdempotencyTTLMS))
-		}
-	case OpUnclaim:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-	case OpRequeue:
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint16
-		if m.HasPointer {
-			bits |= uint16(mutFlagHasPointer)
-		}
-		if m.HasFlags {
-			bits |= uint16(mutFlagHasFlags)
-		}
-		if m.ReplacePayload {
-			bits |= uint16(mutFlagReplacePayload)
-		}
-		if m.ConfirmedScavenge {
-			bits |= uint16(mutFlagConfirmedScavenge)
-		}
-		if m.IsScavenge {
-			bits |= uint16(mutFlagIsScavenge)
-		}
-		if m.ExpectedExpiresAtMS != 0 {
-			bits |= uint16(mutFlagHasExpectedExpiry)
-		}
-		if m.HasExpectedLeaseVersion {
-			bits |= uint16(mutFlagHasExpectedLeaseVersion)
-		}
-		if m.HasAttempt {
-			bits |= mutFlagRequeueHasAttempt
-		}
-		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
-			bits |= mutFlagRequeueHasSupersedeLSN
-		}
-		if m.DropCanceled {
-			bits |= mutFlagRequeueDropCanceled
-		}
-		dst = binary.LittleEndian.AppendUint16(dst, bits)
-		if m.HasPointer {
-			m.Pointer.EncodeCanonical(&ptrBuf)
-			dst = append(dst, ptrBuf[:]...)
-		}
-		if m.HasFlags {
-			dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
-		}
-		if m.ReplacePayload {
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
-			dst = append(dst, m.Payload...)
-		}
-		if m.ExpectedExpiresAtMS != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.ExpectedExpiresAtMS))
-		}
-		if m.HasExpectedLeaseVersion {
-			dst = binary.LittleEndian.AppendUint32(dst, m.ExpectedLeaseVersion)
-		}
-		if m.HasAttempt {
-			dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
-		}
-		if m.HasPointer || m.SupersedeTombstoneLSN != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, m.SupersedeTombstoneLSN)
-		}
-	case OpCancelGroup:
-		dst = append(dst, m.GroupID[:]...)
-	case OpCancelItem:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = append(dst, m.GroupID[:]...)
-	case OpCancelPointer:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-	case OpBulkCancel:
-		dst = append(dst, m.GroupScope[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.StartMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.EndMS))
-	case OpParkBucket:
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.WakeAtMS))
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-	case OpUnparkBucket:
-		dst = append(dst, m.GroupScope[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint8
-		if m.HasPointer {
-			bits |= mutFlagHasPointer
-		}
-		if m.ConditionalOnExpiry {
-			bits |= mutFlagConditionalOnExpiry
-		}
-		dst = append(dst, bits)
-		if m.HasPointer {
-			m.Pointer.EncodeCanonical(&ptrBuf)
-			dst = append(dst, ptrBuf[:]...)
-		}
-	case OpSetScopePriority:
-		dst = append(dst, m.ScopeLevel)
-		dst = binary.LittleEndian.AppendUint16(dst, m.Priority)
-		dst = binary.LittleEndian.AppendUint64(dst, m.PriorityVersion)
-		var bits uint8
-		if m.Explicit {
-			bits |= mutFlagExplicit
-		}
-		dst = append(dst, bits)
-		if m.ScopeLevel == queue.ScopeLevelPointer {
-			m.Pointer.EncodeCanonical(&ptrBuf)
-			dst = append(dst, ptrBuf[:]...)
-		} else {
-			dst = append(dst, m.ScopeID[:]...)
-		}
-	case OpPauseScope, OpUnpauseScope:
-		dst = append(dst, m.ScopeLevel)
-		dst = append(dst, m.ScopeID[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, m.PauseVersion)
-	case OpMutateItemByID:
-		dst = append(dst, m.ItemIDHash[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		var bits uint8
-		if m.MutateDelete {
-			bits |= mutFlagMutateDelete
-		}
-		if m.MutateHasAtMS {
-			bits |= mutFlagMutateHasAtMS
-		}
-		if m.MutateResetAttempt {
-			bits |= mutFlagMutateResetAttempt
-		}
-		if m.IdempotencyTTLMS > 0 {
-			bits |= mutFlagMutateHasIdempotencyTTL
-		}
-		if m.MutateHasSnapshot {
-			bits |= mutFlagMutateHasSnapshot
-		}
-		if m.ExpectedMutLSN != 0 {
-			bits |= mutFlagMutateHasExpectedMutLSN
-		}
-		if m.MutateUnleasedOnly {
-			bits |= mutFlagMutateUnleasedOnly
-		}
-		dst = append(dst, bits)
-		if m.MutateHasAtMS {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.AtMS))
-		}
-		if m.IdempotencyTTLMS > 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(m.IdempotencyTTLMS))
-		}
-		if m.ExpectedMutLSN != 0 {
-			dst = binary.LittleEndian.AppendUint64(dst, m.ExpectedMutLSN)
-		}
-		if m.MutateHasSnapshot {
-			m.Pointer.EncodeCanonical(&ptrBuf)
-			dst = append(dst, ptrBuf[:]...)
-			dst = append(dst, m.GroupID[:]...)
-			dst = binary.LittleEndian.AppendUint64(dst, m.EnqueueLSN)
-			dst = binary.LittleEndian.AppendUint16(dst, m.Flags)
-			dst = binary.LittleEndian.AppendUint32(dst, m.Attempt)
-			dst = binary.LittleEndian.AppendUint32(dst, m.ScavengeCount)
-			dst = binary.LittleEndian.AppendUint32(dst, m.ProvisionalExpiries)
-			dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.ItemID)))
-			dst = append(dst, m.ItemID...)
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.ConstraintKeys)))
-			dst = append(dst, m.ConstraintKeys...)
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.Payload)))
-			dst = append(dst, m.Payload...)
-		}
-	case OpReleaseSingleton:
-		dst = append(dst, m.GroupScope[:]...)
-		dst = append(dst, m.SingletonKeyHash[:]...)
-		var bits uint8
-		var zero [16]byte
-		if m.GroupID != zero {
-			bits |= mutFlagReleaseHasExpected
-		}
-		dst = append(dst, bits)
-		if m.GroupID != zero {
-			dst = append(dst, m.GroupID[:]...)
-		}
-	case OpReconcileRun:
-		dst = append(dst, m.ReconcileKind)
-		dst = append(dst, m.GroupID[:]...)
-		m.Pointer.EncodeCanonical(&ptrBuf)
-		dst = append(dst, ptrBuf[:]...)
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.Payload)/16))
-		dst = append(dst, m.Payload...)
-	case OpTrackerDigest:
-		dst = binary.LittleEndian.AppendUint64(dst, m.EnqueueLSN)
-		dst = append(dst, m.GroupID[:]...)
-	}
-	return dst
+// DecodeBatchOps decodes a binary WALOp batch produced by EncodeBatchOps.
+func DecodeBatchOps(raw []byte) ([]WALOp, error) {
+	return decodeBatchOps(raw, false)
 }
 
-// patchEnqueueDecision updates only the fixed fields so the queue order
-// lock need not cover the copy of the payload.
-func patchEnqueueDecision(payload []byte, opOff int, through uint64, canceled bool) {
-	pos := opOff + opEnqueueSupersedeLSNOffset
-	binary.LittleEndian.PutUint64(payload[pos:pos+8], through)
-	if canceled {
-		payload[pos+8+2] |= mutFlagEnqueueCanceled
+// ValidateEnvelopeOps checks the full WAL encoding during follower admission.
+// the follower keeps the envelope for apply, so it needs no copy of the items here.
+func ValidateEnvelopeOps(env partition.MutationEnvelope) error {
+	if err := env.Validate(); err != nil {
+		return err
 	}
-}
-
-// patchMoveDecision requires one OpRequeue with a pointer.  the last eight
-// bytes store the LSN even when the destination has no tombstone.
-func patchMoveDecision(payload []byte, through uint64, canceled bool) {
-	const flags = 1 + 16 + 8 + 8 + 8
-	binary.LittleEndian.PutUint64(payload[len(payload)-8:], through)
-	if canceled {
-		bits := binary.LittleEndian.Uint16(payload[flags:])
-		binary.LittleEndian.PutUint16(payload[flags:], bits|mutFlagRequeueDropCanceled)
+	if _, err := decodeBatchOps(env.Payload, true); err != nil {
+		return err
 	}
-}
-
-// validateMutationPayload checks one record without using the table's decode
-// buffer.  admission must report malformed records even when the overlay is full.
-func validateMutationPayload(payload []byte) error {
-	if len(payload) == 0 {
-		return ErrBadPayload
-	}
-	for len(payload) > 0 {
-		var m Mutation
-		n, ok := decodeMutation(&m, payload)
-		if !ok {
-			return ErrBadPayload
-		}
-		payload = payload[n:]
+	if n := binary.BigEndian.Uint32(env.Payload[1:5]); n != env.BatchCount {
+		return fmt.Errorf("%w: batch count %d != decoded ops %d", ErrCorruptOp, env.BatchCount, n)
 	}
 	return nil
 }
 
-// DecodeMutations decodes one WAL payload into dst with zero heap allocations
-// when dst has room. Returned byte slices reference payload directly.
-func DecodeMutations(dst []Mutation, payload []byte) ([]Mutation, error) {
-	start := len(dst)
-	if len(payload) == 0 {
-		return dst, ErrBadPayload
+func decodeBatchOps(raw []byte, validateOnly bool) ([]WALOp, error) {
+	if len(raw) < 5 {
+		return nil, fmt.Errorf("%w: truncated batch header", ErrCorruptOp)
 	}
-	for len(payload) > 0 {
-		dst = append(dst, Mutation{})
-		n, ok := decodeMutation(&dst[len(dst)-1], payload)
-		if !ok {
-			clear(dst[start:])
-			return dst[:start], ErrBadPayload
+	if raw[0] != walBatchVersion {
+		return nil, fmt.Errorf("%w: unsupported batch version %d", ErrCorruptOp, raw[0])
+	}
+	count := binary.BigEndian.Uint32(raw[1:5])
+	if count == 0 {
+		return nil, fmt.Errorf("%w: zero op count", ErrCorruptOp)
+	}
+	off := 5
+	var ops []WALOp
+	if !validateOnly {
+		ops = make([]WALOp, 0, min(int(count), 64))
+	}
+	for i := uint32(0); i < count; i++ {
+		op, nextOff, err := decodeWALOp(raw, off, 0, validateOnly)
+		if err != nil {
+			return nil, err
 		}
-		payload = payload[n:]
+		if !validateOnly {
+			ops = append(ops, op)
+		}
+		off = nextOff
 	}
-	return dst, nil
+	if off != len(raw) {
+		return nil, fmt.Errorf("%w: trailing %d bytes in batch", ErrCorruptOp, len(raw)-off)
+	}
+	return ops, nil
 }
 
-func decodeMutation(m *Mutation, p []byte) (int, bool) {
-	if len(p) < 1 {
-		return 0, false
+// EncodeEnvelope validates and wraps ops into a partition.MutationEnvelope.
+func EncodeEnvelope(
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	firstSeq partition.PartitionSeq,
+	ops []WALOp,
+) (partition.MutationEnvelope, error) {
+	payload, err := EncodeBatchOps(ops)
+	if err != nil {
+		return partition.MutationEnvelope{}, err
 	}
-	m.Op = Op(p[0])
-	off := 1
-	switch m.Op {
-	case OpEnqueue:
-		const fixed = queue.PointerKeyWireLen + 16 + 16 + 8 + 8 + 8 + 2 + 1 + 2
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.SupersedeTombstoneLSN = binary.LittleEndian.Uint64(p[off:])
-		off += 8
-		m.Flags = binary.LittleEndian.Uint16(p[off:])
-		off += 2
-		enqBits := p[off]
-		off++
-		if enqBits&^(mutFlagSequential|mutFlagEnqueueHasAttempt|mutFlagEnqueueHasSingletonKey|mutFlagEnqueueTrackSingleton|mutFlagEnqueueCanceled) != 0 {
-			return 0, false
-		}
-		m.Sequential = enqBits&mutFlagSequential != 0
-		hasAttempt := enqBits&mutFlagEnqueueHasAttempt != 0
-		m.HasSingletonKey = enqBits&mutFlagEnqueueHasSingletonKey != 0
-		m.TrackSingleton = enqBits&mutFlagEnqueueTrackSingleton != 0
-		m.DropCanceled = enqBits&mutFlagEnqueueCanceled != 0
+	env := partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: epoch,
+		FirstSeq:       firstSeq,
+		BatchCount:     uint32(len(ops)),
+		Payload:        payload,
+	}
+	if err := env.Validate(); err != nil {
+		return partition.MutationEnvelope{}, err
+	}
+	return env, nil
+}
 
-		idLen := int(binary.LittleEndian.Uint16(p[off:]))
-		off += 2
-		if idLen == 0 || idLen > queue.MaxItemIDBytes || len(p)-off < idLen+4 {
-			return 0, false
-		}
-		m.ItemID = p[off : off+idLen : off+idLen]
-		off += idLen
-		if queue.HashItemID(m.ItemID) != m.ItemIDHash {
-			return 0, false
-		}
+// ForEachStagedEnqueueItem includes child items so duplicate checks
+// can find their keys before apply.
+func ForEachStagedEnqueueItem(env partition.MutationEnvelope, fn func(itemKey queue.ItemKey, groupID [16]byte)) {
+	ForEachStagedEnqueue(env, func(op *WALOp) { fn(op.ItemKey, op.GroupID) })
+}
 
-		ckLen := int(binary.LittleEndian.Uint32(p[off:]))
-		off += 4
-		if ckLen > queue.MaxConstraintKeysBytes || len(p)-off < ckLen+4 {
-			return 0, false
+// ForEachStagedEnqueue includes child enqueues.  the next claim needs
+// to know if one of these records changes the pointer to sequential.
+func ForEachStagedEnqueue(env partition.MutationEnvelope, fn func(*WALOp)) {
+	if len(env.Payload) < 6 || env.Payload[0] != walBatchVersion {
+		return
+	}
+	// a mixed batch can start with a lease.  skip its body so a
+	// later enqueue still protects the pointer until apply.
+	for raw := env.Payload[5:]; ; {
+		if len(raw) < 5 {
+			return
+		}
+		kind := OpKind(raw[0])
+		if kind == OpEnqueue || kind == OpEnqueueBatch || kind == OpCommitLease {
+			break
+		}
+		n := binary.BigEndian.Uint32(raw[1:5])
+		if uint64(n) > uint64(len(raw)-5) {
+			return
+		}
+		raw = raw[5+int(n):]
+	}
+	ops, err := DecodeEnvelopeOps(env)
+	if err != nil {
+		return
+	}
+	for i := range ops {
+		switch ops[i].Kind {
+		case OpEnqueue:
+			fn(&ops[i])
+		case OpEnqueueBatch, OpCommitLease:
+			for j := range ops[i].Items {
+				fn(&ops[i].Items[j])
+			}
+		}
+	}
+}
+
+// EncodeWALRecord wraps env into a wal.Record of type wal.RecPartitionBatch.
+func EncodeWALRecord(shardID uint32, term uint64, env partition.MutationEnvelope) (wal.Record, error) {
+	return wal.NewPartitionBatchRecord(shardID, term, env)
+}
+
+// DecodeEnvelopeOps decodes the WALOp slice inside env.Payload and verifies
+// that len(ops) matches env.BatchCount.
+func DecodeEnvelopeOps(env partition.MutationEnvelope) ([]WALOp, error) {
+	if err := env.Validate(); err != nil {
+		return nil, err
+	}
+	ops, err := DecodeBatchOps(env.Payload)
+	if err != nil {
+		return nil, err
+	}
+	if uint32(len(ops)) != env.BatchCount {
+		return nil, fmt.Errorf("%w: batch count %d != decoded ops %d", ErrCorruptOp, env.BatchCount, len(ops))
+	}
+	return ops, nil
+}
+
+const (
+	opBitHasWakePointer uint16 = 1 << iota
+	opBitHasFlags
+	opBitHasAttempt
+	opBitSequential
+	opBitReplacePayload
+	opBitHasCarriedPayload
+	opBitHasToken
+	opBitIsScavenge
+	opBitDropItem
+	opBitExplicit
+	opBitHasTokenEpoch
+	opBitHasExt
+
+	opKnownBitsMask = opBitHasWakePointer |
+		opBitHasFlags |
+		opBitHasAttempt |
+		opBitSequential |
+		opBitReplacePayload |
+		opBitHasCarriedPayload |
+		opBitHasToken |
+		opBitIsScavenge |
+		opBitDropItem |
+		opBitExplicit |
+		opBitHasTokenEpoch |
+		opBitHasExt
+)
+
+const (
+	extBitHasSingletonKey uint16 = 1 << iota
+	extBitTrackSingleton
+	extBitFinalizeOnEmpty
+	extBitHasIdempotencyTTL
+	extBitMutateDelete
+	extBitMutateHasAtMS
+	extBitMutateResetAttempt
+	extBitMutateUnleasedOnly
+	extBitHasOldAtMS
+	extBitHasPriorityHint
+
+	extKnownBitsMask = extBitHasSingletonKey |
+		extBitTrackSingleton |
+		extBitFinalizeOnEmpty |
+		extBitHasIdempotencyTTL |
+		extBitMutateDelete |
+		extBitMutateHasAtMS |
+		extBitMutateResetAttempt |
+		extBitMutateUnleasedOnly |
+		extBitHasOldAtMS |
+		extBitHasPriorityHint
+)
+
+func estimateWALOpSize(op *WALOp) int {
+	// reserve space for the fixed fields and the usual extensions.
+	// append handles larger extensions without changing the wire format.
+	n := 176 + queue.PointerKeyWireLen + len(op.ItemID) + len(op.ConstraintKeys) + len(op.Payload) + len(op.ClientID)
+	if op.HasWakePointer {
+		n += queue.PointerKeyWireLen
+	}
+	if op.HasToken {
+		n += queue.LogicalLeaseTokenWireSize
+	}
+	return n
+}
+
+func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
+	if op.Kind < OpEnqueue || op.Kind > OpReplicaDigest {
+		return nil, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, op.Kind)
+	}
+	start := len(dst)
+	body := append(dst, byte(op.Kind), 0, 0, 0, 0)
+	var bits uint16
+	if op.HasWakePointer {
+		if op.Kind != OpWakeGroup {
+			return nil, fmt.Errorf("%w: wake pointer only valid on OpWakeGroup (kind=%d)", ErrCorruptOp, op.Kind)
+		}
+		bits |= opBitHasWakePointer
+	}
+	if op.HasFlags {
+		bits |= opBitHasFlags
+	}
+	if op.HasAttempt {
+		bits |= opBitHasAttempt
+	}
+	if op.Sequential {
+		bits |= opBitSequential
+	}
+	if op.ReplacePayload {
+		bits |= opBitReplacePayload
+	}
+	if op.HasCarriedPayload {
+		bits |= opBitHasCarriedPayload
+	}
+	if op.HasToken {
+		bits |= opBitHasToken
+	}
+	if op.IsScavenge {
+		bits |= opBitIsScavenge
+	}
+	if op.DropItem {
+		bits |= opBitDropItem
+	}
+	if op.Explicit {
+		bits |= opBitExplicit
+	}
+	if op.TokenEpoch.Valid() {
+		bits |= opBitHasTokenEpoch
+	}
+
+	var extBits uint16
+	if op.HasSingletonKey || op.Kind == OpReleaseSingleton {
+		extBits |= extBitHasSingletonKey
+	}
+	if op.TrackSingleton {
+		extBits |= extBitTrackSingleton
+	}
+	if op.FinalizeOnEmpty {
+		extBits |= extBitFinalizeOnEmpty
+	}
+	if op.IdempotencyTTLMS > 0 {
+		extBits |= extBitHasIdempotencyTTL
+	}
+	if op.MutateDelete {
+		extBits |= extBitMutateDelete
+	}
+	if op.MutateHasAtMS {
+		extBits |= extBitMutateHasAtMS
+	}
+	if op.MutateResetAttempt {
+		extBits |= extBitMutateResetAttempt
+	}
+	if op.MutateUnleasedOnly {
+		extBits |= extBitMutateUnleasedOnly
+	}
+	if op.HasOldAtMS {
+		extBits |= extBitHasOldAtMS
+	}
+	if op.PriorityHint > 0 {
+		extBits |= extBitHasPriorityHint
+	}
+	if extBits != 0 {
+		bits |= opBitHasExt
+	}
+
+	body = binary.BigEndian.AppendUint16(body, bits)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.NowMS))
+
+	var ptrBuf [queue.PointerKeyWireLen]byte
+	op.Pointer.EncodeCanonical(&ptrBuf)
+	body = append(body, ptrBuf[:]...)
+	if op.HasWakePointer {
+		op.WakePointer.EncodeCanonical(&ptrBuf)
+		body = append(body, ptrBuf[:]...)
+	}
+
+	body = appendBytes32(body, op.ItemID)
+	body = append(body, op.ItemKey[:]...)
+	body = append(body, op.GroupID[:]...)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.AtMS))
+	body = binary.BigEndian.AppendUint64(body, op.EnqueueSeq)
+	body = binary.BigEndian.AppendUint16(body, op.Flags)
+	body = binary.BigEndian.AppendUint32(body, op.Attempt)
+	body = binary.BigEndian.AppendUint16(body, op.PointerFlags)
+	body = appendBytes32(body, op.ConstraintKeys)
+	body = appendBytes32(body, op.Payload)
+
+	if op.HasToken {
+		var err error
+		body, err = queue.AppendLogicalLeaseToken(body, op.Token)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid token: %w", ErrCorruptOp, err)
+		}
+	}
+	if op.TokenEpoch.Valid() {
+		body = binary.BigEndian.AppendUint64(body, uint64(op.TokenEpoch))
+	}
+
+	body = binary.BigEndian.AppendUint64(body, uint64(op.LeaseExpiresAtMS))
+	body = appendBytes32(body, []byte(op.ClientID))
+	body = binary.BigEndian.AppendUint32(body, op.ScavengeCount)
+	body = binary.BigEndian.AppendUint32(body, op.ProvisionalExpiries)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.ParkWakeAtMS))
+	body = append(body, op.ScopeLevel)
+	body = append(body, op.ScopeID[:]...)
+	body = binary.BigEndian.AppendUint16(body, op.Priority)
+	body = binary.BigEndian.AppendUint64(body, op.Version)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.StartMS))
+	body = binary.BigEndian.AppendUint64(body, uint64(op.EndMS))
+
+	if extBits != 0 {
+		body = binary.BigEndian.AppendUint16(body, extBits)
+		if extBits&extBitHasSingletonKey != 0 {
+			body = append(body, op.SingletonKeyHash[:]...)
+		}
+		if extBits&extBitHasIdempotencyTTL != 0 {
+			body = binary.BigEndian.AppendUint64(body, uint64(op.IdempotencyTTLMS))
+		}
+		if extBits&extBitHasOldAtMS != 0 {
+			body = binary.BigEndian.AppendUint64(body, uint64(op.OldAtMS))
+		}
+		if extBits&extBitHasPriorityHint != 0 {
+			body = binary.BigEndian.AppendUint16(body, op.PriorityHint)
+			body = binary.BigEndian.AppendUint64(body, op.PriorityVersion)
+			body = append(body, op.PriorityScopeLevel)
+		}
+	}
+
+	body = binary.BigEndian.AppendUint32(body, uint32(len(op.Items)))
+	for i := range op.Items {
+		var err error
+		body, err = appendWALOp(body, &op.Items[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	binary.BigEndian.PutUint32(body[start+1:start+5], uint32(len(body)-start-5))
+	return body, nil
+}
+
+func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int, error) {
+	if depth > 1 {
+		return WALOp{}, 0, fmt.Errorf("%w: nested op depth exceeded", ErrCorruptOp)
+	}
+	if off+5 > len(raw) {
+		return WALOp{}, 0, fmt.Errorf("%w: truncated op header", ErrCorruptOp)
+	}
+	kind := OpKind(raw[off])
+	if kind < OpEnqueue || kind > OpReplicaDigest {
+		return WALOp{}, 0, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, kind)
+	}
+	bodyLenU := binary.BigEndian.Uint32(raw[off+1 : off+5])
+	start := off + 5
+	if uint64(bodyLenU) > uint64(len(raw)-start) {
+		return WALOp{}, 0, fmt.Errorf("%w: truncated op body", ErrCorruptOp)
+	}
+	end := start + int(bodyLenU)
+
+	b := raw[start:end:end]
+	pos := 0
+	readU16 := func() (uint16, error) {
+		if pos+2 > len(b) {
+			return 0, fmt.Errorf("%w: short u16", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint16(b[pos : pos+2])
+		pos += 2
+		return v, nil
+	}
+	readU32 := func() (uint32, error) {
+		if pos+4 > len(b) {
+			return 0, fmt.Errorf("%w: short u32", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint32(b[pos : pos+4])
+		pos += 4
+		return v, nil
+	}
+	readU64 := func() (uint64, error) {
+		if pos+8 > len(b) {
+			return 0, fmt.Errorf("%w: short u64", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint64(b[pos : pos+8])
+		pos += 8
+		return v, nil
+	}
+	readBytes := func(maxLen int) ([]byte, error) {
+		n, err := readU32()
+		if err != nil {
+			return nil, err
+		}
+		if int64(n) > int64(len(b)-pos) {
+			return nil, fmt.Errorf("%w: short bytes len=%d", ErrCorruptOp, n)
+		}
+		if maxLen > 0 && int64(n) > int64(maxLen) {
+			return nil, fmt.Errorf("%w: bytes len=%d exceeds max %d", ErrCorruptOp, n, maxLen)
+		}
+		if n == 0 || validateOnly {
+			pos += int(n)
+			return nil, nil
+		}
+		cp := make([]byte, n)
+		copy(cp, b[pos:pos+int(n)])
+		pos += int(n)
+		return cp, nil
+	}
+
+	bits, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if bits&^opKnownBitsMask != 0 {
+		return WALOp{}, 0, fmt.Errorf("%w: unknown op bits 0x%x", ErrCorruptOp, bits)
+	}
+	nowU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	if pos+queue.PointerKeyWireLen > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short pointer", ErrCorruptOp)
+	}
+	ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+	pos += queue.PointerKeyWireLen
+
+	var wakePtr queue.PointerKey
+	hasWakePtr := bits&opBitHasWakePointer != 0
+	if hasWakePtr {
+		if kind != OpWakeGroup {
+			return WALOp{}, 0, fmt.Errorf("%w: wake pointer bit invalid on op kind %d", ErrCorruptOp, kind)
+		}
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return WALOp{}, 0, fmt.Errorf("%w: short wake pointer", ErrCorruptOp)
+		}
+		wakePtr = queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		pos += queue.PointerKeyWireLen
+	}
+
+	itemID, err := readBytes(queue.MaxItemIDBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if pos+32 > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short keys", ErrCorruptOp)
+	}
+	var itemKey queue.ItemKey
+	var groupID [16]byte
+	copy(itemKey[:], b[pos:pos+16])
+	pos += 16
+	copy(groupID[:], b[pos:pos+16])
+	pos += 16
+
+	atU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	enqSeq, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	flags, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	attempt, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ptrFlags, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ck, err := readBytes(queue.MaxConstraintKeysBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	payload, err := readBytes(queue.MaxItemPayloadBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	var tok queue.LogicalLeaseToken
+	hasTok := bits&opBitHasToken != 0
+	if hasTok {
+		if pos+queue.LogicalLeaseTokenWireSize > len(b) {
+			return WALOp{}, 0, fmt.Errorf("%w: short lease token", ErrCorruptOp)
+		}
+		tok, err = queue.DecodeLogicalLeaseToken(b[pos : pos+queue.LogicalLeaseTokenWireSize])
+		if err != nil {
+			return WALOp{}, 0, fmt.Errorf("%w: %w", ErrCorruptOp, err)
+		}
+		pos += queue.LogicalLeaseTokenWireSize
+	}
+	var tokenEpoch partition.OwnershipEpoch
+	if bits&opBitHasTokenEpoch != 0 {
+		epU, epErr := readU64()
+		if epErr != nil {
+			return WALOp{}, 0, epErr
+		}
+		tokenEpoch = partition.OwnershipEpoch(epU)
+	}
+
+	expU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	clientBytes, err := readBytes(queue.MaxClientIDBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	scavCnt, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	provExp, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	parkWakeU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if pos+1+16 > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short scope", ErrCorruptOp)
+	}
+	scopeLevel := b[pos]
+	pos++
+	var scopeID [16]byte
+	copy(scopeID[:], b[pos:pos+16])
+	pos += 16
+
+	prio, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ver, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	startU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	endU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	var (
+		extBits            uint16
+		singletonKeyHash   [16]byte
+		idempotencyTTLMS   int64
+		oldAtMS            int64
+		priorityHint       uint16
+		priorityVersion    uint64
+		priorityScopeLevel uint8
+	)
+	if bits&opBitHasExt != 0 {
+		extBits, err = readU16()
+		if err != nil {
+			return WALOp{}, 0, err
+		}
+		if extBits&^extKnownBitsMask != 0 {
+			return WALOp{}, 0, fmt.Errorf("%w: unknown ext op bits 0x%x", ErrCorruptOp, extBits)
+		}
+		if extBits&extBitHasSingletonKey != 0 {
+			if pos+16 > len(b) {
+				return WALOp{}, 0, fmt.Errorf("%w: short singleton key", ErrCorruptOp)
+			}
+			copy(singletonKeyHash[:], b[pos:pos+16])
+			pos += 16
+		}
+		if extBits&extBitHasIdempotencyTTL != 0 {
+			ttlU, tErr := readU64()
+			if tErr != nil {
+				return WALOp{}, 0, tErr
+			}
+			idempotencyTTLMS = int64(ttlU)
+		}
+		if extBits&extBitHasOldAtMS != 0 {
+			oldU, oErr := readU64()
+			if oErr != nil {
+				return WALOp{}, 0, oErr
+			}
+			oldAtMS = int64(oldU)
+		}
+		if extBits&extBitHasPriorityHint != 0 {
+			priorityHint, err = readU16()
+			if err != nil {
+				return WALOp{}, 0, err
+			}
+			priorityVersion, err = readU64()
+			if err != nil {
+				return WALOp{}, 0, err
+			}
+			if pos+1 > len(b) {
+				return WALOp{}, 0, fmt.Errorf("%w: short priority scope level", ErrCorruptOp)
+			}
+			priorityScopeLevel = b[pos]
+			pos++
+		}
+	}
+
+	childCount, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if childCount > 0 && kind != OpEnqueueBatch && kind != OpCommitLease {
+		return WALOp{}, 0, fmt.Errorf("%w: unexpected child ops on kind %d", ErrCorruptOp, kind)
+	}
+	var children []WALOp
+	if childCount > 0 {
+		if !validateOnly {
+			children = make([]WALOp, 0, min(int(childCount), 64))
+		}
+		for i := uint32(0); i < childCount; i++ {
+			ch, nextPos, cerr := decodeWALOp(b, pos, depth+1, validateOnly)
+			if cerr != nil {
+				return WALOp{}, 0, cerr
+			}
+			if ch.Kind != OpEnqueue {
+				return WALOp{}, 0, fmt.Errorf("%w: invalid child op kind %d", ErrCorruptOp, ch.Kind)
+			}
+			if !validateOnly {
+				children = append(children, ch)
+			}
+			pos = nextPos
+		}
+	}
+	if pos != len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: trailing %d bytes in op", ErrCorruptOp, len(b)-pos)
+	}
+
+	if validateOnly {
+		return WALOp{Kind: kind}, end, nil
+	}
+	op := WALOp{
+		Kind:                kind,
+		NowMS:               int64(nowU),
+		Pointer:             ptr,
+		HasWakePointer:      hasWakePtr,
+		WakePointer:         wakePtr,
+		ItemID:              itemID,
+		ItemKey:             itemKey,
+		GroupID:             groupID,
+		AtMS:                int64(atU),
+		EnqueueSeq:          enqSeq,
+		Flags:               flags,
+		HasFlags:            bits&opBitHasFlags != 0,
+		Attempt:             attempt,
+		HasAttempt:          bits&opBitHasAttempt != 0,
+		PointerFlags:        ptrFlags,
+		Sequential:          bits&opBitSequential != 0,
+		ConstraintKeys:      ck,
+		Payload:             payload,
+		ReplacePayload:      bits&opBitReplacePayload != 0,
+		HasCarriedPayload:   bits&opBitHasCarriedPayload != 0,
+		HasToken:            hasTok,
+		Token:               tok,
+		TokenEpoch:          tokenEpoch,
+		LeaseExpiresAtMS:    int64(expU),
+		ClientID:            string(clientBytes),
+		ScavengeCount:       scavCnt,
+		ProvisionalExpiries: provExp,
+		IsScavenge:          bits&opBitIsScavenge != 0,
+		DropItem:            bits&opBitDropItem != 0,
+		ParkWakeAtMS:        int64(parkWakeU),
+		ScopeLevel:          scopeLevel,
+		ScopeID:             scopeID,
+		Priority:            prio,
+		Version:             ver,
+		Explicit:            bits&opBitExplicit != 0,
+		StartMS:             int64(startU),
+		EndMS:               int64(endU),
+		SingletonKeyHash:    singletonKeyHash,
+		HasSingletonKey:     extBits&extBitHasSingletonKey != 0 && kind != OpReleaseSingleton,
+		TrackSingleton:      extBits&extBitTrackSingleton != 0,
+		FinalizeOnEmpty:     extBits&extBitFinalizeOnEmpty != 0,
+		IdempotencyTTLMS:    idempotencyTTLMS,
+		MutateDelete:        extBits&extBitMutateDelete != 0,
+		MutateHasAtMS:       extBits&extBitMutateHasAtMS != 0,
+		MutateResetAttempt:  extBits&extBitMutateResetAttempt != 0,
+		MutateUnleasedOnly:  extBits&extBitMutateUnleasedOnly != 0,
+		OldAtMS:             oldAtMS,
+		HasOldAtMS:          extBits&extBitHasOldAtMS != 0,
+		PriorityHint:        priorityHint,
+		PriorityVersion:     priorityVersion,
+		PriorityScopeLevel:  priorityScopeLevel,
+		Items:               children,
+	}
+	return op, end, nil
+}
+
+func appendBytes32(dst, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
+	return append(dst, b...)
+}
+
+// itemBody is the self-describing payload envelope stored identically in hot
+// Arena slots and coldlog records so spills and cold reads share one codec.
+type itemBody struct {
+	Flags               uint16
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	GroupID             [16]byte
+	ItemID              []byte
+	ConstraintKeys      []byte
+	Payload             []byte
+}
+
+// dataLen is the number of bytes that a claim response copies from the body.
+func (b *itemBody) dataLen() int64 {
+	return int64(len(b.ItemID)) + int64(len(b.ConstraintKeys)) + int64(len(b.Payload))
+}
+
+func encodeItemBody(b itemBody) []byte {
+	idLen := min(len(b.ItemID), math.MaxUint16)
+	ckLen := min(len(b.ConstraintKeys), math.MaxUint16)
+	total := itemBodyHdrLen + idLen + ckLen + len(b.Payload)
+	buf := make([]byte, total)
+	buf[0] = itemBodyVersion
+	binary.BigEndian.PutUint16(buf[1:3], b.Flags)
+	binary.BigEndian.PutUint32(buf[3:7], b.Attempt)
+	binary.BigEndian.PutUint32(buf[7:11], b.ScavengeCount)
+	binary.BigEndian.PutUint32(buf[11:15], b.ProvisionalExpiries)
+	copy(buf[15:31], b.GroupID[:])
+	binary.BigEndian.PutUint16(buf[31:33], uint16(idLen))
+	binary.BigEndian.PutUint16(buf[33:35], uint16(ckLen))
+	binary.BigEndian.PutUint32(buf[35:39], uint32(len(b.Payload)))
+	off := itemBodyHdrLen
+	off += copy(buf[off:], b.ItemID[:idLen])
+	off += copy(buf[off:], b.ConstraintKeys[:ckLen])
+	copy(buf[off:], b.Payload)
+	return buf
+}
+
+func decodeItemBodyHeader(raw []byte) (flags uint16, groupID [16]byte, err error) {
+	if len(raw) < itemBodyHdrLen {
+		return 0, [16]byte{}, fmt.Errorf("%w: short item body len=%d", ErrCorruptOp, len(raw))
+	}
+	if raw[0] != itemBodyVersion {
+		return 0, [16]byte{}, fmt.Errorf("%w: unknown item body version %d", ErrCorruptOp, raw[0])
+	}
+	flags = binary.BigEndian.Uint16(raw[1:3])
+	copy(groupID[:], raw[15:31])
+	return flags, groupID, nil
+}
+
+func decodeItemBody(raw []byte) (itemBody, error) {
+	if len(raw) < itemBodyHdrLen {
+		return itemBody{}, fmt.Errorf("%w: short item body len=%d", ErrCorruptOp, len(raw))
+	}
+	if raw[0] != itemBodyVersion {
+		return itemBody{}, fmt.Errorf("%w: unknown item body version %d", ErrCorruptOp, raw[0])
+	}
+	flags := binary.BigEndian.Uint16(raw[1:3])
+	attempt := binary.BigEndian.Uint32(raw[3:7])
+	scavCnt := binary.BigEndian.Uint32(raw[7:11])
+	provExp := binary.BigEndian.Uint32(raw[11:15])
+	var groupID [16]byte
+	copy(groupID[:], raw[15:31])
+	idLen := int(binary.BigEndian.Uint16(raw[31:33]))
+	ckLen := int(binary.BigEndian.Uint16(raw[33:35]))
+	payLenU := binary.BigEndian.Uint32(raw[35:39])
+	if int64(itemBodyHdrLen)+int64(idLen)+int64(ckLen)+int64(payLenU) != int64(len(raw)) {
+		return itemBody{}, fmt.Errorf("%w: item body length mismatch", ErrCorruptOp)
+	}
+	payLen := int(payLenU)
+	total := idLen + ckLen + payLen
+	var itemID, ck, payload []byte
+	if total > 0 {
+		buf := make([]byte, total)
+		copy(buf, raw[itemBodyHdrLen:])
+		off := 0
+		if idLen > 0 {
+			itemID = buf[off : off+idLen : off+idLen]
+			off += idLen
 		}
 		if ckLen > 0 {
-			m.ConstraintKeys = p[off : off+ckLen : off+ckLen]
+			ck = buf[off : off+ckLen : off+ckLen]
+			off += ckLen
 		}
-		off += ckLen
-
-		plLen := int(binary.LittleEndian.Uint32(p[off:]))
-		off += 4
-		if plLen > queue.MaxItemPayloadBytes || len(p)-off < plLen {
-			return 0, false
+		if payLen > 0 {
+			payload = buf[off : off+payLen : off+payLen]
 		}
-		if plLen > 0 {
-			m.Payload = p[off : off+plLen : off+plLen]
-		}
-		off += plLen
-		if hasAttempt {
-			if len(p)-off < 4 {
-				return 0, false
-			}
-			m.Attempt = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-		}
-		if m.HasSingletonKey {
-			if len(p)-off < 16 {
-				return 0, false
-			}
-			copy(m.SingletonKeyHash[:], p[off:off+16])
-			off += 16
-		}
-		return off, true
-
-	case OpClaim:
-		const fixed = queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
-		if m.LeaseToken == 0 {
-			return 0, false
-		}
-		off += 8
-		m.LeaseExpiresAt = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		copy(m.OwnerID[:], p[off:off+16])
-		off += 16
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := p[off]
-		off++
-		if bits&^(mutFlagClaimConfirm|mutFlagSequential|mutFlagHasExpectedMutLSN|mutFlagHasLookaheadMS) != 0 {
-			return 0, false
-		}
-		m.Confirm = bits&mutFlagClaimConfirm != 0
-		m.Sequential = bits&mutFlagSequential != 0
-		hasExpectedMutLSN := bits&mutFlagHasExpectedMutLSN != 0
-		hasLookaheadMS := bits&mutFlagHasLookaheadMS != 0
-		cidLen := int(p[off])
-		off++
-		if cidLen > queue.MaxClientIDBytes || len(p)-off < cidLen {
-			return 0, false
-		}
-		if cidLen > 0 {
-			m.ClientID = p[off : off+cidLen : off+cidLen]
-			off += cidLen
-		}
-		const tailFixed = 16 + 8 + 8 + 2 + 4 + 4 + 4
-		if len(p)-off < tailFixed {
-			return 0, false
-		}
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.EnqueueLSN = binary.LittleEndian.Uint64(p[off:])
-		off += 8
-		m.Flags = binary.LittleEndian.Uint16(p[off:])
-		off += 2
-		m.Attempt = binary.LittleEndian.Uint32(p[off:])
-		off += 4
-		m.ScavengeCount = binary.LittleEndian.Uint32(p[off:])
-		off += 4
-		m.ProvisionalExpiries = binary.LittleEndian.Uint32(p[off:])
-		off += 4
-		if hasExpectedMutLSN {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.ExpectedMutLSN = binary.LittleEndian.Uint64(p[off:])
-			off += 8
-		}
-		if hasLookaheadMS {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.LookaheadMS = int64(binary.LittleEndian.Uint64(p[off:]))
-			off += 8
-		}
-		return off, true
-
-	case OpExtendLease:
-		const fixed = 16 + 8 + 8 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
-		if m.LeaseToken == 0 {
-			return 0, false
-		}
-		off += 8
-		m.LeaseExpiresAt = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := p[off]
-		off++
-		if bits != 0 {
-			return 0, false
-		}
-		return off, true
-
-	case OpAckLease:
-		const fixed = 16 + 8 + 8 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
-		if m.LeaseToken == 0 {
-			return 0, false
-		}
-		off += 8
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := p[off]
-		off++
-		if bits&^(mutFlagIsScavenge|mutFlagHasIdempotencyTTL) != 0 {
-			return 0, false
-		}
-		m.IsScavenge = bits&mutFlagIsScavenge != 0
-		if bits&mutFlagHasIdempotencyTTL != 0 {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.IdempotencyTTLMS = int64(binary.LittleEndian.Uint64(p[off:]))
-			off += 8
-			if m.IdempotencyTTLMS <= 0 {
-				return 0, false
-			}
-		}
-		return off, true
-
-	case OpUnclaim:
-		const fixed = queue.PointerKeyWireLen + 16 + 8 + 8 + 8
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
-		if m.LeaseToken == 0 {
-			return 0, false
-		}
-		off += 8
-		m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		return off, true
-
-	case OpRequeue:
-		const fixed = 16 + 8 + 8 + 8 + 2
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.LeaseToken = binary.LittleEndian.Uint64(p[off:])
-		if m.LeaseToken == 0 {
-			return 0, false
-		}
-		off += 8
-		m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := binary.LittleEndian.Uint16(p[off:])
-		off += 2
-		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) |
-			mutFlagRequeueHasAttempt | mutFlagRequeueHasSupersedeLSN | mutFlagRequeueDropCanceled
-		if bits&^allowedRequeueBits != 0 {
-			return 0, false
-		}
-		m.HasPointer = bits&uint16(mutFlagHasPointer) != 0
-		m.HasFlags = bits&uint16(mutFlagHasFlags) != 0
-		m.ReplacePayload = bits&uint16(mutFlagReplacePayload) != 0
-		m.ConfirmedScavenge = bits&uint16(mutFlagConfirmedScavenge) != 0
-		m.IsScavenge = bits&uint16(mutFlagIsScavenge) != 0
-		hasExpectedExpiry := bits&uint16(mutFlagHasExpectedExpiry) != 0
-		m.HasExpectedLeaseVersion = bits&uint16(mutFlagHasExpectedLeaseVersion) != 0
-		m.HasAttempt = bits&mutFlagRequeueHasAttempt != 0
-		hasSupersedeLSN := bits&mutFlagRequeueHasSupersedeLSN != 0
-		m.DropCanceled = bits&mutFlagRequeueDropCanceled != 0
-		if m.HasPointer {
-			if len(p)-off < queue.PointerKeyWireLen {
-				return 0, false
-			}
-			m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-			off += queue.PointerKeyWireLen
-		}
-		if m.HasFlags {
-			if len(p)-off < 2 {
-				return 0, false
-			}
-			m.Flags = binary.LittleEndian.Uint16(p[off:])
-			off += 2
-		}
-		if m.ReplacePayload {
-			if len(p)-off < 4 {
-				return 0, false
-			}
-			plLen := int(binary.LittleEndian.Uint32(p[off:]))
-			off += 4
-			if plLen > queue.MaxItemPayloadBytes || len(p)-off < plLen {
-				return 0, false
-			}
-			if plLen > 0 {
-				m.Payload = p[off : off+plLen : off+plLen]
-			}
-			off += plLen
-		}
-		if hasExpectedExpiry {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.ExpectedExpiresAtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-			off += 8
-		}
-		if m.HasExpectedLeaseVersion {
-			if len(p)-off < 4 {
-				return 0, false
-			}
-			m.ExpectedLeaseVersion = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-		}
-		if m.HasAttempt {
-			if len(p)-off < 4 {
-				return 0, false
-			}
-			m.Attempt = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-		}
-		if hasSupersedeLSN {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.SupersedeTombstoneLSN = binary.LittleEndian.Uint64(p[off:])
-			off += 8
-		}
-		return off, true
-
-	case OpCancelGroup:
-		if len(p)-off < 16 {
-			return 0, false
-		}
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		return off, true
-
-	case OpCancelItem:
-		const fixed = queue.PointerKeyWireLen + 16 + 16
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		return off, true
-
-	case OpCancelPointer:
-		if len(p)-off < queue.PointerKeyWireLen {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		return off, true
-
-	case OpBulkCancel:
-		const fixed = 16 + 8 + 8
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.GroupScope[:], p[off:off+16])
-		off += 16
-		m.StartMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.EndMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		if m.EndMS < m.StartMS {
-			return 0, false
-		}
-		return off, true
-
-	case OpParkBucket:
-		const fixed = queue.PointerKeyWireLen + 8 + 8
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		m.WakeAtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		return off, true
-
-	case OpUnparkBucket:
-		const fixed = 16 + 8 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.GroupScope[:], p[off:off+16])
-		off += 16
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := p[off]
-		off++
-		if bits&^(mutFlagHasPointer|mutFlagConditionalOnExpiry) != 0 {
-			return 0, false
-		}
-		m.HasPointer = bits&mutFlagHasPointer != 0
-		m.ConditionalOnExpiry = bits&mutFlagConditionalOnExpiry != 0
-		if m.HasPointer {
-			if len(p)-off < queue.PointerKeyWireLen {
-				return 0, false
-			}
-			m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-			off += queue.PointerKeyWireLen
-		}
-		return off, true
-
-	case OpSetScopePriority:
-		const fixed = 1 + 2 + 8 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.ScopeLevel = p[off]
-		off++
-		if !isValidPriorityLevel(m.ScopeLevel) {
-			return 0, false
-		}
-		m.Priority = binary.LittleEndian.Uint16(p[off:])
-		off += 2
-		m.PriorityVersion = binary.LittleEndian.Uint64(p[off:])
-		off += 8
-		bits := p[off]
-		off++
-		if bits&^mutFlagExplicit != 0 {
-			return 0, false
-		}
-		m.Explicit = bits&mutFlagExplicit != 0
-		if m.ScopeLevel == queue.ScopeLevelPointer {
-			if len(p)-off < queue.PointerKeyWireLen {
-				return 0, false
-			}
-			m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-			off += queue.PointerKeyWireLen
-		} else {
-			if len(p)-off < 16 {
-				return 0, false
-			}
-			copy(m.ScopeID[:], p[off:off+16])
-			off += 16
-		}
-		return off, true
-
-	case OpPauseScope, OpUnpauseScope:
-		if len(p)-off < 1+16+8 {
-			return 0, false
-		}
-		m.ScopeLevel = p[off]
-		off++
-		if !isValidScopeLevel(m.ScopeLevel) {
-			return 0, false
-		}
-		copy(m.ScopeID[:], p[off:off+16])
-		off += 16
-		m.PauseVersion = binary.LittleEndian.Uint64(p[off:])
-		off += 8
-		return off, true
-
-	case OpMutateItemByID:
-		const fixed = 16 + 8 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.ItemIDHash[:], p[off:off+16])
-		off += 16
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		bits := p[off]
-		off++
-		if bits&^(mutFlagMutateDelete|mutFlagMutateHasAtMS|mutFlagMutateResetAttempt|mutFlagMutateHasIdempotencyTTL|mutFlagMutateHasSnapshot|mutFlagMutateHasExpectedMutLSN|mutFlagMutateUnleasedOnly) != 0 {
-			return 0, false
-		}
-		m.MutateDelete = bits&mutFlagMutateDelete != 0
-		m.MutateHasAtMS = bits&mutFlagMutateHasAtMS != 0
-		m.MutateResetAttempt = bits&mutFlagMutateResetAttempt != 0
-		hasIdemTTL := bits&mutFlagMutateHasIdempotencyTTL != 0
-		m.MutateHasSnapshot = bits&mutFlagMutateHasSnapshot != 0
-		hasExpectedMutLSN := bits&mutFlagMutateHasExpectedMutLSN != 0
-		m.MutateUnleasedOnly = bits&mutFlagMutateUnleasedOnly != 0
-		if m.MutateHasAtMS {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.AtMS = int64(binary.LittleEndian.Uint64(p[off:]))
-			off += 8
-		}
-		if hasIdemTTL {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.IdempotencyTTLMS = int64(binary.LittleEndian.Uint64(p[off:]))
-			off += 8
-			if m.IdempotencyTTLMS <= 0 {
-				return 0, false
-			}
-		}
-		if hasExpectedMutLSN {
-			if len(p)-off < 8 {
-				return 0, false
-			}
-			m.ExpectedMutLSN = binary.LittleEndian.Uint64(p[off:])
-			off += 8
-		}
-		if m.MutateHasSnapshot {
-			const snapFixed = queue.PointerKeyWireLen + 16 + 8 + 2 + 4 + 4 + 4 + 2
-			if len(p)-off < snapFixed {
-				return 0, false
-			}
-			m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-			off += queue.PointerKeyWireLen
-			copy(m.GroupID[:], p[off:off+16])
-			off += 16
-			m.EnqueueLSN = binary.LittleEndian.Uint64(p[off:])
-			off += 8
-			m.Flags = binary.LittleEndian.Uint16(p[off:])
-			off += 2
-			m.Attempt = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-			m.ScavengeCount = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-			m.ProvisionalExpiries = binary.LittleEndian.Uint32(p[off:])
-			off += 4
-			idLen := int(binary.LittleEndian.Uint16(p[off:]))
-			off += 2
-			if idLen > queue.MaxItemIDBytes || len(p)-off < idLen+4 {
-				return 0, false
-			}
-			if idLen > 0 {
-				m.ItemID = p[off : off+idLen : off+idLen]
-				off += idLen
-			}
-			ckLen := int(binary.LittleEndian.Uint32(p[off:]))
-			off += 4
-			if ckLen > queue.MaxConstraintKeysBytes || len(p)-off < ckLen+4 {
-				return 0, false
-			}
-			if ckLen > 0 {
-				m.ConstraintKeys = p[off : off+ckLen : off+ckLen]
-				off += ckLen
-			}
-			plLen := int(binary.LittleEndian.Uint32(p[off:]))
-			off += 4
-			if plLen > queue.MaxItemPayloadBytes || len(p)-off < plLen {
-				return 0, false
-			}
-			if plLen > 0 {
-				m.Payload = p[off : off+plLen : off+plLen]
-				off += plLen
-			}
-		}
-		return off, true
-
-	case OpReleaseSingleton:
-		const fixed = 16 + 16 + 1
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		copy(m.GroupScope[:], p[off:off+16])
-		off += 16
-		copy(m.SingletonKeyHash[:], p[off:off+16])
-		off += 16
-		bits := p[off]
-		off++
-		if bits&^mutFlagReleaseHasExpected != 0 {
-			return 0, false
-		}
-		if bits&mutFlagReleaseHasExpected != 0 {
-			if len(p)-off < 16 {
-				return 0, false
-			}
-			copy(m.GroupID[:], p[off:off+16])
-			off += 16
-		}
-		return off, true
-
-	case OpReconcileRun:
-		const fixed = 1 + 16 + queue.PointerKeyWireLen + 8 + 2
-		if len(p)-off < fixed {
-			return 0, false
-		}
-		m.ReconcileKind = p[off]
-		off++
-		if m.ReconcileKind == 0 || m.ReconcileKind >= reconcileKindCount {
-			return 0, false
-		}
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		m.Pointer = queue.DecodePointerKey(p[off : off+queue.PointerKeyWireLen])
-		off += queue.PointerKeyWireLen
-		m.NowMS = int64(binary.LittleEndian.Uint64(p[off:]))
-		off += 8
-		n := int(binary.LittleEndian.Uint16(p[off:]))
-		off += 2
-		if n > maxReconcileKeys || len(p)-off < n*16 {
-			return 0, false
-		}
-		if m.ReconcileKind == ReconcileKindAddMissing && n%2 != 0 {
-			return 0, false
-		}
-		if n > 0 {
-			m.Payload = p[off : off+n*16 : off+n*16]
-			off += n * 16
-		}
-		return off, true
-
-	case OpTrackerDigest:
-		if len(p)-off < 8+16 {
-			return 0, false
-		}
-		m.EnqueueLSN = binary.LittleEndian.Uint64(p[off:])
-		off += 8
-		copy(m.GroupID[:], p[off:off+16])
-		off += 16
-		return off, true
-
-	default:
-		return 0, false
 	}
+	return itemBody{
+		Flags:               flags,
+		Attempt:             attempt,
+		ScavengeCount:       scavCnt,
+		ProvisionalExpiries: provExp,
+		GroupID:             groupID,
+		ItemID:              itemID,
+		ConstraintKeys:      ck,
+		Payload:             payload,
+	}, nil
+}
+
+// IsSingleEnqueueEnvelope checks the header for grouping consecutive enqueues.
+// apply still validates the complete record before it advances the partition.
+func IsSingleEnqueueEnvelope(env partition.MutationEnvelope) bool {
+	return env.BatchCount == 1 && len(env.Payload) >= 6 && env.Payload[0] == walBatchVersion &&
+		binary.BigEndian.Uint32(env.Payload[1:5]) == 1 && OpKind(env.Payload[5]) == OpEnqueue
+}
+
+// IsDrainEnvelope reports whether every op in env runs or finishes work that is
+// already in the queue.  a full disk must still admit these ops, else a finished
+// job cannot be acked and runs again when its lease expires.  an op that adds an
+// item or a new payload makes the whole envelope false.
+func IsDrainEnvelope(env partition.MutationEnvelope) bool {
+	ops, err := DecodeEnvelopeOps(env)
+	if err != nil {
+		return false
+	}
+	for i := range ops {
+		switch op := &ops[i]; op.Kind {
+		case OpClaim, OpConfirmLease, OpExtendLease, OpAckLease, OpUnclaim, OpScavenge,
+			OpCancelItem, OpCancelGroup, OpBulkCancel, OpCancelPointer,
+			OpParkBucket, OpWakeGroup, OpReleaseSingleton:
+		case OpRequeue:
+			if op.ReplacePayload {
+				return false
+			}
+		case OpCommitLease:
+			if len(op.Items) > 0 {
+				return false
+			}
+		case OpMutateItemByID:
+			if !op.MutateDelete {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

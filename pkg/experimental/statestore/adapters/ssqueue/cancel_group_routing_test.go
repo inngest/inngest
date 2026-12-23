@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -82,13 +83,15 @@ func TestCancelGroupO1RoutingAcrossMultiShardCluster(t *testing.T) {
 			recs, _ := rep.Tail().Range(1, 16<<20)
 			cancelOps := 0
 			for _, rec := range recs {
-				if rec.Type != wal.RecQueueOp {
+				if rec.Type != wal.RecPartitionBatch {
 					continue
 				}
-				muts, err := queueengine.DecodeMutations(nil, rec.Payload)
+				env, err := partition.DecodeEnvelope(rec.Payload, false)
 				require.NoError(t, err)
-				for _, m := range muts {
-					if m.Op == queueengine.OpCancelGroup {
+				ops, err := queueengine.DecodeBatchOps(env.Payload)
+				require.NoError(t, err)
+				for _, op := range ops {
+					if op.Kind == queueengine.OpCancelGroup {
 						cancelOps++
 					}
 				}

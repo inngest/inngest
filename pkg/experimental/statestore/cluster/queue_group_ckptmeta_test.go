@@ -8,7 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +37,7 @@ func (c *ckptMetaReadCounter) Open(name string) (sys.File, error) {
 func TestQueueGroupCkptMetaReadOnce(t *testing.T) {
 	ctx := context.Background()
 	clk := newOffsetWallClock()
-	qg, partIDs := openTestPipelinedQueueGroup(t, 4801, clk, queuev2.RolePrimary, false, 1)
+	qg, partIDs := openTestPipelinedQueueGroup(t, 4801, clk, queueengine.RolePrimary, false, 1)
 	pid := partIDs[0]
 	hook := &delayedQueueRepHook{primary: qg}
 	qg.SetReplicationHook(hook)

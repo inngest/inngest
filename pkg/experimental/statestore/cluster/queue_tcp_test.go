@@ -592,8 +592,8 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 
 	// Wait until survivingFollower has replicated all committed records on sid0.
 	queueTCPWaitUntil(t, 5*time.Second, "surviving follower replicated sid0", func() bool {
-		pQ := tc.nodes[oldPrimary].QueueShard(sid0)
-		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
+		pQ := tc.nodes[oldPrimary].QueueGroup(sid0)
+		fQ := tc.nodes[survivingFollower].QueueGroup(sid0)
 		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
 	})
 

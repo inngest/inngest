@@ -21,7 +21,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -49,7 +48,7 @@ type triadSingleHarness struct {
 	wc       *wal.NodeWALCoordinator
 	pool     *pebblepool.Pool
 	readPool *coldlog.ReadBufferPool
-	budget   *queuev2.ElasticArenaBudget
+	budget   *queueengine.ElasticArenaBudget
 	group    *QueueGroup
 	partIDs  []partition.PartitionID
 	hubOpts  *queueengine.ReadyHubOptions
@@ -130,7 +129,7 @@ func (h *triadSingleHarness) open(initParts bool) {
 		MaxTenantBytes: 2 << 20,
 	})
 	require.NoError(h.t, err)
-	budget := queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 4 << 20})
+	budget := queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{TotalBytes: 4 << 20})
 
 	hubOptsCopy := *h.hubOpts
 	hubOptsCopy.Clock = h.clk
@@ -150,7 +149,7 @@ func (h *triadSingleHarness) open(initParts bool) {
 		ColdLogDisableAdvise:       true,
 		DirectColdLeadMS:           5_000,
 		HotHeadMaxItems:            4,
-		InitialRole:                queuev2.RolePrimary,
+		InitialRole:                queueengine.RolePrimary,
 		CommitTracking:             false,
 		DeferEngineApply:           false,
 		ArenaBudget:                budget,
@@ -398,7 +397,7 @@ func TestQueueGroupReconcileHubAfterClaimPausedNoReannounceAndUnpauseNoStrand(t 
 		// must NOT call OnReadyEvent and re-insert the paused future pointer.
 		g.reconcileHubAfterClaim(g.partition(partID), ptr, stqueue.DefaultScopePriority, 0, stqueue.ClaimWorkReq{
 			MaxItems: 1,
-		}, queuev2.ClaimBatchResp{
+		}, queueengine.ClaimBatchResp{
 			RemainingCount: 1,
 			NextAtMS:       t0 + 3_000,
 		}, t0)
@@ -465,7 +464,7 @@ func TestQueueGroupReconcileHubAfterClaimPausedNoReannounceAndUnpauseNoStrand(t 
 		}))
 		g.reconcileHubAfterClaim(g.partition(partID), ptr, stqueue.DefaultScopePriority, snapVer, stqueue.ClaimWorkReq{
 			MaxItems: 1,
-		}, queuev2.ClaimBatchResp{
+		}, queueengine.ClaimBatchResp{
 			RemainingCount: 2,
 			NextAtMS:       t0 + 1,
 		}, t0)
@@ -524,7 +523,7 @@ func TestQueueGroupReconcileHubAfterClaimPausedNoReannounceAndUnpauseNoStrand(t 
 		// or spuriously wake workers.
 		g.reconcileHubAfterClaim(g.partition(partID), ptr, stqueue.DefaultScopePriority, 0, stqueue.ClaimWorkReq{
 			MaxItems: 1,
-		}, queuev2.ClaimBatchResp{
+		}, queueengine.ClaimBatchResp{
 			RemainingCount: 1,
 			NextAtMS:       t0,
 		}, t0)
@@ -543,7 +542,7 @@ func TestQueueGroupReconcileHubAfterClaimPausedNoReannounceAndUnpauseNoStrand(t 
 		require.Equal(t, 1, g.ReadyHub().Len())
 		g.reconcileHubAfterClaim(g.partition(partID), ptr, stqueue.DefaultScopePriority, 0, stqueue.ClaimWorkReq{
 			MaxItems: 1,
-		}, queuev2.ClaimBatchResp{
+		}, queueengine.ClaimBatchResp{
 			RemainingCount: 1,
 			NextAtMS:       t0,
 		}, t0)
@@ -2237,7 +2236,7 @@ func (d *triadFuzzDriver) unblockAndDrainAll(
 	// so we assert ClaimWorkAnyPartition delivers 100% of them (zero stranded!).
 	expectedKeys := make(map[stqueue.ItemKey]bool)
 	for _, pid := range d.partIDs {
-		snap, serr := qg.SnapshotLogicalState(ctx, pid, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+		snap, serr := qg.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 		require.NoError(d.t, serr)
 		require.Empty(d.t, snap.Leases, "partition %d must have 0 leases after scavenge", pid)
 		for _, it := range snap.Items {
@@ -2270,7 +2269,7 @@ func (d *triadFuzzDriver) unblockAndDrainAll(
 			var stranded int
 			var detail bytes.Buffer
 			for _, pid := range d.partIDs {
-				snap, serr := qg.SnapshotLogicalState(ctx, pid, queuev2.LogicalSnapshotOpts{})
+				snap, serr := qg.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{})
 				require.NoError(d.t, serr)
 				stranded += len(snap.Items) + len(snap.Leases)
 				if len(snap.Items) > 0 || len(snap.Leases) > 0 {
@@ -2342,7 +2341,7 @@ func (d *triadFuzzDriver) unblockAndDrainAll(
 		require.Zero(d.t, st.ProvisionalItems, "post-drain part %d ProvisionalItems must be 0", pid)
 		require.Zero(d.t, part.qv2.PendingCutSize(), "post-drain part %d PendingCutSize must be 0", pid)
 
-		snap, serr := qg.SnapshotLogicalState(ctx, pid, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+		snap, serr := qg.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 		require.NoError(d.t, serr)
 		require.Empty(d.t, snap.Items, "post-drain part %d logical Items must be empty", pid)
 		require.Empty(d.t, snap.Leases, "post-drain part %d logical Leases must be empty", pid)
@@ -2482,16 +2481,16 @@ func TestQueueReadyHubTriadFuzzerRF3Cluster(t *testing.T) {
 					require.NoError(t, priQG.FlushPendingReplicatedContext(ctx))
 					wantSeq := priQG.partition(pid).qv2.AppliedSeq()
 					waitQueueV2RF3Converged(t, ctx, tc, sid, pid, wantSeq)
-					priSnap, serr := priQG.SnapshotLogicalState(ctx, pid, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+					priSnap, serr := priQG.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 					require.NoError(t, serr, "%s primary snapshot part %d", label, pid)
 					for _, nid := range tc.nodeOrder {
 						if nid == priID {
 							continue
 						}
 						folQG := tc.nodes[nid].QueueGroup(sid)
-						folSnap, ferr := folQG.SnapshotLogicalState(ctx, pid, queuev2.LogicalSnapshotOpts{IncludePayloads: true})
+						folSnap, ferr := folQG.SnapshotLogicalState(ctx, pid, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 						require.NoError(t, ferr, "%s follower %s snapshot part %d", label, nid, pid)
-						diffs := queuev2.CompareLogicalState(priSnap, folSnap)
+						diffs := queueengine.CompareLogicalState(priSnap, folSnap)
 						require.Nil(t, diffs, "%s Option C parity diff primary(%s) vs follower(%s) part=%d: %v",
 							label, priID, nid, pid, diffs)
 					}
@@ -2557,7 +2556,7 @@ func TestQueueReadyHubTriadFuzzerRF3Cluster(t *testing.T) {
 						return false
 					}
 					qg := tc.nodes[newPri].QueueGroup(sid)
-					if qg == nil || qg.IsFenced() || qg.Role() != queuev2.RolePrimary {
+					if qg == nil || qg.IsFenced() || qg.Role() != queueengine.RolePrimary {
 						return false
 					}
 					for _, pid := range partIDs {

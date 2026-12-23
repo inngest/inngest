@@ -14,7 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -297,7 +297,7 @@ func computeColdLogManifestDigest(segs []qPartSnapSegMeta) uint64 {
 
 // isStaleDataRecord reports whether a WAL data record for (partID, envEpoch,
 // lastSeq) is already superseded by durable reclaim tombstones, a higher
-// durable epoch, or already-applied durable state in both Pebble and queuev2.
+// durable epoch, or already-applied durable state in both Pebble and queueengine.
 func (g *QueueGroup) isStaleDataRecord(partID partition.PartitionID, envEpoch partition.OwnershipEpoch, lastSeq partition.PartitionSeq) bool {
 	rb := g.reclaimedBelowFor(partID)
 	if envEpoch < rb {
@@ -967,6 +967,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 					g.mu.Lock()
 					if g.partitions[ent.partID] == p {
 						delete(g.partitions, ent.partID)
+						g.refreshPriorityPartsLocked()
 					}
 					if g.partitions[ent.partID] == nil && g.openingParts[ent.partID] == 0 && g.removingPartDirs[ent.partID] == nil {
 						reclaimDirDoneCh = make(chan struct{})
@@ -1091,7 +1092,7 @@ func (g *QueueGroup) stageAndCommitControlOp(
 	}
 	g.applyCommittedControlUpTo(st.ID.LSN)
 
-	// Epoch bumps on queuev2.Partition happen in strict GroupLSN order inside
+	// Epoch bumps on queueengine.Partition happen in strict GroupLSN order inside
 	// applyControlEntryToEngine (never prematurely ahead of unapplied deferred
 	// entries).
 	if !g.deferEngineApply {
@@ -1652,12 +1653,12 @@ func (g *QueueGroup) InstallPartitionTail(ctx context.Context, req PartTailInsta
 			if len(obBatch.queueBytes) > 0 {
 				qCheck := env
 				qCheck.Payload = obBatch.queueBytes
-				if _, derr := queuev2.DecodeEnvelopeOps(qCheck); derr != nil {
+				if _, derr := queueengine.DecodeEnvelopeOps(qCheck); derr != nil {
 					return PartTailInstallResp{}, fmt.Errorf("%w: %w", ErrInvalidMessage, derr)
 				}
 			}
 		} else {
-			if _, derr := queuev2.DecodeEnvelopeOps(env); derr != nil {
+			if _, derr := queueengine.DecodeEnvelopeOps(env); derr != nil {
 				return PartTailInstallResp{}, fmt.Errorf("%w: %w", ErrInvalidMessage, derr)
 			}
 		}
@@ -1858,7 +1859,7 @@ func (g *QueueGroup) ActivatePartition(ctx context.Context, req PartActivateReq,
 		return PartActivateResp{}, err
 	}
 	part.signalWake()
-	if part.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+	if part.isActiveForReady() && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
 		g.syncPartitionReadyIntoHub(part)
 	}
 	return PartActivateResp{Activated: true}, nil
@@ -1959,7 +1960,7 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 		return PartUnfreezeResp{}, err
 	}
 	part.signalWake()
-	if part.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+	if part.isActiveForReady() && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
 		g.syncPartitionReadyIntoHub(part)
 	}
 	return PartUnfreezeResp{Unfrozen: true}, nil

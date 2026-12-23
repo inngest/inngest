@@ -19,7 +19,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -120,7 +119,7 @@ type testQGroupOpts struct {
 	commitTracking     bool
 	startFenced        bool
 	requireAlignedIO   bool
-	initialRole        queuev2.Role
+	initialRole        queueengine.Role
 	coldLogSegmentSize uint64
 	directColdLeadMS   int64
 	hotHeadMaxItems    int
@@ -161,7 +160,7 @@ func openTestQGroupNode(
 		StartFenced:        opts.startFenced,
 		InitialRole:        opts.initialRole,
 		ReadyHub:           opts.readyHub,
-		ArenaBudget:        queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 64 << 20}),
+		ArenaBudget:        queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{TotalBytes: 64 << 20}),
 		ReadBufferPool:     readPool,
 	}
 
@@ -260,9 +259,9 @@ func newTestRF3QueueGroup(
 		nOpts.commitTracking = true
 		nOpts.startFenced = true
 		if i == 0 {
-			nOpts.initialRole = queuev2.RolePrimary
+			nOpts.initialRole = queueengine.RolePrimary
 		} else {
-			nOpts.initialRole = queuev2.RoleFollower
+			nOpts.initialRole = queueengine.RoleFollower
 		}
 		backing := newTestQGroupBacking(seedBase + uint64(i)*100)
 		backing.requireAlignedIO = opts.requireAlignedIO
@@ -636,7 +635,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.NotZero(t, p2Cold.Seq)
 
 			// Exercise provisional claim -> confirm -> extend -> requeue -> ack -> commit-lease -> cancel.
-			provClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			provClaim, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptr1,
 				MaxItems:    1,
 				LeaseTTLMS:  30_000,
@@ -648,7 +647,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.True(t, provClaim.Items[0].Provisional)
 			require.Equal(t, hotPayload1, provClaim.Items[0].Payload)
 
-			confResp, err := pri.ConfirmLease(ctx, part1, ep1, queuev2.ConfirmLeaseReq{
+			confResp, err := pri.ConfirmLease(ctx, part1, ep1, queueengine.ConfirmLeaseReq{
 				ItemKey:    provClaim.Items[0].ItemKey,
 				Token:      provClaim.Items[0].Token,
 				LeaseTTLMS: 30_000,
@@ -656,14 +655,14 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			require.NoError(t, pri.ExtendLease(ctx, part1, ep1, queuev2.ExtendLeaseReq{
+			require.NoError(t, pri.ExtendLease(ctx, part1, ep1, queueengine.ExtendLeaseReq{
 				ItemKey:       provClaim.Items[0].ItemKey,
 				Token:         confResp.Token,
 				NewLeaseTTLMS: 60_000,
 				ClientID:      "worker-1",
 			}))
 
-			require.NoError(t, pri.Requeue(ctx, part1, ep1, queuev2.RequeueReq{
+			require.NoError(t, pri.Requeue(ctx, part1, ep1, queueengine.RequeueReq{
 				ItemKey:  provClaim.Items[0].ItemKey,
 				Token:    confResp.Token,
 				NewAtMS:  nowMS + 100,
@@ -671,7 +670,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			}))
 
 			// Claim p1-hot-2 with confirmed lease and CommitLease (ack + enqueue follow-up).
-			claim2, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			claim2, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptr1,
 				MaxItems:   1,
 				LeaseTTLMS: 30_000,
@@ -682,8 +681,8 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.Equal(t, r2.ItemKey, claim2.Items[0].ItemKey)
 
 			followUpPayload := []byte("commit-lease-followup")
-			followResps, err := pri.CommitLease(ctx, part1, ep1, queuev2.CommitLeaseReq{
-				Ack: queuev2.AckLeaseReq{
+			followResps, err := pri.CommitLease(ctx, part1, ep1, queueengine.CommitLeaseReq{
+				Ack: queueengine.AckLeaseReq{
 					ItemKey:  claim2.Items[0].ItemKey,
 					Token:    claim2.Items[0].Token,
 					ClientID: "worker-2",
@@ -729,7 +728,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			clk.Advance(6 * time.Minute)
 
 			// Exercise provisional claim -> ConfirmLease -> ExtendLease -> Requeue -> CommitLease on sealed cold items.
-			coldProv, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+			coldProv, err := pri.ClaimBatch(ctx, part2, ep1, queueengine.ClaimBatchReq{
 				Pointer:     ptrColdOps,
 				MaxItems:    1,
 				LeaseTTLMS:  30_000,
@@ -739,26 +738,26 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, coldProv.Items, 1)
 			require.Equal(t, coldOpsBatch[0].ItemKey, coldProv.Items[0].ItemKey)
-			coldConf, err := pri.ConfirmLease(ctx, part2, ep1, queuev2.ConfirmLeaseReq{
+			coldConf, err := pri.ConfirmLease(ctx, part2, ep1, queueengine.ConfirmLeaseReq{
 				ItemKey:    coldProv.Items[0].ItemKey,
 				Token:      coldProv.Items[0].Token,
 				LeaseTTLMS: 30_000,
 				ClientID:   "worker-cold-ops",
 			})
 			require.NoError(t, err)
-			require.NoError(t, pri.ExtendLease(ctx, part2, ep1, queuev2.ExtendLeaseReq{
+			require.NoError(t, pri.ExtendLease(ctx, part2, ep1, queueengine.ExtendLeaseReq{
 				ItemKey:       coldProv.Items[0].ItemKey,
 				Token:         coldConf.Token,
 				NewLeaseTTLMS: 60_000,
 				ClientID:      "worker-cold-ops",
 			}))
-			require.NoError(t, pri.Requeue(ctx, part2, ep1, queuev2.RequeueReq{
+			require.NoError(t, pri.Requeue(ctx, part2, ep1, queueengine.RequeueReq{
 				ItemKey:  coldProv.Items[0].ItemKey,
 				Token:    coldConf.Token,
 				NewAtMS:  clk.NowMS() - 1,
 				ClientID: "worker-cold-ops",
 			}))
-			coldReclaim, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+			coldReclaim, err := pri.ClaimBatch(ctx, part2, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptrColdOps,
 				MaxItems:   2,
 				LeaseTTLMS: 30_000,
@@ -767,8 +766,8 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, coldReclaim.Items, 2)
 			for _, cit := range coldReclaim.Items {
-				_, cerr := pri.CommitLease(ctx, part2, ep1, queuev2.CommitLeaseReq{
-					Ack: queuev2.AckLeaseReq{
+				_, cerr := pri.CommitLease(ctx, part2, ep1, queueengine.CommitLeaseReq{
+					Ack: queueengine.AckLeaseReq{
 						ItemKey:  cit.ItemKey,
 						Token:    cit.Token,
 						ClientID: "worker-cold-ops",
@@ -777,7 +776,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 				require.NoError(t, cerr)
 			}
 
-			coldClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			coldClaim, err := pri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptr1,
 				MaxItems:   3, // drains requeued hot-1 + followup + cold-1
 				LeaseTTLMS: 60_000,
@@ -786,14 +785,14 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, coldClaim.Items, 3)
 
-			var leasedColdItem queuev2.ClaimedItem
+			var leasedColdItem queueengine.ClaimedItem
 			foundCold := false
 			for _, it := range coldClaim.Items {
 				if it.ItemKey == batchResps[0].ItemKey {
 					leasedColdItem = it
 					foundCold = true
 				} else {
-					require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+					require.NoError(t, pri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 						ItemKey:  it.ItemKey,
 						Token:    it.Token,
 						ClientID: "worker-cold",
@@ -807,7 +806,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			// exact-index probes, and zero seg-*.dat disk Preads on followers.
 			rf3.flushAll(ctx)
 			for _, f := range rf3.followerNodes() {
-				require.Equal(t, queuev2.RoleFollower, f.group.Role())
+				require.Equal(t, queueengine.RoleFollower, f.group.Role())
 				require.Zero(t, f.group.FollowerColdPayloadReads(), "follower %s must have 0 cold payload reads", f.nodeID)
 				require.Zero(t, f.group.FollowerExactIndexProbes(), "follower %s must have 0 exact-index probes", f.nodeID)
 				require.Zero(t, f.backing.segPreads.Load(), "follower %s must have 0 seg-*.dat Preads", f.nodeID)
@@ -816,7 +815,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			// Fail over Primary -> Follower 1 mid-lease!
 			rf3.failoverTo(1)
 			newPri := rf3.primaryNode().group
-			require.Equal(t, queuev2.RolePrimary, newPri.Role())
+			require.Equal(t, queueengine.RolePrimary, newPri.Role())
 
 			// Lazy resolution of actively leased cold item on the newly promoted primary.
 			gotLeasedPayload, err := newPri.ReadLeasedPayload(ctx, part1, ep1, leasedColdItem.ItemKey)
@@ -824,14 +823,14 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.Equal(t, coldPayload1, gotLeasedPayload)
 
 			// Ack the carried-over lease on new primary.
-			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 				ItemKey:  leasedColdItem.ItemKey,
 				Token:    leasedColdItem.Token,
 				ClientID: "worker-cold",
 			}))
 
 			// Drain remaining cold item on part1 (p1-cold-2).
-			remP1, err := newPri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+			remP1, err := newPri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptr1,
 				MaxItems:   10,
 				LeaseTTLMS: 30_000,
@@ -841,14 +840,14 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.Len(t, remP1.Items, 1)
 			require.Equal(t, batchResps[1].ItemKey, remP1.Items[0].ItemKey)
 			require.Equal(t, coldPayload2, remP1.Items[0].Payload)
-			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queueengine.AckLeaseReq{
 				ItemKey:  remP1.Items[0].ItemKey,
 				Token:    remP1.Items[0].Token,
 				ClientID: "worker-post-failover",
 			}))
 
 			// Drain part2 (p2-hot-1 + p2-cold-1).
-			remP2, err := newPri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+			remP2, err := newPri.ClaimBatch(ctx, part2, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptr2,
 				MaxItems:   10,
 				LeaseTTLMS: 30_000,
@@ -859,7 +858,7 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			payloadsP2 := map[stqueue.ItemKey][]byte{}
 			for _, it := range remP2.Items {
 				payloadsP2[it.ItemKey] = it.Payload
-				require.NoError(t, newPri.AckLease(ctx, part2, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, newPri.AckLease(ctx, part2, ep1, queueengine.AckLeaseReq{
 					ItemKey:  it.ItemKey,
 					Token:    it.Token,
 					ClientID: "worker-p2",
@@ -869,10 +868,10 @@ func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
 			require.Equal(t, p2ColdPayload, payloadsP2[p2Cold.ItemKey])
 
 			// Verify both partitions are now empty and followers still have zero cold hydration.
-			emptyP1, err := newPri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
+			emptyP1, err := newPri.ClaimBatch(ctx, part1, ep1, queueengine.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
 			require.NoError(t, err)
 			require.Empty(t, emptyP1.Items)
-			emptyP2, err := newPri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
+			emptyP2, err := newPri.ClaimBatch(ctx, part2, ep1, queueengine.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
 			require.NoError(t, err)
 			require.Empty(t, emptyP2.Items)
 
@@ -1236,7 +1235,7 @@ func TestQueueGroupLivePartitionMoveWithColdlogSegments(t *testing.T) {
 			missingFolNode := openTestQGroupNode(t, 201, "missing-fol", clk, nil, testQGroupOpts{
 				usePebble:      usePebble,
 				commitTracking: true,
-				initialRole:    queuev2.RoleFollower,
+				initialRole:    queueengine.RoleFollower,
 			})
 			defer missingFolNode.close()
 			_, _, dstStagedLSN, _ := dstPri.WALState()
@@ -1292,7 +1291,7 @@ func TestQueueGroupLivePartitionMoveWithColdlogSegments(t *testing.T) {
 
 			gotPayloads := make(map[string][]byte)
 			for {
-				claim, err := dstNewPri.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+				claim, err := dstNewPri.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 					Pointer:    ptr,
 					MaxItems:   10,
 					LeaseTTLMS: 30_000,
@@ -1307,7 +1306,7 @@ func TestQueueGroupLivePartitionMoveWithColdlogSegments(t *testing.T) {
 					_, dup := gotPayloads[id]
 					require.False(t, dup, "duplicate item %s drained on destination", id)
 					gotPayloads[id] = append([]byte(nil), it.Payload...)
-					require.NoError(t, dstNewPri.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+					require.NoError(t, dstNewPri.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 						ItemKey:  it.ItemKey,
 						Token:    it.Token,
 						ClientID: "dst-drainer",
@@ -1530,7 +1529,7 @@ func TestQueueGroupDeferApplyCrashAndBounceBack(t *testing.T) {
 			clk.Advance(time.Second)
 			got := make(map[string][]byte)
 			for {
-				claim, err := g1.group.ClaimBatch(ctx, partID, 3, queuev2.ClaimBatchReq{
+				claim, err := g1.group.ClaimBatch(ctx, partID, 3, queueengine.ClaimBatchReq{
 					Pointer:    ptr,
 					MaxItems:   10,
 					LeaseTTLMS: 30_000,
@@ -1545,7 +1544,7 @@ func TestQueueGroupDeferApplyCrashAndBounceBack(t *testing.T) {
 					_, dup := got[id]
 					require.False(t, dup, "duplicate item %s after bounce-back crash", id)
 					got[id] = append([]byte(nil), it.Payload...)
-					require.NoError(t, g1.group.AckLease(ctx, partID, 3, queuev2.AckLeaseReq{
+					require.NoError(t, g1.group.AckLease(ctx, partID, 3, queueengine.AckLeaseReq{
 						ItemKey:  it.ItemKey,
 						Token:    it.Token,
 						ClientID: "bounce-drainer",
@@ -1748,7 +1747,7 @@ func TestQueueGroupOutboxDestAndMove(t *testing.T) {
 
 			// Claim all items on G2: expect ob-item-1 and ob-item-2 (zero duplicates, zero rejected items).
 			clk.Advance(time.Second)
-			claim, err := g2.group.ClaimBatch(ctx, destPartID, ep2, queuev2.ClaimBatchReq{
+			claim, err := g2.group.ClaimBatch(ctx, destPartID, ep2, queueengine.ClaimBatchReq{
 				Pointer:    ptr,
 				MaxItems:   10,
 				LeaseTTLMS: 30_000,
@@ -1970,7 +1969,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 
 	// Snap P0-2: Take live confirmed leases in the tail window (after snapSeq),
 	// extend one, commit-lease one, and leave one actively leased across cutover!
-	claimTail, err := srcPri.ClaimBatch(ctx, partID, srcEpoch, queuev2.ClaimBatchReq{
+	claimTail, err := srcPri.ClaimBatch(ctx, partID, srcEpoch, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   2,
 		LeaseTTLMS: 60_000,
@@ -1982,8 +1981,8 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 	// CommitLease item 0 in the tail (acks item 0 and enqueues follow-up).
 	delete(expected, string(claimTail.Items[0].ItemID))
 	followPayload := []byte("tail-commit-lease-next")
-	_, err = srcPri.CommitLease(ctx, partID, srcEpoch, queuev2.CommitLeaseReq{
-		Ack: queuev2.AckLeaseReq{
+	_, err = srcPri.CommitLease(ctx, partID, srcEpoch, queueengine.CommitLeaseReq{
+		Ack: queueengine.AckLeaseReq{
 			ItemKey:  claimTail.Items[0].ItemKey,
 			Token:    claimTail.Items[0].Token,
 			ClientID: "tail-worker",
@@ -1998,7 +1997,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 	// Extend item 1 in the tail and keep its epoch-1 LogicalLeaseToken active!
 	carriedLease := claimTail.Items[1]
 	require.Equal(t, srcEpoch, carriedLease.Token.OwnershipEpoch)
-	require.NoError(t, srcPri.ExtendLease(ctx, partID, srcEpoch, queuev2.ExtendLeaseReq{
+	require.NoError(t, srcPri.ExtendLease(ctx, partID, srcEpoch, queueengine.ExtendLeaseReq{
 		ItemKey:       carriedLease.ItemKey,
 		Token:         carriedLease.Token,
 		NewLeaseTTLMS: 120_000,
@@ -2049,7 +2048,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 	gotCarriedPayload, err := dstPri.ReadLeasedPayload(ctx, partID, dstEpoch, carriedLease.ItemKey)
 	require.NoError(t, err)
 	require.Equal(t, expected[string(carriedLease.ItemID)], gotCarriedPayload)
-	require.NoError(t, dstPri.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+	require.NoError(t, dstPri.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 		ItemKey:  carriedLease.ItemKey,
 		Token:    carriedLease.Token,
 		ClientID: "tail-worker",
@@ -2082,7 +2081,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 		usePebble:        true,
 		requireAlignedIO: true,
 		commitTracking:   true,
-		initialRole:      queuev2.RoleFollower,
+		initialRole:      queueengine.RoleFollower,
 	})
 
 	// Test crash mid-catchup: WipeForInstall + write 1 file + close without ResetFromSnapshot.
@@ -2095,7 +2094,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 		usePebble:        true,
 		requireAlignedIO: true,
 		commitTracking:   true,
-		initialRole:      queuev2.RoleFollower,
+		initialRole:      queueengine.RoleFollower,
 	})
 	defer catchupNode.close()
 	require.True(t, catchupNode.group.NeedsCatchup(), "crash mid-catchup must latch NeedsCatchup on reopen")
@@ -2146,7 +2145,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 
 	got := make(map[string][]byte)
 	for {
-		claim, err := catchupNode.group.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+		claim, err := catchupNode.group.ClaimBatch(ctx, partID, dstEpoch, queueengine.ClaimBatchReq{
 			Pointer:    ptr,
 			MaxItems:   10,
 			LeaseTTLMS: 30_000,
@@ -2158,7 +2157,7 @@ func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.
 		}
 		for _, it := range claim.Items {
 			got[string(it.ItemID)] = append([]byte(nil), it.Payload...)
-			require.NoError(t, catchupNode.group.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+			require.NoError(t, catchupNode.group.AckLease(ctx, partID, dstEpoch, queueengine.AckLeaseReq{
 				ItemKey:  it.ItemKey,
 				Token:    it.Token,
 				ClientID: "catchup-drainer",
@@ -2220,12 +2219,12 @@ func TestQueueGroupRegression_PostWALReclaimNewPartCrash(t *testing.T) {
 	n.group.MarkCPActivated(p1, ep1)
 	n.group.MarkCPActivated(p2, ep1)
 
-	c1, err := n.group.ClaimBatch(ctx, p1, ep1, queuev2.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
+	c1, err := n.group.ClaimBatch(ctx, p1, ep1, queueengine.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
 	require.NoError(t, err)
 	require.Len(t, c1.Items, 1)
 	require.Equal(t, []byte("p1-data"), c1.Items[0].Payload)
 
-	c2, err := n.group.ClaimBatch(ctx, p2, ep1, queuev2.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
+	c2, err := n.group.ClaimBatch(ctx, p2, ep1, queueengine.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
 	require.NoError(t, err)
 	require.Len(t, c2.Items, 1)
 	require.Equal(t, []byte("p2-data"), c2.Items[0].Payload)
@@ -2304,7 +2303,7 @@ func TestQueueGroupRegression_PebbleFlushedFreezeUnfreezeAndCkptOrderCrash(t *te
 	require.True(t, found)
 	require.Equal(t, outbox.OutcomeAccepted, out.Code)
 
-	claim, err := n.group.ClaimBatch(ctx, partID, ep2, queuev2.ClaimBatchReq{
+	claim, err := n.group.ClaimBatch(ctx, partID, ep2, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   10,
 		LeaseTTLMS: 30_000,
@@ -2926,7 +2925,7 @@ func TestQueueGroupRegression_PinReclaimBounceBackPreservesLiveColdlog(t *testin
 	clk.Advance(15 * time.Minute)
 	drained := make(map[stqueue.ItemKey][]byte)
 	for len(drained) < len(expectedPayloads) {
-		clResp, cerr := reopened.group.ClaimBatch(ctx, partID, ep3, queuev2.ClaimBatchReq{
+		clResp, cerr := reopened.group.ClaimBatch(ctx, partID, ep3, queueengine.ClaimBatchReq{
 			Pointer:    ptr,
 			MaxItems:   16,
 			LeaseTTLMS: 30_000,
@@ -2940,7 +2939,7 @@ func TestQueueGroupRegression_PinReclaimBounceBackPreservesLiveColdlog(t *testin
 			payload, perr := reopened.group.ReadLeasedPayload(ctx, partID, ep3, item.ItemKey)
 			require.NoError(t, perr)
 			drained[item.ItemKey] = payload
-			aerr := reopened.group.AckLease(ctx, partID, ep3, queuev2.AckLeaseReq{
+			aerr := reopened.group.AckLease(ctx, partID, ep3, queueengine.AckLeaseReq{
 				ItemKey:  item.ItemKey,
 				Token:    item.Token,
 				ClientID: "bounce-verify",
@@ -3031,7 +3030,7 @@ func TestQueueGroupHasLeaderWorkO1(t *testing.T) {
 	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
 	require.True(t, node.group.HasLeaderWork(), "hot item must report HasLeaderWork=true")
 
-	cb, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+	cb, err := node.group.ClaimBatch(ctx, partID, ep1, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   1,
 		LeaseTTLMS: 30_000,
@@ -3041,7 +3040,7 @@ func TestQueueGroupHasLeaderWorkO1(t *testing.T) {
 	require.Len(t, cb.Items, 1)
 	require.True(t, node.group.HasLeaderWork(), "inProg lease must report HasLeaderWork=true")
 
-	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queueengine.AckLeaseReq{
 		ItemKey:  cb.Items[0].ItemKey,
 		Token:    cb.Items[0].Token,
 		ClientID: "hlw-w",
@@ -3100,7 +3099,7 @@ func TestQueueGroupRunColdGCCoalescesSingleDBFlush(t *testing.T) {
 	clk.Advance(130 * time.Second)
 	for _, pid := range partIDs {
 		for {
-			cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queuev2.ClaimBatchReq{
+			cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queueengine.ClaimBatchReq{
 				Pointer:    ptrs[pid],
 				MaxItems:   16,
 				LeaseTTLMS: 30_000,
@@ -3111,7 +3110,7 @@ func TestQueueGroupRunColdGCCoalescesSingleDBFlush(t *testing.T) {
 				break
 			}
 			for _, it := range cb.Items {
-				require.NoError(t, node.group.AckLease(ctx, pid, ep1, queuev2.AckLeaseReq{
+				require.NoError(t, node.group.AckLease(ctx, pid, ep1, queueengine.AckLeaseReq{
 					ItemKey:  it.ItemKey,
 					Token:    it.Token,
 					ClientID: "gc-drain",
@@ -3212,7 +3211,7 @@ func TestQueueGroupRunColdGCPerPartitionPreGCCheckpoint(t *testing.T) {
 	}
 
 	claimAndAck := func(pid partition.PartitionID, maxItems int) int {
-		cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queuev2.ClaimBatchReq{
+		cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queueengine.ClaimBatchReq{
 			Pointer:    ptrs[pid],
 			MaxItems:   maxItems,
 			LeaseTTLMS: 30_000,
@@ -3220,7 +3219,7 @@ func TestQueueGroupRunColdGCPerPartitionPreGCCheckpoint(t *testing.T) {
 		})
 		require.NoError(t, cerr)
 		for _, it := range cb.Items {
-			require.NoError(t, node.group.AckLease(ctx, pid, ep1, queuev2.AckLeaseReq{
+			require.NoError(t, node.group.AckLease(ctx, pid, ep1, queueengine.AckLeaseReq{
 				ItemKey:  it.ItemKey,
 				Token:    it.Token,
 				ClientID: "perpart-worker",
@@ -3474,7 +3473,6 @@ func TestQueueGroupScrubColdSegmentsDetectsCorruptionAndNodeSharedResources(t *t
 			KVCacheBytes:                32 << 20,
 			KVMinBlockCacheBytes:        4 << 20,
 			KVMemTableBytes:             2 << 20,
-			QueueV2:                     true,
 			QueueUseMemCold:             true,
 			QueueUseMemColdIndex:        true,
 			QueueColdIndexMemTableBytes: 2 << 20,
@@ -3593,15 +3591,15 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 	ptr := makeTestPtr(201, 1)
 	ikSurvive := stqueue.HashItemID([]byte("survive-lsn-5"))
 	ikTrunc := stqueue.HashItemID([]byte("trunc-lsn-9"))
-	opsSurvive := []queuev2.WALOp{{
-		Kind:       queuev2.OpEnqueue,
+	opsSurvive := []queueengine.WALOp{{
+		Kind:       queueengine.OpEnqueue,
 		ItemKey:    ikSurvive,
 		GroupID:    [16]byte{1},
 		Pointer:    ptr,
 		Sequential: true,
 	}}
-	opsTrunc := []queuev2.WALOp{{
-		Kind:       queuev2.OpEnqueue,
+	opsTrunc := []queueengine.WALOp{{
+		Kind:       queueengine.OpEnqueue,
 		ItemKey:    ikTrunc,
 		GroupID:    [16]byte{2},
 		Pointer:    ptr,
@@ -3633,8 +3631,8 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 	genAtStage2 := p.beginStagedRecord()
 	p.truncateStagedItemKeysAfter(4)
 	ikLate := stqueue.HashItemID([]byte("late-lsn-5"))
-	p.recordStagedEnqueueOps([]queuev2.WALOp{{
-		Kind:    queuev2.OpEnqueue,
+	p.recordStagedEnqueueOps([]queueengine.WALOp{{
+		Kind:    queueengine.OpEnqueue,
 		ItemKey: ikLate,
 		GroupID: [16]byte{3},
 		Pointer: ptr,
@@ -3646,8 +3644,8 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 	genBeforeClear := p.beginStagedRecord()
 	p.clearStagedItemKeys()
 	ikCleared := stqueue.HashItemID([]byte("after-clear"))
-	p.recordStagedEnqueueOps([]queuev2.WALOp{{
-		Kind:    queuev2.OpEnqueue,
+	p.recordStagedEnqueueOps([]queueengine.WALOp{{
+		Kind:    queueengine.OpEnqueue,
 		ItemKey: ikCleared,
 		GroupID: [16]byte{4},
 		Pointer: ptr,
@@ -3665,8 +3663,8 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 		p.truncateStagedItemKeysAfter(100)
 	}
 	ikFoldDrop := stqueue.HashItemID([]byte("fold-drop-12"))
-	p.recordStagedEnqueueOps([]queuev2.WALOp{{
-		Kind:    queuev2.OpEnqueue,
+	p.recordStagedEnqueueOps([]queueengine.WALOp{{
+		Kind:    queueengine.OpEnqueue,
 		ItemKey: ikFoldDrop,
 		GroupID: [16]byte{5},
 		Pointer: ptr,
@@ -3675,8 +3673,8 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 	require.False(t, ok, "exact history must retain keepLSN=10 and drop LSN 12")
 
 	ikFoldKeep := stqueue.HashItemID([]byte("fold-keep-8"))
-	p.recordStagedEnqueueOps([]queuev2.WALOp{{
-		Kind:    queuev2.OpEnqueue,
+	p.recordStagedEnqueueOps([]queueengine.WALOp{{
+		Kind:    queueengine.OpEnqueue,
 		ItemKey: ikFoldKeep,
 		GroupID: [16]byte{6},
 		Pointer: ptr,
@@ -3699,7 +3697,7 @@ func TestReviewTruncationAfterReusedLSN(t *testing.T) {
 	for range 120 {
 		p.truncateStagedItemKeysAfter(12)
 	}
-	p.recordStagedEnqueueOps([]queuev2.WALOp{{Kind: queuev2.OpEnqueue, ItemKey: key, Pointer: ptr, Sequential: true}}, 12, 1, gen)
+	p.recordStagedEnqueueOps([]queueengine.WALOp{{Kind: queueengine.OpEnqueue, ItemKey: key, Pointer: ptr, Sequential: true}}, 12, 1, gen)
 	_, ok := p.lookupStagedItemKey(key)
 	require.True(t, ok, "prior truncate must not hide surviving staged record after 120 truncations")
 	require.Equal(t, uint64(12), p.pendingPointer(ptr, 0).sequential)
@@ -3731,14 +3729,14 @@ func TestQueueGroupManualApplyWaitAndFlush(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, node.group.FlushPendingUpToContext(ctx, node.group.rt.CommittedLSN()))
 
-	cl, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+	cl, err := node.group.ClaimBatch(ctx, partID, ep1, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   1,
 		LeaseTTLMS: 10_000,
 	})
 	require.NoError(t, err)
 	require.Len(t, cl.Items, 1)
-	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queueengine.AckLeaseReq{
 		ItemKey: cl.Items[0].ItemKey,
 		Token:   cl.Items[0].Token,
 	}))
@@ -3927,7 +3925,6 @@ func TestNodeDormantQueueGroupScrubWakeup(t *testing.T) {
 		KVCacheBytes:                32 << 20,
 		KVMinBlockCacheBytes:        4 << 20,
 		KVMemTableBytes:             2 << 20,
-		QueueV2:                     true,
 		QueueUseMemCold:             true,
 		QueueUseMemColdIndex:        true,
 		QueueColdIndexMemTableBytes: 2 << 20,
@@ -4138,7 +4135,7 @@ func TestQueueGroupScavengeMissingColdRowLatchesNeedsCatchupAndFences(t *testing
 	require.True(t, enq.DirectCold)
 
 	clk.Advance(10 * time.Second)
-	cb, err := node.group.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+	cb, err := node.group.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   1,
 		LeaseTTLMS: 5_000,
@@ -4165,7 +4162,7 @@ func TestQueueGroupScavengeMissingColdRowLatchesNeedsCatchupAndFences(t *testing
 	require.False(t, node.group.IsFenced())
 
 	_, err = node.group.Scavenge(ctx, partID, epoch, stqueue.ScavengeReq{})
-	require.ErrorIs(t, err, queuev2.ErrMissingColdRow)
+	require.ErrorIs(t, err, queueengine.ErrMissingColdRow)
 	require.ErrorIs(t, err, shard.ErrNeedsCatchup)
 	require.True(t, node.group.NeedsCatchup(), "QueueGroup.Scavenge on ErrMissingColdRow must latch NeedsCatchup")
 	require.True(t, node.group.IsFenced(), "QueueGroup.Scavenge on ErrMissingColdRow must fence the shard")
@@ -4215,7 +4212,7 @@ func TestQueueGroupSetRoleFollowerAndOnPointerEmptyClearPtrToPart(t *testing.T) 
 	g.ptrPartMu.RUnlock()
 
 	// Stepping down to RoleFollower must clear ptrToPart immediately.
-	g.SetRole(queuev2.RoleFollower)
+	g.SetRole(queueengine.RoleFollower)
 	g.ptrPartMu.RLock()
 	require.Equal(t, 0, len(g.ptrToPart), "SetRole(RoleFollower) must clear ptrToPart")
 	g.ptrPartMu.RUnlock()
@@ -4285,7 +4282,6 @@ func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *t
 		KVCacheBytes:                32 << 20,
 		KVMinBlockCacheBytes:        4 << 20,
 		KVMemTableBytes:             2 << 20,
-		QueueV2:                     true,
 		QueueUseMemCold:             true,
 		QueueUseMemColdIndex:        true,
 		QueueColdIndexMemTableBytes: 2 << 20,
@@ -4516,7 +4512,6 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 			KVCacheBytes:                32 << 20,
 			KVMinBlockCacheBytes:        4 << 20,
 			KVMemTableBytes:             2 << 20,
-			QueueV2:                     true,
 			QueueUseMemCold:             true,
 			QueueUseMemColdIndex:        true,
 			QueueColdIndexMemTableBytes: 2 << 20,
@@ -4569,7 +4564,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 		acked := 0
 		for acked < toAck {
 			batch := min(32, toAck-acked)
-			cb, cerr := qg.ClaimBatch(ctx, part.partID, ep, queuev2.ClaimBatchReq{
+			cb, cerr := qg.ClaimBatch(ctx, part.partID, ep, queueengine.ClaimBatchReq{
 				Pointer:    ptr,
 				MaxItems:   batch,
 				LeaseTTLMS: 30_000,
@@ -4578,7 +4573,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 			require.NoError(t, cerr)
 			require.NotEmpty(t, cb.Items)
 			for _, it := range cb.Items {
-				require.NoError(t, qg.AckLease(ctx, part.partID, ep, queuev2.AckLeaseReq{
+				require.NoError(t, qg.AckLease(ctx, part.partID, ep, queueengine.AckLeaseReq{
 					ItemKey:  it.ItemKey,
 					Token:    it.Token,
 					ClientID: "sparse-worker",
@@ -4662,7 +4657,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 
 		ackOne := func() {
 			t.Helper()
-			cb, err := env.qg.ClaimBatch(env.ctx, env.part.partID, env.ep, queuev2.ClaimBatchReq{
+			cb, err := env.qg.ClaimBatch(env.ctx, env.part.partID, env.ep, queueengine.ClaimBatchReq{
 				Pointer:    env.ptr,
 				MaxItems:   1,
 				LeaseTTLMS: 30_000,
@@ -4670,7 +4665,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 			})
 			require.NoError(t, err)
 			require.Len(t, cb.Items, 1)
-			require.NoError(t, env.qg.AckLease(env.ctx, env.part.partID, env.ep, queuev2.AckLeaseReq{
+			require.NoError(t, env.qg.AckLease(env.ctx, env.part.partID, env.ep, queueengine.AckLeaseReq{
 				ItemKey:  cb.Items[0].ItemKey,
 				Token:    cb.Items[0].Token,
 				ClientID: "sparse-drain",
@@ -4838,7 +4833,7 @@ func TestQueueGroupDeferredPreEncodePatchFirstSeqAndTiming(t *testing.T) {
 	wantItems := 1 + workers*(perWorker+perWorker/4) // 1 shared dup + singles + 2-item batches
 	drained := 0
 	for drained < wantItems {
-		cl, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+		cl, err := node.group.ClaimBatch(ctx, partID, ep1, queueengine.ClaimBatchReq{
 			Pointer:    ptr,
 			MaxItems:   32,
 			LeaseTTLMS: 30_000,
@@ -4847,7 +4842,7 @@ func TestQueueGroupDeferredPreEncodePatchFirstSeqAndTiming(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, cl.Items)
 		for _, it := range cl.Items {
-			require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+			require.NoError(t, node.group.AckLease(ctx, partID, ep1, queueengine.AckLeaseReq{
 				ItemKey:  it.ItemKey,
 				Token:    it.Token,
 				ClientID: "preenc-drain",

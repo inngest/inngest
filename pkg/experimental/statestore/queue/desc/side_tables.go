@@ -38,7 +38,12 @@ type SketchSide struct {
 	HeavyKeyCount     [4]uint32
 	FirstKeySample    [32]byte
 	FirstKeySampleLen uint8
-	_                 [7]byte
+	// DistinctBitmap is a 56-bit linear-counting register packed into the
+	// struct's alignment padding (zero pointers).
+	DistinctBitmap    [7]byte
+	HeavyKeySample    [4][32]byte
+	HeavyKeySampleLen [4]uint8
+	_                 [4]byte
 }
 
 // SetFirstKeySample copies up to len(FirstKeySample) bytes of sample into s.
@@ -55,6 +60,28 @@ func (s *SketchSide) FirstKeySampleSlice() []byte {
 		n = len(s.FirstKeySample)
 	}
 	return s.FirstKeySample[:n]
+}
+
+// SetHeavyKeySample copies up to 32 bytes of sample into heavy slot idx.
+func (s *SketchSide) SetHeavyKeySample(idx int, sample []byte) {
+	if idx < 0 || idx >= len(s.HeavyKeySample) {
+		return
+	}
+	n := copy(s.HeavyKeySample[idx][:], sample)
+	clear(s.HeavyKeySample[idx][n:])
+	s.HeavyKeySampleLen[idx] = uint8(n)
+}
+
+// HeavyKeySampleSlice returns the populated prefix of heavy slot idx's sample.
+func (s *SketchSide) HeavyKeySampleSlice(idx int) []byte {
+	if idx < 0 || idx >= len(s.HeavyKeySample) {
+		return nil
+	}
+	n := int(s.HeavyKeySampleLen[idx])
+	if n > len(s.HeavyKeySample[idx]) {
+		n = len(s.HeavyKeySample[idx])
+	}
+	return s.HeavyKeySample[idx][:n]
 }
 
 // coldMetaSide preserves ColdMinAtMS, ColdHeadSeq, and ColdFloorMS for queues

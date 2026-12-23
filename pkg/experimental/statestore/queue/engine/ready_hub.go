@@ -7,18 +7,27 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
 const (
+	// DefaultReadyHubMaxEntries caps total ready+deferred pointer entries held
+	// in a bounded ReadyHub (500k).
+	DefaultReadyHubMaxEntries = 500_000
+	// DefaultReadyHubMaxEntriesPerScope caps ready+deferred pointer entries per
+	// L4 scope in a bounded ReadyHub (2,500 = 0.5% of DefaultReadyHubMaxEntries).
+	DefaultReadyHubMaxEntriesPerScope = 2_500
+	// DefaultReadyHubMaxEntriesPerL1 is the recommended per-L1 (account/tenant)
+	// ready+deferred entry cap in bounded multi-tenant deployments (10,000 = 2%
+	// of DefaultReadyHubMaxEntries).
+	DefaultReadyHubMaxEntriesPerL1 = 10_000
+
 	// DefaultReadyHubOverflowProbeInterval sets how many successful claims run
 	// between active-claim overflow probes when ReadyHub is overflowed or
 	// evicted ready pointers exist (8). Halved from 16 to discover overflowed
@@ -134,23 +143,10 @@ type coldProbeCursor struct {
 	afterScopeL4     [16]byte
 	hasPtrCursor     bool
 	afterPtrMinAtMS  int64
-	afterPointerHash coldqueue.PointerHash
-	resumeStage      ColdReadyScanStage
-	beforeEpoch      uint64
-	resumeColdCount  int64
-	resumeSpillEpoch uint64
-	// MVCC snapshot identity captured with this cursor so intra-slot epoch
-	// fields are revalidated cleanly if writes advance the epoch between calls.
-	snapshotMaxValid uint64
-	snapshotAborted  []EpochRange
+	afterPointerHash queue.PointerHash
 }
 
 func cloneColdProbeCursor(c coldProbeCursor) coldProbeCursor {
-	if len(c.snapshotAborted) > 0 {
-		c.snapshotAborted = slices.Clone(c.snapshotAborted)
-	} else {
-		c.snapshotAborted = nil
-	}
 	return c
 }
 
@@ -770,16 +766,38 @@ type ReadyHub struct {
 	probedExternalGen       atomic.Uint64
 	nextExternalProbeAtMS   atomic.Int64
 	nextExternalConfirmAtMS atomic.Int64
-	extProbeFlight          *externalProbeFlight // guarded by mu
-	lastEmptyExtProbe       *externalProbeFlight // last probe that added nothing to the hub, guarded by mu
-	extProbeExecs           atomic.Uint64        // non-rotating ProbeOverflowIntoHub executions
+	extProbeExecs           atomic.Uint64 // non-rotating ProbeOverflowIntoHub executions
 }
 
 var (
 	_ queue.ReadyObserver      = (*ReadyHub)(nil)
 	_ queue.ReadyEventObserver = (*ReadyHub)(nil)
-	_ readyPriorityNotifier    = (*ReadyHub)(nil)
 )
+
+func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
+	if lookaheadMS > 0 && nowMS > math.MaxInt64-lookaheadMS {
+		return math.MaxInt64
+	}
+	if lookaheadMS < 0 && nowMS < math.MinInt64-lookaheadMS {
+		return math.MinInt64
+	}
+	return nowMS + lookaheadMS
+}
+
+func pointerMatchesScope(ptr queue.PointerKey, level uint8, scopeID [16]byte) bool {
+	switch level {
+	case queue.ScopeLevelL1:
+		return ptr.Scope.L1 == scopeID
+	case queue.ScopeLevelL2:
+		return ptr.Scope.L2 == scopeID
+	case queue.ScopeLevelL3:
+		return ptr.Scope.L3 == scopeID
+	case queue.ScopeLevelL4:
+		return ptr.Scope.L4 == scopeID
+	default:
+		return false
+	}
+}
 
 // NewReadyHub constructs an unbounded ReadyHub driven by clock (defaults to
 // sys.NewRealClock() if nil). topN is retained for API compatibility; a
@@ -1868,7 +1886,6 @@ func (h *ReadyHub) SetResyncing(v bool) {
 	if v && !prev {
 		h.syncGen++
 		h.cursorGen++
-		h.lastEmptyExtProbe = nil
 		h.resyncDone = make(chan struct{})
 	} else if !v && prev {
 		if h.resyncDone != nil {
@@ -4020,7 +4037,6 @@ func (h *ReadyHub) syncReadyBounded(
 	h.syncGen++
 	h.cursorGen++
 	h.overflowEvictGen++
-	h.lastEmptyExtProbe = nil
 
 	if nextItemWakeAtMS > 0 {
 		h.nextExternalProbeAtMS.Store(nextItemWakeAtMS)
@@ -4207,6 +4223,16 @@ func (h *ReadyHub) ShouldActiveClaimProbe() bool {
 // OnReadyEvent implements ReadyEventObserver, applying Table-owned readiness
 // transitions and authoritative AwaitingConfirm / ProvisionalLeaseUntilMS state.
 func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
+	h.onReadyEvent(ev, true)
+}
+
+// OnReadyEventQuiet applies ev to ReadyHub without waking parked waiters
+// (used when a deferred-apply enqueue already woke a waiter prior to Apply).
+func (h *ReadyHub) OnReadyEventQuiet(ev queue.ReadyEvent) {
+	h.onReadyEvent(ev, false)
+}
+
+func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() {
@@ -4262,7 +4288,7 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			} else {
 				h.pushSelectableLocked(e)
 			}
-			if !h.resyncing.Load() {
+			if allowWake && !h.resyncing.Load() {
 				h.wakeForPointerLocked(e.ptr)
 			}
 			return
@@ -4274,8 +4300,8 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			// never admit a phantom entry if it is not currently in ReadyHub.
 			return
 		}
-		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, true)
-		if admitted && !e.awaitingConfirm && !h.resyncing.Load() {
+		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, allowWake)
+		if allowWake && admitted && !e.awaitingConfirm && !h.resyncing.Load() {
 			h.wakeForPointerLocked(e.ptr)
 		}
 
@@ -5402,7 +5428,6 @@ func (h *ReadyHub) Close() {
 	h.resyncing.Store(false)
 	h.syncGen++
 	h.cursorGen++
-	h.lastEmptyExtProbe = nil
 	if h.resyncDone != nil {
 		close(h.resyncDone)
 		h.resyncDone = nil

@@ -15,7 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -94,7 +94,7 @@ func (r *ckptGapRig) openGroup() error {
 		PebbleDB:             r.db,
 		PebbleFS:             r.disk.pebble,
 		Clock:                r.disk.clk,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		ColdLogFSFactory:     r.disk.coldFS,
 		ColdLogRemoveFS:      r.disk.removeFS,
 		ColdLogDisableAdvise: true,
@@ -445,7 +445,7 @@ func TestOpenQueueGroupWithNilWAL(t *testing.T) {
 			NodeID:               "n1",
 			MemDB:                mp.DBForGroup(1),
 			Clock:                clk,
-			InitialRole:          queuev2.RolePrimary,
+			InitialRole:          queueengine.RolePrimary,
 			ColdLogFSFactory:     coldFSFactory,
 			ColdLogDisableAdvise: true,
 		})
@@ -542,7 +542,7 @@ func TestQueueGroupMemPoolFirstWALFloorAfterReopen(t *testing.T) {
 					WALCoord:             wc,
 					MemDB:                mp.DBForGroup(groupID),
 					MetaFS:               metaFS,
-					InitialRole:          queuev2.RolePrimary,
+					InitialRole:          queueengine.RolePrimary,
 					ColdLogFSFactory:     coldFSFactory,
 					ColdLogRemoveFS:      removeFS,
 					ColdLogDisableAdvise: true,

@@ -24,7 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -600,7 +600,7 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 	// Hide further commit advances from nextM, then claim+confirm two jobs on oldM.
 	// The confirmed lease WAL records replicate to nextM above nextM.CommittedLSN().
 	maxCommit.Store(nextM.store.CommittedLSN())
-	claimResp, err := oldM.store.ClaimBatch(ctx, pid, epoch, queuev2.ClaimBatchReq{
+	claimResp, err := oldM.store.ClaimBatch(ctx, pid, epoch, queueengine.ClaimBatchReq{
 		Pointer:     ptr,
 		MaxItems:    2,
 		MaxBytes:    1 << 20,
@@ -643,13 +643,13 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 
 	// Inherited confirmed lease #0: ExtendLease and AckLease must succeed.
 	item0 := claimResp.Items[0]
-	require.NoError(t, nextM.store.ExtendLease(ctx, pid, epoch, queuev2.ExtendLeaseReq{
+	require.NoError(t, nextM.store.ExtendLease(ctx, pid, epoch, queueengine.ExtendLeaseReq{
 		ItemKey:       item0.ItemKey,
 		Token:         item0.Token,
 		NewLeaseTTLMS: 30_000,
 		ClientID:      "worker-old",
 	}))
-	require.NoError(t, nextM.store.AckLease(ctx, pid, epoch, queuev2.AckLeaseReq{
+	require.NoError(t, nextM.store.AckLease(ctx, pid, epoch, queueengine.AckLeaseReq{
 		ItemKey:  item0.ItemKey,
 		Token:    item0.Token,
 		ClientID: "worker-old",
@@ -657,7 +657,7 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 
 	// Inherited confirmed lease #1: Requeue must succeed.
 	item1 := claimResp.Items[1]
-	require.NoError(t, nextM.store.Requeue(ctx, pid, epoch, queuev2.RequeueReq{
+	require.NoError(t, nextM.store.Requeue(ctx, pid, epoch, queueengine.RequeueReq{
 		ItemKey:  item1.ItemKey,
 		Token:    item1.Token,
 		NewAtMS:  clk.NowMS() - 500,
@@ -666,7 +666,7 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 
 	// The remaining unclaimed job (plus the requeued job) can be provisionally
 	// claimed and confirmed cleanly on nextM.
-	provResp, err := nextM.store.ClaimBatch(ctx, pid, epoch, queuev2.ClaimBatchReq{
+	provResp, err := nextM.store.ClaimBatch(ctx, pid, epoch, queueengine.ClaimBatchReq{
 		Pointer:     ptr,
 		MaxItems:    2,
 		MaxBytes:    1 << 20,
@@ -677,7 +677,7 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, provResp.Items, 2)
 	for _, it := range provResp.Items {
-		conf, err := nextM.store.ConfirmLease(ctx, pid, epoch, queuev2.ConfirmLeaseReq{
+		conf, err := nextM.store.ConfirmLease(ctx, pid, epoch, queueengine.ConfirmLeaseReq{
 			ItemKey:    it.ItemKey,
 			Token:      it.Token,
 			LeaseTTLMS: 30_000,
@@ -685,7 +685,7 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.NotZero(t, conf.LeaseExpiresAtMS)
-		require.NoError(t, nextM.store.AckLease(ctx, pid, epoch, queuev2.AckLeaseReq{
+		require.NoError(t, nextM.store.AckLease(ctx, pid, epoch, queueengine.AckLeaseReq{
 			ItemKey:  it.ItemKey,
 			Token:    conf.Token,
 			ClientID: "worker-next",

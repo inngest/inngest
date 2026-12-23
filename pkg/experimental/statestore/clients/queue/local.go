@@ -2,36 +2,51 @@ package queueclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// LocalBackend leases and stores queue items in the current process.  it owns
-// the ready bucket scheduler and the background work that returns expired leases
-// to the queue.  with a data directory, it recovers the queue from disk.
-type LocalBackend struct {
-	clk   sys.Clock
-	opts  LocalOptions
-	hub   *queueengine.ReadyHub
-	table *queueengine.Table
+const (
+	localPartID partition.PartitionID    = 1
+	localEpoch  partition.OwnershipEpoch = 1
+)
 
-	// these resources are set when the queue uses a data directory.
-	shard    *queueengine.Shard
-	cold     *coldqueue.ODirectFIFOWheelStore
-	coldIdx  *queueengine.PebbleColdIndex
-	wal      *wal.WAL
-	walCoord *wal.NodeWALCoordinator
-	localLog *queueengine.LocalLog
+// LocalBackend leases and stores queue items in the current process using a
+// single-partition *cluster.QueueGroup. It owns the ready bucket scheduler and
+// background maintenance work that promotes due cold items and scavenges
+// expired leases. With a data directory, it recovers the queue from disk.
+type LocalBackend struct {
+	clk     sys.Clock
+	opts    LocalOptions
+	shardID uint32
+	hub     *queueengine.ReadyHub
+	group   *cluster.QueueGroup
+
+	// Backing resources owned by LocalBackend and closed in Close().
+	wal         *wal.WAL
+	walCoord    *wal.NodeWALCoordinator
+	pool        *pebblepool.Pool
+	memPool     *pebblepool.MemPool
+	arenaBudget *queueengine.ElasticArenaBudget
+	readPool    *coldlog.ReadBufferPool
+	coldIOPool  *sys.IOPool
+	coldFDCache *coldlog.SharedFDCache
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -53,23 +68,26 @@ type LocalOptions struct {
 	ReadyHubRotationDispatchInterval uint64
 	MaintenanceInterval              time.Duration
 	ShardID                          uint32
-	VShard                           coldqueue.VShardID
 	WALDelay                         time.Duration
-	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
-	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
-	// Overridden by TableOptions.FinalizePoolMaxBytes when non-zero.
-	FinalizePoolMaxBytes   int64
-	DisableColdRunEviction bool
-	ColdRunEvictBatchSize  int
-	TableOptions           *queueengine.TableOptions
+	ArenaMaxBytes                    int64
+	DirectColdLeadMS                 int64
 }
 
-// OpenLocal opens an in-memory queue when dir is empty.  with a directory, it
-// opens or recovers a queue with a WAL and cold storage.  set Clock and a
-// positive MaintenanceInterval before opening the queue.
+// OpenLocal opens an in-memory queue when dir is empty. With a directory, it
+// opens or recovers a durable queue backed by WAL, pebblepool, and coldlog.
 func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if o.Clock == nil {
+		o.Clock = sys.NewRealClock()
+	}
+	if o.MaintenanceInterval <= 0 {
+		o.MaintenanceInterval = cluster.DefaultQueueLeaderInterval
+	}
+	shardID := o.ShardID
+	if shardID == 0 {
+		shardID = 1
 	}
 
 	hub := queueengine.NewReadyHubWithOptions(queueengine.ReadyHubOptions{
@@ -82,73 +100,135 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 		OverflowProbeInterval:    o.ReadyHubOverflowProbeInterval,
 		RotationDispatchInterval: o.ReadyHubRotationDispatchInterval,
 	})
+
+	lb := &LocalBackend{
+		clk:     o.Clock,
+		opts:    o,
+		shardID: shardID,
+		hub:     hub,
+		stopCh:  make(chan struct{}),
+	}
+
 	opened := false
+	cleanup := func() {
+		hub.ClearPriorityResolvers()
+		hub.Close()
+		if lb.group != nil {
+			_ = lb.group.Close()
+		}
+		if lb.walCoord != nil {
+			_ = lb.walCoord.Close()
+		}
+		if lb.wal != nil {
+			_ = lb.wal.Close()
+		}
+		if lb.pool != nil {
+			_ = lb.pool.Close()
+		}
+		if lb.memPool != nil {
+			_ = lb.memPool.Close()
+		}
+		if lb.arenaBudget != nil {
+			lb.arenaBudget.Close()
+		}
+		if lb.readPool != nil {
+			lb.readPool.Close()
+		}
+		if lb.coldIOPool != nil {
+			lb.coldIOPool.Close()
+		}
+		if lb.coldFDCache != nil {
+			lb.coldFDCache.Close()
+		}
+	}
 	defer func() {
 		if !opened {
-			hub.ClearPriorityResolvers()
-			hub.Close()
+			cleanup()
 		}
 	}()
-	lb := &LocalBackend{
-		clk:    o.Clock,
-		opts:   o,
-		hub:    hub,
-		stopCh: make(chan struct{}),
+
+	arenaTotal := o.ArenaMaxBytes
+	if arenaTotal < 0 {
+		arenaTotal = 0
+	} else if arenaTotal == 0 {
+		arenaTotal = cluster.DefaultQueueNodeArenaBudgetBytes
+	}
+	lb.arenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+		TotalBytes: arenaTotal,
+	})
+	var err error
+	lb.readPool, err = coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   cluster.DefaultQueueReadPoolMaxBytes,
+		MaxTenantBytes: cluster.DefaultQueueReadPoolMaxTenantBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("queueclient: create read buffer pool: %w", err)
+	}
+	lb.coldIOPool = sys.NewIOPool(2, dir == "")
+	lb.coldFDCache = coldlog.NewSharedFDCache(64)
+
+	qgCfg := cluster.QueueGroupConfig{
+		GroupID:                   shardID,
+		NodeID:                    "local",
+		Clock:                     o.Clock,
+		InitialRole:               queueengine.RolePrimary,
+		StartFenced:               false,
+		CommitTracking:            false,
+		DeferEngineApply:          false,
+		ReadyHub:                  hub,
+		ArenaBudget:               lb.arenaBudget,
+		ReadBufferPool:            lb.readPool,
+		ColdLogIOPool:             lb.coldIOPool,
+		ColdLogSharedFDCache:      lb.coldFDCache,
+		DirectColdLeadMS:          o.DirectColdLeadMS,
+		ColdStoreDirectColdLeadMS: o.DirectColdLeadMS,
 	}
 
 	if dir == "" {
-		ll := queueengine.NewLocalLog()
-		tOpts := queueengine.TableOptions{
-			VShard:                  o.VShard,
-			Log:                     ll,
-			Clock:                   o.Clock,
-			Observer:                hub,
-			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
-			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
-			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
-			DisableColdRunEviction:  o.DisableColdRunEviction,
-			ColdRunEvictBatchSize:   o.ColdRunEvictBatchSize,
-		}
-		if o.TableOptions != nil {
-			tOpts = *o.TableOptions
-			tOpts.Log = ll
-			tOpts.Clock = o.Clock
-			tOpts.Observer = hub
-			if tOpts.VShard == 0 {
-				tOpts.VShard = o.VShard
-			}
-			if tOpts.DefaultProvisionalTTLMS <= 0 {
-				tOpts.DefaultProvisionalTTLMS = o.ProvisionalLeaseTTL.Milliseconds()
-			}
-			if tOpts.DefaultLeaseTTLMS <= 0 {
-				tOpts.DefaultLeaseTTLMS = o.LeaseTTL.Milliseconds()
-			}
-			if tOpts.FinalizePoolMaxBytes == 0 {
-				tOpts.FinalizePoolMaxBytes = o.FinalizePoolMaxBytes
-			}
-			if !tOpts.DisableColdRunEviction && o.DisableColdRunEviction {
-				tOpts.DisableColdRunEviction = true
-			}
-			if tOpts.ColdRunEvictBatchSize == 0 {
-				tOpts.ColdRunEvictBatchSize = o.ColdRunEvictBatchSize
-			}
-		}
-		tbl, err := queueengine.NewTable(tOpts)
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, o.Clock)
 		if err != nil {
-			return nil, fmt.Errorf("ssqueue: open in-memory table: %w", err)
+			return nil, fmt.Errorf("queueclient: open mem pebblepool: %w", err)
 		}
-		ll.BindTable(tbl)
-		lb.localLog = ll
-		lb.table = tbl
+		lb.memPool = mp
+		var (
+			fsMu sync.Mutex
+			byID = make(map[partition.PartitionID]*sim.SimFS)
+		)
+		qgCfg.MemDB = mp.DBForGroup(shardID)
+		qgCfg.ColdLogFSFactory = func(partID partition.PartitionID) (sys.FileStore, error) {
+			fsMu.Lock()
+			defer fsMu.Unlock()
+			if fs, ok := byID[partID]; ok {
+				return fs, nil
+			}
+			fs := sim.NewSimFS(sim.NewRand(uint64(shardID)*1000 + uint64(partID)*17 + 1))
+			byID[partID] = fs
+			return fs, nil
+		}
+		qgCfg.ColdLogRemoveFS = func(partID partition.PartitionID) error {
+			fsMu.Lock()
+			delete(byID, partID)
+			fsMu.Unlock()
+			return nil
+		}
 	} else {
 		walFS, err := sys.NewOSFileStore(filepath.Join(dir, "wal"))
 		if err != nil {
-			return nil, fmt.Errorf("ssqueue: open wal dir: %w", err)
+			return nil, fmt.Errorf("queueclient: open wal dir: %w", err)
 		}
-		coldFS, err := sys.NewOSFileStore(filepath.Join(dir, "cold"))
+		metaFS, err := sys.NewOSFileStore(filepath.Join(dir, "meta"))
 		if err != nil {
-			return nil, fmt.Errorf("ssqueue: open cold dir: %w", err)
+			return nil, fmt.Errorf("queueclient: open meta dir: %w", err)
 		}
+		coldLogDir := filepath.Join(dir, "coldlog")
+		if err := os.MkdirAll(coldLogDir, 0o755); err != nil {
+			return nil, fmt.Errorf("queueclient: mkdir coldlog dir: %w", err)
+		}
+		snapDir := filepath.Join(dir, "snap")
+		if err := os.MkdirAll(snapDir, 0o755); err != nil {
+			return nil, fmt.Errorf("queueclient: mkdir snap dir: %w", err)
+		}
+
 		walOpts := []wal.Option{
 			wal.WithClock(o.Clock),
 			wal.WithPerShardLSN(true),
@@ -158,102 +238,62 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 		}
 		w, err := wal.Open(walFS, walOpts...)
 		if err != nil {
-			return nil, fmt.Errorf("ssqueue: open wal: %w", err)
-		}
-		coord := wal.NewNodeWALCoordinator(w, o.Clock)
-		cold, err := coldqueue.Open(coldqueue.Options{
-			FS:     coldFS,
-			Clock:  o.Clock,
-			SyncIO: true,
-		})
-		if err != nil {
-			_ = coord.Close()
-			_ = w.Close()
-			return nil, fmt.Errorf("ssqueue: open coldqueue: %w", err)
-		}
-		coldIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
-			Dir: filepath.Join(dir, "coldidx"),
-		})
-		if err != nil {
-			_ = cold.Close()
-			_ = coord.Close()
-			_ = w.Close()
-			return nil, fmt.Errorf("ssqueue: open cold index: %w", err)
-		}
-
-		shOpts := queueengine.ShardOptions{
-			ShardID:                 o.ShardID,
-			VShard:                  o.VShard,
-			WAL:                     w,
-			WALCoord:                coord,
-			Cold:                    cold,
-			ColdIndex:               coldIdx,
-			Clock:                   o.Clock,
-			Observer:                hub,
-			AutoPersistInWAL:        true,
-			DefaultProvisionalTTLMS: o.ProvisionalLeaseTTL.Milliseconds(),
-			DefaultLeaseTTLMS:       o.LeaseTTL.Milliseconds(),
-			FinalizePoolMaxBytes:    o.FinalizePoolMaxBytes,
-			DisableColdRunEviction:  o.DisableColdRunEviction,
-			ColdRunEvictBatchSize:   o.ColdRunEvictBatchSize,
-		}
-		if o.TableOptions != nil {
-			shOpts.OverlayBytes = o.TableOptions.OverlayBytes
-			shOpts.MaxHotDRAMBytes = o.TableOptions.MaxHotDRAMBytes
-			shOpts.ArenaMaxBytes = o.TableOptions.ArenaMaxBytes
-			if o.TableOptions.FinalizePoolMaxBytes != 0 {
-				shOpts.FinalizePoolMaxBytes = o.TableOptions.FinalizePoolMaxBytes
-			}
-			if o.TableOptions.DisableColdRunEviction {
-				shOpts.DisableColdRunEviction = true
-			}
-			if o.TableOptions.ColdRunEvictBatchSize != 0 {
-				shOpts.ColdRunEvictBatchSize = o.TableOptions.ColdRunEvictBatchSize
-			}
-			shOpts.MaxKHot = o.TableOptions.MaxKHot
-			shOpts.MinKHot = o.TableOptions.MinKHot
-			shOpts.AllowZeroMinKHot = o.TableOptions.AllowZeroMinKHot
-			shOpts.L0SlotMaxBytes = o.TableOptions.L0SlotMaxBytes
-			shOpts.MaxParkTTLMS = o.TableOptions.MaxParkTTLMS
-			shOpts.PoisonOnFree = o.TableOptions.PoisonOnFree
-		}
-		sh, err := queueengine.OpenShard(ctx, shOpts)
-		if err != nil {
-			_ = coldIdx.Close()
-			_ = cold.Close()
-			_ = coord.Close()
-			_ = w.Close()
-			return nil, fmt.Errorf("ssqueue: open statestore shard: %w", err)
+			return nil, fmt.Errorf("queueclient: open wal: %w", err)
 		}
 		lb.wal = w
+		coord := wal.NewNodeWALCoordinator(w, o.Clock)
 		lb.walCoord = coord
-		lb.cold = cold
-		lb.coldIdx = coldIdx
-		lb.shard = sh
-		lb.table = sh.Table()
+
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:   filepath.Join(dir, "pebble"),
+			Class: pebblepool.ClassQueue,
+			NumDBs: 1,
+			Clock: o.Clock,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("queueclient: open pebblepool: %w", err)
+		}
+		lb.pool = pool
+
+		qgCfg.WAL = w
+		qgCfg.WALCoord = coord
+		qgCfg.PebbleDB = pool.DBForGroup(shardID)
+		qgCfg.ColdLogDir = coldLogDir
+		qgCfg.SnapshotDir = snapDir
+		qgCfg.MetaFS = metaFS
 	}
 
-	// register the ready buckets before workers start so they can claim
-	// recovered work without waiting for an enqueue.
-	if err := lb.table.SyncReadyHubErr(hub); err != nil {
-		if lb.shard != nil {
-			_ = lb.shard.Close()
-		} else if lb.table != nil {
-			_ = lb.table.Close()
-		}
-		if lb.coldIdx != nil {
-			_ = lb.coldIdx.Close()
-		}
-		if lb.cold != nil {
-			_ = lb.cold.Close()
-		}
-		if lb.walCoord != nil {
-			_ = lb.walCoord.Close()
-		}
-		if lb.wal != nil {
-			_ = lb.wal.Close()
-		}
-		return nil, fmt.Errorf("ssqueue: sync ready hub: %w", err)
+	qg, err := cluster.OpenQueueGroup(qgCfg)
+	if err != nil {
+		return nil, fmt.Errorf("queueclient: open queue group: %w", err)
+	}
+	lb.group = qg
+
+	tbl := &cluster.Table{
+		Version: 1,
+		Shards: map[uint32]cluster.ShardRow{
+			shardID: {
+				ShardID: shardID,
+				Kind:    cluster.ShardKindQueue,
+			},
+		},
+		QueueShardIDs: []uint32{shardID},
+		Partitions: map[partition.PartitionID]cluster.PartitionRow{
+			localPartID: {
+				PartitionID:    localPartID,
+				Kind:           cluster.ShardKindQueue,
+				OwnerGroupID:   shardID,
+				OwnershipEpoch: localEpoch,
+				OwnerActivated: true,
+			},
+		},
+	}
+	if err := qg.SyncPartitionsFromTable(tbl); err != nil {
+		return nil, fmt.Errorf("queueclient: activate local partition: %w", err)
+	}
+	qg.OnBecamePrimary()
+	if err := qg.SyncReadyHub(ctx); err != nil {
+		return nil, fmt.Errorf("queueclient: sync ready hub: %w", err)
 	}
 
 	lb.wg.Add(1)
@@ -277,112 +317,134 @@ func (b *LocalBackend) maintenanceLoop() {
 				return
 			}
 			nowMS := b.clk.NowMS()
-			_, _ = b.table.PromoteDue(context.Background(), nowMS)
-			_, _ = b.table.UnparkExpiredLimit(context.Background(), nowMS, 4096)
-			_, _ = b.table.Scavenge(context.Background(), stqueue.ScavengeReq{MaxItems: 128})
-			// the reconcile tick repairs runs whose tracker state disagrees with
-			// the table.  without it a run with an uncounted job keeps its
-			// finalize job retrying, and a lost finalize job is never enqueued.
-			_, _ = b.table.ReconcileRunTrackerTick(context.Background(), nowMS)
-			if b.shard != nil {
-				_, _ = b.shard.MaintainCold(context.Background(), nowMS, 0)
-			} else if b.table != nil {
-				_, _ = b.table.MaintainCold(context.Background(), nowMS, 0, 0)
-			}
+			_, _ = b.group.Scavenge(context.Background(), localPartID, localEpoch, stqueue.ScavengeReq{MaxItems: 128})
+			_, _ = b.group.PromoteDueColdPointers(context.Background(), nowMS)
+			_, _ = b.group.FlushColdPendingSSTIfNeeded(context.Background())
+			_, _ = b.group.RunColdGC(context.Background(), cluster.DefaultQueueColdLogSealIdleAge)
 			b.hub.ReleaseExpiredDeferrals(nowMS)
+			b.group.PruneClaimReplays(nowMS)
 		}
 	}
 }
 
-// PromoteDue immediately promotes any due L0/cold timer wheel items at the
-// current clock timestamp.
+// PromoteDue immediately promotes any due cold items and wakes eligible buckets
+// at the current clock timestamp.
 func (b *LocalBackend) PromoteDue(ctx context.Context) (int, error) {
 	if b.closed.Load() {
 		return 0, stqueue.ErrClosed
 	}
-	return b.table.PromoteDue(ctx, b.clk.NowMS())
+	nowMS := b.clk.NowMS()
+	n, err := b.group.PromoteDueColdPointers(ctx, nowMS)
+	if err == nil {
+		b.hub.ReleaseExpiredDeferrals(nowMS)
+	}
+	return n, err
 }
 
-// UnparkExpired immediately unparks any pointers whose park deadline has
-// elapsed at the current clock timestamp.
+// UnparkExpired immediately promotes due cold items and releases expired
+// deferrals at the current clock timestamp.
 func (b *LocalBackend) UnparkExpired(ctx context.Context) (int, error) {
 	if b.closed.Load() {
 		return 0, stqueue.ErrClosed
 	}
-	return b.table.UnparkExpired(ctx, b.clk.NowMS())
+	nowMS := b.clk.NowMS()
+	n, err := b.group.PromoteDueColdPointers(ctx, nowMS)
+	if err == nil {
+		b.hub.ReleaseExpiredDeferrals(nowMS)
+	}
+	return n, err
 }
 
-// FlushAndCheckpoint flushes WAL commits and writes a durable 0x13 checkpoint
-// when backed by a durable statestore shard. Returns (0, nil) in memory mode.
+// FlushAndCheckpoint flushes WAL commits and writes a durable checkpoint when
+// backed by a durable directory. Returns (0, nil) in memory mode.
 func (b *LocalBackend) FlushAndCheckpoint(ctx context.Context) (uint64, error) {
 	if b.closed.Load() {
 		return 0, stqueue.ErrClosed
 	}
-	if b.shard == nil {
+	if b.wal == nil {
 		return 0, nil
 	}
-	if committed := b.shard.CommittedLSN(); committed > b.shard.PersistedCommittedLSN() {
-		if err := b.shard.PersistCommit(committed); err != nil {
-			return 0, err
-		}
+	if err := b.wal.Flush(); err != nil {
+		return 0, err
 	}
-	return b.shard.FlushAndCheckpoint(ctx)
+	return b.group.Checkpoint(ctx)
 }
 
-// ReadyHub exposes the underlying *queueengine.ReadyHub for white-box diagnostics and tests.
+// ReadyHub exposes the underlying *queueengine.ReadyHub for diagnostics and tests.
 func (b *LocalBackend) ReadyHub() *queueengine.ReadyHub {
 	return b.hub
 }
 
-// ShardID identifies the local queue even when it has no WAL shard.
+// ShardID identifies the local queue shard.
 func (b *LocalBackend) ShardID() uint32 {
-	return b.opts.ShardID
+	return b.shardID
 }
 
-// Table exposes the underlying *queueengine.Table.
-func (b *LocalBackend) Table() *queueengine.Table {
-	return b.table
+// AppliedLSN returns the highest applied group LSN on the local QueueGroup.
+func (b *LocalBackend) AppliedLSN() uint64 {
+	if b == nil || b.group == nil {
+		return 0
+	}
+	return b.group.AppliedLSN()
 }
 
-// Shard exposes the underlying durable *queueengine.Shard (nil in memory mode).
-func (b *LocalBackend) Shard() *queueengine.Shard {
-	return b.shard
+// QueueGroup exposes the underlying *cluster.QueueGroup.
+func (b *LocalBackend) QueueGroup() *cluster.QueueGroup {
+	return b.group
 }
 
 func (b *LocalBackend) Enqueue(ctx context.Context, req stqueue.EnqueueReq) (stqueue.EnqueueResp, error) {
-	return b.table.Enqueue(ctx, req)
+	if b.closed.Load() {
+		return stqueue.EnqueueResp{}, stqueue.ErrClosed
+	}
+	resp, err := b.group.Enqueue(ctx, localPartID, localEpoch, req)
+	return stqueue.EnqueueResp{
+		LSN:             uint64(resp.Seq),
+		ItemIDHash:      resp.ItemKey,
+		ExistingGroupID: resp.ExistingGroupID,
+	}, err
 }
 
 func (b *LocalBackend) SetScopePriority(ctx context.Context, req stqueue.SetScopePriorityReq) error {
-	return b.table.SetScopePriority(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.SetScopePriority(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
-	return b.table.PauseScope(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.PauseScope(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) UnpauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {
-	return b.table.UnpauseScope(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.UnpauseScope(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) IsScopePaused(ctx context.Context, level uint8, scopeID [16]byte) (bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
+	if b.closed.Load() {
+		return false, stqueue.ErrClosed
 	}
-	return b.table.IsScopePaused(level, scopeID), nil
+	return b.group.IsScopePaused(ctx, localPartID, localEpoch, level, scopeID)
 }
 
 func (b *LocalBackend) GetItem(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error) {
-	if b.shard != nil {
-		return b.shard.GetItemByReq(ctx, req)
+	if b.closed.Load() {
+		return stqueue.StoredItem{}, stqueue.ErrClosed
 	}
-	return b.table.GetItemByReq(ctx, req)
+	return b.group.GetItem(ctx, localPartID, localEpoch, req.ItemIDHash)
 }
 
 func (b *LocalBackend) PeekPointer(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error) {
-	items, err := b.table.PeekPointer(ctx, req)
+	if b.closed.Load() {
+		return stqueue.PeekPointerResp{}, stqueue.ErrClosed
+	}
+	items, err := b.group.PeekPointer(ctx, localPartID, localEpoch, req)
 	if err != nil {
 		return stqueue.PeekPointerResp{}, err
 	}
@@ -390,123 +452,109 @@ func (b *LocalBackend) PeekPointer(ctx context.Context, req stqueue.PeekPointerR
 }
 
 func (b *LocalBackend) ScopeStats(ctx context.Context, scope stqueue.ScopePath, level uint8) (stqueue.ScopeStatsResp, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.ScopeStatsResp{}, err
-		}
+	if b.closed.Load() {
+		return stqueue.ScopeStatsResp{}, stqueue.ErrClosed
 	}
-	return b.table.ScopeStatsErr(scope, level)
+	return b.group.ScopeStats(ctx, localPartID, localEpoch, scope, level)
 }
 
 func (b *LocalBackend) ListPointers(ctx context.Context, scope stqueue.ScopePath, level uint8) ([]stqueue.PointerSummary, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if b.closed.Load() {
+		return nil, stqueue.ErrClosed
 	}
-	return b.table.ListPointersErr(scope, level)
+	return b.group.ListPointers(ctx, localPartID, localEpoch, scope, level)
 }
 
 func (b *LocalBackend) ReadyPointers(ctx context.Context) ([]stqueue.ReadyEvent, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if b.closed.Load() {
+		return nil, stqueue.ErrClosed
 	}
-	return b.table.ReadyPointersErr()
+	return b.group.ReadyPointers(ctx, localPartID, localEpoch)
 }
 
 func (b *LocalBackend) MutateItemByID(ctx context.Context, req stqueue.MutateItemByIDReq) error {
-	return b.table.MutateItemByID(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.MutateItemByID(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) GetSingleton(ctx context.Context, scopeL4, keyHash [16]byte) ([16]byte, bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return [16]byte{}, false, err
-		}
+	if b.closed.Load() {
+		return [16]byte{}, false, stqueue.ErrClosed
 	}
-	return b.table.GetSingletonRunID(scopeL4, keyHash)
+	return b.group.GetSingletonRunID(ctx, localPartID, localEpoch, scopeL4, keyHash)
 }
 
 func (b *LocalBackend) ReleaseSingleton(ctx context.Context, req stqueue.ReleaseSingletonReq) ([16]byte, bool, error) {
-	return b.table.ReleaseSingleton(ctx, req)
+	if b.closed.Load() {
+		return [16]byte{}, false, stqueue.ErrClosed
+	}
+	return b.group.ReleaseSingleton(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) InspectRun(ctx context.Context, scopeL4, groupID [16]byte) (stqueue.InspectRunResp, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.InspectRunResp{}, err
-		}
-	}
 	if b.closed.Load() {
 		return stqueue.InspectRunResp{}, stqueue.ErrClosed
 	}
-	if b.shard != nil {
-		var resp stqueue.InspectRunResp
-		err := b.shard.WithTable(func(tbl *queueengine.Table) error {
-			var inspErr error
-			resp, inspErr = tbl.InspectTrackedRun(scopeL4, groupID)
-			return inspErr
-		})
-		if err != nil {
-			return stqueue.InspectRunResp{}, err
-		}
-		return resp, nil
+	resp, err := b.group.InspectRun(ctx, localPartID, localEpoch, scopeL4, groupID)
+	if err != nil {
+		return stqueue.InspectRunResp{}, err
 	}
-	return b.table.InspectTrackedRun(scopeL4, groupID)
+	if !resp.Tracked {
+		return stqueue.InspectRunResp{}, stqueue.ErrRunNotTracked
+	}
+	return resp, nil
+}
+
+func (b *LocalBackend) defaultLeaseTTLMS(provisional bool, ttlMS int64) int64 {
+	if ttlMS > 0 {
+		return ttlMS
+	}
+	if provisional {
+		if b.opts.ProvisionalLeaseTTL > 0 {
+			return b.opts.ProvisionalLeaseTTL.Milliseconds()
+		}
+		return stqueue.DefaultProvisionalTTLMS
+	}
+	if b.opts.LeaseTTL > 0 {
+		return b.opts.LeaseTTL.Milliseconds()
+	}
+	return stqueue.DefaultLeaseTTLMS
 }
 
 func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWorkResp, error) {
 	if b.closed.Load() {
 		return ClaimWorkResp{}, stqueue.ErrClosed
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	// use a wall clock for the timeout so ClaimWork returns even when a test
-	// pauses the queue clock.
-	var wallAbortCh <-chan struct{}
+	// Use a wall-clock timeout context so ClaimWork returns even when a test
+	// pauses a simulated clock.
+	callCtx := ctx
+	var cancel context.CancelFunc
 	if req.Timeout > 0 {
-		ch := make(chan struct{})
-		wallAbortCh = ch
-		wallTimer := time.AfterFunc(req.Timeout, func() { close(ch) })
-		defer wallTimer.Stop()
+		callCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
 	}
 
-	var hasMatPending func() bool
-	if b.shard != nil {
-		hasMatPending = b.shard.HasMaterializablePendingFinalizes
-	} else {
-		hasMatPending = b.table.HasMaterializablePendingFinalizes
-	}
-	deps := queueengine.ClaimWorkDeps{
-		Clock: b.clk,
-		Hub:   b.hub,
-		WithTable: func(fn func(*queueengine.Table) error) error {
-			if b.shard != nil {
-				return b.shard.WithTable(fn)
-			}
-			return fn(b.table)
-		},
-		HasMaterializablePendingFinalizes: hasMatPending,
-		Margin:                            -1, // local in-process call needs no network reply margin
-		WallAbortCh:                       wallAbortCh,
-	}
-	if req.Timeout > stqueue.MaxClaimWorkParkSlice {
-		deps.MaxParkSlice = req.Timeout
-	}
-
-	stResp, err := queueengine.RunClaimWork(ctx, deps, stqueue.ClaimWorkReq{
+	stResp, err := b.group.ClaimWork(callCtx, localPartID, localEpoch, stqueue.ClaimWorkReq{
 		OwnerID:     req.OwnerID,
 		Seq:         req.Seq,
 		ClientID:    req.ClientID,
 		MaxItems:    req.MaxItems,
-		LeaseTTLMS:  req.LeaseTTLMS,
+		LeaseTTLMS:  b.defaultLeaseTTLMS(req.Provisional, req.LeaseTTLMS),
 		Provisional: req.Provisional,
 		LookaheadMS: req.LookaheadMS,
 		MaxWait:     req.Timeout,
-		ShardID:     req.ShardID,
+		ShardID:     b.shardID,
 	})
 	if err != nil {
+		if req.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return ClaimWorkResp{}, nil
+		}
 		return ClaimWorkResp{}, err
 	}
 	return ClaimWorkResp{
@@ -524,7 +572,7 @@ func (b *LocalBackend) ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) 
 	if b.closed.Load() {
 		return ClaimWorkNodeResp{}, stqueue.ErrClosed
 	}
-	if len(req.ShardIDs) > 0 && !slices.Contains(req.ShardIDs, b.opts.ShardID) {
+	if len(req.ShardIDs) > 0 && !slices.Contains(req.ShardIDs, b.shardID) {
 		return ClaimWorkNodeResp{PrimaryShardCount: 0}, nil
 	}
 	resp, err := b.ClaimWork(ctx, ClaimWorkReq{
@@ -536,14 +584,14 @@ func (b *LocalBackend) ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) 
 		Seq:         req.Seq,
 		ClientID:    req.ClientID,
 		Timeout:     req.Timeout,
-		ShardID:     b.opts.ShardID,
+		ShardID:     b.shardID,
 	})
 	if err != nil {
 		return ClaimWorkNodeResp{}, err
 	}
 	var winningShard uint32
 	if len(resp.Items) > 0 {
-		winningShard = b.opts.ShardID
+		winningShard = b.shardID
 	}
 	return ClaimWorkNodeResp{
 		ShardID:           winningShard,
@@ -553,67 +601,168 @@ func (b *LocalBackend) ClaimWorkNode(ctx context.Context, req ClaimWorkNodeReq) 
 }
 
 func (b *LocalBackend) ClaimBatch(ctx context.Context, req stqueue.ClaimBatchReq) (stqueue.ClaimBatchResp, error) {
-	return b.table.ClaimBatch(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ClaimBatchResp{}, stqueue.ErrClosed
+	}
+	resp, err := b.group.ClaimBatch(ctx, localPartID, localEpoch, queueengine.ClaimBatchReq{
+		Pointer:     req.Pointer,
+		MaxItems:    req.MaxItems,
+		LookaheadMS: req.LookaheadMS,
+		LeaseTTLMS:  b.defaultLeaseTTLMS(req.Provisional, req.LeaseTTLMS),
+		Provisional: req.Provisional,
+		Sequential:  req.Sequential,
+		ClientID:    req.ClientID,
+	})
+	if err != nil {
+		return stqueue.ClaimBatchResp{}, err
+	}
+	nowMS := b.clk.NowMS()
+	items := make([]stqueue.ClaimedItem, len(resp.Items))
+	for i := range resp.Items {
+		it := &resp.Items[i]
+		waitMS := max(int64(0), nowMS-it.AtMS)
+		items[i] = stqueue.ClaimedItem{
+			Pointer:             it.Pointer,
+			ItemID:              it.ItemID,
+			ItemIDHash:          it.ItemKey,
+			GroupID:             it.GroupID,
+			AtMS:                it.AtMS,
+			EnqueueLSN:          it.EnqueueSeq,
+			Flags:               it.Flags,
+			ConstraintKeys:      it.ConstraintKeys,
+			Payload:             it.Payload,
+			LeaseToken:          it.Token.Token,
+			LogicalToken:        it.Token,
+			LeaseExpiresAtMS:    it.LeaseExpiresAtMS,
+			ClientID:            it.ClientID,
+			Provisional:         it.Provisional,
+			Attempt:             it.Attempt,
+			ScavengeCount:       it.ScavengeCount,
+			ProvisionalExpiries: it.ProvisionalExpiries,
+			SystemLatencyMS:     waitMS,
+			SojournLatencyMS:    waitMS,
+		}
+	}
+	return stqueue.ClaimBatchResp{
+		Items:          items,
+		RemainingCount: resp.RemainingCount,
+		NextAtMS:       resp.NextAtMS,
+		Parked:         resp.Parked,
+		WakeAtMS:       resp.WakeAtMS,
+		RetrySelection: resp.RetrySelection,
+	}, nil
 }
 
 func (b *LocalBackend) ConfirmLease(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
-	return b.table.ConfirmLeaseWithExpiry(ctx, req)
+	if b.closed.Load() {
+		return 0, stqueue.ErrClosed
+	}
+	ttlMS := b.defaultLeaseTTLMS(false, req.LeaseTTLMS)
+	expMS, _, err := b.group.ConfirmLeaseLogicalWire(ctx, localPartID, localEpoch, req.ItemIDHash, req.LeaseToken, req.LogicalToken, ttlMS, req.ClientID)
+	return expMS, err
 }
 
 func (b *LocalBackend) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
-	return b.table.ConfirmLeaseBatch(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ConfirmLeaseBatchResp{}, stqueue.ErrClosed
+	}
+	return b.group.ConfirmLeaseBatch(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) ExtendLease(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error) {
-	return b.table.ExtendLeaseWithExpiry(ctx, req)
+	if b.closed.Load() {
+		return 0, stqueue.ErrClosed
+	}
+	ttlMS := b.defaultLeaseTTLMS(false, req.NewLeaseTTLMS)
+	expMS, _, err := b.group.ExtendLeaseLogicalWire(ctx, localPartID, localEpoch, req.ItemIDHash, req.LeaseToken, req.LogicalToken, ttlMS, req.ClientID, req.Confirm)
+	return expMS, err
 }
 
 func (b *LocalBackend) AckLease(ctx context.Context, req stqueue.AckLeaseReq) error {
-	return b.table.AckLease(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	_, err := b.group.AckLeaseLogicalWire(ctx, localPartID, localEpoch, req.ItemIDHash, req.LeaseToken, req.LogicalToken, req.ClientID, req.IdempotencyTTLMS)
+	return err
 }
 
 func (b *LocalBackend) AckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
-	return b.table.AckLeaseBatch(ctx, req)
+	if b.closed.Load() {
+		return stqueue.AckLeaseBatchResp{}, stqueue.ErrClosed
+	}
+	return b.group.AckLeaseBatch(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) CommitLease(ctx context.Context, req stqueue.CommitLeaseReq) ([]stqueue.EnqueueResp, error) {
-	return b.table.CommitLease(ctx, req)
+	if b.closed.Load() {
+		return nil, stqueue.ErrClosed
+	}
+	resps, _, err := b.group.CommitLeaseLogicalWire(ctx, localPartID, localEpoch, req, req.Ack.LeaseToken, req.Ack.LogicalToken)
+	return resps, err
 }
 
 func (b *LocalBackend) UnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
-	return b.table.UnclaimAndPark(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.UnclaimAndPark(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) Requeue(ctx context.Context, req stqueue.RequeueReq) error {
-	return b.table.Requeue(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	_, err := b.group.RequeueLogicalWire(ctx, localPartID, localEpoch, req, req.LeaseToken, req.LogicalToken)
+	return err
 }
 
 func (b *LocalBackend) CancelItem(ctx context.Context, req stqueue.CancelItemReq) error {
-	return b.table.CancelItem(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.CancelItem(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) CancelPointer(ctx context.Context, ptr stqueue.PointerKey) error {
-	return b.table.CancelPointer(ctx, ptr)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.CancelPointer(ctx, localPartID, localEpoch, ptr)
 }
 
 func (b *LocalBackend) CancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
-	return b.table.CancelGroup(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.CancelGroup(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) BulkCancel(ctx context.Context, req stqueue.BulkCancelReq) error {
-	return b.table.BulkCancel(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.BulkCancel(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) ParkBucket(ctx context.Context, req stqueue.ParkBucketReq) error {
-	return b.table.ParkBucket(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.ParkBucket(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) WakeGroup(ctx context.Context, req stqueue.WakeGroupReq) error {
-	return b.table.WakeGroup(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ErrClosed
+	}
+	return b.group.WakeGroup(ctx, localPartID, localEpoch, req)
 }
 
 func (b *LocalBackend) Scavenge(ctx context.Context, req stqueue.ScavengeReq) (stqueue.ScavengeResp, error) {
-	resp, err := b.table.Scavenge(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ScavengeResp{}, stqueue.ErrClosed
+	}
+	resp, err := b.group.Scavenge(ctx, localPartID, localEpoch, req)
 	if err == nil && resp.ProvisionalRequeued > 0 {
 		b.hub.ReleaseExpiredDeferrals(b.clk.NowMS())
 	}
@@ -621,65 +770,52 @@ func (b *LocalBackend) Scavenge(ctx context.Context, req stqueue.ScavengeReq) (s
 }
 
 func (b *LocalBackend) ItemsByGroup(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error) {
-	return b.table.ItemsByGroup(ctx, req.GroupID)
+	if b.closed.Load() {
+		return stqueue.ItemsByGroupResp{}, stqueue.ErrClosed
+	}
+	return b.group.ItemsByGroup(ctx, localPartID, localEpoch, req.GroupID)
 }
 
 func (b *LocalBackend) Stats(ctx context.Context) (stqueue.QueueStats, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.QueueStats{}, err
-		}
+	if b.closed.Load() {
+		return stqueue.QueueStats{}, stqueue.ErrClosed
 	}
-	return b.table.Stats(), nil
+	return b.group.Stats(ctx, localPartID, localEpoch)
 }
 
 func (b *LocalBackend) GroupSketches(ctx context.Context, groupScope [16]byte) (stqueue.GroupSketchesSnapshot, bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.GroupSketchesSnapshot{}, false, err
-		}
+	if b.closed.Load() {
+		return stqueue.GroupSketchesSnapshot{}, false, stqueue.ErrClosed
 	}
-	snap, ok := b.table.GroupSketches(groupScope)
-	return snap, ok, nil
+	return b.group.GroupSketches(ctx, localPartID, localEpoch, groupScope)
 }
 
 func (b *LocalBackend) TelemetrySnapshot(ctx context.Context, nowMS int64, opts stqueue.TopKOptions) (stqueue.TopKSnapshot, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.TopKSnapshot{}, err
-		}
+	if b.closed.Load() {
+		return stqueue.TopKSnapshot{}, stqueue.ErrClosed
 	}
-	return b.table.TelemetrySnapshot(nowMS, opts), nil
+	return b.group.TelemetrySnapshot(ctx, localPartID, localEpoch, nowMS, opts)
 }
 
 func (b *LocalBackend) ClientDeathStats(ctx context.Context) (stqueue.ClientDeathSnapshot, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.ClientDeathSnapshot{}, err
-		}
+	if b.closed.Load() {
+		return stqueue.ClientDeathSnapshot{}, stqueue.ErrClosed
 	}
-	return b.table.ClientDeathStats(), nil
+	return b.group.ClientDeathStats(ctx, localPartID, localEpoch)
 }
 
 func (b *LocalBackend) InspectBucket(ctx context.Context, ptr stqueue.PointerKey) (stqueue.BucketInspection, bool, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return stqueue.BucketInspection{}, false, err
-		}
+	if b.closed.Load() {
+		return stqueue.BucketInspection{}, false, stqueue.ErrClosed
 	}
-	if b.shard != nil {
-		insp, ok := b.shard.InspectBucket(ptr)
-		return insp, ok, nil
-	}
-	insp, ok := b.table.InspectBucket(ptr)
-	return insp, ok, nil
+	return b.group.InspectBucket(ctx, localPartID, localEpoch, ptr)
 }
 
 func (b *LocalBackend) InspectItem(ctx context.Context, req stqueue.InspectItemReq) (stqueue.ItemInspection, error) {
-	if b.shard != nil {
-		return b.shard.InspectItemByReq(ctx, req)
+	if b.closed.Load() {
+		return stqueue.ItemInspection{}, stqueue.ErrClosed
 	}
-	return b.table.InspectItemByReq(ctx, req)
+	return b.group.InspectItem(ctx, localPartID, localEpoch, req.ItemIDHash)
 }
 
 func (b *LocalBackend) Close() error {
@@ -689,8 +825,10 @@ func (b *LocalBackend) Close() error {
 	b.stopOnce.Do(func() {
 		close(b.stopCh)
 	})
-	b.hub.ClearPriorityResolvers()
-	b.hub.Close()
+	if b.hub != nil {
+		b.hub.ClearPriorityResolvers()
+		b.hub.Close()
+	}
 	b.wg.Wait()
 
 	var firstErr error
@@ -700,25 +838,35 @@ func (b *LocalBackend) Close() error {
 		}
 	}
 
-	if b.shard != nil {
-		if b.wal != nil {
-			recordErr(b.wal.Flush())
-		}
-		recordErr(b.shard.Close())
-		if b.coldIdx != nil {
-			recordErr(b.coldIdx.Close())
-		}
-		if b.cold != nil {
-			recordErr(b.cold.Close())
-		}
-		if b.walCoord != nil {
-			recordErr(b.walCoord.Close())
-		}
-		if b.wal != nil {
-			recordErr(b.wal.Close())
-		}
-	} else if b.table != nil {
-		recordErr(b.table.Close())
+	if b.wal != nil {
+		recordErr(b.wal.Flush())
+	}
+	if b.group != nil {
+		recordErr(b.group.Close())
+	}
+	if b.walCoord != nil {
+		recordErr(b.walCoord.Close())
+	}
+	if b.wal != nil {
+		recordErr(b.wal.Close())
+	}
+	if b.pool != nil {
+		recordErr(b.pool.Close())
+	}
+	if b.memPool != nil {
+		recordErr(b.memPool.Close())
+	}
+	if b.arenaBudget != nil {
+		b.arenaBudget.Close()
+	}
+	if b.readPool != nil {
+		b.readPool.Close()
+	}
+	if b.coldIOPool != nil {
+		b.coldIOPool.Close()
+	}
+	if b.coldFDCache != nil {
+		b.coldFDCache.Close()
 	}
 	return firstErr
 }

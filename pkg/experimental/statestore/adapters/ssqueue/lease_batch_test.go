@@ -188,9 +188,9 @@ func TestScannerBatchConfirm_LocalBackendSingleWALRecord(t *testing.T) {
 			QueueClient: lb,
 			confirmLeaseBatchFn: func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
 				batchCalls.Add(1)
-				before := lb.Table().AppliedLSN()
+				before := lb.AppliedLSN()
 				resp, cErr := lb.ConfirmLeaseBatch(ctx, req)
-				after := lb.Table().AppliedLSN()
+				after := lb.AppliedLSN()
 				lsnDelta.Store(int64(after - before))
 				return resp, cErr
 			},

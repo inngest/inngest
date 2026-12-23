@@ -21,10 +21,10 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -360,17 +360,19 @@ type snapMatrixNode struct {
 	snap     FileSnapshotStore
 
 	// Concrete typed handles (at most one non-nil).
-	runEng    *engine.Engine
-	idemSt    *IdemStore
-	kvSh      *KVGroup
-	kvPool    *pebblepool.Pool
-	kvMemPool *pebblepool.MemPool
-	queueSh   *QueueShard
-	coldQ     *coldqueue.ODirectFIFOWheelStore
-	qPebIdx   *queueengine.PebbleColdIndex
-	qMemIdx   *queueengine.MemColdIndex
-	kvSnap    interface{ HasInstallMarker() (bool, error) }
-	reopened  int
+	runEng      *engine.Engine
+	idemSt      *IdemStore
+	kvSh        *KVGroup
+	kvPool      *pebblepool.Pool
+	kvMemPool   *pebblepool.MemPool
+	queueSh     *QueueGroup
+	qPool       *pebblepool.Pool
+	qMemPool    *pebblepool.MemPool
+	qColdMu     sync.Mutex
+	qColdRawFS  map[partition.PartitionID]*sim.SimFS
+	qColdHooks  map[partition.PartitionID]*matrixHookFS
+	kvSnap      interface{ HasInstallMarker() (bool, error) }
+	reopened    int
 }
 
 func newSnapMatrixNode(t *testing.T, f snapMatrixFactory, clk sys.Clock, opts snapMatrixNodeOpts) *snapMatrixNode {
@@ -382,16 +384,15 @@ func newSnapMatrixNode(t *testing.T, f snapMatrixFactory, clk sys.Clock, opts sn
 		opts.seed = 7001
 	}
 	n := &snapMatrixNode{
-		factory:   f,
-		opts:      opts,
-		clk:       clk,
-		rawWALFS:  sim.NewSimFS(sim.NewRand(opts.seed*31 + 1)),
-		rawEngFS:  sim.NewSimFS(sim.NewRand(opts.seed*31 + 2)),
-		pebbleMem: vfs.NewCrashableMem(),
-		pebbleDir: fmt.Sprintf("pebble-%s-%d", f.id, opts.shardID),
-	}
-	if f.isQueue {
-		n.rawEngFS.SetRequireAlignedIO(coldqueue.PageSize)
+		factory:    f,
+		opts:       opts,
+		clk:        clk,
+		rawWALFS:   sim.NewSimFS(sim.NewRand(opts.seed*31 + 1)),
+		rawEngFS:   sim.NewSimFS(sim.NewRand(opts.seed*31 + 2)),
+		pebbleMem:  vfs.NewCrashableMem(),
+		pebbleDir:  fmt.Sprintf("pebble-%s-%d", f.id, opts.shardID),
+		qColdRawFS: make(map[partition.PartitionID]*sim.SimFS),
+		qColdHooks: make(map[partition.PartitionID]*matrixHookFS),
 	}
 	require.NoError(t, n.open())
 	return n
@@ -555,70 +556,105 @@ func (n *snapMatrixNode) openWithHooksAfterWAL(postWALHooks matrixSimFSHooks) er
 		return nil
 
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		coldStore, err := coldqueue.Open(coldqueue.Options{
-			FS:                    n.engHook,
-			Clock:                 n.clk,
-			SyncIO:                true,
-			PromoteThresholdBytes: 64 << 10,
-			MaxStagingBytes:       256 << 10,
-		})
-		if err != nil {
-			cleanupWAL()
-			return err
-		}
-		var coldIdx queueengine.ColdIndex
+		var (
+			qPool    *pebblepool.Pool
+			qMemPool *pebblepool.MemPool
+			pebbleDB *pebblepool.DB
+			memDB    *pebblepool.MemDB
+			pebFS    vfs.FS
+			snapDir  string
+		)
 		if n.factory.id == snapFactoryQueuePeb {
-			pIdx, pErr := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
+			pool, pErr := pebblepool.Open(pebblepool.PoolConfig{
 				Dir:           n.pebbleDir,
 				FS:            n.pebbleHook,
+				Class:         pebblepool.ClassQueue,
+				NumDBs:        1,
 				MemTableBytes: 256 << 10,
+				Clock:         n.clk,
 			})
 			if pErr != nil {
-				_ = coldStore.Close()
 				cleanupWAL()
 				return pErr
 			}
-			n.qPebIdx = pIdx
-			coldIdx = pIdx
+			qPool = pool
+			pebbleDB = pool.DBForGroup(n.opts.shardID)
+			pebFS = n.pebbleHook
+			snapDir = n.pebbleDir + "-snap"
 		} else {
-			mIdx := queueengine.NewMemColdIndex()
-			n.qMemIdx = mIdx
-			coldIdx = mIdx
+			mp, mErr := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, n.clk)
+			if mErr != nil {
+				cleanupWAL()
+				return mErr
+			}
+			qMemPool = mp
+			memDB = mp.DBForGroup(n.opts.shardID)
 		}
-		maxKHot := 64
-		minKHot := 32
+		n.qColdMu.Lock()
+		n.qColdHooks = make(map[partition.PartitionID]*matrixHookFS)
+		n.qColdMu.Unlock()
+		coldFactory := func(pid partition.PartitionID) (sys.FileStore, error) {
+			n.qColdMu.Lock()
+			defer n.qColdMu.Unlock()
+			raw, ok := n.qColdRawFS[pid]
+			if !ok {
+				raw = sim.NewSimFS(sim.NewRand(n.opts.seed*97 + uint64(pid)*13 + 5))
+				n.qColdRawFS[pid] = raw
+			}
+			h, ok := n.qColdHooks[pid]
+			if !ok {
+				h = newMatrixHookFS(raw)
+				n.qColdHooks[pid] = h
+			}
+			return h, nil
+		}
+		cfg := QueueGroupConfig{
+			GroupID:          n.opts.shardID,
+			Clock:            n.clk,
+			WAL:              w,
+			WALCoord:         wc,
+			PebbleDB:         pebbleDB,
+			MemDB:            memDB,
+			PebbleFS:         pebFS,
+			SnapshotDir:      snapDir,
+			MetaFS:           n.engHook,
+			ColdLogFSFactory: coldFactory,
+			StartFenced:      n.opts.startFenced,
+			CommitTracking:   n.opts.commitTracking,
+			DeferEngineApply: true,
+			OverlayBytes:     2 << 20,
+		}
 		if n.factory.id == snapFactoryQueuePeb || n.opts.queueForceEvict {
-			maxKHot = 1
-			minKHot = 1
+			cfg.HotHeadMaxItems = 1
+			cfg.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+				TotalBytes:         4 << 10,
+				PerArenaFloorBytes: 4 << 10,
+			})
 		}
-		qs, err := OpenQueueShard(QueueShardConfig{
-			ShardID:                 n.opts.shardID,
-			VShard:                  coldqueue.VShardID(n.opts.shardID),
-			Clock:                   n.clk,
-			WALCoord:                wc,
-			ColdStore:               coldStore,
-			ColdIndex:               coldIdx,
-			StartFenced:             n.opts.startFenced,
-			CommitTracking:          n.opts.commitTracking,
-			DeferApply:              true,
-			AutoPersistInWAL:        !n.opts.commitTracking,
-			OverlayBytes:            2 << 20,
-			MaxKHot:                 maxKHot,
-			MinKHot:                 minKHot,
-			L0SlotMaxBytes:          1024,
-			DefaultProvisionalTTLMS: 2000,
-			DefaultLeaseTTLMS:       5000,
-		})
+		qs, err := OpenQueueGroup(cfg)
 		if err != nil {
-			_ = coldStore.Close()
-			if n.qPebIdx != nil {
-				_ = n.qPebIdx.Close()
-				n.qPebIdx = nil
+			if qPool != nil {
+				_ = qPool.Close()
+			}
+			if qMemPool != nil {
+				_ = qMemPool.Close()
 			}
 			cleanupWAL()
 			return err
 		}
-		n.coldQ = coldStore
+		if err := syncTestDefaultQueuePartition(qs); err != nil {
+			_ = qs.Close()
+			if qPool != nil {
+				_ = qPool.Close()
+			}
+			if qMemPool != nil {
+				_ = qMemPool.Close()
+			}
+			cleanupWAL()
+			return err
+		}
+		n.qPool = qPool
+		n.qMemPool = qMemPool
 		n.queueSh = qs
 		n.store = qs
 		n.snap = qs
@@ -661,9 +697,14 @@ func (n *snapMatrixNode) closeHandles() {
 			_ = n.queueSh.Close()
 			n.queueSh = nil
 		}
-		n.coldQ = nil
-		n.qPebIdx = nil
-		n.qMemIdx = nil
+		if n.qPool != nil {
+			_ = n.qPool.Close()
+			n.qPool = nil
+		}
+		if n.qMemPool != nil {
+			_ = n.qMemPool.Close()
+			n.qMemPool = nil
+		}
 	}
 	if n.walCoord != nil {
 		_ = n.walCoord.Close()
@@ -691,6 +732,11 @@ func (n *snapMatrixNode) crashAbrupt() {
 	if n.pebbleHook != nil {
 		n.pebbleHook.markCrashed()
 	}
+	n.qColdMu.Lock()
+	for _, h := range n.qColdHooks {
+		h.markCrashed()
+	}
+	n.qColdMu.Unlock()
 	if n.pebbleMem != nil {
 		n.pebbleMem = n.pebbleMem.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	}
@@ -700,6 +746,11 @@ func (n *snapMatrixNode) crashAbrupt() {
 	if n.rawEngFS != nil {
 		n.rawEngFS.Crash(sim.PowerLossDropAll)
 	}
+	n.qColdMu.Lock()
+	for _, raw := range n.qColdRawFS {
+		raw.Crash(sim.PowerLossDropAll)
+	}
+	n.qColdMu.Unlock()
 	if n.runEng != nil {
 		n.runEng.AbandonAfterCrash()
 		n.runEng = nil
@@ -717,6 +768,11 @@ func (n *snapMatrixNode) freezeDiskForAbruptCrash() {
 	if n.pebbleHook != nil {
 		n.pebbleHook.markCrashed()
 	}
+	n.qColdMu.Lock()
+	for _, h := range n.qColdHooks {
+		h.markCrashed()
+	}
+	n.qColdMu.Unlock()
 }
 
 func (n *snapMatrixNode) crashAndReopen(t *testing.T) {
@@ -947,16 +1003,18 @@ func (n *snapMatrixNode) writeGen(ctx context.Context, idx, gen int) error {
 		})
 
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		return n.queueSh.WithTable(func(tbl *queueengine.Table) error {
-			_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: matrixQueuePtr(idx),
-				ItemID:  []byte(matrixQueueItemID(idx)),
-				GroupID: queueTestGroupID(uint64(idx + 1)),
-				AtMS:    n.clk.NowMS() + int64((idx+1)*100),
-				Payload: []byte(val),
-			})
-			return err
+		atMS := n.clk.NowMS() + int64((idx+1)*100)
+		if n.opts.queueForceEvict {
+			atMS = n.clk.NowMS() + 120_000 + int64((idx+1)*100)
+		}
+		_, err := n.queueSh.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
+			Pointer: matrixQueuePtr(idx),
+			ItemID:  []byte(matrixQueueItemID(idx)),
+			GroupID: queueTestGroupID(uint64(idx + 1)),
+			AtMS:    atMS,
+			Payload: []byte(val),
 		})
+		return err
 
 	default:
 		return fmt.Errorf("unknown factory %q", n.factory.id)
@@ -978,12 +1036,10 @@ func (n *snapMatrixNode) del(ctx context.Context, idx, gen int) error {
 			return tbl.Delete(ctx, kvstore.DeleteReq{Key: matrixKVKey(idx)})
 		})
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		return n.queueSh.WithTable(func(tbl *queueengine.Table) error {
-			return tbl.CancelItem(ctx, stqueue.CancelItemReq{
-				Pointer:    matrixQueuePtr(idx),
-				ItemIDHash: stqueue.HashItemID([]byte(matrixQueueItemID(idx))),
-				GroupID:    queueTestGroupID(uint64(idx + 1)),
-			})
+		return n.queueSh.CancelItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.CancelItemReq{
+			Pointer:    matrixQueuePtr(idx),
+			ItemIDHash: stqueue.HashItemID([]byte(matrixQueueItemID(idx))),
+			GroupID:    queueTestGroupID(uint64(idx + 1)),
 		})
 	default:
 		return fmt.Errorf("unknown factory %q", n.factory.id)
@@ -1047,23 +1103,14 @@ func (n *snapMatrixNode) read(ctx context.Context, idx int) (bool, string, error
 		return found, got, err
 
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		var (
-			found bool
-			got   string
-		)
-		err := n.queueSh.WithTable(func(tbl *queueengine.Table) error {
-			it, gErr := tbl.GetItem(ctx, stqueue.HashItemID([]byte(matrixQueueItemID(idx))))
-			if errors.Is(gErr, stqueue.ErrNotFound) {
-				return nil
-			}
-			if gErr != nil {
-				return gErr
-			}
-			found = true
-			got = string(it.Payload)
-			return nil
-		})
-		return found, got, err
+		it, gErr := n.queueSh.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.HashItemID([]byte(matrixQueueItemID(idx))))
+		if errors.Is(gErr, stqueue.ErrNotFound) {
+			return false, "", nil
+		}
+		if gErr != nil {
+			return false, "", gErr
+		}
+		return true, string(it.Payload), nil
 
 	default:
 		return false, "", fmt.Errorf("unknown factory %q", n.factory.id)
@@ -1111,9 +1158,6 @@ func (n *snapMatrixNode) flushAndCheckpoint(ctx context.Context) error {
 		}
 		return n.kvSh.ReclaimWAL()
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		if n.factory.id == snapFactoryQueuePeb || n.opts.queueForceEvict {
-			_, _ = n.queueSh.MaintainCold(ctx, n.clk.NowMS())
-		}
 		if err := n.queueSh.FlushForSnapshot(ctx, dur, 0); err != nil {
 			return err
 		}
@@ -1145,9 +1189,6 @@ func (n *snapMatrixNode) captureSnapshot(t *testing.T, ctx context.Context, minS
 		n.store.SetCommittedLSN(dur)
 	}
 
-	if n.factory.isQueue && (n.factory.id == snapFactoryQueuePeb || n.opts.queueForceEvict) {
-		_, _ = n.queueSh.MaintainCold(ctx, n.clk.NowMS())
-	}
 	require.NoError(t, n.snap.FlushForSnapshot(ctx, minSnapLSN, 0))
 
 	pinID, actualLSN, files, unpin, err := n.snap.PinSnapshotWithHandle(minSnapLSN)
@@ -2545,12 +2586,9 @@ func runMatrixScenario5Corruption(t *testing.T, f snapMatrixFactory, seed uint64
 	require.Error(t, installErr, "factory %s must reject bit-flipped snapshot file at FinalizeSnapshotFile", f.id)
 	require.True(t, recv.needsCatchup(), "factory %s must remain NeedsCatchup after corrupt file rejection", f.id)
 	switch f.id {
-	case snapFactoryKVMem, snapFactoryIdemMem:
+	case snapFactoryKVMem, snapFactoryIdemMem, snapFactoryQueueMem, snapFactoryQueuePeb:
 		require.ErrorIs(t, installErr, ErrInvalidMessage)
 		require.ErrorContains(t, installErr, "checksum mismatch")
-	case snapFactoryQueueMem:
-		require.ErrorIs(t, installErr, coldqueue.ErrCorruptData)
-		require.ErrorContains(t, installErr, "CRC mismatch")
 	default:
 		msg := strings.ToLower(installErr.Error())
 		require.True(t, strings.Contains(msg, "checksum") || strings.Contains(msg, "crc"),
@@ -2960,36 +2998,10 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 	}
 	snapB := primB.captureSnapshot(t, ctx, 0)
 
-	// Verify both cuts have identical snapLSN / CheckpointLSN and CutEpoch,
-	// yet distinct non-zero 128-bit CutIDs so the mixed install isolates the
-	// CutID check specifically (not LSN or epoch divergence).
+	// Verify both cuts have identical snapLSN, yet distinct coldlog aux files
+	// so mixing Cut A's manifest/checkpoints (Block) with Cut B's coldlog
+	// segments (Aux) fails cut/checksum verification at ResetFromSnapshot.
 	require.Equal(t, snapA.snapLSN, snapB.snapLSN, "Cut A and Cut B must share identical snapLSN")
-	coldIdxOf := func(n *snapMatrixNode) queueengine.ColdIndex {
-		if n.qPebIdx != nil {
-			return n.qPebIdx
-		}
-		return n.qMemIdx
-	}
-	idxA := coldIdxOf(primA)
-	idxB := coldIdxOf(primB)
-	require.NotNil(t, idxA, "primA must have an active ColdIndex")
-	require.NotNil(t, idxB, "primB must have an active ColdIndex")
-	epochA := idxA.CommittedEpoch()
-	epochB := idxB.CommittedEpoch()
-	require.Greater(t, epochA, uint64(0), "Cut A CommittedEpoch must be non-zero")
-	require.Equal(t, epochA, epochB, "Cut A and Cut B must share identical CutEpoch")
-	bindA, foundA, err := idxA.GetCheckpointCut(epochA)
-	require.NoError(t, err)
-	require.True(t, foundA, "Cut A must have a durable ColdCheckpointCutBinding")
-	bindB, foundB, err := idxB.GetCheckpointCut(epochB)
-	require.NoError(t, err)
-	require.True(t, foundB, "Cut B must have a durable ColdCheckpointCutBinding")
-	require.Equal(t, snapA.snapLSN, bindA.CheckpointLSN)
-	require.Equal(t, bindA.CheckpointLSN, bindB.CheckpointLSN, "Cut A and Cut B must share identical CheckpointLSN")
-	require.Equal(t, bindA.CutEpoch, bindB.CutEpoch, "Cut A and Cut B must share identical binding CutEpoch")
-	require.NotEqual(t, [16]byte{}, bindA.CutID, "Cut A CutID must be non-zero")
-	require.NotEqual(t, [16]byte{}, bindB.CutID, "Cut B CutID must be non-zero")
-	require.NotEqual(t, bindA.CutID, bindB.CutID, "Cut A and Cut B must have distinct 128-bit CutIDs")
 
 	// Mix Block family from Cut A with Aux family from Cut B.
 	var mixedFiles []snapFilePayload
@@ -3018,7 +3030,7 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 	})
 	defer recv.closeHandles()
 
-	// Perform install with mixed Cut A blocks + Cut B cold index.
+	// Perform install with mixed Cut A blocks + Cut B aux coldlog segments.
 	require.NoError(t, recv.snap.WipeForInstall())
 	for _, fp := range mixedFiles {
 		if len(fp.data) > 0 {
@@ -3027,15 +3039,14 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 		require.NoError(t, recv.snap.FinalizeSnapshotFile(fp.file.Family, fp.file.Name, fp.file.Checksum))
 	}
 	err = recv.snap.ResetFromSnapshot(snapA.term, snapA.snapLSN, snapA.prefixHash)
-	require.Error(t, err, "mismatched CutID across block and aux families MUST fail cut check")
-	require.ErrorContains(t, err, "ColdIndex cut binding mismatch", "error must identify ColdIndex cut binding mismatch")
-	require.ErrorContains(t, err, fmt.Sprintf("cutID=%x", bindA.CutID), "error must include checkpoint CutID from Cut A")
-	require.ErrorContains(t, err, fmt.Sprintf("CutID:%v", bindB.CutID), "error must include aux binding CutID from Cut B")
+	require.Error(t, err, "mismatched Block and Aux families across cuts MUST fail cut check")
 
 	// Assert:
 	//  1. Install marker remains durably on disk and NeedsCatchup stays true.
 	require.True(t, recv.needsCatchup(), "NeedsCatchup must remain true after cut check failure")
-	require.True(t, recv.coldQ.HasInstallMarker(), "install marker must remain on disk after cut check failure")
+	hasMarker, mErr := recv.queueSh.HasInstallMarker()
+	require.NoError(t, mErr)
+	require.True(t, hasMarker, "install marker must remain on disk after cut check failure")
 
 	//  2. WAL has NO RecShardReset record for this shard on the fresh receiver.
 	rst, hasReset := recv.wal.ShardResetAnchor(recv.opts.shardID)
@@ -3046,7 +3057,9 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 	recv.snap.AbortSnapshotInstall()
 	require.NoError(t, recv.installCapturedSnapshot(snapB, 0))
 	require.False(t, recv.needsCatchup())
-	require.False(t, recv.coldQ.HasInstallMarker())
+	hasMarker, mErr = recv.queueSh.HasInstallMarker()
+	require.NoError(t, mErr)
+	require.False(t, hasMarker)
 	recv.store.Unfence(snapB.term)
 	recv.verifyCommittedPrefix(t, ctx, 5)
 }
@@ -3172,7 +3185,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		scrubDone = make(chan struct{})
 		go func() {
 			defer close(scrubDone)
-			_ = node.queueSh.HasMaterializablePendingFinalizes()
+			_ = node.queueSh.GroupStats()
 		}()
 	}
 

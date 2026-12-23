@@ -286,16 +286,18 @@ func TestQueueClaimWorkDroppedResponseNonceReplay(t *testing.T) {
 	require.Equal(t, enq2.ItemIDHash, got2.Items[0].ItemIDHash)
 	require.NotEqual(t, got1.Items[0].LeaseToken, got2.Items[0].LeaseToken)
 
-	// Verify Fence() clears the shard's ClaimWorkReplayCache so a demoted replica
+	// Verify Fence() clears the group's ClaimWorkReplayCache so a demoted replica
 	// never serves stale replay entries.
 	sr0, ok := tc.coord.Table().Shard(sid0)
 	require.True(t, ok)
-	pShard := tc.nodes[sr0.Primary].QueueShard(sid0)
-	require.NotNil(t, pShard)
-	require.GreaterOrEqual(t, pShard.ClaimWorkReplay().Len(), 1)
-	_, _, _, err = pShard.Fence()
+	pGroup := tc.nodes[sr0.Primary].QueueGroup(sid0)
+	require.NotNil(t, pGroup)
+	replay := pGroup.ClaimWorkReplay()
+	require.NotNil(t, replay)
+	require.GreaterOrEqual(t, replay.Len(), 1)
+	_, _, _, err = pGroup.Fence()
 	require.NoError(t, err)
-	require.Equal(t, 0, pShard.ClaimWorkReplay().Len())
+	require.Equal(t, 0, replay.Len())
 }
 
 func TestQueueClaimWorkParkedRedirectsOnPrimaryCrash(t *testing.T) {
@@ -484,8 +486,8 @@ func TestQueueClaimWorkProvisionalExpiryAndFailover(t *testing.T) {
 	require.Greater(t, confExp, reclaimed.LeaseExpiresAtMS)
 
 	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower replicated confirmed lease", func() bool {
-		pQ := tc.nodes[oldPrimary].QueueShard(sid0)
-		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
+		pQ := tc.nodes[oldPrimary].QueueGroup(sid0)
+		fQ := tc.nodes[survivingFollower].QueueGroup(sid0)
 		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
 	})
 
@@ -572,15 +574,15 @@ func TestQueueVolatileProvisional_FailoverDropsReservationAndPreventsDoubleConfi
 
 	// Wait for follower to replicate the enqueue so it is eligible for promotion.
 	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower replicated enqueue", func() bool {
-		pQ := tc.nodes[oldPrimary].QueueShard(sid0)
-		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
+		pQ := tc.nodes[oldPrimary].QueueGroup(sid0)
+		fQ := tc.nodes[survivingFollower].QueueGroup(sid0)
 		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
 	})
 
 	// Worker 1 takes a volatile provisional claim on oldPrimary (0 WAL, long TTL so
 	// it would NOT expire on its own).
-	oldPrimaryTbl := tc.nodes[oldPrimary].QueueShard(sid0).Table()
-	lsnBeforeClaim := oldPrimaryTbl.AppliedLSN()
+	oldPrimaryQG := tc.nodes[oldPrimary].QueueGroup(sid0)
+	lsnBeforeClaim := oldPrimaryQG.AppliedLSN()
 	claim1, err := c.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
 		ClientID:   "vf-worker-1",
 		MaxItems:   1,
@@ -593,7 +595,7 @@ func TestQueueVolatileProvisional_FailoverDropsReservationAndPreventsDoubleConfi
 	require.Equal(t, enq.ItemIDHash, it1.ItemIDHash)
 	require.True(t, it1.Provisional)
 	require.True(t, stqueue.IsVolatileLeaseToken(it1.LeaseToken))
-	require.Equal(t, lsnBeforeClaim, oldPrimaryTbl.AppliedLSN(), "volatile ClaimWork must write 0 WAL")
+	require.Equal(t, lsnBeforeClaim, oldPrimaryQG.AppliedLSN(), "volatile ClaimWork must write 0 WAL")
 
 	// Crash oldPrimary and promote survivingFollower at a higher term.
 	ctrl := NewController(tc.coord, tc.nodes[survivingFollower].ControllerConfig(ControllerConfig{
@@ -1461,13 +1463,9 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tc := newRestartableQueueTCPClusterWithOpts(t, 1, 1, 1, func(_ string, _ uint32) queueengine.TableOptions {
-		return queueengine.TableOptions{
-			OverlayBytes:  64 << 20,
-			ArenaMaxBytes: 64 << 20,
-			MaxKHot:       64,
-			MinKHot:       8,
-		}
+	tc := newRestartableQueueTCPClusterWithOpts(t, 1, 1, 1, func(_ string, cfg *NodeConfig) {
+		cfg.QueueOverlayBytes = 64 << 20
+		cfg.NodeQueueArenaBudgetBytes = 64 << 20
 	})
 
 	tbl := tc.coord.Table()

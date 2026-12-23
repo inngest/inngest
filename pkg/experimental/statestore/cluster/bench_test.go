@@ -13,13 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/google/uuid"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -645,32 +647,61 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 		}
 		defer func() { _ = w.Close() }()
 
-		coldFS, err := sys.NewOSFileStore(filepath.Join(dir, "cold"))
-		if err != nil {
-			b.Fatalf("NewOSFileStore(cold): %v", err)
-		}
-		cold, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
-		if err != nil {
-			b.Fatalf("coldqueue.Open: %v", err)
-		}
-		defer func() { _ = cold.Close() }()
+		walCoord := wal.NewNodeWALCoordinator(w, clk)
+		defer func() { _ = walCoord.Close() }()
 
-		const shardID uint32 = 1
-		sh, err := queueengine.OpenShard(ctx, queueengine.ShardOptions{
-			ShardID:          shardID,
-			VShard:           coldqueue.VShardID(shardID),
-			WAL:              w,
-			Cold:             cold,
-			Clock:            clk,
-			AutoPersist:      autoPersist,
-			AutoPersistInWAL: autoPersist,
-			MaxKHot:          64,
-			MinKHot:          32,
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:    filepath.Join(dir, "pebble"),
+			FS:     vfs.Default,
+			NumDBs: 1,
+			Class:  pebblepool.ClassQueue,
 		})
 		if err != nil {
-			b.Fatalf("OpenShard: %v", err)
+			b.Fatalf("pebblepool.Open: %v", err)
+		}
+		defer func() { _ = pool.Close() }()
+
+		coldLogDir := filepath.Join(dir, "coldlog")
+		const shardID uint32 = 1
+		const partID partition.PartitionID = 1
+		const epoch partition.OwnershipEpoch = 1
+		sh, err := cluster.OpenQueueGroup(cluster.QueueGroupConfig{
+			GroupID:          shardID,
+			Clock:            clk,
+			WAL:              w,
+			WALCoord:         walCoord,
+			PebbleDB:         pool.DBForGroup(shardID),
+			PebbleFS:         vfs.Default,
+			SnapshotDir:      filepath.Join(dir, "pebble-snap"),
+			ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+				return sys.NewOSFileStore(filepath.Join(coldLogDir, fmt.Sprintf("part-%d", pid)))
+			},
+			DeferEngineApply: false,
+			CommitTracking:   !autoPersist,
+		})
+		if err != nil {
+			b.Fatalf("OpenQueueGroup: %v", err)
 		}
 		defer func() { _ = sh.Close() }()
+		if err := sh.SyncPartitionsFromTable(&cluster.Table{
+			Version: 1,
+			Shards: map[uint32]cluster.ShardRow{
+				shardID: {ShardID: shardID, Kind: cluster.ShardKindQueue},
+			},
+			QueueShardIDs: []uint32{shardID},
+			Partitions: map[partition.PartitionID]cluster.PartitionRow{
+				partID: {
+					PartitionID:    partID,
+					Kind:           cluster.ShardKindQueue,
+					OwnerGroupID:   shardID,
+					OwnershipEpoch: epoch,
+					OwnerActivated: true,
+				},
+			},
+		}); err != nil {
+			b.Fatalf("SyncPartitionsFromTable: %v", err)
+		}
+		sh.Unfence(1)
 
 		payload := []byte(strings.Repeat("q", 1200))
 		stopCh := make(chan struct{})
@@ -682,7 +713,7 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 			workerErr error
 		)
 
-		// 4 continuous foreground writers generating sustained WAL + Table traffic.
+		// 4 continuous foreground writers generating sustained WAL + QueueGroup traffic.
 		for workerIdx := range 4 {
 			wIdx := workerIdx
 			var ptr stqueue.PointerKey
@@ -694,7 +725,6 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 			go func() {
 				defer wg.Done()
 				local := make([]int64, 0, 2048)
-				tbl := sh.Table()
 				for seq := uint64(1); ; seq++ {
 					select {
 					case <-stopCh:
@@ -707,7 +737,7 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 					var gid [16]byte
 					binary.BigEndian.PutUint64(gid[8:], uint64(wIdx)*1_000_000+seq)
 					t0 := time.Now()
-					if _, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
+					if _, err := sh.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 						Pointer: ptr,
 						GroupID: gid,
 						ItemID:  []byte(fmt.Sprintf("w%d-%d", wIdx, seq)),
@@ -721,7 +751,7 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 
 					if seq%4 == 0 {
 						t1 := time.Now()
-						cl, err := tbl.ClaimBatch(ctx, stqueue.ClaimBatchReq{
+						cl, err := sh.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 							Pointer:    ptr,
 							MaxItems:   4,
 							LeaseTTLMS: 30_000,
@@ -733,9 +763,9 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 						local = append(local, time.Since(t1).Nanoseconds())
 						for _, it := range cl.Items {
 							t2 := time.Now()
-							if err := tbl.AckLease(ctx, stqueue.AckLeaseReq{
-								ItemIDHash: it.ItemIDHash,
-								LeaseToken: it.LeaseToken,
+							if err := sh.AckLease(ctx, partID, epoch, queueengine.AckLeaseReq{
+								ItemKey: it.ItemKey,
+								Token:   it.Token,
 							}); err != nil {
 								errOnce.Do(func() { workerErr = err })
 								return
@@ -759,7 +789,7 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			if !autoPersist {
-				prev := sh.PersistedCommittedLSN()
+				prev := sh.Watermarks().P
 				for sh.CommittedLSN() <= prev {
 					time.Sleep(time.Millisecond)
 				}
@@ -768,9 +798,10 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 					target = prev + 1
 				}
 				t0 := time.Now()
-				if err := sh.PersistCommit(target); err != nil {
-					b.Fatalf("PersistCommit(%d): %v", target, err)
+				if err := w.PersistCommittedLSN(shardID, target); err != nil {
+					b.Fatalf("PersistCommittedLSN(%d): %v", target, err)
 				}
+				sh.NotifyPersistedCommit()
 				persistSamples = append(persistSamples, time.Since(t0).Nanoseconds())
 			} else {
 				prev := sh.LastCheckpointLSN()
@@ -781,10 +812,10 @@ func BenchmarkQueueFlushForSnapshotLockedCut(b *testing.B) {
 
 			before := sh.LastCheckpointLSN()
 			t1 := time.Now()
-			after, err := sh.FlushAndCheckpoint(ctx)
-			if err != nil {
-				b.Fatalf("FlushAndCheckpoint: %v", err)
+			if _, err := sh.Checkpoint(ctx); err != nil {
+				b.Fatalf("Checkpoint: %v", err)
 			}
+			after := sh.LastCheckpointLSN()
 			ckptSamples = append(ckptSamples, time.Since(t1).Nanoseconds())
 			if after > before {
 				ckptAdvanced++

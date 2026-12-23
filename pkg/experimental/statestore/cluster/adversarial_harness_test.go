@@ -56,7 +56,6 @@ func (c adversarialErrorClass) String() string {
 var (
 	errAdversarialTransientKV           = fmt.Errorf("adversarial: injected transient kv apply fault: %w", kvstore.ErrOverlayFull)
 	errAdversarialFatalKV               = fmt.Errorf("adversarial: injected fatal kv storage fault: %w", syscall.EIO)
-	errAdversarialTransientQueueColdIdx = fmt.Errorf("adversarial: injected transient queue cold index fault: %w", queueengine.ErrColdIndexDraining)
 )
 
 // adversarialWatermarks contains a point-in-time snapshot of a shard's LSN
@@ -105,9 +104,9 @@ func kvShardWatermarks(sh *KVGroup, w *wal.WAL, shardID uint32) adversarialWater
 	}
 }
 
-func queueShardWatermarks(sh *QueueShard, w *wal.WAL, shardID uint32) adversarialWatermarks {
+func queueShardWatermarks(sh *QueueGroup, w *wal.WAL, shardID uint32) adversarialWatermarks {
 	_, durable, staged, _ := sh.WALState()
-	persisted := sh.PersistedCommitLSN()
+	persisted := sh.Watermarks().P
 	if w != nil {
 		if wp := w.PersistedCommittedLSN(shardID); wp > persisted {
 			persisted = wp
@@ -1081,63 +1080,11 @@ type queueLogicalSnapshot struct {
 
 func captureQueueLogicalSnapshot(
 	ctx context.Context,
-	sh *QueueShard,
-	ptrs []stqueue.PointerKey,
-	itemIDs []string,
-) (queueLogicalSnapshot, error) {
-	tbl := sh.Table()
-	if err := tbl.VerifyStripeLRUInvariants(); err != nil {
-		return queueLogicalSnapshot{}, fmt.Errorf("VerifyStripeLRUInvariants: %w", err)
-	}
-	if err := tbl.VerifyRunTrackerInvariants(); err != nil {
-		return queueLogicalSnapshot{}, fmt.Errorf("VerifyRunTrackerInvariants: %w", err)
-	}
-	if err := tbl.VerifySingletonInvariants(); err != nil {
-		return queueLogicalSnapshot{}, fmt.Errorf("VerifySingletonInvariants: %w", err)
-	}
-
-	out := queueLogicalSnapshot{
-		Items:     make(map[string]queueLogicalItem, len(itemIDs)),
-		PeekByPtr: make(map[int][]string, len(ptrs)),
-	}
-	for _, id := range itemIDs {
-		it, err := tbl.GetItem(ctx, stqueue.HashItemID([]byte(id)))
-		if errors.Is(err, stqueue.ErrNotFound) {
-			out.Items[id] = queueLogicalItem{Exists: false}
-			continue
-		}
-		if err != nil {
-			return queueLogicalSnapshot{}, fmt.Errorf("queue GetItem(%s): %w", id, err)
-		}
-		out.Items[id] = queueLogicalItem{
-			Exists:           true,
-			ItemID:           string(it.ItemID),
-			InProgress:       it.InProgress,
-			LeaseToken:       it.LeaseToken,
-			LeaseExpiresAtMS: it.LeaseExpiresAtMS,
-			ClientID:         it.ClientID,
-			Attempt:          it.Attempt,
-			AtMS:             it.AtMS,
-			Payload:          slices.Clone(it.Payload),
-		}
-	}
-	for idx, ptr := range ptrs {
-		peeked, err := tbl.PeekPointer(ctx, stqueue.PeekPointerReq{
-			Pointer:  ptr,
-			MaxItems: 128,
-		})
-		if err != nil {
-			return queueLogicalSnapshot{}, fmt.Errorf("queue PeekPointer(%d): %w", idx, err)
-		}
-		ids := make([]string, len(peeked))
-		for i, it := range peeked {
-			ids[i] = string(it.ItemID)
-		}
-		out.PeekByPtr[idx] = ids
-	}
-	st := tbl.Stats()
-	out.InProgress = st.InProgCount
-	return out, nil
+	sh *QueueGroup,
+	_ []stqueue.PointerKey,
+	_ []string,
+) (queueengine.LogicalStateSnapshot, error) {
+	return sh.SnapshotLogicalState(ctx, testQueueDefaultPartID, queueengine.LogicalSnapshotOpts{IncludePayloads: true})
 }
 
 // ============================================================================
@@ -1148,10 +1095,9 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 	t.Run("FenceAtFinishBeforeCommit", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))
 		const shardID uint32 = 301
-		sh, w, _ := openTestQueueShard(t, clk, shardID, 30_101, false, func(c *QueueShardConfig) {
+		sh, w, _ := openTestQueueGroup(t, clk, shardID, 30_101, false, func(c *QueueGroupConfig) {
 			c.StartFenced = false
 			c.CommitTracking = false
-			c.AutoPersist = true
 		})
 		sh.Unfence(1)
 
@@ -1164,7 +1110,7 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 			TargetPoint: "shard.finish.before_commit",
 			FaultClass:  advErrNone,
 			PrimaryOp: func(ctx context.Context) error {
-				_, err := sh.Table().Enqueue(ctx, stqueue.EnqueueReq{
+				_, err := sh.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 					Pointer: ptr,
 					GroupID: gid,
 					ItemID:  []byte("q-adv-1"),
@@ -1191,17 +1137,16 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 	t.Run("FenceAndReadAtReclaimAfterFlush", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))
 		const shardID uint32 = 302
-		sh, w, _ := openTestQueueShard(t, clk, shardID, 30_102, false, func(c *QueueShardConfig) {
+		sh, w, _ := openTestQueueGroup(t, clk, shardID, 30_102, false, func(c *QueueGroupConfig) {
 			c.StartFenced = false
 			c.CommitTracking = false
-			c.AutoPersist = true
 		})
 		sh.Unfence(1)
 
 		ptr := queueTestPtr(2, 20, 200)
 		gid := queueTestGroupID(2)
 		for i := range 4 {
-			_, err := sh.Table().Enqueue(context.Background(), stqueue.EnqueueReq{
+			_, err := sh.Enqueue(context.Background(), testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(fmt.Sprintf("q-rec-%d", i)),
@@ -1220,7 +1165,7 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 				return sh.ReclaimWAL()
 			},
 			ConcurrentOp: func(ctx context.Context, _ adversarialErrorClass) error {
-				if _, err := sh.Table().PeekPointer(ctx, stqueue.PeekPointerReq{Pointer: ptr, MaxItems: 16}); err != nil {
+				if _, err := sh.PeekPointer(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.PeekPointerReq{Pointer: ptr, MaxItems: 16}); err != nil {
 					return err
 				}
 				_, _, _, err := sh.Fence()
@@ -1242,24 +1187,21 @@ func TestAdversarialPointHookDriverQueue(t *testing.T) {
 	})
 }
 
-// adversarialQueueFaultColdIndex wraps a queue cold index and returns one
-// armed error from the next Flush call.  ReclaimWAL flushes the cold index
-// when it writes a queue checkpoint, so the error reaches the reclaim path.
-type adversarialQueueFaultColdIndex struct {
-	queueengine.ColdIndex
-
+// adversarialQueueFaultHook injects one armed error into the partition's
+// beforeCommitCutHook when ReclaimWAL checkpoints the QueueGroup.
+type adversarialQueueFaultHook struct {
 	mu       sync.Mutex
 	nextErr  error
 	injected atomic.Int64
 }
 
-func (c *adversarialQueueFaultColdIndex) ArmNextFlushError(err error) {
+func (c *adversarialQueueFaultHook) ArmNextFlushError(err error) {
 	c.mu.Lock()
 	c.nextErr = err
 	c.mu.Unlock()
 }
 
-func (c *adversarialQueueFaultColdIndex) Flush(ctx context.Context) error {
+func (c *adversarialQueueFaultHook) Hook() error {
 	c.mu.Lock()
 	err := c.nextErr
 	c.nextErr = nil
@@ -1268,24 +1210,24 @@ func (c *adversarialQueueFaultColdIndex) Flush(ctx context.Context) error {
 		c.injected.Add(1)
 		return err
 	}
-	return c.ColdIndex.Flush(ctx)
+	return nil
 }
 
 var (
-	errAdversarialTransientQueueFlush = fmt.Errorf("adversarial: injected transient queue cold index flush fault: %w", queueengine.ErrColdIndexDraining)
-	errAdversarialFatalQueueFlush     = fmt.Errorf("adversarial: injected fatal queue cold index flush fault: %w", queueengine.ErrColdIndexCorrupt)
+	errAdversarialTransientQueueFlush = fmt.Errorf("adversarial: injected transient queue checkpoint fault: %w", context.DeadlineExceeded)
+	errAdversarialFatalQueueFlush     = fmt.Errorf("adversarial: injected fatal queue checkpoint fault: %w", queueengine.ErrCorruptCheckpoint)
 )
 
-// queueAdvFixture is one queue shard with cold items, two claimed leases and
-// a cold index that injects Flush errors.
+// queueAdvFixture is one queue group with items, two claimed leases and
+// a checkpoint hook that injects transient/fatal errors.
 type queueAdvFixture struct {
-	sh      *QueueShard
+	sh      *QueueGroup
 	w       *wal.WAL
 	sid     uint32
 	clk     *sim.SimClock
 	ptr     stqueue.PointerKey
-	idx     *adversarialQueueFaultColdIndex
-	claimed []stqueue.ClaimedItem
+	idx     *adversarialQueueFaultHook
+	claimed []queueengine.ClaimedItem
 	nextID  int
 }
 
@@ -1295,26 +1237,25 @@ func newQueueAdvFixture(t *testing.T, sid uint32, seed uint64) *queueAdvFixture 
 		sid: sid,
 		clk: sim.NewSimClock(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)),
 		ptr: queueTestPtr(3, 30, 300),
+		idx: &adversarialQueueFaultHook{},
 	}
-	f.sh, f.w, _ = openTestQueueShard(t, f.clk, sid, seed, false, func(c *QueueShardConfig) {
+	f.sh, f.w, _ = openTestQueueGroup(t, f.clk, sid, seed, false, func(c *QueueGroupConfig) {
 		c.StartFenced = false
 		c.CommitTracking = false
-		c.AutoPersist = true
-		c.MaxKHot = 1
-		c.MinKHot = 1
-		f.idx = &adversarialQueueFaultColdIndex{
-			ColdIndex: c.ColdIndex,
-		}
-		c.ColdIndex = f.idx
+		c.DeferEngineApply = false
+		c.HotHeadMaxItems = 1
 	})
 	f.sh.Unfence(1)
+	if part := f.sh.partition(testQueueDefaultPartID); part != nil && part.qv2 != nil {
+		part.qv2.SetBeforeCommitCutHookForTest(f.idx.Hook)
+	}
 	ctx := context.Background()
 	for range 6 {
 		require.NoError(t, f.enqueue(ctx))
 	}
 	require.NoError(t, f.sh.ReclaimWAL())
 	f.clk.Advance(time.Second)
-	resp, err := f.sh.Table().ClaimBatch(ctx, stqueue.ClaimBatchReq{
+	resp, err := f.sh.ClaimBatch(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.ClaimBatchReq{
 		Pointer:    f.ptr,
 		MaxItems:   2,
 		LeaseTTLMS: 60_000,
@@ -1330,7 +1271,7 @@ func newQueueAdvFixture(t *testing.T, sid uint32, seed uint64) *queueAdvFixture 
 func (f *queueAdvFixture) enqueue(ctx context.Context) error {
 	i := f.nextID
 	f.nextID++
-	_, err := f.sh.Table().Enqueue(ctx, stqueue.EnqueueReq{
+	_, err := f.sh.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 		Pointer: f.ptr,
 		GroupID: queueTestGroupID(uint64(i%2 + 1)),
 		ItemID:  []byte(fmt.Sprintf("adv-q-%d", i)),
@@ -1379,7 +1320,7 @@ var queueAdvOps = []queueAdvOp{
 	{
 		name: "claim",
 		run: func(ctx context.Context, f *queueAdvFixture) error {
-			_, err := f.sh.Table().ClaimBatch(ctx, stqueue.ClaimBatchReq{
+			_, err := f.sh.ClaimBatch(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.ClaimBatchReq{
 				Pointer:    f.ptr,
 				MaxItems:   1,
 				LeaseTTLMS: 60_000,
@@ -1391,10 +1332,10 @@ var queueAdvOps = []queueAdvOp{
 	{
 		name: "ack",
 		run: func(ctx context.Context, f *queueAdvFixture) error {
-			return f.sh.Table().AckLease(ctx, stqueue.AckLeaseReq{
-				ItemIDHash: f.claimed[0].ItemIDHash,
-				LeaseToken: f.claimed[0].LeaseToken,
-				ClientID:   "adv-worker",
+			return f.sh.AckLease(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.AckLeaseReq{
+				ItemKey:  f.claimed[0].ItemKey,
+				Token:    f.claimed[0].Token,
+				ClientID: "adv-worker",
 			})
 		},
 	},
@@ -1402,7 +1343,7 @@ var queueAdvOps = []queueAdvOp{
 		name: "scavenge",
 		run: func(ctx context.Context, f *queueAdvFixture) error {
 			f.clk.Advance(2 * time.Minute)
-			_, err := f.sh.Table().Scavenge(ctx, stqueue.ScavengeReq{
+			_, err := f.sh.Scavenge(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.ScavengeReq{
 				MaxItems: 16,
 			})
 			return err
@@ -1487,7 +1428,7 @@ func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, poin
 		},
 		ConcurrentOp: func(ctx context.Context, fc adversarialErrorClass) error {
 			if fc == advErrCallerValidation {
-				_, err := f.sh.Table().PeekPointer(ctx, stqueue.PeekPointerReq{
+				_, err := f.sh.PeekPointer(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.PeekPointerReq{
 					Pointer:  f.ptr,
 					MaxItems: -1,
 				})
@@ -1497,7 +1438,7 @@ func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, poin
 				_, _, _, err := f.sh.Fence()
 				return err
 			}
-			_, err := f.sh.Table().PeekPointer(ctx, stqueue.PeekPointerReq{
+			_, err := f.sh.PeekPointer(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.PeekPointerReq{
 				Pointer:  f.ptr,
 				MaxItems: 16,
 			})
@@ -1541,14 +1482,14 @@ func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, poin
 		require.NoError(t, f.sh.UnhealthyError(), "a clean interleaving must not latch health")
 	case advErrTransient:
 		require.Equal(t, int64(1), f.idx.injected.Load(), "the armed transient flush error did not fire")
-		require.ErrorIs(t, faultErr, queueengine.ErrColdIndexDraining)
-		require.NoError(t, f.sh.UnhealthyError(), "a transient cold index error must not latch health")
+		require.ErrorIs(t, faultErr, context.DeadlineExceeded)
+		require.NoError(t, f.sh.UnhealthyError(), "a transient checkpoint error must not latch health")
 		require.NoError(t, f.followUp(ctx), "the retry after a transient error must succeed")
 		require.NoError(t, f.sh.UnhealthyError())
 	case advErrFatalStorage:
 		require.Equal(t, int64(1), f.idx.injected.Load(), "the armed fatal flush error did not fire")
 		require.Error(t, faultErr)
-		require.ErrorIs(t, f.sh.UnhealthyError(), queueengine.ErrColdIndexCorrupt, "a corrupt cold index must latch health")
+		require.ErrorIs(t, f.sh.UnhealthyError(), queueengine.ErrCorruptCheckpoint, "a corrupt checkpoint error must latch health")
 	}
 	assertAdversarialLSNOrder(t, "queue-all-points-after-follow-up", queueShardWatermarks(f.sh, f.w, f.sid))
 }
@@ -2094,10 +2035,10 @@ func buildCommittedQueueReplayStream(
 ) ([]wal.Record, []stqueue.PointerKey, []string) {
 	t.Helper()
 	ctx := context.Background()
-	primary, primaryWAL, _ := openTestQueueShard(t, clk, shardID, 60_001, false, func(c *QueueShardConfig) {
+	primary, primaryWAL, _ := openTestQueueGroup(t, clk, shardID, 60_001, false, func(c *QueueGroupConfig) {
 		c.StartFenced = false
 		c.CommitTracking = false
-		c.AutoPersist = true
+		c.DeferEngineApply = false
 	})
 	primary.Unfence(1)
 
@@ -2113,7 +2054,7 @@ func buildCommittedQueueReplayStream(
 		var gid [16]byte
 		binary.LittleEndian.PutUint64(gid[:8], uint64(i%3+1))
 		gid[15] = 0x77
-		_, err := primary.Table().Enqueue(ctx, stqueue.EnqueueReq{
+		_, err := primary.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 			Pointer: ptrs[i%len(ptrs)],
 			GroupID: gid,
 			ItemID:  []byte(id),
@@ -2126,7 +2067,7 @@ func buildCommittedQueueReplayStream(
 	// Advance clock so all items are due, then claim and ack 2 items to exercise
 	// multi-op deterministic replay (enqueue + claim + ack).
 	clk.Advance(50 * time.Millisecond)
-	claimResp, err := primary.Table().ClaimBatch(ctx, stqueue.ClaimBatchReq{
+	claimResp, err := primary.ClaimBatch(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.ClaimBatchReq{
 		Pointer:    ptrs[0],
 		MaxItems:   2,
 		LeaseTTLMS: 60_000,
@@ -2135,10 +2076,10 @@ func buildCommittedQueueReplayStream(
 	require.NoError(t, err)
 	require.Len(t, claimResp.Items, 2)
 
-	require.NoError(t, primary.Table().AckLease(ctx, stqueue.AckLeaseReq{
-		ItemIDHash: claimResp.Items[0].ItemIDHash,
-		LeaseToken: claimResp.Items[0].LeaseToken,
-		ClientID:   "replay-worker",
+	require.NoError(t, primary.AckLease(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, queueengine.AckLeaseReq{
+		ItemKey:  claimResp.Items[0].ItemKey,
+		Token:    claimResp.Items[0].Token,
+		ClientID: "replay-worker",
 	}))
 
 	recs := collectShardWALRecords(t, primaryWAL, shardID, 1)
@@ -2146,79 +2087,9 @@ func buildCommittedQueueReplayStream(
 	return recs, ptrs, itemIDs
 }
 
-// adversarialQueueColdIndex wraps a queueengine.ColdIndex to inject transient
-// ErrColdIndexDraining read faults during WAL apply so two-replica replay tests
-// verify retry/convergence without latching fatal shard health.
-type adversarialQueueColdIndex struct {
-	queueengine.ColdIndex
-
-	armed          atomic.Bool
-	mu             sync.Mutex
-	failPerItemKey int
-	failuresByKey  map[stqueue.ItemKey]int
-	injectedCount  atomic.Int64
-}
-
-func newAdversarialQueueColdIndex(inner queueengine.ColdIndex, failPerItemKey int) *adversarialQueueColdIndex {
-	c := &adversarialQueueColdIndex{
-		ColdIndex:      inner,
-		failPerItemKey: failPerItemKey,
-		failuresByKey:  make(map[stqueue.ItemKey]int),
-	}
-	c.armed.Store(failPerItemKey > 0)
-	return c
-}
-
-func (c *adversarialQueueColdIndex) InjectedCount() int64 {
-	return c.injectedCount.Load()
-}
-
-func (c *adversarialQueueColdIndex) GetItem(
-	itemKey stqueue.ItemKey,
-	maxValidEpoch uint64,
-	aborted []queueengine.EpochRange,
-) (queueengine.ColdIndexEntry, bool, error) {
-	if err := c.injectReadError(itemKey); err != nil {
-		return queueengine.ColdIndexEntry{}, false, err
-	}
-	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
-}
-
-func (c *adversarialQueueColdIndex) GetItemsBatch(
-	keys []stqueue.ItemKey,
-	maxValidEpoch uint64,
-	aborted []queueengine.EpochRange,
-) ([]queueengine.ColdItemLookupResult, error) {
-	for _, key := range keys {
-		if err := c.injectReadError(key); err != nil {
-			return nil, err
-		}
-	}
-	return c.ColdIndex.GetItemsBatch(keys, maxValidEpoch, aborted)
-}
-
-func (c *adversarialQueueColdIndex) injectReadError(itemKey stqueue.ItemKey) error {
-	if c.armed.Load() && c.failPerItemKey > 0 {
-		c.mu.Lock()
-		rem, seen := c.failuresByKey[itemKey]
-		if !seen {
-			rem = c.failPerItemKey
-		}
-		if rem > 0 {
-			c.failuresByKey[itemKey] = rem - 1
-			c.mu.Unlock()
-			c.injectedCount.Add(1)
-			return errAdversarialTransientQueueColdIdx
-		}
-		c.mu.Unlock()
-	}
-	return nil
-}
-
 type queueReplayTelemetry struct {
-	pressureHits  func() int64
-	coldItems     func() int64
-	coldIdxFaults func() int64
+	pressureHits func() int64
+	coldItems    func() int64
 }
 
 func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
@@ -2233,29 +2104,21 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 		overlayBytes int64,
 		arenaMaxBytes int64,
 		deferApply bool,
-		failColdIdxPerKey int,
 	) (twoReplicaReplayReplica, queueReplayTelemetry) {
-		var (
-			pressureHits atomic.Int64
-			advColdIdx   *adversarialQueueColdIndex
-		)
-		sh, w, _ := openTestQueueShard(t, clk, shardID, seed, false, func(c *QueueShardConfig) {
+		var pressureHits atomic.Int64
+		sh, w, _ := openTestQueueGroup(t, clk, shardID, seed, false, func(c *QueueGroupConfig) {
 			c.StartFenced = true
 			c.CommitTracking = true
-			c.DeferApply = deferApply
+			c.DeferEngineApply = deferApply
 			if overlayBytes > 0 {
 				c.OverlayBytes = overlayBytes
 			}
 			if arenaMaxBytes > 0 {
-				c.ArenaMaxBytes = arenaMaxBytes
-				c.MaxHotDRAMBytes = arenaMaxBytes
-				c.AllowZeroMinKHot = true
-				c.MinKHot = 0
-				c.MaxKHot = 2
-			}
-			if failColdIdxPerKey > 0 {
-				advColdIdx = newAdversarialQueueColdIndex(c.ColdIndex, failColdIdxPerKey)
-				c.ColdIndex = advColdIdx
+				c.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+					TotalBytes:         arenaMaxBytes,
+					PerArenaFloorBytes: arenaMaxBytes,
+				})
+				c.HotHeadMaxItems = 1
 			}
 			c.OnOverlayPressure = func() {
 				pressureHits.Add(1)
@@ -2270,13 +2133,7 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 				return pressureHits.Load()
 			},
 			coldItems: func() int64 {
-				return sh.Table().Stats().ColdItemCount
-			},
-			coldIdxFaults: func() int64 {
-				if advColdIdx == nil {
-					return 0
-				}
-				return advColdIdx.InjectedCount()
+				return sh.GroupStats().ColdItemCount
 			},
 		}
 
@@ -2298,18 +2155,9 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 				return sh.UnhealthyError()
 			},
 			InjectedFaults: func() int64 {
-				var total int64
-				if advColdIdx != nil {
-					total += advColdIdx.InjectedCount()
-				}
-				total += pressureHits.Load()
-				return total
+				return pressureHits.Load()
 			},
 			Snapshot: func(ctx context.Context) (any, error) {
-				if advColdIdx != nil {
-					wasArmed := advColdIdx.armed.Swap(false)
-					defer advColdIdx.armed.Store(wasArmed)
-				}
 				return captureQueueLogicalSnapshot(ctx, sh, ptrs, itemIDs)
 			},
 		}
@@ -2317,7 +2165,6 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 	}
 
 	modes := []replayFaultMode{
-		replayFaultTransientApply,
 		replayFaultBudgetPause,
 		replayFaultPartialApply,
 	}
@@ -2331,34 +2178,26 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 				FaultMode: mode,
 				Seed:      60_000 + uint64(mode),
 				NewCleanReplica: func(t *testing.T) twoReplicaReplayReplica {
-					rep, _ := makeQueueReplica(t, "queue-clean", 61_000+uint64(mode), 16<<20, 0, false, 0)
+					rep, _ := makeQueueReplica(t, "queue-clean", 61_000+uint64(mode), 16<<20, 0, false)
 					return rep
 				},
 				NewFaultReplica: func(t *testing.T, rng *sim.Rand, m replayFaultMode) twoReplicaReplayReplica {
 					var rep twoReplicaReplayReplica
 					switch m {
-					case replayFaultTransientApply:
-						// Tight 8 KiB arena spills early items to ColdIndex so
-						// subsequent Enqueue/Claim/Ack applies query ColdIndex
-						// and hit injected transient ErrColdIndexDraining faults
-						// (6 per key exercises both internal drain retries and
-						// external DrainApply retries).
-						rep, faultTel = makeQueueReplica(t, "queue-fault-transient", rng.Uint64(), 16<<20, 8<<10, true, 6)
 					case replayFaultBudgetPause:
-						// 6 KiB overlay with DeferApply admits ~2 items of
+						// 6 KiB overlay with DeferEngineApply admits ~2 items of
 						// 1 KiB payload before returning ErrOverlayFull until
 						// FlushPendingReplicated drains, while still fitting a
 						// single 2-item ClaimBatch record after drain.
-						rep, faultTel = makeQueueReplica(t, "queue-fault-budget", rng.Uint64(), 6<<10, 0, true, 0)
+						rep, faultTel = makeQueueReplica(t, "queue-fault-budget", rng.Uint64(), 6<<10, 0, true)
 					case replayFaultPartialApply:
-						// Tight 8 KiB arena with multi-record staggered chunks
-						// forces ErrArenaFull cold spills alongside transient
-						// ColdIndex faults mid-chunk so DrainApply experiences
-						// real partial-apply pauses and external retries before
-						// converging to the clean replica.
-						rep, faultTel = makeQueueReplica(t, "queue-fault-arena-partial", rng.Uint64(), 16<<20, 8<<10, true, 6)
+						// Tight 8 KiB arena + 6 KiB overlay with multi-record
+						// staggered chunks forces real hot-to-cold spills alongside
+						// overlay backpressure pauses before converging to the clean
+						// replica's logical state.
+						rep, faultTel = makeQueueReplica(t, "queue-fault-arena-partial", rng.Uint64(), 6<<10, 8<<10, true)
 					default:
-						rep, faultTel = makeQueueReplica(t, "queue-fault", rng.Uint64(), 16<<20, 0, true, 0)
+						rep, faultTel = makeQueueReplica(t, "queue-fault", rng.Uint64(), 16<<20, 0, true)
 					}
 					return rep
 				},
@@ -2367,20 +2206,16 @@ func TestAdversarialTwoReplicaReplayQueue(t *testing.T) {
 				},
 			})
 			switch mode {
-			case replayFaultTransientApply:
-				require.Greater(t, faultTel.coldIdxFaults(), int64(0), "transient_apply must trigger at least one injected ColdIndex fault")
-				require.Greater(t, res.FaultDrainRetries, 0, "transient_apply must observe real external DrainApply retries")
 			case replayFaultBudgetPause:
 				require.Greater(t, faultTel.pressureHits(), int64(0), "budget_pause must trigger overlay pressure")
 				require.Greater(t, res.FaultFeedRetries, 0, "budget_pause must observe real FeedBatch retries")
 			case replayFaultPartialApply:
-				require.Greater(t, res.InjectedFaults, int64(0), "partial_apply must trigger injected partial-apply faults")
 				require.Greater(t, faultTel.coldItems(), int64(0), "partial_apply must spill items to cold storage")
-				require.Greater(t, res.FaultDrainRetries, 0, "partial_apply must observe real external DrainApply retries")
+				require.Greater(t, faultTel.pressureHits(), int64(0), "partial_apply must trigger overlay pressure")
 			}
-			t.Logf("queue %s: applied=%d comparedLSNs=%d comparedAcks=%d feedRetries=%d drainRetries=%d injectedFaults=%d pressureHits=%d coldItems=%d coldIdxFaults=%d",
+			t.Logf("queue %s: applied=%d comparedLSNs=%d comparedAcks=%d feedRetries=%d drainRetries=%d injectedFaults=%d pressureHits=%d coldItems=%d",
 				mode, res.RecordsApplied, res.ComparedLSNs, res.ComparedAcks, res.FaultFeedRetries, res.FaultDrainRetries, res.InjectedFaults,
-				faultTel.pressureHits(), faultTel.coldItems(), faultTel.coldIdxFaults())
+				faultTel.pressureHits(), faultTel.coldItems())
 		})
 	}
 }

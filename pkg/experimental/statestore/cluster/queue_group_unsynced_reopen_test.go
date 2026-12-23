@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
@@ -79,7 +79,7 @@ func TestQueueGroupKeepsJobsAfterFailedColdFsyncAndPowerLoss(t *testing.T) {
 			clk.Advance(601 * time.Second)
 			got := map[string]int{}
 			for {
-				claim, err := node.group.ClaimBatch(ctx, partID, ep, queuev2.ClaimBatchReq{
+				claim, err := node.group.ClaimBatch(ctx, partID, ep, queueengine.ClaimBatchReq{
 					Pointer:    ptr,
 					MaxItems:   20,
 					LeaseTTLMS: 20_000,

@@ -253,7 +253,7 @@ func TestPebblePoolConcurrentLockRankStress(t *testing.T) {
 		for i := range 40 {
 			lsn := groupLSN.Add(1)
 			seq := h1Seq.Add(1)
-			key := makeQueueV2OrderKey(uint64(i%8+1), uint64(i+1), uint64(i+1))
+			key := makeQueueOrderKey(uint64(i%8+1), uint64(i+1), uint64(i+1))
 			err := h1.Apply(func(w *PartitionWriter) error {
 				if _, _, gerr := h1.Get(key); gerr != nil {
 					return gerr
@@ -333,7 +333,7 @@ func TestPebblePoolConcurrentLockRankStress(t *testing.T) {
 			entries := make([]Entry, 0, 20)
 			for j := range 20 {
 				entries = append(entries, Entry{
-					Key:   makeQueueV2ItemKey(uint64(round+1), uint64(j+1), uint64(j+1)),
+					Key:   makeQueueItemKey(uint64(round+1), uint64(j+1), uint64(j+1)),
 					Value: bytes.Repeat([]byte{'b'}, 96),
 				})
 			}
@@ -678,7 +678,7 @@ func TestQueueComparerNameVersionAndLegacyMismatchRejection(t *testing.T) {
 	h, err := db.CreatePartition(ctx, 1, 1, 1)
 	require.NoError(t, err)
 	require.NoError(t, h.Apply(func(w *PartitionWriter) error {
-		return w.Set(makeQueueV2ItemKey(7, 11, 1), []byte("payload"))
+		return w.Set(makeQueueItemKey(7, 11, 1), []byte("payload"))
 	}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 1}, 1))
 	require.NoError(t, db.FlushContext(ctx))
 	require.NoError(t, h.Close())
@@ -735,7 +735,7 @@ func TestQueueComparerNameVersionAndLegacyMismatchRejection(t *testing.T) {
 	k[0] = nsData
 	binary.BigEndian.PutUint64(k[1:9], 1)
 	binary.BigEndian.PutUint64(k[9:17], 1)
-	k[17] = QueueV2ItemFamily
+	k[17] = QueueItemFamily
 	require.NoError(t, legacyDB.Set(k[:], []byte("old"), pebble.NoSync))
 	require.NoError(t, legacyDB.Flush())
 	require.NoError(t, legacyDB.Close())

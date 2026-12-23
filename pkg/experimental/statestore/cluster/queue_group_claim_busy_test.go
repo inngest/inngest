@@ -6,7 +6,7 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +43,7 @@ func TestQueueGroupClaimWorkCanceledColdReaderKeepsPointerReady(t *testing.T) {
 	defer stop()
 	done := make(chan error, 1)
 	go func() {
-		_, err := g.ClaimBatch(first, 1, 1, queuev2.ClaimBatchReq{Pointer: ptr, MaxItems: 1})
+		_, err := g.ClaimBatch(first, 1, 1, queueengine.ClaimBatchReq{Pointer: ptr, MaxItems: 1})
 		done <- err
 	}()
 	require.Eventually(t, func() bool { return pool.Waits() == 1 }, time.Second, time.Millisecond)
@@ -120,7 +120,7 @@ func TestQueueGroupClaimWorkBusyPointerDefersToHealthySibling(t *testing.T) {
 	defer stop()
 	done := make(chan error, 1)
 	go func() {
-		_, err := g.ClaimBatch(first, 1, 1, queuev2.ClaimBatchReq{Pointer: ptrBusy, MaxItems: 1})
+		_, err := g.ClaimBatch(first, 1, 1, queueengine.ClaimBatchReq{Pointer: ptrBusy, MaxItems: 1})
 		done <- err
 	}()
 	require.Eventually(t, func() bool { return pool.Waits() == 1 }, time.Second, time.Millisecond)

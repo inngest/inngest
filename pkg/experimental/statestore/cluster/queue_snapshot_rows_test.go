@@ -16,7 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -157,7 +157,7 @@ func TestQueueSnapshotHasNoRowNewerThanItsCheckpoint(t *testing.T) {
 			directColdLeadMS:   opts.directColdLeadMS,
 			hotHeadMaxItems:    opts.hotHeadMaxItems,
 			commitTracking:     true,
-			initialRole:        queuev2.RoleFollower,
+			initialRole:        queueengine.RoleFollower,
 		})
 		defer dst.close()
 		pinID, lsn, files, release, err := g.PinSnapshotWithHandle(0)
@@ -210,7 +210,7 @@ func TestQueueSnapshotHasNoRowNewerThanItsCheckpoint(t *testing.T) {
 		require.NoError(t, pin.node.group.FlushPendingReplicatedContext(ctx))
 		p := pin.node.group.Partition(partID)
 		require.NotNil(t, p)
-		p.SetRole(queuev2.RolePrimary)
+		p.SetRole(queueengine.RolePrimary)
 		for _, id := range ids {
 			_, err := p.GetItem(ctx, stqueue.HashItemID(id))
 			require.NoError(t, err, "snapshot %d at %d lost job %s", i, pin.lsn, id)

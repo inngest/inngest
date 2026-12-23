@@ -432,12 +432,6 @@ func (n *Node) mountedPebbleCounts() (kvCount, queueCount int) {
 	}
 	if n.queuePool != nil {
 		queueCount = n.queuePool.NumDBs()
-		return kvCount, queueCount
-	}
-	for _, ms := range n.replicas {
-		if ms.queue != nil && ms.queuePebble {
-			queueCount++
-		}
 	}
 	return kvCount, queueCount
 }
@@ -627,7 +621,7 @@ type deferredApplyShard interface {
 var (
 	_ deferredApplyShard = (*KVShard)(nil)
 	_ deferredApplyShard = (*KVGroup)(nil)
-	_ deferredApplyShard = (*QueueShard)(nil)
+	_ deferredApplyShard = (*QueueGroup)(nil)
 )
 
 func (n *Node) signalCommitPersist() {
@@ -681,21 +675,6 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		}
 		return
 	}
-	if ms.queue != nil {
-		if ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply() {
-			n.reclaimDirty.MarkDirty(sid)
-		}
-		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || walC > walP || ms.queue.NeedsPersistedNotify(walP) {
-			n.commitDirty.MarkDirty(sid)
-		}
-		if ms.queue.HasLeaderWork() {
-			n.queueLeaderDirty.MarkDirty(sid)
-		}
-		if ms.queue.HasMaintenanceWork() {
-			n.queueMaintDirty.MarkDirty(sid)
-		}
-		return
-	}
 	if ms.queueGroup != nil {
 		if ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
@@ -723,8 +702,6 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 		for _, ms := range n.replicas {
 			if ms.kvGroup != nil {
 				shards = append(shards, ms.kvGroup)
-			} else if ms.queue != nil {
-				shards = append(shards, ms.queue)
 			} else if ms.queueGroup != nil {
 				shards = append(shards, ms.queueGroup)
 			}
@@ -750,8 +727,6 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 		}
 		if ms.kvGroup != nil {
 			shards = append(shards, ms.kvGroup)
-		} else if ms.queue != nil {
-			shards = append(shards, ms.queue)
 		} else if ms.queueGroup != nil {
 			shards = append(shards, ms.queueGroup)
 		}

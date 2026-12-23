@@ -84,7 +84,7 @@ func TestPrepareForRestartCancelDuringCheckpoint(t *testing.T) {
 	n := newStuckWALNode(t, 7846)
 	id := n.queues[0]
 	require.NoError(t, n.writeQueue(id))
-	q := n.node.QueueShard(id)
+	q := n.node.QueueGroup(id)
 	entered := make(chan struct{})
 	store := struct {
 		waitingReclaimStore

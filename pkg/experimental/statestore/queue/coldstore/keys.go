@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	// Queue v2 logical key family bytes matching pebblepool.QueueComparer.
-	FamilyGroup       byte = pebblepool.QueueV2GroupFamily       // 0x78
-	FamilyOrder       byte = pebblepool.QueueV2OrderFamily       // 0x79
-	FamilyEligibility byte = pebblepool.QueueV2EligibilityFamily // 0x7A
-	FamilyExactItem   byte = pebblepool.QueueV2ItemFamily        // 0x7B
-	FamilyMeta        byte = pebblepool.QueueV2MetaFamily        // 0x7C
+	// Queue logical key family bytes matching pebblepool.QueueComparer.
+	FamilyGroup       byte = pebblepool.QueueGroupFamily       // 0x78
+	FamilyOrder       byte = pebblepool.QueueOrderFamily       // 0x79
+	FamilyEligibility byte = pebblepool.QueueEligibilityFamily // 0x7A
+	FamilyExactItem   byte = pebblepool.QueueItemFamily        // 0x7B
+	FamilyMeta        byte = pebblepool.QueueMetaFamily        // 0x7C
 
 	// Subtypes under FamilyMeta (0x7C).
 	MetaSubtypeSegmentManifest    byte = 0x01
@@ -58,7 +58,7 @@ func DecodeBiasedAtMS(biased uint64) int64 {
 }
 
 // GroupTimestampMS extracts the 48-bit big-endian millisecond creation timestamp
-// from the first 6 bytes of a ULID GroupID. Matches queue/v2 BulkCancel semantics.
+// from the first 6 bytes of a ULID GroupID. Matches queue/engine BulkCancel semantics.
 func GroupTimestampMS(gid [16]byte) int64 {
 	return int64(uint64(gid[0])<<40 |
 		uint64(gid[1])<<32 |
@@ -109,7 +109,7 @@ type WindowedBulkCancel struct {
 }
 
 // Matches reports whether an item with (groupID, enqueueSeq, flags) on w.QueueID
-// is canceled by this windowed BulkCancel rule (matching queue/v2 apply.go).
+// is canceled by this windowed BulkCancel rule (matching queue/engine apply.go).
 func (w WindowedBulkCancel) Matches(groupID [16]byte, enqueueSeq uint64, flags uint16) bool {
 	if flags&queue.ItemFlagFinalize != 0 || enqueueSeq > w.CancelSeq {
 		return false

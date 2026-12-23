@@ -11,7 +11,6 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/logger"
 	dto "github.com/prometheus/client_model/go"
@@ -593,66 +592,4 @@ func TestStoreKVMetricsEmission(t *testing.T) {
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
 		require.Equal(t, int64(0), val, "gauge %s should be 0 after stop", gaugeName)
 	}
-}
-
-func TestRecordQueueFinalizeRearmsSwapAndUnconditionalPrune(t *testing.T) {
-	var s Store
-	tblA := new(queueengine.Table)
-	tblB := new(queueengine.Table)
-	tbl2 := new(queueengine.Table)
-	tbl3 := new(queueengine.Table)
-
-	// the first sample of a mount only sets the baseline.  shard 3 is a
-	// follower.
-	delta := s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblA, count: 3, primary: true, term: 1},
-		2: {tbl: tbl2, count: 4, primary: true, term: 1},
-		3: {tbl: tbl3, count: 9, term: 1},
-	})
-	require.Zero(t, delta)
-	require.Len(t, s.lastQueueFinalizeRearms, 3)
-
-	// primary increments on the same Table count.  follower increments never
-	// count.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblA, count: 5, primary: true, term: 1},
-		2: {tbl: tbl2, count: 4, primary: true, term: 1},
-		3: {tbl: tbl3, count: 12, term: 1},
-	})
-	require.Equal(t, int64(2), delta)
-
-	// a Table swap on shard 1 replays past rearms and only sets the baseline.
-	// shard 3 is promoted, and the rearms it applied as a follower do not count.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblB, count: 7, primary: true, term: 1},
-		2: {tbl: tbl2, count: 6, primary: true, term: 1},
-		3: {tbl: tbl3, count: 15, primary: true, term: 2},
-	})
-	require.Equal(t, int64(2), delta)
-
-	// shard 1 counts again on the new Table.  shard 3 counts after its first
-	// primary sample.  shard 2 loses and regains primary in a new term while
-	// the count moves, and that interval does not count.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblB, count: 8, primary: true, term: 1},
-		2: {tbl: tbl2, count: 9, primary: true, term: 3},
-		3: {tbl: tbl3, count: 16, primary: true, term: 2},
-	})
-	require.Equal(t, int64(2), delta)
-
-	// a count that goes down on the same Table (restore in place) does not
-	// count, and shard 2 unmounts.
-	delta = s.recordQueueFinalizeRearms(map[uint32]queueRearmSample{
-		1: {tbl: tblB, count: 2, primary: true, term: 1},
-		3: {tbl: tbl3, count: 16, primary: true, term: 2},
-	})
-	require.Zero(t, delta)
-	require.Len(t, s.lastQueueFinalizeRearms, 2)
-	_, hasShard2 := s.lastQueueFinalizeRearms[2]
-	require.False(t, hasShard2, "unmounted shard 2 must be pruned")
-
-	// when all queue shards unmount, every entry and Table pointer is pruned.
-	delta = s.recordQueueFinalizeRearms(nil)
-	require.Zero(t, delta)
-	require.Empty(t, s.lastQueueFinalizeRearms)
 }

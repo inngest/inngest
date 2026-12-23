@@ -798,7 +798,7 @@ func TestReadyHub_RandomizedL1CapTogglePauseAndScopedSelectInvariants(t *testing
 		case op < 70:
 			// Scoped select across L1..L4 and verify strict scope isolation.
 			lvl := uint8(1 + nextN(4))
-			sid := scopeIDForLevel(ptr, lvl)
+			sid := scopeIDAtLevel(ptr.Scope, lvl)
 			f := queue.ScopeFilter{Level: lvl, ScopeID: sid}
 			if gotPtr, _, _, _, ok := hub.SelectNextForScope(f, nowMS, int64(nextN(20))); ok {
 				if !pointerMatchesScope(gotPtr, lvl, sid) {
@@ -812,7 +812,7 @@ func TestReadyHub_RandomizedL1CapTogglePauseAndScopedSelectInvariants(t *testing
 		case op < 86:
 			// Pause / unpause across L1..L4.
 			lvl := uint8(1 + nextN(4))
-			sid := scopeIDForLevel(ptr, lvl)
+			sid := scopeIDAtLevel(ptr.Scope, lvl)
 			eventSeq++
 			kind := queue.ReadyEventScopePaused
 			if nextN(2) == 0 {
@@ -833,7 +833,7 @@ func TestReadyHub_RandomizedL1CapTogglePauseAndScopedSelectInvariants(t *testing
 				sc.ApplySetPriority(lvl, [16]byte{}, ptr, newPrio, prioVer, true)
 				hub.OnScopePriorityChanged(lvl, [16]byte{}, ptr)
 			} else {
-				sid := scopeIDForLevel(ptr, lvl)
+				sid := scopeIDAtLevel(ptr.Scope, lvl)
 				sc.ApplySetPriority(lvl, sid, queue.PointerKey{}, newPrio, prioVer, true)
 				hub.OnScopePriorityChanged(lvl, sid, queue.PointerKey{})
 			}

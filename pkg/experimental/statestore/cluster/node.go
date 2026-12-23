@@ -33,7 +33,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -247,15 +246,13 @@ type NodeConfig struct {
 	// Node-wide memory planning and dynamic per-shard cap rebalancing budgets.
 	// Zero leaves each dimension unconfigured on direct NodeConfig.
 	// NodeRunArenaBudgetBytes, NodeQueueArenaBudgetBytes,
-	// NodeQueueFinalizeBudgetBytes, NodeTailBudgetBytes, and
-	// NodeStagingBudgetBytes drive live per-shard cap rebalancing on
-	// mount/unmount.
-	NodeMemoryTotalBytes         int64
-	NodeRunArenaBudgetBytes      int64
-	NodeQueueArenaBudgetBytes    int64
-	NodeQueueFinalizeBudgetBytes int64
-	NodeTailBudgetBytes          int64
-	NodeStagingBudgetBytes       int64
+	// NodeTailBudgetBytes, and NodeStagingBudgetBytes drive live per-shard cap
+	// rebalancing on mount/unmount.
+	NodeMemoryTotalBytes      int64
+	NodeRunArenaBudgetBytes   int64
+	NodeQueueArenaBudgetBytes int64
+	NodeTailBudgetBytes       int64
+	NodeStagingBudgetBytes    int64
 	// StuckFenceEscalateBytes is the shared WAL bytes a fenced follower can pin
 	// before it needs catchup, or reports Stuck while in InSync.  a follower
 	// outside InSync needs catchup at this limit also when it has not heard
@@ -346,11 +343,7 @@ type NodeConfig struct {
 	QueuePebbleFS               vfs.FS
 	// queueColdLogFS overrides the per-partition coldlog FileStore factory for
 	// tests so injected faults and files persist across unmount/reopen/restart.
-	queueColdLogFS func(groupID uint32) (func(partition.PartitionID) (sys.FileStore, error), func(partition.PartitionID) error)
-	// QueueV2 enables the Queue v2 storage engine (QueueGroup, shared
-	// pebblepool-queue, node-wide ElasticArenaBudget, and shared coldlog
-	// ReadBufferPool). Default false preserves legacy QueueShard behavior.
-	QueueV2                     bool
+	queueColdLogFS              func(groupID uint32) (func(partition.PartitionID) (sys.FileStore, error), func(partition.PartitionID) error)
 	QueuePebblePoolDBs          int
 	QueueDirectColdLeadMS       int64
 	QueueMaxSegmentsPerSST      int
@@ -363,16 +356,9 @@ type NodeConfig struct {
 	QueueSpillPoolNodeMaxBytes  int64
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
-	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
-	// arena in bytes (0 = default/unbounded on direct NodeConfig unless
-	// NodeQueueArenaBudgetBytes > 0; < 0 = explicit unlimited).
-	QueueArenaMaxBytes int64
-	// QueueFinalizePoolMaxBytes caps each mounted queue shard's dedicated
-	// 64-byte off-heap finalize slab pool (0 = 16 MiB default, < 0 = unlimited).
-	QueueFinalizePoolMaxBytes             int64
-	QueueDisableColdRunEviction           bool
-	QueueColdRunEvictBatchSize            int
-	QueueTableOpts                        func(shardID uint32) queueengine.TableOptions
+	// QueueArenaMaxBytes caps the node-wide Queue Go-heap ElasticArenaBudget
+	// in bytes when NodeQueueArenaBudgetBytes == 0 (0 = default, < 0 = unlimited).
+	QueueArenaMaxBytes                    int64
 	QueueReadyHubMaxEntries               int
 	QueueReadyHubMaxEntriesPerScope       int
 	QueueReadyHubMaxEntriesPerL1          int
@@ -527,9 +513,6 @@ func (c NodeConfig) validateBudgetAndAdmissionConfig() error {
 	if c.NodeQueueArenaBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.NodeQueueArenaBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueArenaBudgetBytes, statestore.ErrInvalidArg)
 	}
-	if c.NodeQueueFinalizeBudgetBytes < 0 {
-		return fmt.Errorf("cluster: NodeConfig.NodeQueueFinalizeBudgetBytes must be >= 0 (got %d): %w", c.NodeQueueFinalizeBudgetBytes, statestore.ErrInvalidArg)
-	}
 	if c.NodeTailBudgetBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.NodeTailBudgetBytes must be >= 0 (got %d): %w", c.NodeTailBudgetBytes, statestore.ErrInvalidArg)
 	}
@@ -682,11 +665,9 @@ type mountedShard struct {
 	kvGroup             *KVGroup
 	kvPebble            bool
 	kvBulkReadSem       chan struct{}
-	queue               *QueueShard
 	queueGroup          *QueueGroup
 	queuePebble         bool
 	queueRotateTrigger  func(nowMS, lookaheadMS int64)
-	queueHasMatPending  func() bool
 	checkPrimaryWriteFn func() error
 	store               shardStore
 	snap                FileSnapshotStore
@@ -751,9 +732,6 @@ func (ms *mountedShard) mountedStore() shardStore {
 	}
 	if ms.kvGroup != nil {
 		return ms.kvGroup
-	}
-	if ms.queue != nil {
-		return ms.queue
 	}
 	if ms.queueGroup != nil {
 		return ms.queueGroup
@@ -917,7 +895,7 @@ type Node struct {
 	queuePoolInitMu         lockrank.Mutex[lockrank.QueuePoolInit]
 	queuePool               *pebblepool.Pool
 	queueMemPool            *pebblepool.MemPool
-	queueArenaBudget        *queuev2.ElasticArenaBudget
+	queueArenaBudget        *queueengine.ElasticArenaBudget
 	queueReadBufPool        *coldlog.ReadBufferPool
 	queueColdIOPool         *sys.IOPool
 	queueColdFDCache        *coldlog.SharedFDCache
@@ -2892,7 +2870,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		}
 		replicas = make([]*mountedShard, 0, len(dirtyIDs)+len(n.nonRuntimeShards))
 		for _, id := range dirtyIDs {
-			if ms := n.replicas[id]; ms != nil && (ms.kvGroup != nil || ms.queue != nil || ms.queueGroup != nil || ms.idem != nil || ms.eng != nil) {
+			if ms := n.replicas[id]; ms != nil && (ms.kvGroup != nil || ms.queueGroup != nil || ms.idem != nil || ms.eng != nil) {
 				replicas = append(replicas, ms)
 			}
 		}
@@ -3027,8 +3005,6 @@ func (n *Node) reclaimStripe(parentCtx context.Context, coord *wal.NodeWALCoordi
 				n.queueMaintDirty.MarkDirty(ms.shardID)
 			}
 		} else if ms.kvGroup != nil && (shardErr != nil || ms.kvGroup.HasPendingReclaim() || ms.kvGroup.HasPendingApply()) {
-			n.reclaimDirty.MarkDirty(ms.shardID)
-		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.queueGroup != nil {
 			if shardErr != nil || ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply() {
@@ -3747,17 +3723,14 @@ func (n *Node) validatePebbleIdemShardMount(sr ShardRow, targetIdemCount int) er
 }
 
 // rebalancePerShardMemoryCaps dynamically adjusts mounted Run arena, Queue
-// arena, Queue finalize pool, Queue ReadyHub, replication Tail, and WAL
-// staging/overlay caps whenever shards mount or unmount and node-level budgets
-// are configured.
+// ReadyHub, replication Tail, and WAL staging/overlay caps whenever shards
+// mount or unmount and node-level budgets are configured.
 func (n *Node) rebalancePerShardMemoryCaps() {
 	hasRunBudget := n.cfg.NodeRunArenaBudgetBytes > 0
-	hasQueueBudget := n.cfg.NodeQueueArenaBudgetBytes > 0 && n.cfg.QueueArenaMaxBytes >= 0
-	hasFinalizeBudget := n.cfg.NodeQueueFinalizeBudgetBytes > 0 && n.cfg.QueueFinalizePoolMaxBytes >= 0
 	hasTailBudget := n.cfg.NodeTailBudgetBytes > 0
 	hasStagingBudget := n.cfg.NodeStagingBudgetBytes > 0
 	hasReadyHubBudget := n.cfg.QueueReadyHubMaxEntries > 0 || n.cfg.QueueReadyHubMaxEntriesPerL1 > 0
-	if !hasRunBudget && !hasQueueBudget && !hasFinalizeBudget && !hasTailBudget && !hasStagingBudget && !hasReadyHubBudget {
+	if !hasRunBudget && !hasTailBudget && !hasStagingBudget && !hasReadyHubBudget {
 		return
 	}
 
@@ -3769,7 +3742,6 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	var (
 		runCount, queueCount, kvCount, idemCount int
 		runEngines                               []*engine.Engine
-		queueShards                              []*QueueShard
 		queueGroups                              []*QueueGroup
 		kvGroups                                 []*KVGroup
 		idemStores                               []*IdemStore
@@ -3786,10 +3758,7 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 				runEngines = append(runEngines, ms.eng)
 			}
 		case ShardKindQueue:
-			if ms.queue != nil {
-				queueCount++
-				queueShards = append(queueShards, ms.queue)
-			} else if ms.queueGroup != nil {
+			if ms.queueGroup != nil {
 				queueCount++
 				queueGroups = append(queueGroups, ms.queueGroup)
 			}
@@ -3819,24 +3788,10 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	if perShardMaxRun <= 0 {
 		perShardMaxRun = DefaultPerShardMaxRunArenaBytes
 	}
-	perShardMaxQueue := n.cfg.QueueArenaMaxBytes
-	if perShardMaxQueue <= 0 {
-		perShardMaxQueue = DefaultPerShardMaxQueueArenaBytes
-	}
-	perShardMaxFinalize := n.cfg.QueueFinalizePoolMaxBytes
-	if perShardMaxFinalize <= 0 {
-		perShardMaxFinalize = DefaultQueueFinalizePoolPerShardBytes
-	}
 
-	var runBudget, queueBudget, finalizeBudget, tailBudget, stagingBudget int64
+	var runBudget, tailBudget, stagingBudget int64
 	if hasRunBudget {
 		runBudget = n.cfg.NodeRunArenaBudgetBytes
-	}
-	if hasQueueBudget {
-		queueBudget = n.cfg.NodeQueueArenaBudgetBytes
-	}
-	if hasFinalizeBudget {
-		finalizeBudget = n.cfg.NodeQueueFinalizeBudgetBytes
 	}
 	if hasTailBudget {
 		tailBudget = n.cfg.NodeTailBudgetBytes
@@ -3844,30 +3799,17 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	if hasStagingBudget {
 		stagingBudget = n.cfg.NodeStagingBudgetBytes
 	}
-	perShardRun, perShardQueue, perShardTail := DerivePerShardMemoryCaps(
-		runBudget, queueBudget, tailBudget,
-		perShardMaxRun, perShardMaxQueue,
+	perShardRun, _, perShardTail := DerivePerShardMemoryCaps(
+		runBudget, 0, tailBudget,
+		perShardMaxRun, 0,
 		runCount, queueCount, totalShards,
 	)
-	perShardFinalize, perShardStaging := DerivePerShardFinalizeAndStagingCaps(
-		finalizeBudget, stagingBudget, perShardMaxFinalize,
-		queueCount, totalShards,
-	)
+	perShardStaging := DerivePerShardStagingCap(stagingBudget, totalShards)
 
 	if hasRunBudget && perShardRun > 0 {
 		n.lastPerShardRunArenaBytes.Store(perShardRun)
 		for _, eng := range runEngines {
 			eng.SetMaxActiveArenaBytes(perShardRun)
-		}
-	}
-	if hasQueueBudget && perShardQueue > 0 {
-		for _, qs := range queueShards {
-			qs.SetArenaMaxBytes(perShardQueue)
-		}
-	}
-	if hasFinalizeBudget && perShardFinalize > 0 {
-		for _, qs := range queueShards {
-			qs.SetFinalizePoolMaxBytes(perShardFinalize)
 		}
 	}
 	if hasReadyHubBudget && queueCount > 0 {
@@ -3876,16 +3818,6 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 			// shards rather than dividing rigidly by queueCount, keeping
 			// per-scope and per-L1 limits at their configured fair bounds so
 			// one active shard out of many is not throttled to 1/N.
-			for _, qs := range queueShards {
-				if hub := qs.ReadyHub(); hub != nil {
-					n.readyHubBudget.Register(hub)
-					hub.SetAllLimits(
-						n.cfg.QueueReadyHubMaxEntries,
-						n.cfg.QueueReadyHubMaxEntriesPerScope,
-						n.cfg.QueueReadyHubMaxEntriesPerL1,
-					)
-				}
-			}
 			for _, qg := range queueGroups {
 				if hub := qg.ReadyHub(); hub != nil {
 					n.readyHubBudget.Register(hub)
@@ -3898,11 +3830,6 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 			}
 		} else if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
 			perL1Entries := max(1, n.cfg.QueueReadyHubMaxEntriesPerL1/queueCount)
-			for _, qs := range queueShards {
-				if hub := qs.ReadyHub(); hub != nil {
-					hub.SetL1Limit(perL1Entries)
-				}
-			}
 			for _, qg := range queueGroups {
 				if hub := qg.ReadyHub(); hub != nil {
 					hub.SetL1Limit(perL1Entries)
@@ -3918,9 +3845,6 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	if hasStagingBudget && perShardStaging > 0 {
 		for _, eng := range runEngines {
 			eng.SetMaxFollowerStagingBytes(perShardStaging)
-		}
-		for _, qs := range queueShards {
-			qs.SetMaxOverlayBytes(perShardStaging)
 		}
 		for _, qg := range queueGroups {
 			qg.SetMaxOverlayBytes(perShardStaging)
@@ -4471,16 +4395,10 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.sweepDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
-	if ms.queue != nil || ms.queueGroup != nil {
+	if ms.queueGroup != nil {
 		if n.readyHubBudget != nil {
-			if ms.queue != nil {
-				if hub := ms.queue.ReadyHub(); hub != nil {
-					n.readyHubBudget.Unregister(hub)
-				}
-			} else if ms.queueGroup != nil {
-				if hub := ms.queueGroup.ReadyHub(); hub != nil {
-					n.readyHubBudget.Unregister(hub)
-				}
+			if hub := ms.queueGroup.ReadyHub(); hub != nil {
+				n.readyHubBudget.Unregister(hub)
 			}
 		}
 		if n.queueWakeHub != nil {
@@ -4621,7 +4539,7 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 		if kind == ShardKindKV && n.cfg.KVPebbleFS != nil {
 			return nil, nil, nil, nil
 		}
-		if kind == ShardKindQueue && n.cfg.QueueV2 && n.cfg.QueuePebbleFS != nil {
+		if kind == ShardKindQueue && n.cfg.QueuePebbleFS != nil {
 			return nil, nil, nil, nil
 		}
 		return nil, nil, nil, fmt.Errorf("cluster: NodeConfig requires ShardFSFactory or DataDir for shard %d", shardID)
@@ -5287,7 +5205,7 @@ func mountedShardMatchesKind(ms *mountedShard, kind ShardKind) bool {
 	case ShardKindKV:
 		return ms.kvGroup != nil
 	case ShardKindQueue:
-		return ms.queue != nil || ms.queueGroup != nil
+		return ms.queueGroup != nil
 	default:
 		return false
 	}
@@ -5388,16 +5306,6 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 // safe same-term membership epoch bumps.
 func (ms *mountedShard) VerifyClaimReadTerm(termBefore uint64) error {
 	return recheckRead(ms, termBefore, nil)
-}
-
-func (ms *mountedShard) hasMaterializablePendingFinalizesFn() func() bool {
-	if ms.queueHasMatPending != nil {
-		return ms.queueHasMatPending
-	}
-	if ms.queue == nil {
-		return func() bool { return false }
-	}
-	return ms.queue.HasMaterializablePendingFinalizes
 }
 
 func (ms *mountedShard) primaryWriteCheckFn() func() error {

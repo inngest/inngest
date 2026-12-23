@@ -12,7 +12,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -43,7 +42,7 @@ func openFairnessTestQueueGroup(
 		WAL:                  w,
 		MemDB:                mp.DBForGroup(1),
 		Clock:                clk,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		CommitTracking:       false,
 		DeferEngineApply:     deferApply,
 		ColdLogFSFactory:     openFS,
@@ -203,7 +202,7 @@ func TestQueueGroupFairness_SaturatedReadyHubRotateProbeHotAndCold(t *testing.T)
 			}
 		}
 
-		vm := qg.V2MetricsSnapshot()
+		vm := qg.MetricsSnapshot()
 		require.Greater(t, vm.ReadyHubRotateProbesTotal, uint64(0), "rotating overflow probes must execute under saturation")
 		require.Equal(t, quietHotCount, claimedQuietHot, "all overflowed quiet hot pointers must be admitted without starvation")
 		require.Equal(t, quietColdCount, claimedQuietCold, "all newly-due cold pointers must be admitted without starvation")
@@ -245,7 +244,6 @@ func TestQueueGroupFairness_SaturatedReadyHubRotateProbeHotAndCold(t *testing.T)
 			WALFS:                                 sim.NewSimFS(sim.NewRand(7201)),
 			ShardFSFactory:                        makeQueueSimShardFSFactory(7200),
 			KeyTTL:                                time.Hour,
-			QueueV2:                               true,
 			QueueUseMemCold:                       true,
 			QueueUseMemColdIndex:                  true,
 			QueueReadyHubMaxEntries:               8,
@@ -338,13 +336,13 @@ func TestQueueGroupFairness_SaturatedReadyHubRotateProbeHotAndCold(t *testing.T)
 			}
 			if step == 2 {
 				waitCondReal(t, 3*time.Second, "async QueueGroup rotate probe executed", func() bool {
-					return pool.ExecutedCount() > 0 && qg.V2MetricsSnapshot().ReadyHubRotateProbesTotal > 0
+					return pool.ExecutedCount() > 0 && qg.MetricsSnapshot().ReadyHubRotateProbesTotal > 0
 				})
 			}
 		}
 
 		require.Greater(t, pool.ExecutedCount(), uint64(0), "node rotate probe pool must run for QueueGroup")
-		require.Greater(t, qg.V2MetricsSnapshot().ReadyHubRotateProbesTotal, uint64(0))
+		require.Greater(t, qg.MetricsSnapshot().ReadyHubRotateProbesTotal, uint64(0))
 		require.True(t, claimedQuiet, "async rotating probe must admit overflowed quiet pointer")
 		require.NoError(t, qg.ReadyHub().VerifyInvariants())
 	})
@@ -595,7 +593,7 @@ func TestQueueGroupFairness_ScopedLatencySnapshotAndRealStats(t *testing.T) {
 
 	// Advance clock by 50ms, claim + confirm + ack 1 item for acct1 (triggers FinalizeOnEmpty).
 	clk.AdvanceWall(50 * time.Millisecond)
-	cb1, err := qg.ClaimBatch(ctx, partA, epoch, queuev2.ClaimBatchReq{
+	cb1, err := qg.ClaimBatch(ctx, partA, epoch, queueengine.ClaimBatchReq{
 		Pointer:     ptr1,
 		MaxItems:    1,
 		LeaseTTLMS:  10_000,
@@ -612,7 +610,7 @@ func TestQueueGroupFairness_ScopedLatencySnapshotAndRealStats(t *testing.T) {
 
 	// Advance clock further and claim + confirm + ack 2 items for acct2 on partB.
 	clk.AdvanceWall(200 * time.Millisecond)
-	cb2, err := qg.ClaimBatch(ctx, partB, epoch, queuev2.ClaimBatchReq{
+	cb2, err := qg.ClaimBatch(ctx, partB, epoch, queueengine.ClaimBatchReq{
 		Pointer:     ptr2,
 		MaxItems:    2,
 		LeaseTTLMS:  10_000,
@@ -800,7 +798,7 @@ func TestQueueGroupFairness_BoundedProbe10kAndPausedColdLookup(t *testing.T) {
 			_ = qg.ProbeOverflowIntoHub(ctx, clk.NowMS(), 0, true)
 		}
 		elapsed := time.Since(start)
-		require.Equal(t, uint64(20), qg.V2MetricsSnapshot().ReadyHubRotateProbesTotal)
+		require.Equal(t, uint64(20), qg.MetricsSnapshot().ReadyHubRotateProbesTotal)
 		require.Less(t, elapsed/20, 25*time.Millisecond,
 			"bounded single-tenant 10k ProbeOverflowIntoHub must stay O(bounded) (avg=%v)", elapsed/20)
 		require.NoError(t, qg.ReadyHub().VerifyInvariants())
@@ -1006,7 +1004,7 @@ func TestQueueGroupFairness_ScopeLatencyWildcardAncestors(t *testing.T) {
 	}
 	clk.AdvanceWall(40 * time.Millisecond)
 	for i, ptr := range []stqueue.PointerKey{ptr1, ptr2, ptr3} {
-		cb, err := qg.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		cb, err := qg.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 			Pointer:     ptr,
 			MaxItems:    1,
 			LeaseTTLMS:  10_000,

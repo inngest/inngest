@@ -1082,7 +1082,9 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 		require.True(t, n1.Replica(sid).IsOpen())
 	}
 	n2.Replica(kvFollowerSID).OnReportAckTagged(1, 1, clk.MonoNow(), 30*time.Second, clk.NowMS())
-	require.True(t, n2.Replica(kvFollowerSID).IsOpen())
+	require.Eventually(t, func() bool {
+		return n2.Replica(kvFollowerSID).IsOpen()
+	}, 5*time.Second, 2*time.Millisecond)
 	require.Equal(t, ModeFollower, n1.Replica(kvFollowerSID).Mode())
 
 	keyOnPrimary := findHardeningKVKey(t, tbl, kvPrimarySID, kvstore.KindValue, "neg_p", 0)

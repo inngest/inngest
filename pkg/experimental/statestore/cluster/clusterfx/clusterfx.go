@@ -215,7 +215,6 @@ type TuningConfig struct {
 	QueueColdIndexMemTableBytes     int
 	QueueUseMemColdIndex            bool
 	QueueUseMemCold                 bool
-	QueueV2                         bool
 	QueuePebblePoolDBs              int
 	QueueDirectColdLeadMS           int64
 	QueueMaxSegmentsPerSST          int
@@ -520,7 +519,6 @@ func (c Config) Validate() error {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
 	if err := (cluster.NodeConfig{
-		QueueV2:                     c.Tuning.QueueV2,
 		QueuePebblePoolDBs:          c.Tuning.QueuePebblePoolDBs,
 		QueueDirectColdLeadMS:       c.Tuning.QueueDirectColdLeadMS,
 		QueueMaxSegmentsPerSST:      c.Tuning.QueueMaxSegmentsPerSST,
@@ -529,7 +527,7 @@ func (c Config) Validate() error {
 		QueueColdLogSealIdleAge:     c.Tuning.QueueColdLogSealIdleAge,
 		QueueReadPoolMaxBytes:       c.Tuning.QueueReadPoolMaxBytes,
 		QueueReadPoolMaxTenantBytes: c.Tuning.QueueReadPoolMaxTenantBytes,
-	}).ValidateQueueV2Config(); err != nil {
+	}).ValidateQueueConfig(); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
 	if c.Tuning.ClaimWorkLimit < 0 {
@@ -630,12 +628,8 @@ func (c Config) Validate() error {
 	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
 		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
-	if c.Tuning.QueueV2 {
-		if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
-			queueReplicas = c.effectiveQueuePebblePoolDBs()
-		}
-	} else if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
-		queueReplicas = c.estimateQueueReplicasPerNode()
+	if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+		queueReplicas = c.effectiveQueuePebblePoolDBs()
 	}
 	if kvDBs > 0 || queueReplicas > 0 {
 		cacheBytes, err := c.resolvedKVCacheBytes()
@@ -1013,12 +1007,8 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && kvPebbleEnabled {
 		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
-	if c.Tuning.QueueV2 {
-		if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && queuePebbleEnabled {
-			queueReplicas = c.effectiveQueuePebblePoolDBs()
-		}
-	} else if c.QueueShardCount > 0 && queuePebbleEnabled {
-		queueReplicas = c.estimateQueueReplicasPerNode()
+	if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && queuePebbleEnabled {
+		queueReplicas = c.effectiveQueuePebblePoolDBs()
 	}
 	if kvDBs == 0 && queueReplicas == 0 {
 		return base, nil
@@ -1132,7 +1122,6 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		PerShardMaxQueueArenaBytes: perShardMaxQueue,
 		KVUsesMemEngine:            c.Tuning.KVUseMemEngine,
 		QueueUsesMemColdIndex:      c.Tuning.QueueUseMemColdIndex,
-		QueueV2:                    c.Tuning.QueueV2,
 		UnknownReplicaCounts:       unknownReplicas,
 	}
 
@@ -1416,10 +1405,7 @@ type Store struct {
 	cutOnce                    sync.Once
 	metricsMu                  sync.Mutex
 	lastQueueClaimWorkRejected uint64
-	lastQueueFinalizeRearms    map[uint32]queueRearmSample
-	lastQueueRunTracker        map[uint32]queueRunTrackerSample
-	lastQueueColdGate          map[uint32]queueColdGateSample
-	lastQueueV2                queueV2MetricsState
+	lastQueue                  queueMetricsState
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
@@ -1641,7 +1627,6 @@ func (s *Store) startLocked(ctx context.Context) error {
 		"run_arena_budget", memPlan.NodeRunArenaBudgetBytes,
 		"run_index_budget", effectiveRunIdx,
 		"queue_arena_budget", effectiveQueueArenaBudget,
-		"queue_finalize_budget", memPlan.NodeQueueFinalizeBudgetBytes,
 		"kv_cache_bytes", effectiveKVCacheBytes,
 		"idem_cache_bytes", effectiveIdemCacheBytes,
 		"go_mem_limit", appliedGoMemLimit,
@@ -1810,7 +1795,6 @@ func (s *Store) startLocked(ctx context.Context) error {
 	if nodeQueueArenaBudget == 0 && cfg.Tuning.QueueArenaMaxBytes >= 0 {
 		nodeQueueArenaBudget = memPlan.NodeQueueArenaBudgetBytes
 	}
-	nodeQueueFinalizeBudget := memPlan.NodeQueueFinalizeBudgetBytes
 	nodeTailBudget := cfg.Admission.NodeTailBudgetBytes
 	if nodeTailBudget == 0 {
 		nodeTailBudget = memPlan.NodeTailBudgetBytes
@@ -1843,7 +1827,6 @@ func (s *Store) startLocked(ctx context.Context) error {
 		NodeMemoryTotalBytes:            cfg.Admission.NodeMemoryTotalBytes,
 		NodeRunArenaBudgetBytes:         nodeRunArenaBudget,
 		NodeQueueArenaBudgetBytes:       nodeQueueArenaBudget,
-		NodeQueueFinalizeBudgetBytes:    nodeQueueFinalizeBudget,
 		NodeTailBudgetBytes:             nodeTailBudget,
 		NodeStagingBudgetBytes:          nodeStagingBudget,
 		StuckFenceEscalateBytes:         cfg.Tuning.StuckFenceEscalateBytes,
@@ -1869,7 +1852,6 @@ func (s *Store) startLocked(ctx context.Context) error {
 		QueueUseMemCold:                 cfg.Tuning.QueueUseMemCold,
 		QueueUseMemColdIndex:            cfg.Tuning.QueueUseMemColdIndex,
 		QueueColdIndexMemTableBytes:     cfg.Tuning.QueueColdIndexMemTableBytes,
-		QueueV2:                         cfg.Tuning.QueueV2,
 		QueuePebblePoolDBs:              cfg.Tuning.QueuePebblePoolDBs,
 		QueueDirectColdLeadMS:           cfg.Tuning.QueueDirectColdLeadMS,
 		QueueMaxSegmentsPerSST:          cfg.Tuning.QueueMaxSegmentsPerSST,

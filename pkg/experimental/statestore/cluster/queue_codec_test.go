@@ -13,7 +13,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
 
@@ -989,11 +988,11 @@ func TestQueueCodecWireErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("mapQueueError_closed_preserves_queue_sentinel", func(t *testing.T) {
-		mapped := mapQueueError(stqueue.ErrClosed)
+	t.Run("mapQueueGroupErr_closed_preserves_queue_sentinel", func(t *testing.T) {
+		mapped := mapQueueGroupErr(stqueue.ErrClosed)
 		we := EncodeWireError(mapped)
 		if we.Code != WireErrQueueClosed {
-			t.Fatalf("EncodeWireError(mapQueueError(stqueue.ErrClosed)) code = %d, want WireErrQueueClosed (%d)",
+			t.Fatalf("EncodeWireError(mapQueueGroupErr(stqueue.ErrClosed)) code = %d, want WireErrQueueClosed (%d)",
 				we.Code, WireErrQueueClosed)
 		}
 		dec := DecodeWireError(we)
@@ -1254,11 +1253,11 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 					InProg:      true,
 					InL0:        false,
 					InCold:      true,
-					ColdLoc: coldqueue.ColdLocHint{
+					ColdLoc: stqueue.ColdLocHint{
 						BlockID:    7,
 						BlockEpoch: 99,
 						SlotOrPage: 12,
-						BlockType:  coldqueue.BlockType(1),
+						BlockType:  stqueue.BlockType(1),
 						Valid:      true,
 					},
 				},

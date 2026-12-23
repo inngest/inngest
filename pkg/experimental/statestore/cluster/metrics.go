@@ -1227,15 +1227,6 @@ func mountedShardArenaOverLimitBytes(ms *mountedShard) (runBytes, queueBytes int
 			}
 		}
 	}
-	if ms.queue != nil {
-		if q := ms.queue.Shard(); q != nil {
-			if p, ok := any(q).(arenaOverLimitProvider); ok {
-				if over := p.ArenaOverLimitBytes(); over > 0 {
-					queueBytes = over
-				}
-			}
-		}
-	}
 	return runBytes, queueBytes
 }
 
@@ -1287,23 +1278,6 @@ func idemPebbleCompactionStats(s *IdemStore) (pebbleCompactionStats, bool) {
 	}, true
 }
 
-func queuePebbleCompactionStats(s *QueueShard) (pebbleCompactionStats, bool) {
-	if s == nil || s.shard == nil {
-		return pebbleCompactionStats{}, false
-	}
-	st, ok := s.shard.ColdIndexCompactionStats()
-	if !ok {
-		return pebbleCompactionStats{}, false
-	}
-	return pebbleCompactionStats{
-		estimatedDebtBytes: st.EstimatedDebtBytes,
-		inProgressBytes:    st.InProgressBytes,
-		l0Files:            st.L0Files,
-		l0Sublevels:        st.L0Sublevels,
-		l0Bytes:            st.L0Bytes,
-	}, true
-}
-
 func mountedShardRuntime(ms *mountedShard) *shard.Runtime {
 	if ms == nil {
 		return nil
@@ -1316,9 +1290,6 @@ func mountedShardRuntime(ms *mountedShard) *shard.Runtime {
 	}
 	if ms.kvGroup != nil {
 		return ms.kvGroup.Runtime()
-	}
-	if ms.queue != nil && ms.queue.shard != nil {
-		return ms.queue.shard.Runtime()
 	}
 	if ms.queueGroup != nil {
 		return ms.queueGroup.Runtime()
@@ -2486,7 +2457,6 @@ func (n *Node) flushShardHealthMetrics(
 		queuePool   *pebblepool.Pool
 		kvShards    []*KVGroup
 		idemShards  []*IdemStore
-		queueShards []*QueueShard
 		queueGroups []*QueueGroup
 	)
 	if !closed {
@@ -2498,9 +2468,6 @@ func (n *Node) flushShardHealthMetrics(
 			}
 			if ms.idem != nil {
 				idemShards = append(idemShards, ms.idem)
-			}
-			if ms.queue != nil {
-				queueShards = append(queueShards, ms.queue)
 			}
 			if ms.queueGroup != nil {
 				queueGroups = append(queueGroups, ms.queueGroup)
@@ -2595,30 +2562,22 @@ func (n *Node) flushShardHealthMetrics(
 		}
 	}
 
-	if open && !closed {
-		if queuePool != nil {
-			seenQueueDBs := make(map[*pebblepool.DB]struct{})
-			for _, db := range queuePool.DBs() {
-				if db == nil {
-					continue
-				}
+	if open && !closed && queuePool != nil {
+		seenQueueDBs := make(map[*pebblepool.DB]struct{})
+		for _, db := range queuePool.DBs() {
+			if db == nil {
+				continue
+			}
+			if _, ok := seenQueueDBs[db]; !ok {
+				seenQueueDBs[db] = struct{}{}
+				queueCompact.add(pebblePoolDBCompactionStats(db))
+			}
+		}
+		for _, qg := range queueGroups {
+			if db := qg.PebbleDB(); db != nil {
 				if _, ok := seenQueueDBs[db]; !ok {
 					seenQueueDBs[db] = struct{}{}
 					queueCompact.add(pebblePoolDBCompactionStats(db))
-				}
-			}
-			for _, qg := range queueGroups {
-				if db := qg.PebbleDB(); db != nil {
-					if _, ok := seenQueueDBs[db]; !ok {
-						seenQueueDBs[db] = struct{}{}
-						queueCompact.add(pebblePoolDBCompactionStats(db))
-					}
-				}
-			}
-		} else {
-			for _, qs := range queueShards {
-				if cs, ok := queuePebbleCompactionStats(qs); ok {
-					queueCompact.add(cs)
 				}
 			}
 		}

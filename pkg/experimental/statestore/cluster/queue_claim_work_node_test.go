@@ -231,7 +231,7 @@ func newSingleNodeMultiShardQueueHarness(
 	// Wait for ReadyHub resync to settle on every shard.
 	waitCondReal(t, 5*time.Second, "all shards readyHub resynced", func() bool {
 		for _, sid := range tbl.QueueShardIDs {
-			qs := n.QueueShard(sid)
+			qs := n.QueueGroup(sid)
 			if qs == nil || qs.ReadyHub().IsResyncing() {
 				return false
 			}
@@ -563,7 +563,7 @@ func TestClaimWorkNode_DynamicTopology_Filter_Promote_StepDown_Close(t *testing.
 	})
 
 	// Fence shard 3 (simulating primary step-down).
-	h.node.QueueShard(stepDownShard).Fence()
+	h.node.QueueGroup(stepDownShard).Fence()
 	select {
 	case out := <-resCh:
 		require.NoError(t, out.err)
@@ -596,7 +596,7 @@ func TestClaimWorkNode_DynamicTopology_Filter_Promote_StepDown_Close(t *testing.
 
 	// Re-open shard 3 as primary (triggering OnPrimaryOpen + ReadyHub resync) and enqueue an item on shard 3.
 	rep3 := h.node.Replica(stepDownShard)
-	qs3 := h.node.QueueShard(stepDownShard)
+	qs3 := h.node.QueueGroup(stepDownShard)
 	qs3.Unfence(rep3.term + 1)
 	h.node.queueWakeHub.NotifyTopologyChange(stepDownShard)
 	waitCondReal(t, 2*time.Second, "shard 3 readyHub resynced", func() bool {
@@ -846,13 +846,15 @@ func TestClaimWorkNode_ReplayLookupGatingAndConcurrentMsgQueueClaimWork(t *testi
 	ms0 := h.node.mountedShardFast(h.shards[0])
 	require.NotNil(t, ms0)
 	nowMS := h.clk.NowMS()
+	pid0, ep0 := queueGroupPrimaryPart(t, ms0.queueGroup)
 	injectedResp := stqueue.ClaimWorkResp{
 		Items: []stqueue.ClaimedItem{{
-			ItemID:     []byte("injected-replay-item"),
-			LeaseToken: 9999,
+			ItemID:       []byte("injected-replay-item"),
+			LeaseToken:   9999,
+			LogicalToken: stqueue.LogicalLeaseToken{PartitionID: pid0, OwnershipEpoch: ep0, Token: 9999},
 		}},
 	}
-	ms0.queue.ClaimWorkReplay().Record(nonceKey, injectedResp, nowMS+60_000, nowMS)
+	ms0.queueGroup.ClaimWorkReplay().Record(nonceKey, injectedResp, nowMS+60_000, nowMS)
 
 	// Trigger multiple readiness wakeups WITHOUT changing topoSeq: the parked
 	// ClaimWorkNode must NOT re-scan replay.Lookup and must re-park.

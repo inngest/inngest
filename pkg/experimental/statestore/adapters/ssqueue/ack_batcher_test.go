@@ -90,9 +90,9 @@ func TestAckBatcher_ImmediateFlushAtBatchSizeAndSingleWALRecord(t *testing.T) {
 		ackLeaseBatchFn: func(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
 			batchCalls.Add(1)
 			batchSize.Store(int32(len(req.Items)))
-			before := lb.Table().AppliedLSN()
+			before := lb.AppliedLSN()
 			resp, err := lb.AckLeaseBatch(ctx, req)
-			after := lb.Table().AppliedLSN()
+			after := lb.AppliedLSN()
 			lsnDelta.Store(int64(after - before))
 			return resp, err
 		},
@@ -168,9 +168,9 @@ func TestAckBatcher_LingerWindowFlushesPartialBatch(t *testing.T) {
 		ackLeaseBatchFn: func(ctx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
 			batchCalls.Add(1)
 			batchItems.Add(int32(len(req.Items)))
-			before := lb.Table().AppliedLSN()
+			before := lb.AppliedLSN()
 			resp, err := lb.AckLeaseBatch(ctx, req)
-			after := lb.Table().AppliedLSN()
+			after := lb.AppliedLSN()
 			lsnDelta.Store(int64(after - before))
 			return resp, err
 		},

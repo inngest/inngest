@@ -446,13 +446,14 @@ func TestCommandQueueFlags(t *testing.T) {
 	require.Equal(t, 0, cfg.QueueShardCount)
 	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
 
-	// Heterogeneous --shard-kinds queue budget check catches undersized --kv-cache-bytes.
+	// Heterogeneous --shard-kinds queue budget check catches undersized --kv-cache-bytes
+	// (4 default queue pool DBs * 2 * 4 MiB memtable + 256 MiB min block cache = 288 MiB > 256 MiB).
 	_, code, err = parseNodeConfig(t, base(
 		"--shard-kinds", "queue",
 		"--join", "127.0.0.1:9001",
 		"--bootstrap-expect", "10",
 		"--queue-shards", "48",
-		"--kv-cache-bytes", fmt.Sprintf("%d", int64(512<<20)),
+		"--kv-cache-bytes", fmt.Sprintf("%d", int64(256<<20)),
 	)...)
 	require.Error(t, err)
 	require.Equal(t, 2, code)

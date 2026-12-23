@@ -14,9 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
-	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,39 +106,41 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		qOnly.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
 		qOnly.Tuning.KVCacheBytes = 384 << 20
 		qOnly.QueueShardCount = 16
-		qOnly.Tuning.QueueColdIndexMemTableBytes = 8 << 20 // 16 * 2 * 8 MiB + 256 MiB = 512 MiB > 384 MiB
+		qOnly.Tuning.QueuePebblePoolDBs = 8
+		qOnly.Tuning.QueueColdIndexMemTableBytes = 16 << 20 // 8 * 2 * 16 MiB + 256 MiB = 512 MiB > 384 MiB
 		require.ErrorIs(t, qOnly.Validate(), statestore.ErrInvalidArg)
 
 		qOnly.Tuning.QueueUseMemColdIndex = true
 		require.NoError(t, qOnly.Validate())
 	})
 
-	t.Run("heterogeneous role-scoped ShardKinds conservatively budgets full shardCount", func(t *testing.T) {
-		// 10-node cluster with 48 queue shards and 512 MiB KVCacheBytes:
-		// Role-scoped --shard-kinds queue node may host up to all 48 replicas
-		// (e.g. only 2 queue nodes in a 10-node cluster):
-		// 48 * 2 * 4 MiB + 256 MiB = 640 MiB > 512 MiB -> must be rejected by Validate().
+	t.Run("queue pebble pool cache sizing validates QueuePebblePoolDBs", func(t *testing.T) {
+		// Queue Pebble pool uses QueuePebblePoolDBs (default 4) DBs rather than
+		// one DB per queue shard: 4 * 2 * 4 MiB + 256 MiB = 288 MiB.
 		cfg := base()
 		cfg.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
 		cfg.Join = []string{"127.0.0.1:9001"}
 		cfg.BootstrapExpect = 10
 		cfg.ReplicationFactor = 2
 		cfg.QueueShardCount = 48
-		cfg.Tuning.KVCacheBytes = 512 << 20
+		cfg.Tuning.KVCacheBytes = 256 << 20 // < 288 MiB required for 4 default pool DBs
 		err := cfg.Validate()
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "shared pebble kv cache")
 
-		// Sizing KVCacheBytes for all 48 replicas (640 MiB) passes.
-		cfg.Tuning.KVCacheBytes = 640 << 20
+		cfg.Tuning.KVCacheBytes = 288 << 20
 		require.NoError(t, cfg.Validate())
 
-		// Homogeneous cluster (ShardKinds == 0 or all kinds) divides by BootstrapExpect:
-		// ceil(48*2/10) = 10 replicas/node -> 10 * 2 * 4 MiB + 256 MiB = 336 MiB <= 512 MiB.
+		// Increasing QueuePebblePoolDBs to 8 with 16 MiB memtables requires
+		// 8 * 2 * 16 MiB + 256 MiB = 512 MiB.
+		cfg.Tuning.QueuePebblePoolDBs = 8
+		cfg.Tuning.QueueColdIndexMemTableBytes = 16 << 20
+		cfg.Tuning.KVCacheBytes = 384 << 20
+		err = cfg.Validate()
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+		require.ErrorContains(t, err, "shared pebble kv cache")
+
 		cfg.Tuning.KVCacheBytes = 512 << 20
-		cfg.ShardKinds = 0
-		require.NoError(t, cfg.Validate())
-		cfg.ShardKinds = allShardKindSet
 		require.NoError(t, cfg.Validate())
 	})
 
@@ -459,35 +459,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, insp, inspFanout)
 
-	// pick the replica in primary mode for queueShardIDs[0].  a follower is
-	// also unfenced, so IsFenced cannot tell them apart.
-	primaryOf := func(sid uint32) *Store {
-		var found *Store
-		for _, st := range stores {
-			if rep := st.Node().Replica(sid); rep != nil && rep.Mode() == cluster.ModePrimary {
-				require.Nil(t, found, "shard %d has two replicas in primary mode", sid)
-				found = st
-			}
-		}
-		require.NotNil(t, found, "shard %d has no replica in primary mode", sid)
-		return found
-	}
-	primaryStore := primaryOf(queueShardIDs[0])
-	otherPrimary := primaryOf(queueShardIDs[1])
-
-	// Armed runs reserve 0 bytes of user-data Arena capacity across all replicas.
-	for _, st := range stores {
-		qs := st.Node().QueueShard(queueShardIDs[0])
-		require.NotNil(t, qs)
-		require.Zero(t, qs.ReservedFinalizeBytes())
-		st.FlushMetrics(ctx)
-		resBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_reserved_bytes", nil)
-		require.True(t, ok, "expected finalize_reserved_bytes metric to be emitted")
-		require.Zero(t, resBytes)
-	}
-	rearmsBefore, _ := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
-
-	// ack Start -> triggers F atomically in the dedicated 64-byte finalize pool.
+	// ack Start -> triggers F atomically across all replicas.
 	err = client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
@@ -495,29 +467,10 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// every replica of queueShardIDs[0] allocates the same 64-byte F chunk,
-	// but only the primary reports it.  the prometheus registry is shared by
-	// the three stores, so the gauge shows the value of the last store flushed.
-	wantPoolBytes := primaryStore.Node().QueueShard(queueShardIDs[0]).FinalizePoolAllocatedBytes()
-	require.Equal(t, int64(64), wantPoolBytes)
-	for _, st := range stores {
-		qs := st.Node().QueueShard(queueShardIDs[0])
-		require.NotNil(t, qs)
-		require.Eventually(t, func() bool {
-			return qs.FinalizePoolAllocatedBytes() == wantPoolBytes
-		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the ack and allocate F", st.NodeID())
-
-		st.FlushMetrics(ctx)
-		poolBytes, ok := gaugeValue(t, "inngest_statestore_queue_finalize_pool_allocated_bytes", nil)
-		require.True(t, ok, "expected finalize_pool_allocated_bytes metric to be emitted")
-		want := int64(0)
-		if st == primaryStore {
-			want = wantPoolBytes
-		} else if st == otherPrimary {
-			want = otherPrimary.Node().QueueShard(queueShardIDs[1]).FinalizePoolAllocatedBytes()
-		}
-		require.Equal(t, want, poolBytes, "store %s finalize_pool_allocated_bytes", st.NodeID())
-	}
+	inspAfterAck, err := client.QueueInspectRun(ctx, groupScope, groupID)
+	require.NoError(t, err)
+	require.True(t, inspAfterAck.Tracked)
+	require.True(t, inspAfterAck.Finalizing)
 
 	// enqueue a late job while F is live, then claim+ack F to trigger a re-arm.
 	_, err = client.QueueEnqueue(ctx, stqueue.EnqueueReq{
@@ -544,23 +497,6 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		LeaseToken: fClaim.Items[0].LeaseToken,
 		ClientID:   "clusterfx-worker-f",
 	}))
-
-	// the rearm is applied on all three replicas.  flushing every store twice
-	// must add exactly one to the counter.
-	for _, st := range stores {
-		qs := st.Node().QueueShard(queueShardIDs[0])
-		require.Eventually(t, func() bool {
-			return qs.FinalizeRearmCount() == 1
-		}, 5*time.Second, 10*time.Millisecond, "store %s must apply the rearm", st.NodeID())
-	}
-	for range 2 {
-		for _, st := range stores {
-			st.FlushMetrics(ctx)
-		}
-	}
-	rearmsVal, ok := gaugeValue(t, "inngest_statestore_queue_finalize_rearms_total", nil)
-	require.True(t, ok, "expected finalize_rearms_total metric to be emitted")
-	require.Equal(t, int64(1), rearmsVal-rearmsBefore, "finalize_rearms_total must count one rearm once across 3 replicas")
 
 	// cancel remaining late job and ack second F to reach clean quiescence.
 	require.NoError(t, client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
@@ -594,20 +530,9 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_persist_lag_lsn",
 		"inngest_statestore_queue_checkpoint_lag_lsn",
 		"inngest_statestore_queue_unhealthy_shards",
-		"inngest_statestore_queue_finalize_rearms_total",
-		"inngest_statestore_queue_finalize_reserved_bytes",
-		"inngest_statestore_queue_finalize_pool_allocated_bytes",
-		"inngest_statestore_queue_pending_finalize_jobs",
-		"inngest_statestore_queue_cold_gate_phase_total",
-		"inngest_statestore_queue_cold_gate_phase_duration_us_total",
-		"inngest_statestore_queue_index_delete_keys_retired_total",
-		"inngest_statestore_queue_index_delete_keys_deleted_total",
-		"inngest_statestore_queue_index_delete_budget_exhausted_total",
-		"inngest_statestore_queue_cold_gate_phase_recent_max_us",
-		"inngest_statestore_queue_index_delete_pending_keys",
-		"inngest_statestore_queue_index_delete_pending_bytes",
-		"inngest_statestore_queue_index_delete_epoch_lag",
-		"inngest_statestore_queue_index_delete_since_tombstone_gc_ms",
+		"inngest_statestore_queue_arena_live_bytes",
+		"inngest_statestore_queue_arena_granted_bytes",
+		"inngest_statestore_queue_arena_headroom_bytes",
 	} {
 		_, ok := gaugeValue(t, metricName, nil)
 		require.True(t, ok, "expected queue metric %s to be emitted", metricName)
@@ -615,17 +540,7 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	for _, sid := range queueShardIDs {
 		sd, ok := stores[0].Node().ShardDebug(sid)
 		require.True(t, ok)
-		require.NotNil(t, sd.QueueColdGate)
-		require.Len(t, sd.QueueColdGate.Phases, len(queueengine.ColdGatePhases))
-		for _, phase := range queueengine.ColdGatePhases {
-			require.Contains(t, sd.QueueColdGate.Phases, phase.String())
-		}
-	}
-	for _, phase := range queueengine.ColdGatePhases {
-		_, ok := gaugeValue(t, "inngest_statestore_queue_cold_gate_phase_total", map[string]string{
-			"stage": phase.String(),
-		})
-		require.True(t, ok, "expected phase %s", phase)
+		require.NotNil(t, sd.Queue)
 	}
 	budget, ok := gaugeValue(t, "inngest_statestore_queue_overlay_budget_bytes", nil)
 	require.True(t, ok)
@@ -649,14 +564,9 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		"inngest_statestore_queue_persist_lag_lsn",
 		"inngest_statestore_queue_checkpoint_lag_lsn",
 		"inngest_statestore_queue_unhealthy_shards",
-		"inngest_statestore_queue_finalize_reserved_bytes",
-		"inngest_statestore_queue_finalize_pool_allocated_bytes",
-		"inngest_statestore_queue_pending_finalize_jobs",
-		"inngest_statestore_queue_cold_gate_phase_recent_max_us",
-		"inngest_statestore_queue_index_delete_pending_keys",
-		"inngest_statestore_queue_index_delete_pending_bytes",
-		"inngest_statestore_queue_index_delete_epoch_lag",
-		"inngest_statestore_queue_index_delete_since_tombstone_gc_ms",
+		"inngest_statestore_queue_arena_live_bytes",
+		"inngest_statestore_queue_arena_granted_bytes",
+		"inngest_statestore_queue_arena_headroom_bytes",
 	} {
 		val, ok := gaugeValue(t, gaugeName, nil)
 		require.True(t, ok, "expected zeroed gauge %s after stop", gaugeName)
@@ -664,11 +574,11 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 	}
 }
 
-func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
-	t.Run("validates QueuePartitionCount and all 9 Queue v2 config fields", func(t *testing.T) {
+func TestQueueClusterFXConfigAndE2E(t *testing.T) {
+	t.Run("validates QueuePartitionCount and all Queue config fields", func(t *testing.T) {
 		base := func() Config {
 			return Config{
-				NodeID:              "qv2-cfg",
+				NodeID:              "q-cfg",
 				BindAddr:            "127.0.0.1:0",
 				RaftAddr:            "127.0.0.1:0",
 				DataDir:             t.TempDir(),
@@ -678,7 +588,6 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 				BootstrapExpect:     1,
 				KeyTTL:              time.Hour,
 				Tuning: TuningConfig{
-					QueueV2:                     true,
 					QueuePebblePoolDBs:          2,
 					QueueDirectColdLeadMS:       60_000,
 					QueueMaxSegmentsPerSST:      64,
@@ -713,8 +622,8 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 		require.ErrorContains(t, c.Validate(), "QueueReadPoolMaxTenantBytes")
 	})
 
-	t.Run("3NodeQueueV2ClusterE2EAndPrometheusMetrics", func(t *testing.T) {
-		nodeIDs := []string{"qv2-1", "qv2-2", "qv2-3"}
+	t.Run("3NodeQueueClusterE2EAndPrometheusMetrics", func(t *testing.T) {
+		nodeIDs := []string{"q-1", "q-2", "q-3"}
 		azs := []string{"az-a", "az-b", "az-c"}
 		rpcAddrs := make([]string, len(nodeIDs))
 		raftAddrs := make([]string, len(nodeIDs))
@@ -759,7 +668,6 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 					DisableDiskAdmission: true,
 				},
 				Tuning: TuningConfig{
-					QueueV2:                     true,
 					QueueUseMemColdIndex:        true,
 					QueueUseMemCold:             true,
 					QueuePebblePoolDBs:          2,
@@ -825,10 +733,10 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 		nowMS := time.Now().UnixMilli()
 		enq, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
-			ItemID:  []byte("cfx-qv2-hot-1"),
+			ItemID:  []byte("cfx-q-hot-1"),
 			GroupID: grp1,
 			AtMS:    nowMS - 10,
-			Payload: []byte("cfx-qv2-payload"),
+			Payload: []byte("cfx-q-payload"),
 		})
 		require.NoError(t, err)
 
@@ -837,7 +745,7 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			MaxItems:    4,
 			LeaseTTLMS:  10_000,
 			Provisional: true,
-			ClientID:    "cfx-qv2-worker",
+			ClientID:    "cfx-q-worker",
 		})
 		require.NoError(t, err)
 		require.Len(t, cb.Items, 1)
@@ -847,40 +755,21 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			ItemIDHash: cb.Items[0].ItemIDHash,
 			LeaseToken: cb.Items[0].LeaseToken,
 			LeaseTTLMS: 10_000,
-			ClientID:   "cfx-qv2-worker",
+			ClientID:   "cfx-q-worker",
 		})
 		require.NoError(t, err)
 		require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 			ItemIDHash: cb.Items[0].ItemIDHash,
 			LeaseToken: cb.Items[0].LeaseToken,
-			ClientID:   "cfx-qv2-worker",
+			ClientID:   "cfx-q-worker",
 		}))
 
-		// a v2 node has no legacy queue table.  a flush must not write 0 to the
-		// metrics that only the legacy table can fill.
-		legacyOnly := []string{
-			"statestore_queue_tracked_runs",
-			"statestore_queue_index_delete_pending_keys",
-			"statestore_queue_finalize_reserved_bytes",
-		}
-		for _, name := range legacyOnly {
-			metrics.RecordGaugeMetric(ctx, 777, metrics.GaugeOpt{
-				PkgName:    metricsPkgName,
-				MetricName: name,
-			})
-		}
-
-		// Flush metrics and verify Queue v2 Prometheus families are exported.
+		// Flush metrics and verify Queue Prometheus families are exported.
 		stores[0].FlushMetrics(ctx)
-		for _, name := range legacyOnly {
-			val, ok := gaugeValue(t, "inngest_"+name, nil)
-			require.True(t, ok, "missing %s", name)
-			require.EqualValues(t, 777, val, "a v2 node wrote %s", name)
-		}
 		for _, gaugeName := range []string{
-			"inngest_statestore_queue_v2_arena_live_bytes",
-			"inngest_statestore_queue_v2_arena_granted_bytes",
-			"inngest_statestore_queue_v2_arena_headroom_bytes",
+			"inngest_statestore_queue_arena_live_bytes",
+			"inngest_statestore_queue_arena_granted_bytes",
+			"inngest_statestore_queue_arena_headroom_bytes",
 			"inngest_statestore_queue_coldlog_disk_bytes",
 			"inngest_statestore_queue_coldlog_live_bytes",
 			"inngest_statestore_queue_coldlog_garbage_bytes",
@@ -893,7 +782,7 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			"inngest_statestore_queue_ready_hub_rotate_probes_total",
 		} {
 			_, ok := gaugeValue(t, gaugeName, nil)
-			require.True(t, ok, "expected Queue v2 metric %s", gaugeName)
+			require.True(t, ok, "expected Queue metric %s", gaugeName)
 		}
 		for _, source := range []string{"claim", "relocation", "transfer"} {
 			for _, metric := range []string{"inngest_statestore_queue_cold_preads_total", "inngest_statestore_queue_cold_pread_bytes_total"} {
@@ -908,13 +797,13 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 	})
 }
 
-func TestQueueV2MetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
+func TestQueueMetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
 	ensureTestMeterProvider()
 
 	rpcAddr := reserveTCPAddr(t)
 	raftAddr := reserveTCPAddr(t)
 	cfg := Config{
-		NodeID:              "qv2-moveout-1",
+		NodeID:              "q-moveout-1",
 		AZ:                  "az-a",
 		ShardKinds:          cluster.NewShardKindSet(cluster.ShardKindQueue),
 		BindAddr:            rpcAddr,
@@ -938,7 +827,6 @@ func TestQueueV2MetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
 			DisableDiskAdmission: true,
 		},
 		Tuning: TuningConfig{
-			QueueV2:                     true,
 			QueueUseMemColdIndex:        true,
 			QueueUseMemCold:             true,
 			QueuePebblePoolDBs:          1,
@@ -1017,7 +905,7 @@ func TestQueueV2MetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
 	enqueueColdAndIngest(partA, epochA, "partA", 2)
 	enqueueColdAndIngest(partB, epochB, "partB", 3)
 
-	snapBefore := qg.V2PartitionCountersSnapshot()
+	snapBefore := qg.PartitionCountersSnapshot()
 	require.Len(t, snapBefore, 2)
 	require.GreaterOrEqual(t, snapBefore[partA].SSTIngestsTotal, uint64(2))
 	require.GreaterOrEqual(t, snapBefore[partB].SSTIngestsTotal, uint64(3))
@@ -1046,7 +934,7 @@ func TestQueueV2MetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
 
-	snapAfterMove := qg.V2PartitionCountersSnapshot()
+	snapAfterMove := qg.PartitionCountersSnapshot()
 	require.Len(t, snapAfterMove, 1)
 	require.Contains(t, snapAfterMove, partB)
 	require.NotContains(t, snapAfterMove, partA)

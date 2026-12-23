@@ -60,20 +60,23 @@ func TestApplyPurityIdemAndFollower(t *testing.T) {
 	}
 }
 
-// TestApplyPurityQueueShard checks that the replicated apply, rebuild, and
-// snapshot reset entry points of QueueShard do not read the local clock, a
+// TestApplyPurityQueueGroup checks that the replicated apply, rebuild, and
+// snapshot reset entry points of QueueGroup do not read the local clock, a
 // local counter, or a random source.
-func TestApplyPurityQueueShard(t *testing.T) {
+func TestApplyPurityQueueGroup(t *testing.T) {
 	findings, err := puritycheck.Run(puritycheck.Config{
 		Dir: ".",
 		Entries: []string{
-			"QueueShard.ApplyReplicated",
-			"QueueShard.ApplyReplicatedWithCommit",
-			"QueueShard.RebuildFromWAL",
-			"QueueShard.ResetFromSnapshot",
+			"QueueGroup.ApplyReplicated",
+			"QueueGroup.ApplyReplicatedWithCommit",
+			"QueueGroup.RebuildFromWAL",
+			"QueueGroup.ResetFromSnapshot",
 		},
 		Files: []string{
-			"queue_shard.go",
+			"queue_group.go",
+			"queue_group_control.go",
+			"queue_group_outbox.go",
+			"queue_group_snapshot.go",
 		},
 	})
 	if err != nil {

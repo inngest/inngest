@@ -613,7 +613,7 @@ func nextKeyBytes(k []byte) []byte {
 
 // BeginCheckpointCut freezes activeCut into inFlightCut at cutSeq and opens a fresh
 // activeCut for post-capture mutations. Returns a deep snapshot for checkpoint.bin.
-// Production state guard (matching QueueV2SingleCut.tla BeginCheckpoint): if an
+// Production state guard (matching QueueSingleCut.tla BeginCheckpoint): if an
 // uncommitted inFlightCut is already pinned, returns ErrCheckpointCutInFlight so a
 // prior cut can NEVER be silently overwritten on live retry.
 func (s *Store) BeginCheckpointCut(cutSeq uint64) (CheckpointCut, error) {
@@ -3551,7 +3551,7 @@ func (s *Store) hasInMemoryOrderCollisionMetaLocked(queueID uint64, atMS int64, 
 
 func (s *Store) checkDeferWriteMetaLocked(e SpillEntry) (mustDefer bool, needPebbleCheck bool, effCut uint64) {
 	effCut = s.effectiveDurableCutMetaLocked()
-	// Subtlety #3 (QueueV2SingleCut.tla): fail closed for all pre-cut rows
+	// Subtlety #3 (QueueSingleCut.tla): fail closed for all pre-cut rows
 	// (e.EnqueueSeq <= effCut) UNLESS caller explicitly proves the item was
 	// unmodified since appliedCutSeq via e.MutSeq > 0 && e.MutSeq <= s.appliedCutSeq.
 	if e.EnqueueSeq <= effCut && !(e.MutSeq > 0 && e.MutSeq <= s.appliedCutSeq) {

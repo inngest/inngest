@@ -9,7 +9,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/stretchr/testify/require"
 )
@@ -72,7 +72,7 @@ func TestQueueGroupEnqueueMetadataPrefix(t *testing.T) {
 					require.Equal(t, base+1, g.WALReclaimFloor())
 				}
 			}
-			require.ErrorIs(t, g.applyUpTo(base+6), queuev2.ErrCorruptOp)
+			require.ErrorIs(t, g.applyUpTo(base+6), queueengine.ErrCorruptOp)
 			sink.onReady = nil
 			require.Equal(t, 3, seen)
 			require.Equal(t, base+3, g.EngineAppliedLSN())

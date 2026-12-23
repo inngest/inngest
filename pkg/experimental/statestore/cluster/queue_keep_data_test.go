@@ -13,7 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -107,7 +107,7 @@ func (r *keepRig) tryOpen() error {
 		PebbleDB:             db,
 		PebbleFS:             r.d.pebble,
 		Clock:                r.d.clk,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		ColdLogFSFactory:     r.d.coldFS,
 		ColdLogRemoveFS:      r.d.removeFS,
 		ColdLogDisableAdvise: true,

@@ -109,7 +109,6 @@ func TestClusterClient_LogicalLeaseAcrossLivePartitionMove(t *testing.T) {
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
 			KVPebblePoolDBs:             2,
-			QueueV2:                     true,
 			QueuePebblePoolDBs:          2,
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueUseMemColdIndex:        true,

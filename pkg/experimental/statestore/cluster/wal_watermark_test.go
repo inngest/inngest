@@ -407,7 +407,7 @@ func TestNodeFastWALReclaimMixedSegmentWithPin(t *testing.T) {
 	b := w.ReclaimBlockedBy()
 	require.Equal(t, queueID, b.ShardID)
 
-	rt := n.QueueShard(queueID).Runtime()
+	rt := n.QueueGroup(queueID).Runtime()
 	before := rt.CheckpointLSN()
 	unpin := rt.PinWAL(b.MaxLSN)
 	defer unpin()
@@ -454,7 +454,7 @@ func checkWALBlockerFirst(t *testing.T, fast bool) {
 		clock: n.clock, walCoord: n.walCoord, dirtyTrackingEnabled: true,
 		replicas: map[uint32]*mountedShard{
 			kvID:    {shardID: kvID, kvGroup: kv, store: observed},
-			queueID: {shardID: queueID, queue: n.QueueShard(queueID)},
+			queueID: {shardID: queueID, queueGroup: n.QueueGroup(queueID)},
 		},
 	}
 	var count int
@@ -493,7 +493,7 @@ func TestNodeReclaimSharedWALFollowsMixedSegmentBlockers(t *testing.T) {
 	require.Equal(t, kvID, w.ReclaimBlockedBy().ShardID)
 	base := w.Stats().ReclaimedSegments
 	before := w.Checkpoint(kvID)
-	queue := n.QueueShard(queueID)
+	queue := n.QueueGroup(queueID)
 	other := n.KVShard(otherID)
 	checkBatch := observedReclaimStore{shardStore: queue, check: func() {
 		safe, ok := n.walCoord.EffectiveSafeLSN(kvID)
@@ -509,7 +509,7 @@ func TestNodeReclaimSharedWALFollowsMixedSegmentBlockers(t *testing.T) {
 		replicas: map[uint32]*mountedShard{
 			kvID:    {shardID: kvID, kvGroup: n.KVShard(kvID)},
 			otherID: {shardID: otherID, kvGroup: other, store: checkUnlink},
-			queueID: {shardID: queueID, queue: queue, store: checkBatch},
+			queueID: {shardID: queueID, queueGroup: queue, store: checkBatch},
 		},
 	}
 	for _, id := range []uint32{kvID, otherID, queueID} {
@@ -532,10 +532,10 @@ func (s waitingReclaimStore) ReclaimWALContext(ctx context.Context) error {
 
 func TestNodeFastWALReclaimTimeoutWaitingForSnapshot(t *testing.T) {
 	n, id, _, _ := newQueueWALBlocker(t)
-	q := n.QueueShard(id)
+	q := n.QueueGroup(id)
 	entered := make(chan struct{})
 	pass := &Node{clock: n.clock, walCoord: n.walCoord}
-	mounts := map[uint32]*mountedShard{id: {shardID: id, queue: q, store: waitingReclaimStore{q, entered}}}
+	mounts := map[uint32]*mountedShard{id: {shardID: id, queueGroup: q, store: waitingReclaimStore{q, entered}}}
 	pass.replicasSnap.Store(&mounts)
 	done := make(chan error, 1)
 	require.NoError(t, q.Runtime().WithReclaim(func() error {

@@ -482,7 +482,7 @@ func TestNode_AsyncRotateProbe_ClaimWorkAndClaimWorkNode_FenceUnfenceCloseRace(t
 	}
 	waitCondReal(t, 5*time.Second, "all shards readyHub resynced", func() bool {
 		for _, sid := range tbl.QueueShardIDs {
-			qs := n.QueueShard(sid)
+			qs := n.QueueGroup(sid)
 			if qs == nil || qs.ReadyHub().IsResyncing() {
 				return false
 			}
@@ -589,7 +589,7 @@ func TestNode_AsyncRotateProbe_ClaimWorkAndClaimWorkNode_FenceUnfenceCloseRace(t
 	// Concurrently fence and unfence shard 0 while ClaimWork / ClaimWorkNode and
 	// async rotate probes are running!
 	targetShard := tbl.QueueShardIDs[0]
-	qs := n.QueueShard(targetShard)
+	qs := n.QueueGroup(targetShard)
 	require.NotNil(t, qs)
 	for cycle := 0; cycle < 3; cycle++ {
 		time.Sleep(5 * time.Millisecond)
@@ -610,7 +610,7 @@ func TestNode_AsyncRotateProbe_ClaimWorkAndClaimWorkNode_FenceUnfenceCloseRace(t
 
 	// Verify invariants on live shards before racing Close().
 	for _, sid := range tbl.QueueShardIDs {
-		if shard := n.QueueShard(sid); shard != nil && shard.ReadyHub() != nil {
+		if shard := n.QueueGroup(sid); shard != nil && shard.ReadyHub() != nil {
 			require.NoError(t, shard.ReadyHub().VerifyInvariants())
 		}
 	}
@@ -684,7 +684,7 @@ func TestNode_ClaimWorkNode_ParkedWaiterWakesOnCapRejectAndDrain(t *testing.T) {
 	rep.OnReportAck(sent, 5*time.Minute, clk.NowMS())
 	require.True(t, rep.IsOpen())
 	waitCondReal(t, 5*time.Second, "shard readyHub resynced", func() bool {
-		qs := n.QueueShard(sid)
+		qs := n.QueueGroup(sid)
 		return qs != nil && !qs.ReadyHub().IsResyncing()
 	})
 

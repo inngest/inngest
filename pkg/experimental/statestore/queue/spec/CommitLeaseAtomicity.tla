@@ -56,7 +56,7 @@ EXTENDS Naturals, Integers, FiniteSets
 CONSTANTS
   MaxArena,
   MaxToken,
-  CancelBlocksEnqueue,            \* TRUE for queue/engine.  FALSE for queue/v2, where a cancel removes only the items that exist
+  CancelBlocksEnqueue,            \* FALSE for queue/engine, where a cancel removes only the items that exist
   BugPartialCommitLease,          \* ApplyCommitLease acks P and enqueues S1 even when S2 fails arena/pre-check
   BugStaleCommitLeaksSuccessors   \* ApplyStaleCommitLease drops Ack(P) on stale token but still enqueues S1/S2
 

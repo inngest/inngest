@@ -32,7 +32,7 @@ const (
 
 // ShardStore is the structural mirror of cluster.shardStore (cluster/replica.go).
 // All four shard engines (*engine.Engine, *cluster.IdemStore, *cluster.KVShard,
-// *cluster.QueueShard) satisfy it via Go structural typing.
+// *cluster.QueueGroup) satisfy it via Go structural typing.
 type ShardStore interface {
 	ApplyReplicated(recs []wal.Record) error
 	ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error

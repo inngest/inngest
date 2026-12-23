@@ -967,7 +967,7 @@ BeginRelocateSegment(n, src) ==
                    durableRef, relocFailsSoFar>>
 
 \* Zero-crash shorthand (MaxCrashes = 0 /\ ~BugUnlinkBeforePebbleFlush):
-\* preserves 1-step -hidden 0 trace conformance with queue/v2/conform_test.go
+\* preserves 1-step -hidden 0 trace conformance with queue/engine/conform_test.go
 \* (where physical unlink is deferred to RecycleSegment via a read pin).
 \* Whenever MaxCrashes > 0 or BugUnlinkBeforePebbleFlush is TRUE, relocation
 \* MUST execute the three un-fused durable I/O steps:

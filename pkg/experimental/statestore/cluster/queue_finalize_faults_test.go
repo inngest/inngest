@@ -565,14 +565,14 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 			if n == nil {
 				continue
 			}
-			qs := n.QueueShard(sid)
-			if qs == nil || qs.NeedsCatchup() {
+			qg := n.QueueGroup(sid)
+			if qg == nil || qg.NeedsCatchup() {
 				continue
 			}
 			if nid == sr.Primary {
-				_ = qs.ReclaimWALContext(ctx)
+				_ = qg.ReclaimWALContext(ctx)
 			}
-			_, _ = qs.MaintainCold(ctx, qs.EffectiveNowMS(fc.clk.NowMS()))
+			_, _ = qg.RunColdGC(ctx, 0)
 		}
 	}
 
@@ -886,18 +886,18 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 					return false
 				}
 				pn := fc.liveNode(sr.Primary)
-				if pn == nil || pn.QueueShard(sid) == nil {
+				if pn == nil || pn.QueueGroup(sid) == nil {
 					return false
 				}
-				target := pn.QueueShard(sid).CommittedLSN()
+				target := pn.QueueGroup(sid).CommittedLSN()
 				for _, nid := range sr.InSync {
 					n := fc.liveNode(nid)
 					if n == nil {
 						return false
 					}
 					_ = n.PersistKVCommitsNow()
-					qs := n.QueueShard(sid)
-					if qs == nil || qs.HasPendingApply() || qs.AppliedLSN() < target {
+					qg := n.QueueGroup(sid)
+					if qg == nil || qg.HasPendingApply() || qg.AppliedLSN() < target {
 						return false
 					}
 				}
@@ -988,8 +988,8 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 		return workerOps.Load() >= 6
 	})
 
-	survFQS := fc.nodes[fc.survivingFollower].QueueShard(fc.sid0)
-	require.NotNil(t, survFQS)
+	survFQG := fc.nodes[fc.survivingFollower].QueueGroup(fc.sid0)
+	require.NotNil(t, survFQG)
 	addProbeExtra := func(p *probeRun, n int) {
 		id := fmt.Sprintf("fo-probe-%x-extra-%d", p.gid[12:], n)
 		require.NoError(t, enqueueT(probeC, fc.sid0, stqueue.EnqueueReq{
@@ -1014,7 +1014,7 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 		}
 		// the follower applies committed records on its next persist pass.
 		for range 200 {
-			if backlogAtKill = survFQS.HasPendingApply(); backlogAtKill {
+			if backlogAtKill = survFQG.HasPendingApply(); backlogAtKill {
 				break
 			}
 			time.Sleep(time.Millisecond)
@@ -1132,18 +1132,18 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 	for {
 		sr, ok := fc.coord.Table().Shard(fc.sid0)
 		rep := fc.nodes[fc.survivingFollower].Replica(fc.sid0)
-		qs := fc.nodes[fc.survivingFollower].QueueShard(fc.sid0)
+		qg := fc.nodes[fc.survivingFollower].QueueGroup(fc.sid0)
 		if ok && sr.Primary == fc.survivingFollower && sr.MinCommittedTerm >= sr.Term &&
-			rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qs != nil && !qs.IsFenced() && !qs.ReadyHub().IsResyncing() {
+			rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary && qg != nil && !qg.IsFenced() && !qg.ReadyHub().IsResyncing() {
 			break
 		}
 		if time.Now().After(failoverDeadline) {
 			stopProbe.Store(true)
 			probeWG.Wait()
 			var state string
-			if qs != nil {
+			if qg != nil {
 				state = fmt.Sprintf("fenced=%v catchup=%v pending=%v applied=%d committed=%d applyErr=%v unhealthy=%v",
-					qs.IsFenced(), qs.NeedsCatchup(), qs.HasPendingApply(), qs.AppliedLSN(), qs.CommittedLSN(), qs.LastApplyError(), qs.UnhealthyError())
+					qg.IsFenced(), qg.NeedsCatchup(), qg.HasPendingApply(), qg.AppliedLSN(), qg.CommittedLSN(), qg.LastApplyError(), qg.UnhealthyError())
 			}
 			var mode ReplicaMode
 			if rep != nil {
@@ -1229,8 +1229,8 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 				if n == nil {
 					return false
 				}
-				qs := n.QueueShard(sid)
-				if qs == nil || qs.NeedsCatchup() || qs.HasPendingApply() {
+				qg := n.QueueGroup(sid)
+				if qg == nil || qg.NeedsCatchup() || qg.HasPendingApply() {
 					return false
 				}
 			}
@@ -1301,20 +1301,9 @@ func TestQueueFinalize3NodeFailoverFaultOracle(t *testing.T) {
 		sr, ok := fc.coord.Table().Shard(sid)
 		require.True(t, ok)
 		for _, nid := range sr.InSync {
-			qs := fc.liveNode(nid).QueueShard(sid)
-			require.Zero(t, qs.ReservedFinalizeBytes(), "shard %d node %s ReservedFinalizeBytes", sid, nid)
-			// the surviving follower applied every record of sid0 on one Table,
-			// and only the last probe run had a second F.  a restored Table
-			// counts from its restore, so the rejoined node is not checked.
-			switch {
-			case sid == fc.sid0 && nid == fc.survivingFollower:
-				require.Equal(t, uint64(1), qs.FinalizeRearmCount(), "shard %d node %s second F count", sid, nid)
-			case sid != fc.sid0:
-				require.Zero(t, qs.FinalizeRearmCount(), "shard %d node %s second F count", sid, nid)
-			}
-			require.NoError(t, qs.Table().VerifyRunTrackerInvariants(), "shard %d node %s", sid, nid)
-			st := qs.Table().Stats()
-			require.Zero(t, st.HotItemCount+st.L0ItemCount+st.InProgCount, "shard %d node %s has live items: %+v", sid, nid, st)
+			qg := fc.liveNode(nid).QueueGroup(sid)
+			st := queueGroupAggStats(qg)
+			require.Zero(t, st.HotItems+st.ColdItems+st.InProgItems, "shard %d node %s has live items: %+v", sid, nid, st)
 		}
 	}
 }

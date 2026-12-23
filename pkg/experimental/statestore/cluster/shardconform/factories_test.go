@@ -23,9 +23,10 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	runcold "github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -56,13 +57,13 @@ func faultErrorForClass(kind EngineKind, class FaultClass) error {
 	switch class {
 	case FaultFatalStorage:
 		if kind == EngineQueue {
-			return fmt.Errorf("injected fatal cold index error: %w", queueengine.ErrColdIndexCorrupt)
+			return fmt.Errorf("injected fatal queue error: %w", queueengine.ErrCorruptOp)
 		}
 		return fmt.Errorf("injected fatal storage error: %w", syscall.EIO)
 	case FaultTransient:
 		switch kind {
 		case EngineQueue:
-			return queueengine.ErrColdIndexDraining
+			return stqueue.ErrOverlayFull
 		case EngineKV:
 			return kvstore.ErrOverlayFull
 		case EngineIdem:
@@ -73,7 +74,7 @@ func faultErrorForClass(kind EngineKind, class FaultClass) error {
 	case FaultCallerValidation:
 		switch kind {
 		case EngineQueue:
-			return queueengine.ErrColdIndexInvalidArg
+			return stqueue.ErrInvalidArg
 		case EngineKV:
 			return kvstore.ErrInvalidKey
 		case EngineIdem:
@@ -2109,158 +2110,29 @@ func (h *kvHarness) Reopen(_ context.Context) error {
 }
 
 // =============================================================================
-// 6 & 7. Queue Engine Factories (queue-mem and queue-pebble)
+// 6 & 7. Queue Engine Factories (queue-mem and queue-pebble via QueueGroup)
 // =============================================================================
 
-type faultColdIndex struct {
-	queueengine.ColdIndex
-
-	suppressClose atomic.Bool
-	getItemFault  faultCounter
-	putFault      faultCounter
-	flushFault    faultCounter
-	bgErr         atomic.Pointer[error]
-
-	midMu     sync.Mutex
-	midErr    error
-	midAfter  int
-	midRem    int
-	midPassed map[stqueue.ItemKey]struct{}
-	midHits   int
-
-	appliedGetSuccesses atomic.Int64
-
-	// getItemHook runs at the start of every GetItem and GetItemsBatch.  the
-	// queue applier calls GetItemsBatch while it applies an enqueue on a shard
-	// with cold items.
-	getItemHook atomic.Pointer[func()]
-}
-
-func (f *faultColdIndex) Close() error {
-	if f.suppressClose.Load() {
-		return nil
-	}
-	return f.ColdIndex.Close()
-}
-
-func (f *faultColdIndex) clearAll() {
-	f.getItemFault.clear()
-	f.putFault.clear()
-	f.flushFault.clear()
-	f.bgErr.Store(nil)
-	f.midMu.Lock()
-	f.midErr = nil
-	f.midAfter = 0
-	f.midRem = 0
-	f.midPassed = nil
-	f.midMu.Unlock()
-}
-
-func (f *faultColdIndex) armMidBatch(err error, failAfter, count int) {
-	f.midMu.Lock()
-	f.midErr = err
-	f.midAfter = failAfter
-	f.midRem = count
-	f.midPassed = make(map[stqueue.ItemKey]struct{})
-	f.midHits = 0
-	f.midMu.Unlock()
-}
-
-func (f *faultColdIndex) midBatchHits() int {
-	f.midMu.Lock()
-	defer f.midMu.Unlock()
-	return f.midHits
-}
-
-// beforeItemRead runs the hook and returns the armed fault for one index read.
-// apply reads the keys of several records in one call.  if that call fails, it
-// reads the keys of each record again, so the mid-batch fault must let the same
-// first keys pass each time.
-func (f *faultColdIndex) beforeItemRead(itemKeys ...stqueue.ItemKey) error {
-	if fn := f.getItemHook.Load(); fn != nil {
-		(*fn)()
-	}
-	if err := f.nextMidBatchFault(itemKeys); err != nil {
-		return err
-	}
-	return f.getItemFault.next()
-}
-
-func (f *faultColdIndex) nextMidBatchFault(itemKeys []stqueue.ItemKey) error {
-	f.midMu.Lock()
-	defer f.midMu.Unlock()
-	if f.midErr == nil || f.midRem == 0 {
-		return nil
-	}
-	for _, key := range itemKeys {
-		if _, ok := f.midPassed[key]; ok {
-			continue
-		}
-		if len(f.midPassed) >= f.midAfter {
-			f.midHits++
-			if f.midRem > 0 {
-				f.midRem--
-			}
-			return f.midErr
-		}
-		f.midPassed[key] = struct{}{}
-	}
-	return nil
-}
-
-func (f *faultColdIndex) GetItemsBatch(itemKeys []stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) ([]queueengine.ColdItemLookupResult, error) {
-	if err := f.beforeItemRead(itemKeys...); err != nil {
-		return nil, err
-	}
-	return f.ColdIndex.GetItemsBatch(itemKeys, maxValidEpoch, aborted)
-}
-
-func (f *faultColdIndex) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
-	if err := f.beforeItemRead(itemKey); err != nil {
-		return queueengine.ColdIndexEntry{}, false, err
-	}
-	ent, ok, err := f.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
-	if err == nil {
-		f.appliedGetSuccesses.Add(1)
-	}
-	return ent, ok, err
-}
-
-func (f *faultColdIndex) PutBatch(spillEpoch uint64, entries []queueengine.ColdIndexEntry) error {
-	if err := f.putFault.next(); err != nil {
-		return err
-	}
-	return f.ColdIndex.PutBatch(spillEpoch, entries)
-}
-
-func (f *faultColdIndex) Flush(ctx context.Context) error {
-	if err := f.flushFault.next(); err != nil {
-		return err
-	}
-	return f.ColdIndex.Flush(ctx)
-}
-
-func (f *faultColdIndex) BackgroundError() error {
-	if ep := f.bgErr.Load(); ep != nil && *ep != nil {
-		return *ep
-	}
-	return f.ColdIndex.BackgroundError()
-}
+const (
+	queueConformPartID partition.PartitionID    = 1
+	queueConformEpoch  partition.OwnershipEpoch = 1
+)
 
 type queueHarness struct {
 	t         *testing.T
 	name      string
 	usePebble bool
 	opts      HarnessOptions
-	walFS     *sim.SimFS
-	coldFS    *sim.SimFS
-	pebbleFS  vfs.FS
+	walFS     *faultFileStore
+	metaFS    *faultFileStore
+	coldFS    *faultFileStore
+	pebbleFS  *faultVFS
 	pebbleDir string
 	w         *wal.WAL
 	coord     *wal.NodeWALCoordinator
-	coldStore coldqueue.ColdQueueStore
-	coldIdx   *faultColdIndex
-	qs        *cluster.QueueShard
+	pool      *pebblepool.Pool
+	memPool   *pebblepool.MemPool
+	qg        *cluster.QueueGroup
 	rep       atomic.Pointer[cluster.Replicator]
 	closed    bool
 
@@ -2295,16 +2167,14 @@ func newQueueHarness(t *testing.T, opts HarnessOptions, usePebble bool) ShardHar
 	binary.LittleEndian.PutUint64(gid[:8], 1)
 	gid[15] = 0x55
 
-	coldFS := sim.NewSimFS(sim.NewRand(opts.Seed*43 + 2))
-	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
-
 	h := &queueHarness{
 		t:         t,
 		name:      name,
 		usePebble: usePebble,
 		opts:      opts,
-		walFS:     sim.NewSimFS(sim.NewRand(opts.Seed*43 + 1)),
-		coldFS:    coldFS,
+		walFS:     newFaultFileStore(sim.NewSimFS(sim.NewRand(opts.Seed*43 + 1))),
+		metaFS:    newFaultFileStore(sim.NewSimFS(sim.NewRand(opts.Seed*43 + 2))),
+		coldFS:    newFaultFileStore(sim.NewSimFS(sim.NewRand(opts.Seed*43 + 3))),
 		ptr: stqueue.PointerKey{
 			Scope:     scope,
 			BucketVer: 1,
@@ -2314,11 +2184,17 @@ func newQueueHarness(t *testing.T, opts HarnessOptions, usePebble bool) ShardHar
 		gid: gid,
 	}
 	if usePebble {
-		h.pebbleFS = vfs.NewCrashableMem()
-		h.pebbleDir = fmt.Sprintf("/queue-idx-%d-%d", opts.ShardID, opts.Seed)
+		h.pebbleFS = newFaultVFS(vfs.NewCrashableMem())
+		h.pebbleDir = fmt.Sprintf("/queue-pool-%d-%d", opts.ShardID, opts.Seed)
 	}
 	require.NoError(t, h.open())
-	t.Cleanup(func() { _ = h.Close() })
+	t.Cleanup(func() {
+		_ = h.Close()
+		if h.memPool != nil {
+			_ = h.memPool.Close()
+			h.memPool = nil
+		}
+	})
 	return h
 }
 
@@ -2333,77 +2209,113 @@ func (h *queueHarness) open() error {
 	}
 	coord := wal.NewNodeWALCoordinator(w, h.opts.Clock)
 
-	coldStore, err := coldqueue.Open(coldqueue.Options{
-		FS:                    h.coldFS,
-		Clock:                 h.opts.Clock,
-		SyncIO:                true,
-		PromoteThresholdBytes: 4 << 10,
-		MaxStagingBytes:       64 << 10,
-	})
-	if err != nil {
-		_ = coord.Close()
-		return err
-	}
-
-	var fIdx *faultColdIndex
+	var (
+		pool     *pebblepool.Pool
+		pebbleDB *pebblepool.DB
+		memDB    *pebblepool.MemDB
+	)
 	if h.usePebble {
-		pIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
+		pool, err = pebblepool.Open(pebblepool.PoolConfig{
 			Dir:           h.pebbleDir,
+			Class:         pebblepool.ClassQueue,
+			NumDBs:        1,
 			FS:            h.pebbleFS,
 			MemTableBytes: 256 << 10,
+			Clock:         h.opts.Clock,
 		})
 		if err != nil {
-			_ = coldStore.Close()
 			_ = coord.Close()
 			return err
 		}
-		fIdx = &faultColdIndex{ColdIndex: pIdx}
-	} else if h.coldIdx != nil {
-		// MemColdIndex has no backing filesystem, so reuse its in-memory state
-		// across Reopen just as PebbleColdIndex reopens from pebbleFS.
-		fIdx = h.coldIdx
-		fIdx.suppressClose.Store(false)
+		pebbleDB = pool.DBForGroup(h.opts.ShardID)
 	} else {
-		fIdx = &faultColdIndex{ColdIndex: queueengine.NewMemColdIndex()}
+		if h.memPool == nil {
+			mp, mpErr := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, h.opts.Clock)
+			if mpErr != nil {
+				_ = coord.Close()
+				return mpErr
+			}
+			h.memPool = mp
+		}
+		memDB = h.memPool.DBForGroup(h.opts.ShardID)
 	}
 
-	qs, err := cluster.OpenQueueShard(cluster.QueueShardConfig{
-		ShardID:                 h.opts.ShardID,
-		VShard:                  coldqueue.VShardID(h.opts.ShardID),
+	initRole := queueengine.RolePrimary
+	if h.opts.StartFenced {
+		initRole = queueengine.RoleFollower
+	}
+
+	qg, err := cluster.OpenQueueGroup(cluster.QueueGroupConfig{
+		GroupID:                 h.opts.ShardID,
+		NodeID:                  "shardconform-node",
 		Clock:                   h.opts.Clock,
 		WALCoord:                coord,
-		ColdStore:               coldStore,
-		ColdIndex:               fIdx,
+		PebbleDB:                pebbleDB,
+		MemDB:                   memDB,
+		MetaFS:                  h.metaFS,
+		ColdLogFSFactory:        func(_ partition.PartitionID) (sys.FileStore, error) { return h.coldFS, nil },
 		StartFenced:             h.opts.StartFenced,
+		InitialRole:             initRole,
 		CommitTracking:          h.opts.CommitTracking,
-		DeferApply:              true,
+		DeferEngineApply:        true,
 		OverlayBytes:            2 << 20,
-		MaxKHot:                 2,
-		MinKHot:                 1,
-		L0SlotMaxBytes:          1024,
 		DefaultProvisionalTTLMS: 2000,
 		DefaultLeaseTTLMS:       5000,
-		PoisonOnFree:            true,
+		DirectColdLeadMS:        60_000,
+		ColdLogFlushBytes:       1,
 	})
 	if err != nil {
-		_ = fIdx.Close()
-		_ = coldStore.Close()
+		if pool != nil {
+			_ = pool.Close()
+		}
 		_ = coord.Close()
 		return err
 	}
+	if err := h.syncTable(qg); err != nil {
+		_ = qg.Close()
+		if pool != nil {
+			_ = pool.Close()
+		}
+		_ = coord.Close()
+		return err
+	}
+	if !h.opts.StartFenced {
+		qg.OnBecamePrimary()
+	}
 	h.w = w
 	h.coord = coord
-	h.coldStore = coldStore
-	h.coldIdx = fIdx
-	h.qs = qs
+	h.pool = pool
+	h.qg = qg
 	h.closed = false
 	return nil
 }
 
+func (h *queueHarness) syncTable(qg *cluster.QueueGroup) error {
+	return qg.SyncPartitionsFromTable(&cluster.Table{
+		Version: 1,
+		Shards: map[uint32]cluster.ShardRow{
+			h.opts.ShardID: {
+				ShardID: h.opts.ShardID,
+				Kind:    cluster.ShardKindQueue,
+			},
+		},
+		QueueShardIDs: []uint32{h.opts.ShardID},
+		Partitions: map[partition.PartitionID]cluster.PartitionRow{
+			queueConformPartID: {
+				PartitionID:    queueConformPartID,
+				Kind:           cluster.ShardKindQueue,
+				OwnerGroupID:   h.opts.ShardID,
+				OwnershipEpoch: queueConformEpoch,
+				OwnerActivated: true,
+			},
+		},
+	})
+}
+
 func (h *queueHarness) FactoryName() string                     { return h.name }
 func (h *queueHarness) EngineKind() EngineKind                  { return EngineQueue }
-func (h *queueHarness) Store() ShardStore                       { return h.qs }
-func (h *queueHarness) FileSnapshot() cluster.FileSnapshotStore { return h.qs }
+func (h *queueHarness) Store() ShardStore                       { return h.qg }
+func (h *queueHarness) FileSnapshot() cluster.FileSnapshotStore { return h.qg }
 func (h *queueHarness) WAL() *wal.WAL                           { return h.w }
 func (h *queueHarness) WALCoord() *wal.NodeWALCoordinator       { return h.coord }
 func (h *queueHarness) Clock() *sim.SimClock                    { return h.opts.Clock }
@@ -2413,11 +2325,11 @@ func (h *queueHarness) AttachReplicator(rep *cluster.Replicator) {
 }
 
 func (h *queueHarness) Watermarks() Watermarks {
-	_, dur, staged, _ := h.qs.WALState()
-	c := h.qs.CommittedLSN()
-	a := h.qs.AppliedLSN()
+	_, dur, staged, _ := h.qg.WALState()
+	c := h.qg.CommittedLSN()
+	a := h.qg.AppliedLSN()
 	p := h.w.PersistedCommittedLSN(h.opts.ShardID)
-	k := h.qs.LastCheckpointLSN()
+	k := h.qg.LastCheckpointLSN()
 	r := h.w.Checkpoint(h.opts.ShardID)
 	f, hasF := h.coord.EffectiveSafeLSN(h.opts.ShardID)
 	var q uint64
@@ -2442,62 +2354,81 @@ func (h *queueHarness) Watermarks() Watermarks {
 	}
 }
 
+func (h *queueHarness) ensureActivePrimary(_ context.Context) error {
+	if !h.qg.IsFenced() && h.qg.Role() != queueengine.RolePrimary {
+		h.qg.SetRole(queueengine.RolePrimary)
+		h.qg.OnBecamePrimary()
+	}
+	if _, ok := h.qg.PartitionEpoch(queueConformPartID); !ok {
+		return h.syncTable(h.qg)
+	}
+	return nil
+}
+
 func (h *queueHarness) Put(ctx context.Context, key, val string) error {
 	_, err := h.PutWithOutcome(ctx, key, val)
 	return err
 }
 
 func (h *queueHarness) PutWithOutcome(ctx context.Context, key, val string) (PutOutcome, error) {
-	var resp stqueue.EnqueueResp
-	err := h.qs.WithTable(func(tbl *queueengine.Table) error {
-		var enqErr error
-		resp, enqErr = tbl.Enqueue(ctx, stqueue.EnqueueReq{
-			Pointer: h.ptr,
-			ItemID:  []byte(key),
-			GroupID: h.gid,
-			AtMS:    h.opts.Clock.NowMS(),
-			Payload: []byte(val),
-		})
-		return enqErr
+	if err := h.ensureActivePrimary(ctx); err != nil {
+		return PutOutcome{}, err
+	}
+	resp, err := h.qg.Enqueue(ctx, queueConformPartID, queueConformEpoch, stqueue.EnqueueReq{
+		Pointer: h.ptr,
+		ItemID:  []byte(key),
+		GroupID: h.gid,
+		AtMS:    h.opts.Clock.NowMS(),
+		Payload: []byte(val),
 	})
 	if err != nil {
 		return PutOutcome{}, err
 	}
 	wantHash := stqueue.HashItemID([]byte(key))
-	if resp.LSN == 0 {
-		return PutOutcome{}, fmt.Errorf("queue Enqueue(%q) returned zero LSN in EnqueueResp", key)
+	if resp.Seq == 0 {
+		return PutOutcome{}, fmt.Errorf("queue Enqueue(%q) returned zero Seq in EnqueueResp", key)
 	}
-	if resp.ItemIDHash != wantHash {
-		return PutOutcome{}, fmt.Errorf("queue Enqueue(%q) outcome ItemIDHash mismatch", key)
+	if resp.ItemKey != wantHash {
+		return PutOutcome{}, fmt.Errorf("queue Enqueue(%q) outcome ItemKey mismatch", key)
 	}
 	return PutOutcome{
 		Applied:  true,
-		LSN:      resp.LSN,
+		LSN:      0, // QueueGroup returns PartitionSeq, not GroupLSN.
 		ValueLen: len(val),
-		Summary:  fmt.Sprintf("lsn=%d hash=%x", resp.LSN, resp.ItemIDHash[:4]),
+		Summary:  fmt.Sprintf("seq=%d hash=%x", resp.Seq, resp.ItemKey[:4]),
 	}, nil
 }
 
 func (h *queueHarness) PutInvalid(ctx context.Context) (string, error) {
-	err := h.qs.WithTable(func(tbl *queueengine.Table) error {
-		_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-			Pointer: h.ptr,
-			ItemID:  nil, // empty item ID -> ErrInvalidArg
-			GroupID: h.gid,
-			AtMS:    h.opts.Clock.NowMS(),
-		})
-		return err
+	if err := h.ensureActivePrimary(ctx); err != nil {
+		return "", err
+	}
+	_, err := h.qg.Enqueue(ctx, queueConformPartID, queueConformEpoch, stqueue.EnqueueReq{
+		Pointer: h.ptr,
+		ItemID:  nil, // empty item ID -> ErrInvalidArg
+		GroupID: h.gid,
+		AtMS:    h.opts.Clock.NowMS(),
 	})
 	return "", err
 }
 
 func (h *queueHarness) Read(ctx context.Context, key string) (string, bool, error) {
-	var item stqueue.StoredItem
-	err := h.qs.WithTable(func(tbl *queueengine.Table) error {
-		var getErr error
-		item, getErr = tbl.GetItem(ctx, stqueue.HashItemID([]byte(key)))
-		return getErr
-	})
+	keyHash := stqueue.HashItemID([]byte(key))
+	if h.qg.Role() == queueengine.RoleFollower && !h.qg.IsFenced() {
+		term := h.qg.Term()
+		h.qg.Unfence(term)
+		defer h.qg.UnfenceFollower(term)
+	}
+	if !h.qg.IsFenced() {
+		if ep, ok := h.qg.PartitionEpoch(queueConformPartID); !ok || ep < queueConformEpoch {
+			_ = h.syncTable(h.qg)
+		}
+	}
+	item, err := h.qg.GetItem(ctx, queueConformPartID, queueConformEpoch, keyHash)
+	if errors.Is(err, cluster.ErrPartFutureEpoch) {
+		_ = h.syncTable(h.qg)
+		item, err = h.qg.GetItem(ctx, queueConformPartID, queueConformEpoch, keyHash)
+	}
 	if errors.Is(err, stqueue.ErrNotFound) {
 		return "", false, nil
 	}
@@ -2508,72 +2439,72 @@ func (h *queueHarness) Read(ctx context.Context, key string) (string, bool, erro
 }
 
 func (h *queueHarness) ReadInvalid(ctx context.Context) error {
-	return h.qs.WithTable(func(tbl *queueengine.Table) error {
-		_, err := tbl.PeekPointer(ctx, stqueue.PeekPointerReq{
-			Pointer:  h.ptr,
-			MaxItems: -1,
-		})
+	if err := h.ensureActivePrimary(ctx); err != nil {
 		return err
+	}
+	_, err := h.qg.PeekPointer(ctx, queueConformPartID, queueConformEpoch, stqueue.PeekPointerReq{
+		Pointer:  h.ptr,
+		MaxItems: -1,
 	})
+	return err
 }
 
 func (h *queueHarness) AdvanceAndApply(ctx context.Context, targetLSN uint64) error {
 	if targetLSN > 0 {
-		h.qs.SetCommittedLSN(targetLSN)
+		h.qg.SetCommittedLSN(targetLSN)
 		if err := h.w.PersistCommittedLSN(h.opts.ShardID, targetLSN); err != nil {
 			return err
 		}
-		h.qs.NotifyPersistedCommit()
+		h.qg.NotifyPersistedCommit()
 	}
-	return h.qs.FlushPendingReplicatedContext(ctx)
+	return h.qg.FlushPendingReplicatedContext(ctx)
 }
 
 func (h *queueHarness) Checkpoint(ctx context.Context) (uint64, error) {
-	_, dur, _, _ := h.qs.WALState()
-	c := min(dur, h.qs.CommittedLSN())
+	_, dur, _, _ := h.qg.WALState()
+	c := min(dur, h.qg.CommittedLSN())
 	if c > 0 {
 		if err := h.w.PersistCommittedLSN(h.opts.ShardID, c); err != nil {
-			return h.qs.LastCheckpointLSN(), err
+			return h.qg.LastCheckpointLSN(), err
 		}
 	}
-	return h.qs.Shard().FlushAndCheckpoint(ctx)
+	return h.qg.Checkpoint(ctx)
 }
 
 func (h *queueHarness) Reclaim(ctx context.Context) error {
-	return h.qs.ReclaimWALContext(ctx)
+	return h.qg.ReclaimWALContext(ctx)
 }
 
 func (h *queueHarness) UnhealthyError() (error, bool) {
-	return h.qs.UnhealthyError(), true
+	return h.qg.UnhealthyError(), true
 }
 
-// ApplyStalled reports whether the queue applier passed its transient retry
-// bound without a successful apply.
 func (h *queueHarness) ApplyStalled() bool {
-	return h.qs.Shard().ApplyStalled()
+	return h.qg.Runtime().ApplyStalled()
 }
 
 func (h *queueHarness) enqueueAt(ctx context.Context, key, val string, atMS int64) error {
-	return h.qs.WithTable(func(tbl *queueengine.Table) error {
-		_, err := tbl.Enqueue(ctx, stqueue.EnqueueReq{
-			Pointer: h.ptr,
-			ItemID:  []byte(key),
-			GroupID: h.gid,
-			AtMS:    atMS,
-			Payload: []byte(val),
-		})
+	if err := h.ensureActivePrimary(ctx); err != nil {
 		return err
+	}
+	_, err := h.qg.Enqueue(ctx, queueConformPartID, queueConformEpoch, stqueue.EnqueueReq{
+		Pointer: h.ptr,
+		ItemID:  []byte(key),
+		GroupID: h.gid,
+		AtMS:    atMS,
+		Payload: []byte(val),
 	})
+	return err
 }
 
 func (h *queueHarness) PrepareForReadFault(ctx context.Context, key, val string) error {
-	// Enqueue a far-future item (beyond L0 wheel horizon) and checkpoint so it
-	// spills into ColdQueueStore + ColdIndex, forcing GetItem to query ColdIndex.GetItem.
+	// Enqueue a far-future item (beyond DirectColdLeadMS=60s) and checkpoint so
+	// it resides in coldlog and GetItem reads it from coldFS.
 	farFuture := h.opts.Clock.NowMS() + (10 * time.Minute).Milliseconds()
 	if err := h.enqueueAt(ctx, key, val, farFuture); err != nil {
 		return err
 	}
-	_, dur, _, _ := h.qs.WALState()
+	_, dur, _, _ := h.qg.WALState()
 	if err := h.AdvanceAndApply(ctx, dur); err != nil {
 		return err
 	}
@@ -2582,159 +2513,84 @@ func (h *queueHarness) PrepareForReadFault(ctx context.Context, key, val string)
 }
 
 func (h *queueHarness) PrepareForApplyFault(ctx context.Context) (func(context.Context) (uint64, error), error) {
-	// Seed and spill a far-future cold item so MutateItemByID apply resolves it
-	// via ColdIndex.GetItemsBatch during background/foreground apply.
-	const coldSeedKey = "apply-cold-seed"
-	if err := h.PrepareForReadFault(ctx, coldSeedKey, "cold-payload"); err != nil {
-		return nil, err
-	}
+	var seq atomic.Uint64
+	bigPayload := strings.Repeat("x", 700<<10) // exceeds coldstore spill buffer so Apply flushes coldFS immediately
 	return func(callCtx context.Context) (uint64, error) {
-		term, baseLSN, _, prevHash := h.qs.WALState()
-		if term == 0 {
-			term = 1
+		n := seq.Add(1)
+		farFuture := h.opts.Clock.NowMS() + (10 * time.Minute).Milliseconds()
+		key := fmt.Sprintf("apply-cold-%d", n)
+		// Enqueue a far-future direct-to-cold item so apply writes to coldFS.
+		err := h.enqueueAt(callCtx, key, bigPayload, farFuture)
+		_, dur, _, _ := h.qg.WALState()
+		if err != nil {
+			return dur, err
 		}
-		lsn := baseLSN + 1
-		payload := queueengine.AppendMutations(nil, []queueengine.Mutation{{
-			Op:           queueengine.OpMutateItemByID,
-			ItemIDHash:   stqueue.HashItemID([]byte(coldSeedKey)),
-			MutateDelete: true,
-			NowMS:        h.opts.Clock.NowMS(),
-		}})
-		hash := wal.NextPrefixHash(prevHash, term, lsn, wal.RecQueueOp, payload)
-		rec := wal.Record{
-			Type:       wal.RecQueueOp,
-			ShardID:    h.opts.ShardID,
-			Term:       term,
-			LSN:        lsn,
-			PrefixHash: hash,
-			Payload:    payload,
-		}
-		if err := h.qs.ApplyReplicatedWithCommit([]wal.Record{rec}, lsn); err != nil {
-			return lsn, err
-		}
-		if err := h.w.PersistCommittedLSN(h.opts.ShardID, lsn); err != nil {
-			return lsn, err
-		}
-		h.qs.NotifyPersistedCommit()
-		// Wait briefly for the applier goroutine to attempt applying rec (or hit fault).
 		flushCtx, cancel := context.WithTimeout(callCtx, 5*time.Second)
 		defer cancel()
-		err := h.qs.FlushPendingReplicatedContext(flushCtx)
-		return lsn, err
+		return dur, h.AdvanceAndApply(flushCtx, dur)
 	}, nil
 }
 
-// SeedColdBloomForKeys ensures coldItemBloom contains keys while keeping an
-// anchor cold item live (coldItemCount > 0), then deletes keys from cold
-// storage (preserving their Bloom bits) so subsequent OpEnqueue calls for
-// keys pass coldItemBloom and consult ColdIndex.GetItemsBatch during apply.
-func (h *queueHarness) SeedColdBloomForKeys(ctx context.Context, keys ...string) error {
-	farFuture := h.opts.Clock.NowMS() + (10 * time.Minute).Milliseconds()
-	for _, k := range keys {
-		if err := h.enqueueAt(ctx, k, "bloom-seed", farFuture); err != nil {
-			return err
-		}
-	}
-	_, dur, _, _ := h.qs.WALState()
-	if err := h.AdvanceAndApply(ctx, dur); err != nil {
-		return err
-	}
-	if _, err := h.Checkpoint(ctx); err != nil {
-		return err
-	}
-	for _, k := range keys {
-		if err := h.qs.WithTable(func(tbl *queueengine.Table) error {
-			return tbl.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-				ItemIDHash: stqueue.HashItemID([]byte(k)),
-				Delete:     true,
-			})
-		}); err != nil {
-			return err
-		}
-	}
-	_, dur, _, _ = h.qs.WALState()
-	return h.AdvanceAndApply(ctx, dur)
-}
-
-func (h *queueHarness) PrepareMidBatchApply(ctx context.Context) (MidBatchSpec, error) {
-	// Seed and spill a far-future cold item so coldItemCount > 0 and seed
-	// coldItemBloom for the 3 target keys so OpEnqueue consults
-	// ColdIndex.GetItemsBatch during apply prefetch.
-	const coldSeedKey = "midbatch-cold-seed"
-	if err := h.PrepareForReadFault(ctx, coldSeedKey, "cold-payload"); err != nil {
-		return MidBatchSpec{}, err
-	}
-	if err := h.SeedColdBloomForKeys(ctx, "midbatch-q-1", "midbatch-q-2", "midbatch-q-3"); err != nil {
-		return MidBatchSpec{}, err
-	}
-	term, baseLSN, _, hash := h.qs.WALState()
-	if term == 0 {
-		term = 1
-	}
-	nowMS := h.opts.Clock.NowMS()
-	lsn := baseLSN
-	recs := make([]wal.Record, 0, 3)
-	effects := make([]MidBatchEffect, 0, 3)
-
-	// Build 3 OpEnqueue records: record 1 passes ColdIndex.GetItemsBatch, record 2 hits
-	// the injected mid-batch transient fault, and record 3 stays staged behind 2.
-	for i := 1; i <= 3; i++ {
-		k := fmt.Sprintf("midbatch-q-%d", i)
-		v := fmt.Sprintf("midbatch-val-%d", i)
-		lsn++
-		payload := queueengine.AppendMutations(nil, []queueengine.Mutation{{
-			Op:         queueengine.OpEnqueue,
-			Pointer:    h.ptr,
-			ItemID:     []byte(k),
-			ItemIDHash: stqueue.HashItemID([]byte(k)),
-			GroupID:    h.gid,
-			AtMS:       nowMS,
-			NowMS:      nowMS,
-			Payload:    []byte(v),
-		}})
-		hash = wal.NextPrefixHash(hash, term, lsn, wal.RecQueueOp, payload)
-		recs = append(recs, wal.Record{
-			Type:       wal.RecQueueOp,
-			ShardID:    h.opts.ShardID,
-			Term:       term,
-			LSN:        lsn,
-			PrefixHash: hash,
-			Payload:    payload,
-		})
-		effects = append(effects, MidBatchEffect{LSN: lsn, Key: k, Val: v})
-	}
-	return MidBatchSpec{Records: recs, Effects: effects}, nil
+func (h *queueHarness) PrepareMidBatchApply(_ context.Context) (MidBatchSpec, error) {
+	return MidBatchSpec{}, errors.New("queue group mid-batch fault injection not supported")
 }
 
 func (h *queueHarness) InjectFault(path FaultPath, class FaultClass, count int) (FaultHandle, bool) {
 	err := faultErrorForClass(EngineQueue, class)
 	switch path {
-	case PathApply:
-		// Apply calls ColdIndex.GetItemsBatch when checking cold duplicates/items
-		// during Enqueue/Cancel apply, and also checks ColdIndex.BackgroundError
-		// for fatal errors.
-		h.coldIdx.getItemFault.arm(err, count)
-		return FaultHandle{
-			Clear: func() { h.coldIdx.getItemFault.clear() },
-			Hits:  func() int { return h.coldIdx.getItemFault.Hits() },
-		}, true
 	case PathRead:
-		h.coldIdx.getItemFault.arm(err, count)
+		if class != FaultFatalStorage {
+			return noopFaultHandle(), false
+		}
+		h.coldFS.InjectReadError(err, count)
 		return FaultHandle{
-			Clear: func() { h.coldIdx.getItemFault.clear() },
-			Hits:  func() int { return h.coldIdx.getItemFault.Hits() },
+			Clear: func() { h.coldFS.ClearFaults() },
+			Hits:  func() int { return h.coldFS.readFault.Hits() },
+		}, true
+	case PathApply:
+		if class != FaultFatalStorage {
+			return noopFaultHandle(), false
+		}
+		h.coldFS.InjectWriteError(err, count)
+		return FaultHandle{
+			Clear: func() { h.coldFS.ClearFaults() },
+			Hits:  func() int { return h.coldFS.writeFault.Hits() },
 		}, true
 	case PathCheckpoint:
-		h.coldIdx.flushFault.arm(err, count)
+		if class != FaultFatalStorage {
+			return noopFaultHandle(), false
+		}
+		h.metaFS.InjectWriteError(err, count)
+		h.metaFS.InjectSyncError(err, count)
+		h.coldFS.InjectWriteError(err, count)
+		h.coldFS.InjectSyncError(err, count)
 		return FaultHandle{
-			Clear: func() { h.coldIdx.flushFault.clear() },
-			Hits:  func() int { return h.coldIdx.flushFault.Hits() },
+			Clear: func() {
+				h.metaFS.ClearFaults()
+				h.coldFS.ClearFaults()
+			},
+			Hits: func() int {
+				return h.metaFS.writeFault.Hits() + h.metaFS.syncFault.Hits() +
+					h.coldFS.writeFault.Hits() + h.coldFS.syncFault.Hits()
+			},
 		}, true
 	case PathReclaim:
-		h.coldIdx.flushFault.arm(err, count)
+		if class != FaultFatalStorage {
+			return noopFaultHandle(), false
+		}
+		h.metaFS.InjectWriteError(err, count)
+		h.metaFS.InjectSyncError(err, count)
+		h.coldFS.InjectWriteError(err, count)
+		h.coldFS.InjectSyncError(err, count)
 		return FaultHandle{
-			Clear: func() { h.coldIdx.flushFault.clear() },
-			Hits:  func() int { return h.coldIdx.flushFault.Hits() },
+			Clear: func() {
+				h.metaFS.ClearFaults()
+				h.coldFS.ClearFaults()
+			},
+			Hits: func() int {
+				return h.metaFS.writeFault.Hits() + h.metaFS.syncFault.Hits() +
+					h.coldFS.writeFault.Hits() + h.coldFS.syncFault.Hits()
+			},
 		}, true
 	default:
 		return noopFaultHandle(), false
@@ -2742,44 +2598,30 @@ func (h *queueHarness) InjectFault(path FaultPath, class FaultClass, count int) 
 }
 
 func (h *queueHarness) ClearAllFaults() {
-	if h.coldIdx != nil {
-		h.coldIdx.clearAll()
-	}
 	h.coldFS.ClearFaults()
+	h.metaFS.ClearFaults()
 	h.walFS.ClearFaults()
+	if h.pebbleFS != nil {
+		h.pebbleFS.clearAll()
+	}
 }
 
-// SetApplyHook makes every cold index lookup call fn.  the queue applier does
-// such a lookup while it applies an enqueue on a shard with cold items.  nil
-// removes the hook.
 func (h *queueHarness) SetApplyHook(fn func()) {
-	if fn == nil {
-		h.coldIdx.getItemHook.Store(nil)
-		return
-	}
-	h.coldIdx.getItemHook.Store(&fn)
+	h.qg.Runtime().SetBackgroundApplyProbes(fn, nil)
 }
 
-func (h *queueHarness) SupportsMidBatchApplyFault() bool { return true }
+func (h *queueHarness) SupportsMidBatchApplyFault() bool { return false }
 
-func (h *queueHarness) InjectMidBatchApplyFault(class FaultClass, failAfterRecords int, count int) FaultHandle {
-	h.coldIdx.armMidBatch(faultErrorForClass(EngineQueue, class), failAfterRecords, count)
-	return FaultHandle{
-		Clear: func() { h.coldIdx.clearAll() },
-		Hits:  func() int { return h.coldIdx.midBatchHits() },
-	}
+func (h *queueHarness) InjectMidBatchApplyFault(_ FaultClass, _ int, _ int) FaultHandle {
+	return noopFaultHandle()
 }
 
-func (h *queueHarness) ResetMidBatchTracking() {
-	if h.coldIdx != nil {
-		h.coldIdx.appliedGetSuccesses.Store(0)
-	}
-}
+func (h *queueHarness) ResetMidBatchTracking() {}
 
 func (h *queueHarness) MidBatchAppliedLSNs() []uint64 { return nil }
 
 func (h *queueHarness) MidBatchOverlayEmpty() bool {
-	return h.qs.AppliedLSN() >= h.qs.CommittedLSN()
+	return h.qg.AppliedLSN() >= h.qg.CommittedLSN()
 }
 
 func (h *queueHarness) Close() error {
@@ -2788,8 +2630,8 @@ func (h *queueHarness) Close() error {
 	}
 	h.closed = true
 	var firstErr error
-	if h.qs != nil {
-		if err := h.qs.Close(); err != nil {
+	if h.qg != nil {
+		if err := h.qg.Close(); err != nil {
 			firstErr = err
 		}
 	}
@@ -2798,17 +2640,17 @@ func (h *queueHarness) Close() error {
 			firstErr = err
 		}
 	}
+	if h.pool != nil {
+		if err := h.pool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		h.pool = nil
+	}
 	return firstErr
 }
 
 func (h *queueHarness) Reopen(_ context.Context) error {
-	if !h.usePebble && h.coldIdx != nil {
-		h.coldIdx.suppressClose.Store(true)
-	}
 	if err := h.Close(); err != nil {
-		if !h.usePebble && h.coldIdx != nil {
-			h.coldIdx.suppressClose.Store(false)
-		}
 		return err
 	}
 	return h.open()

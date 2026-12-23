@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 )
@@ -183,11 +183,11 @@ func isQueuePartOutboxPayload(payload []byte) bool {
 	return len(payload) > 0 && payload[0] == queuePartOutboxTag
 }
 
-func encodeOutboxBatchPayload(pebbleOps []outboxPebbleOp, queueOps []queuev2.WALOp) ([]byte, error) {
+func encodeOutboxBatchPayload(pebbleOps []outboxPebbleOp, queueOps []queueengine.WALOp) ([]byte, error) {
 	var queueBytes []byte
 	if len(queueOps) > 0 {
 		var err error
-		queueBytes, err = queuev2.EncodeBatchOps(queueOps)
+		queueBytes, err = queueengine.EncodeBatchOps(queueOps)
 		if err != nil {
 			return nil, err
 		}
@@ -293,7 +293,7 @@ func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
 		if err != nil {
 			return outboxBatchPayload{}, err
 		}
-		if _, err := queuev2.DecodeBatchOps(qBytes); err != nil {
+		if _, err := queueengine.DecodeBatchOps(qBytes); err != nil {
 			return outboxBatchPayload{}, err
 		}
 	}
@@ -363,13 +363,13 @@ func applyOutboxPebbleOpsToWriter(w outbox.BatchWriter, ops []outboxPebbleOp) er
 type outboxQueueCollectorKey struct{}
 
 type outboxQueueCollector struct {
-	ops []queuev2.WALOp
+	ops []queueengine.WALOp
 }
 
 // AppendOutboxQueueOp allows a custom outbox.DestHandler running inside
-// QueueGroup.DeliverOutbox to emit deterministic queuev2.WALOps that commit
+// QueueGroup.DeliverOutbox to emit deterministic queueengine.WALOps that commit
 // atomically with the outbox sparse outcome on OutcomeAccepted.
-func AppendOutboxQueueOp(ctx context.Context, op queuev2.WALOp) {
+func AppendOutboxQueueOp(ctx context.Context, op queueengine.WALOp) {
 	if ctx == nil {
 		return
 	}
@@ -547,7 +547,7 @@ func (g *QueueGroup) DeliverOutbox(
 		break
 	}
 
-	var queueOps []queuev2.WALOp
+	var queueOps []queueengine.WALOp
 	if res.Outcome.Code == outbox.OutcomeAccepted && len(collector.ops) > 0 {
 		queueOps = collector.ops
 	}

@@ -15,7 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -180,7 +180,7 @@ type freezeOnCheckpointCtx struct {
 
 func (c *freezeOnCheckpointCtx) Err() error {
 	if pc, _, _, ok := runtime.Caller(1); ok && c.freeze != nil &&
-		strings.HasSuffix(runtime.FuncForPC(pc).Name(), "queue/v2.(*Partition).Checkpoint") {
+		strings.HasSuffix(runtime.FuncForPC(pc).Name(), "queue/engine.(*Partition).Checkpoint") {
 		f := c.freeze
 		c.freeze = nil
 		f()
@@ -276,7 +276,7 @@ func TestQueueGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 					PebbleDB:             db,
 					PebbleFS:             d.pebble,
 					Clock:                d.clk,
-					InitialRole:          queuev2.RolePrimary,
+					InitialRole:          queueengine.RolePrimary,
 					ColdLogFSFactory:     d.coldFS,
 					ColdLogRemoveFS:      d.removeFS,
 					ColdLogDisableAdvise: true,

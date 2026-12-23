@@ -13,7 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -67,7 +67,7 @@ func openIsolationGroup(
 		MemDB:                mp.DBForGroup(groupID),
 		Clock:                clk,
 		StartFenced:          false,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		CommitTracking:       true,
 		DeferEngineApply:     true,
 		ColdLogFSFactory:     openFS,
@@ -199,7 +199,7 @@ func runTenantIsolationArrangement(
 
 		// ClaimBatch should now see needLSN <= applied and skip pre-flush cleanly.
 		claimStart := time.Now()
-		cb, err := victimGroup.ClaimBatch(ctx, victimPart, epoch, queuev2.ClaimBatchReq{
+		cb, err := victimGroup.ClaimBatch(ctx, victimPart, epoch, queueengine.ClaimBatchReq{
 			Pointer:     victimPtr,
 			MaxItems:    1,
 			LeaseTTLMS:  30_000,
@@ -212,7 +212,7 @@ func runTenantIsolationArrangement(
 		require.Equal(tb, resp.ItemKey, cb.Items[0].ItemKey)
 
 		if provisionalClaim {
-			_, err = victimGroup.ConfirmLease(ctx, victimPart, epoch, queuev2.ConfirmLeaseReq{
+			_, err = victimGroup.ConfirmLease(ctx, victimPart, epoch, queueengine.ConfirmLeaseReq{
 				ItemKey:    cb.Items[0].ItemKey,
 				Token:      cb.Items[0].Token,
 				LeaseTTLMS: 30_000,
@@ -220,7 +220,7 @@ func runTenantIsolationArrangement(
 			})
 			require.NoError(tb, err)
 		}
-		err = victimGroup.AckLease(ctx, victimPart, epoch, queuev2.AckLeaseReq{
+		err = victimGroup.AckLease(ctx, victimPart, epoch, queueengine.AckLeaseReq{
 			ItemKey:  cb.Items[0].ItemKey,
 			Token:    cb.Items[0].Token,
 			ClientID: "victim-worker",
@@ -288,7 +288,7 @@ func TestQueueGroupTenantIsolationArrangements(t *testing.T) {
 		require.Greater(t, qg.CommittedLSN(), appliedBeforeStorm, "storm items must be committed but unapplied")
 
 		// Provisional ClaimBatch on victimPtr must NOT trigger a full flush of stormPtr!
-		cb, err := qg.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		cb, err := qg.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 			Pointer:     victimPtr,
 			MaxItems:    1,
 			LeaseTTLMS:  30_000,
@@ -327,7 +327,7 @@ func TestQueueGroupTenantIsolationArrangements(t *testing.T) {
 
 		// Non-provisional ClaimBatch stages its own OpClaim (which waits for its own LSN),
 		// but its pre-claim check must not call FlushPendingReplicatedContext before staging.
-		cb2, err := qg.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		cb2, err := qg.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
 			Pointer:     victimPtr,
 			MaxItems:    1,
 			LeaseTTLMS:  30_000,

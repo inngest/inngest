@@ -10,7 +10,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -48,7 +48,7 @@ func TestQueueGroupDrainsWhileDiskFull(t *testing.T) {
 		require.True(t, n.wc.DiskFull())
 	}
 
-	claim, err := pri.group.ClaimBatch(ctx, partID, ep, queuev2.ClaimBatchReq{
+	claim, err := pri.group.ClaimBatch(ctx, partID, ep, queueengine.ClaimBatchReq{
 		Pointer:    ptr,
 		MaxItems:   jobs,
 		LeaseTTLMS: 20_000,
@@ -56,15 +56,15 @@ func TestQueueGroupDrainsWhileDiskFull(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, claim.Items, jobs)
-	ackReq := func(i int) queuev2.AckLeaseReq {
-		return queuev2.AckLeaseReq{
+	ackReq := func(i int) queueengine.AckLeaseReq {
+		return queueengine.AckLeaseReq{
 			ItemKey:  claim.Items[i].ItemKey,
 			Token:    claim.Items[i].Token,
 			ClientID: "w",
 		}
 	}
 	for i := range claim.Items {
-		conf, err := pri.group.ConfirmLease(ctx, partID, ep, queuev2.ConfirmLeaseReq{
+		conf, err := pri.group.ConfirmLease(ctx, partID, ep, queueengine.ConfirmLeaseReq{
 			ItemKey:    claim.Items[i].ItemKey,
 			Token:      claim.Items[i].Token,
 			LeaseTTLMS: 20_000,
@@ -74,16 +74,16 @@ func TestQueueGroupDrainsWhileDiskFull(t *testing.T) {
 		claim.Items[i].Token = conf.Token
 	}
 
-	require.NoError(t, pri.group.ExtendLease(ctx, partID, ep, queuev2.ExtendLeaseReq{
+	require.NoError(t, pri.group.ExtendLease(ctx, partID, ep, queueengine.ExtendLeaseReq{
 		ItemKey:       claim.Items[0].ItemKey,
 		Token:         claim.Items[0].Token,
 		NewLeaseTTLMS: 40_000,
 		ClientID:      "w",
 	}))
 	require.NoError(t, pri.group.AckLease(ctx, partID, ep, ackReq(0)))
-	_, err = pri.group.CommitLease(ctx, partID, ep, queuev2.CommitLeaseReq{Ack: ackReq(1)})
+	_, err = pri.group.CommitLease(ctx, partID, ep, queueengine.CommitLeaseReq{Ack: ackReq(1)})
 	require.NoError(t, err)
-	require.NoError(t, pri.group.Requeue(ctx, partID, ep, queuev2.RequeueReq{
+	require.NoError(t, pri.group.Requeue(ctx, partID, ep, queueengine.RequeueReq{
 		ItemKey:  claim.Items[2].ItemKey,
 		Token:    claim.Items[2].Token,
 		NewAtMS:  clk.NowMS() + 1_000,
@@ -94,12 +94,12 @@ func TestQueueGroupDrainsWhileDiskFull(t *testing.T) {
 	// nothing and its lease stays valid.
 	_, err = pri.group.Enqueue(ctx, partID, ep, makeTestEnqueueReq(ptr, "new", clk.NowMS(), []byte("x")))
 	requireDiskFull(t, err)
-	_, err = pri.group.CommitLease(ctx, partID, ep, queuev2.CommitLeaseReq{
+	_, err = pri.group.CommitLease(ctx, partID, ep, queueengine.CommitLeaseReq{
 		Ack:  ackReq(3),
 		Next: []stqueue.EnqueueReq{makeTestEnqueueReq(ptr, "next", clk.NowMS(), []byte("x"))},
 	})
 	requireDiskFull(t, err)
-	requireDiskFull(t, pri.group.Requeue(ctx, partID, ep, queuev2.RequeueReq{
+	requireDiskFull(t, pri.group.Requeue(ctx, partID, ep, queueengine.RequeueReq{
 		ItemKey:        claim.Items[4].ItemKey,
 		Token:          claim.Items[4].Token,
 		NewAtMS:        clk.NowMS(),

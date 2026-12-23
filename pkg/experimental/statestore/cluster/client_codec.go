@@ -288,7 +288,7 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrInvalidArg, Msg: err.Error()}
 
 	// Check stqueue.ErrClosed / stqueue.ErrFenced before engine.ErrEngineClosed /
-	// engine.ErrFenced so QueueShard errors wrapped by mapQueueError preserve
+	// engine.ErrFenced so QueueGroup errors preserve
 	// their queue sentinel across the wire.
 	case errors.Is(err, stqueue.ErrNotFound):
 		return WireError{Code: WireErrQueueNotFound, Msg: err.Error()}

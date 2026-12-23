@@ -152,7 +152,7 @@ func newFourEngineNode(
 				return false
 			}
 		}
-		if qs := node.QueueShard(queueSID); qs == nil || qs.ReadyHub().IsResyncing() {
+		if qg := node.QueueGroup(queueSID); qg == nil || qg.ReadyHub().IsResyncing() {
 			return false
 		}
 		return true
@@ -317,15 +317,12 @@ func TestDiskFullSafetyValveAllFourEnginesAndHysteresis(t *testing.T) {
 		assertOverloadReason(t, kvRPCErr, shard.OverloadDiskFull, phase+" kv rpc")
 
 		// (d) Queue engine — direct + client RPC.
-		qDirectErr := node.QueueShard(queueSID).WithTable(func(qt *queueengine.Table) error {
-			_, enqErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  fmt.Appendf(nil, "q-direct-%s-%d", phase, seq),
-				GroupID: groupID,
-				AtMS:    clk.NowMS(),
-				Payload: []byte("reject-q"),
-			})
-			return enqErr
+		_, qDirectErr := queueGroupEnqueueTestItem(ctx, t, tbl, node.QueueGroup(queueSID), stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  fmt.Appendf(nil, "q-direct-%s-%d", phase, seq),
+			GroupID: groupID,
+			AtMS:    clk.NowMS(),
+			Payload: []byte("reject-q"),
 		})
 		assertOverloadReason(t, qDirectErr, shard.OverloadDiskFull, phase+" queue direct")
 
@@ -496,7 +493,7 @@ func TestWALPendingBytesCapAllFourEngines(t *testing.T) {
 	_, walRejRun := node.Engine(runSID).Runtime().AdmissionRejectCounts()
 	_, walRejIdem := node.IdemStore(idemSID).Runtime().AdmissionRejectCounts()
 	_, walRejKV := node.KVShard(kvSID).Runtime().AdmissionRejectCounts()
-	_, walRejQueue := node.QueueShard(queueSID).Runtime().AdmissionRejectCounts()
+	_, walRejQueue := node.QueueGroup(queueSID).Runtime().AdmissionRejectCounts()
 	require.Positive(t, walRejRun)
 	require.Positive(t, walRejIdem)
 	require.Positive(t, walRejKV)
@@ -613,7 +610,7 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 		walFS := sim.NewSimFS(sim.NewRand(7401))
 		walFS.SetCapacityLimit(walCapBytes)
 
-		node, client, _, _, runSID, idemSID, kvSID, queueSID := newFourEngineNode(
+		node, client, _, tbl, runSID, idemSID, kvSID, queueSID := newFourEngineNode(
 			t, ctx, clk, walFS, 0, DefaultWALMaxPendingBytes, 90, 85, probeInterval,
 		)
 
@@ -659,51 +656,44 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 
 		// Seed 2 queue items: claim both (one for AckLease, one with short lease for Scavenge).
 		var ackItemHash stqueue.ItemKey
-		var ackLeaseToken uint64
-		require.NoError(t, node.QueueShard(queueSID).WithTable(func(qt *queueengine.Table) error {
-			if _, eErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte("q-ack"),
-				GroupID: groupID,
-				AtMS:    clk.NowMS(),
-				Payload: []byte("p-ack"),
-			}); eErr != nil {
-				return eErr
-			}
-			if _, eErr := qt.Enqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptr,
-				ItemID:  []byte("q-scav"),
-				GroupID: groupID,
-				AtMS:    clk.NowMS(),
-				Payload: []byte("p-scav"),
-			}); eErr != nil {
-				return eErr
-			}
-			c1, cErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:    ptr,
-				MaxItems:   1,
-				OwnerID:    [16]byte{1},
-				LeaseTTLMS: 60_000,
-			})
-			if cErr != nil {
-				return cErr
-			}
-			require.Len(t, c1.Items, 1)
-			ackItemHash = c1.Items[0].ItemIDHash
-			ackLeaseToken = c1.Items[0].LeaseToken
+		var ackLeaseToken stqueue.LogicalLeaseToken
+		qg := node.QueueGroup(queueSID)
+		qPID, qEpoch := queueGroupPartitionForScope(t, tbl, qg, groupScope)
+		_, eErr := qg.Enqueue(ctx, qPID, qEpoch, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("q-ack"),
+			GroupID: groupID,
+			AtMS:    clk.NowMS(),
+			Payload: []byte("p-ack"),
+		})
+		require.NoError(t, eErr)
+		_, eErr = qg.Enqueue(ctx, qPID, qEpoch, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("q-scav"),
+			GroupID: groupID,
+			AtMS:    clk.NowMS(),
+			Payload: []byte("p-scav"),
+		})
+		require.NoError(t, eErr)
+		c1, cErr := qg.ClaimBatch(ctx, qPID, qEpoch, queueengine.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   1,
+			ClientID:   "disk-full-w1",
+			LeaseTTLMS: 60_000,
+		})
+		require.NoError(t, cErr)
+		require.Len(t, c1.Items, 1)
+		ackItemHash = c1.Items[0].ItemKey
+		ackLeaseToken = c1.Items[0].Token
 
-			c2, cErr := qt.ClaimBatch(ctx, stqueue.ClaimBatchReq{
-				Pointer:    ptr,
-				MaxItems:   1,
-				OwnerID:    [16]byte{2},
-				LeaseTTLMS: 100, // expires after 100ms
-			})
-			if cErr != nil {
-				return cErr
-			}
-			require.Len(t, c2.Items, 1)
-			return nil
-		}))
+		c2, cErr := qg.ClaimBatch(ctx, qPID, qEpoch, queueengine.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   1,
+			ClientID:   "disk-full-w2",
+			LeaseTTLMS: 100, // expires after 100ms
+		})
+		require.NoError(t, cErr)
+		require.Len(t, c2.Items, 1)
 
 		// Trip diskFull (>90%) and advance past short TTLs (500ms >= 100ms).
 		setSimFSUsedTarget(t, walFS, fillerFile, walCapBytes, (walCapBytes*93)/100)
@@ -752,13 +742,10 @@ func TestSafetyValveGrowthOnlyDualVolumeAndQueueLoopQuiet(t *testing.T) {
 			return sErr
 		}), "KV Delete and Sweep must bypass disk-full admission")
 
-		require.NoError(t, node.QueueShard(queueSID).WithTable(func(qt *queueengine.Table) error {
-			if aErr := qt.AckLease(ctx, stqueue.AckLeaseReq{ItemIDHash: ackItemHash, LeaseToken: ackLeaseToken}); aErr != nil {
-				return aErr
-			}
-			_, scErr := qt.Scavenge(ctx, stqueue.ScavengeReq{})
-			return scErr
-		}), "Queue AckLease and Scavenge must bypass disk-full admission")
+		require.NoError(t, qg.AckLease(ctx, qPID, qEpoch, queueengine.AckLeaseReq{ItemKey: ackItemHash, Token: ackLeaseToken}),
+			"Queue AckLease must bypass disk-full admission")
+		_, scErr := qg.Scavenge(ctx, qPID, qEpoch, stqueue.ScavengeReq{})
+		require.NoError(t, scErr, "Queue Scavenge must bypass disk-full admission")
 	})
 
 	t.Run("dual_volume_wal_and_datadir_probing", func(t *testing.T) {

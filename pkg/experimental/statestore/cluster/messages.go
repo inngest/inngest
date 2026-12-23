@@ -352,7 +352,7 @@ type CatchupBlockInfo struct {
 }
 
 // CatchupAuxInfo describes one pinned secondary-family snapshot file (such as
-// QueueShard's PebbleColdIndex files) in a catchup snapshot.
+// QueueGroup's coldlog/Pebble files) in a catchup snapshot.
 type CatchupAuxInfo struct {
 	Filename string
 	Size     int64

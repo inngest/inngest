@@ -21,7 +21,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -343,7 +343,7 @@ func (r *walFloorConformRig) openGroup() error {
 		PebbleDB:             r.db,
 		PebbleFS:             r.disk.pebble,
 		Clock:                r.disk.clk,
-		InitialRole:          queuev2.RolePrimary,
+		InitialRole:          queueengine.RolePrimary,
 		DirectColdLeadMS:     r.directCol,
 		ColdLogFSFactory:     r.disk.coldFS,
 		ColdLogRemoveFS:      r.disk.removeFS,
@@ -1097,7 +1097,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 			Payload: []byte("x"),
 		})
 		require.NoError(t, err)
-		claim, err := r.qg.ClaimBatch(t.Context(), ckptGapA, 1, queuev2.ClaimBatchReq{
+		claim, err := r.qg.ClaimBatch(t.Context(), ckptGapA, 1, queueengine.ClaimBatchReq{
 			Pointer:    ptr,
 			MaxItems:   1,
 			LeaseTTLMS: 20_000,
@@ -1105,7 +1105,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Len(t, claim.Items, 1)
-		conf, err := r.qg.ConfirmLease(t.Context(), ckptGapA, 1, queuev2.ConfirmLeaseReq{
+		conf, err := r.qg.ConfirmLease(t.Context(), ckptGapA, 1, queueengine.ConfirmLeaseReq{
 			ItemKey:    claim.Items[0].ItemKey,
 			Token:      claim.Items[0].Token,
 			LeaseTTLMS: 20_000,
@@ -1123,7 +1123,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		p1ColdFS := r.rawColdFS[ckptGapA]
 		require.NotNil(t, p1ColdFS)
 		p1ColdFS.InjectWriteError(sim.ErrNoSpace, 1)
-		err = r.qg.Requeue(t.Context(), ckptGapA, 1, queuev2.RequeueReq{
+		err = r.qg.Requeue(t.Context(), ckptGapA, 1, queueengine.RequeueReq{
 			ItemKey:        claim.Items[0].ItemKey,
 			Token:          conf.Token,
 			NewAtMS:        r.disk.clk.Now().UnixMilli() + 600_000,
@@ -1136,7 +1136,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 
 		// Real Checkpoint MUST fail closed with ErrApplyIncomplete and NOT advance wal.ckpt.
 		_, ckptErr := r.qg.Checkpoint(t.Context())
-		require.ErrorIs(t, ckptErr, queuev2.ErrApplyIncomplete)
+		require.ErrorIs(t, ckptErr, queueengine.ErrApplyIncomplete)
 		require.Error(t, r.qg.ReclaimWALContext(t.Context()))
 		require.Equal(t, savedBefore, r.wc.WAL().Checkpoint(1))
 

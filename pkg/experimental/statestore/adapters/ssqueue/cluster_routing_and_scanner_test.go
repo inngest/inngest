@@ -16,7 +16,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/oklog/ulid/v2"
@@ -592,10 +591,6 @@ func TestAtomicSingletonLifecycleAndAmbiguousRetries(t *testing.T) {
 		sh, err := ssqueue.NewEmbedded(dir,
 			ssqueue.WithClock(clk),
 			ssqueue.WithMaintenanceInterval(time.Hour),
-			ssqueue.WithTableOptions(queueengine.TableOptions{
-				MaxKHot: 1,
-				MinKHot: 1,
-			}),
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sh.Close()) })
@@ -617,10 +612,10 @@ func TestAtomicSingletonLifecycleAndAmbiguousRetries(t *testing.T) {
 		rBulk := ulid.MustNew(uint64(now.UnixMilli()+60_000), nil)
 		rRem := ulid.MustNew(uint64(now.UnixMilli()+2), nil)
 
-		qiCItem := enqSgl("cold-citem", "k-cold-citem", rCItem, now.Add(time.Second))
-		_ = enqSgl("cold-cgroup", "k-cold-cgroup", rCGroup, now.Add(2*time.Second))
-		_ = enqSgl("cold-bulk", "k-cold-bulk", rBulk, now.Add(3*time.Second))
-		qiRem := enqSgl("cold-rem", "k-cold-rem", rRem, now.Add(4*time.Second))
+		qiCItem := enqSgl("cold-citem", "k-cold-citem", rCItem, now.Add(2*time.Minute+time.Second))
+		_ = enqSgl("cold-cgroup", "k-cold-cgroup", rCGroup, now.Add(2*time.Minute+2*time.Second))
+		_ = enqSgl("cold-bulk", "k-cold-bulk", rBulk, now.Add(2*time.Minute+3*time.Second))
+		qiRem := enqSgl("cold-rem", "k-cold-rem", rRem, now.Add(2*time.Minute+4*time.Second))
 
 		// FlushAndCheckpoint spills items past MaxKHot=1 to real cold storage!
 		_, err = sh.FlushAndCheckpoint(ctx)

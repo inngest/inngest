@@ -38,7 +38,7 @@ func snapshotTestHasInstallMarker(t *testing.T, n *snapMatrixNode) bool {
 		require.NoError(t, err)
 		return marked
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		marked, err := n.coldQ.HasInstallMarkerErr()
+		marked, err := n.queueSh.HasInstallMarker()
 		require.NoError(t, err)
 		return marked
 	default:

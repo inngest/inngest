@@ -8,9 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -88,41 +89,45 @@ func TestFollowerCloseBetweenAppendAndApplyDoesNotDiverge(t *testing.T) {
 	const sid uint32 = 171
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := newBlockingSyncFS(sim.NewSimFS(sim.NewRand(17101)))
-	coldFS := sim.NewSimFS(sim.NewRand(17102))
-	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	pebbleVFS := vfs.NewMem()
+	partColdFS := make(map[partition.PartitionID]*sim.SimFS)
 
-	open := func() (*QueueShard, *wal.WAL, *wal.NodeWALCoordinator) {
+	open := func() (*QueueGroup, *wal.WAL, *wal.NodeWALCoordinator, *pebblepool.Pool) {
 		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		require.NoError(t, err)
 		wc := wal.NewNodeWALCoordinator(w, clk)
-		coldStore, err := coldqueue.Open(coldqueue.Options{
-			FS:                    coldFS,
-			Clock:                 clk,
-			SyncIO:                true,
-			PromoteThresholdBytes: 64 << 10,
-			MaxStagingBytes:       256 << 10,
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:    "pebble",
+			FS:     pebbleVFS,
+			NumDBs: 1,
+			Class:  pebblepool.ClassQueue,
 		})
 		require.NoError(t, err)
-		qs, err := OpenQueueShard(QueueShardConfig{
-			ShardID:                 sid,
-			VShard:                  coldqueue.VShardID(sid),
-			Clock:                   clk,
-			WALCoord:                wc,
-			ColdStore:               coldStore,
-			ColdIndex:               queueengine.NewMemColdIndex(),
-			StartFenced:             true,
-			CommitTracking:          true,
-			DeferApply:              true,
-			OverlayBytes:            2 << 20,
-			MaxKHot:                 4,
-			MinKHot:                 2,
-			L0SlotMaxBytes:          1024,
-			DefaultProvisionalTTLMS: 2000,
-			DefaultLeaseTTLMS:       5000,
+		qs, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:          sid,
+			Clock:            clk,
+			WAL:              w,
+			WALCoord:         wc,
+			PebbleDB:         pool.DBForGroup(sid),
+			PebbleFS:         pebbleVFS,
+			SnapshotDir:      "pebble-snap",
+			StartFenced:      true,
+			CommitTracking:   true,
+			DeferEngineApply: true,
+			OverlayBytes:     2 << 20,
+			ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+				if fs, ok := partColdFS[pid]; ok {
+					return fs, nil
+				}
+				fs := sim.NewSimFS(sim.NewRand(17102 + uint64(pid)))
+				partColdFS[pid] = fs
+				return fs, nil
+			},
 		})
 		require.NoError(t, err)
+		require.NoError(t, syncTestDefaultQueuePartition(qs))
 		qs.UnfenceFollower(1)
-		return qs, w, wc
+		return qs, w, wc, pool
 	}
 
 	ptr := queueTestPtr(7, 71, 701)
@@ -138,7 +143,7 @@ func TestFollowerCloseBetweenAppendAndApplyDoesNotDiverge(t *testing.T) {
 		recs = append(recs, r)
 	}
 
-	qs, w, wc := open()
+	qs, w, wc, pool := open()
 	f := NewFollower(sid, qs, clk)
 	f.SetWAL(w)
 
@@ -192,7 +197,7 @@ func TestFollowerCloseBetweenAppendAndApplyDoesNotDiverge(t *testing.T) {
 	case err := <-closeErr:
 		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("QueueShard.Close did not return")
+		t.Fatal("QueueGroup.Close did not return")
 	}
 
 	require.False(t, ack3.OK)
@@ -201,11 +206,13 @@ func TestFollowerCloseBetweenAppendAndApplyDoesNotDiverge(t *testing.T) {
 	require.False(t, f.ApplyDiverged(), "a clean close must not set the divergence flag")
 	require.False(t, f.NeedsCatchup(), "a clean close must not set needs catch-up")
 	require.NoError(t, wc.Close())
+	require.NoError(t, pool.Close())
 
-	qs2, w2, wc2 := open()
+	qs2, w2, wc2, pool2 := open()
 	t.Cleanup(func() {
 		_ = qs2.Close()
 		_ = wc2.Close()
+		_ = pool2.Close()
 	})
 	_, dur, _, hash := qs2.WALState()
 	require.Equal(t, uint64(3), dur, "record 3 must be in the WAL after reopen")
@@ -223,12 +230,13 @@ func TestFollowerCloseBetweenAppendAndApplyDoesNotDiverge(t *testing.T) {
 		LeaderCommittedLSN: 3,
 	})
 	require.True(t, hb.OK, "commit heartbeat after reopen: %s", hb.ErrMsg)
+	require.NoError(t, w2.PersistCommittedLSN(sid, 3))
 	queueWaitUntil(t, 10*time.Second, func() {
 		clk.Advance(5 * time.Millisecond)
 		qs2.NotifyPersistedCommit()
 	}, func() bool {
 		return qs2.AppliedLSN() == 3 && qs2.LastApplyError() == nil
 	}, "record 3 applies after reopen")
-	require.Equal(t, int64(3), qs2.Table().Stats().BacklogSize)
+	require.Equal(t, int64(3), qs2.GroupStats().BacklogSize)
 	require.False(t, f2.ApplyDiverged())
 }

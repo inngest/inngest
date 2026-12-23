@@ -297,15 +297,9 @@ func TestNodeMemoryBudgetScalingAndValidation(t *testing.T) {
 					require.GreaterOrEqual(t, plan.NodeQueueArenaBudgetBytes, int64(queueR)*MinPerShardQueueArenaBytes)
 					require.GreaterOrEqual(t, plan.PerShardQueueArenaBytes, MinPerShardQueueArenaBytes)
 					require.LessOrEqual(t, plan.PerShardQueueArenaBytes, DefaultPerShardMaxQueueArenaBytes)
-					require.GreaterOrEqual(t, plan.NodeQueueFinalizeBudgetBytes, int64(queueR)*MinPerShardQueueFinalizePoolBytes)
-					require.GreaterOrEqual(t, plan.PerShardQueueFinalizePoolBytes, MinPerShardQueueFinalizePoolBytes)
-					require.LessOrEqual(t, plan.PerShardQueueFinalizePoolBytes, DefaultQueueFinalizePoolPerShardBytes)
-					require.LessOrEqual(t, int64(queueR)*plan.PerShardQueueFinalizePoolBytes, plan.NodeQueueFinalizeBudgetBytes)
 				} else {
 					require.Zero(t, plan.NodeQueueArenaBudgetBytes)
 					require.Zero(t, plan.PerShardQueueArenaBytes)
-					require.Zero(t, plan.NodeQueueFinalizeBudgetBytes)
-					require.Zero(t, plan.PerShardQueueFinalizePoolBytes)
 				}
 				require.GreaterOrEqual(t, plan.PerShardTailMaxBytes, MinPerShardTailBytes)
 				require.LessOrEqual(t, plan.PerShardTailMaxBytes, MaxPerShardTailBytes)
@@ -406,12 +400,10 @@ func TestNodeMemoryBudgetScalingAndValidation(t *testing.T) {
 		require.Equal(t, MinPerShardQueueArenaBytes, qFloor)
 		require.Equal(t, MinPerShardTailBytes, tailFloor)
 
-		// Finalize & staging cap helper honors per-shard floors and ceilings.
-		finCap, stgCap := DerivePerShardFinalizeAndStagingCaps(20*MiB, 24*MiB, 16*MiB, 4, 8)
-		require.Equal(t, int64(5*MiB), finCap)
+		// Staging cap helper honors per-shard floor and ceiling.
+		stgCap := DerivePerShardStagingCap(24*MiB, 8)
 		require.Equal(t, int64(3*MiB), stgCap)
-		finFloor, stgFloor := DerivePerShardFinalizeAndStagingCaps(1*MiB, 1*MiB, 16*MiB, 4, 8)
-		require.Equal(t, MinPerShardQueueFinalizePoolBytes, finFloor)
+		stgFloor := DerivePerShardStagingCap(1*MiB, 8)
 		require.Equal(t, MinPerShardStagingBytes, stgFloor)
 
 		// Zero budgets yield zero caps without panicking.
@@ -419,8 +411,7 @@ func TestNodeMemoryBudgetScalingAndValidation(t *testing.T) {
 		require.Zero(t, r0)
 		require.Zero(t, q0)
 		require.Zero(t, t0)
-		f0, s0 := DerivePerShardFinalizeAndStagingCaps(0, 0, 0, 4, 8)
-		require.Zero(t, f0)
+		s0 := DerivePerShardStagingCap(0, 8)
 		require.Zero(t, s0)
 	})
 
@@ -461,7 +452,7 @@ func TestNodeMemoryBudgetScalingAndValidation(t *testing.T) {
 		shardPlan, err := PlanNodeMemoryBudget(withShards)
 		require.NoError(t, err)
 
-		wantDelta := int64(20+30+40)*GoroutineReservePerPebbleShardBytes + int64(10)*GoroutineReservePerRunShardBytes
+		wantDelta := int64(20+30+40)*GoroutineReservePerPebbleShardBytes + int64(10)*GoroutineReservePerRunShardBytes + shardPlan.NodeQueueArenaBudgetBytes
 		require.Equal(t, wantDelta, shardPlan.GoHeapReservedBytes-basePlan.GoHeapReservedBytes)
 	})
 
@@ -565,7 +556,6 @@ func TestPlanNodeMemoryBudgetRejectsUnderFloorInsteadOfRaising(t *testing.T) {
 	// Verify split floor constants.
 	require.Equal(t, int64(32*MiB), MinPerShardRunArenaBytes)
 	require.Equal(t, int64(4*MiB), MinPerShardQueueArenaBytes)
-	require.Equal(t, int64(1*MiB), MinPerShardQueueFinalizePoolBytes)
 
 	t.Run("64GiB_with_4096_run_replicas_fails_startup", func(t *testing.T) {
 		// 25% of 64 GiB = 16 GiB; 16 GiB / 4096 = 4 MiB < 32 MiB Run floor -> MUST fail!
@@ -615,47 +605,6 @@ func TestPlanNodeMemoryBudgetRejectsUnderFloorInsteadOfRaising(t *testing.T) {
 		require.Equal(t, int64(4*MiB), plan.PerShardQueueArenaBytes)
 	})
 
-	t.Run("queue_finalize_pool_1MiB_floor_and_exact_reservation", func(t *testing.T) {
-		_, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
-			NodeTotalBytes:            16 * GiB,
-			QueueReplicas:             4,
-			QueueFinalizePoolMaxBytes: 2 * MiB, // 512 KiB/shard < 1 MiB floor
-		})
-		require.ErrorIs(t, err, statestore.ErrInvalidArg)
-		require.ErrorContains(t, err, "per-shard queue finalize pool budget")
-
-		plan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
-			NodeTotalBytes:            16 * GiB,
-			QueueReplicas:             4,
-			QueueFinalizePoolMaxBytes: 4 * MiB, // 1 MiB/shard == floor
-		})
-		require.NoError(t, err)
-		require.Equal(t, int64(4*MiB), plan.NodeQueueFinalizeBudgetBytes)
-		require.Equal(t, int64(1*MiB), plan.PerShardQueueFinalizePoolBytes)
-
-		// Default 4 Queue replicas on 64 GiB reserves exact 4 * 16 MiB = 64 MiB.
-		defaultPlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
-			NodeTotalBytes: 64 * GiB,
-			QueueReplicas:  4,
-		})
-		require.NoError(t, err)
-		require.Equal(t, int64(64*MiB), defaultPlan.NodeQueueFinalizeBudgetBytes)
-		require.Equal(t, DefaultQueueFinalizePoolPerShardBytes, defaultPlan.PerShardQueueFinalizePoolBytes)
-		require.Equal(t, defaultPlan.NodeQueueFinalizeBudgetBytes, int64(4)*defaultPlan.PerShardQueueFinalizePoolBytes)
-
-		// 512 Queue replicas on 64 GiB caps node finalize budget at 5% (3.2 GiB)
-		// and derives per-shard <= 16 MiB such that replicas * perShard <= budget.
-		densePlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
-			NodeTotalBytes: 64 * GiB,
-			QueueReplicas:  512,
-		})
-		require.NoError(t, err)
-		require.Equal(t, percentOf(64*GiB, defaultNodeQueueFinalizeBudgetPercent), densePlan.NodeQueueFinalizeBudgetBytes)
-		require.GreaterOrEqual(t, densePlan.PerShardQueueFinalizePoolBytes, MinPerShardQueueFinalizePoolBytes)
-		require.Less(t, densePlan.PerShardQueueFinalizePoolBytes, DefaultQueueFinalizePoolPerShardBytes)
-		require.LessOrEqual(t, int64(512)*densePlan.PerShardQueueFinalizePoolBytes, densePlan.NodeQueueFinalizeBudgetBytes)
-	})
-
 	t.Run("tail_and_staging_1MiB_floor_boundaries", func(t *testing.T) {
 		_, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
 			NodeTotalBytes:      16 * GiB,
@@ -701,10 +650,9 @@ func TestPlanNodeMemoryBudgetJoiningNodeReservesFullNodeBudget(t *testing.T) {
 
 	knownPlan, err := PlanNodeMemoryBudget(base)
 	require.NoError(t, err)
-	// Known 1-replica node caps Run arena to 512 MiB, Queue to 256 MiB, Finalize to 16 MiB.
+	// Known 1-replica node caps Run arena to 512 MiB, Queue to 1 GiB.
 	require.Equal(t, DefaultPerShardMaxRunArenaBytes, knownPlan.NodeRunArenaBudgetBytes)
 	require.Equal(t, DefaultPerShardMaxQueueArenaBytes, knownPlan.NodeQueueArenaBudgetBytes)
-	require.Equal(t, DefaultQueueFinalizePoolPerShardBytes, knownPlan.NodeQueueFinalizeBudgetBytes)
 
 	joiningCfg := base
 	joiningCfg.UnknownReplicaCounts = true
@@ -712,11 +660,11 @@ func TestPlanNodeMemoryBudgetJoiningNodeReservesFullNodeBudget(t *testing.T) {
 	require.NoError(t, err)
 
 	// Joining node without known cluster size MUST reserve full default node percentages
-	// (25% = 16 GiB Run, 15% = 9.6 GiB Queue, 5% = 3.2 GiB Finalize), NOT 512 MiB!
-	require.Equal(t, int64(16*GiB), joiningPlan.NodeRunArenaBudgetBytes)
-	require.Equal(t, percentOf(64*GiB, defaultNodeQueueArenaBudgetPercent), joiningPlan.NodeQueueArenaBudgetBytes)
-	require.Equal(t, percentOf(64*GiB, defaultNodeQueueFinalizeBudgetPercent), joiningPlan.NodeQueueFinalizeBudgetBytes)
-	require.Greater(t, joiningPlan.OffHeapReservedBytes, int64(28*GiB))
+	// (27% Run off-heap, 16% Queue on Go heap), NOT 512 MiB!
+	mixedRatios := NodeOffHeapBudgetRatios(true, true, true, true)
+	require.Equal(t, percentOf(64*GiB, mixedRatios.RunArenaPercent), joiningPlan.NodeRunArenaBudgetBytes)
+	require.Equal(t, percentOf(64*GiB, mixedRatios.QueueArenaPercent), joiningPlan.NodeQueueArenaBudgetBytes)
+	require.Greater(t, joiningPlan.OffHeapReservedBytes, int64(16*GiB))
 	require.Less(t, joiningPlan.RecommendedGoMemLimit, knownPlan.RecommendedGoMemLimit,
 		"joining node GOMEMLIMIT must leave headroom for full off-heap arena reservations")
 	require.LessOrEqual(t, joiningPlan.OffHeapReservedBytes+joiningPlan.RecommendedGoMemLimit, int64(64*GiB))
@@ -726,21 +674,20 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 	// Empty profile yields zero ratios.
 	require.Equal(t, NodeOffHeapRatios{}, NodeOffHeapBudgetRatios(false, false, false, false))
 
-	// Mixed 4-engine node preserves the exact baseline ratios (25/15/5/8/4 = 57%, leaving 8% RunIndex).
+	// Mixed 4-engine node distributes 65% across weights 25/8(RunIndex)/15/8/4 (=60):
+	// RunArena=27, QueueArena=16, KVCache=8, IdemCache=4.
 	mixed := NodeOffHeapBudgetRatios(true, true, true, true)
 	require.Equal(t, NodeOffHeapRatios{
-		RunArenaPercent:      25,
-		QueueArenaPercent:    15,
-		QueueFinalizePercent: 5,
-		KVCachePercent:       8,
-		IdemCachePercent:     4,
+		RunArenaPercent:   27,
+		QueueArenaPercent: 16,
+		KVCachePercent:    8,
+		IdemCachePercent:  4,
 	}, mixed)
 
-	// Dedicated single-role nodes redistribute unused off-heap budget to active pools.
+	// Dedicated single-role nodes redistribute unused budget to active pools.
 	require.Equal(t, NodeOffHeapRatios{
-		QueueArenaPercent:    45,
-		QueueFinalizePercent: 5,
-		KVCachePercent:       15,
+		QueueArenaPercent: 45,
+		KVCachePercent:    15,
 	}, NodeOffHeapBudgetRatios(false, true, false, false))
 
 	require.Equal(t, NodeOffHeapRatios{
@@ -764,9 +711,8 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 
 	// Partial combinations redistribute cleanly.
 	require.Equal(t, NodeOffHeapRatios{
-		QueueArenaPercent:    39,
-		QueueFinalizePercent: 5,
-		KVCachePercent:       20,
+		QueueArenaPercent: 42,
+		KVCachePercent:    22,
 	}, NodeOffHeapBudgetRatios(false, true, true, false))
 
 	require.Equal(t, expectedKVIdem, NodeOffHeapBudgetRatios(false, false, true, true))
@@ -779,8 +725,7 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 
 	// In-memory KV / Queue ColdIndex omit Pebble cache weights.
 	require.Equal(t, NodeOffHeapRatios{
-		QueueArenaPercent:    45,
-		QueueFinalizePercent: 5,
+		QueueArenaPercent: 45,
 	}, NodeOffHeapBudgetRatiosWithEngines(false, true, false, false, false))
 	require.Equal(t, NodeOffHeapRatios{
 		RunArenaPercent: 40,
@@ -794,7 +739,7 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 		hasIdem := mask&8 != 0
 
 		r := NodeOffHeapBudgetRatios(hasRun, hasQueue, hasKV, hasIdem)
-		sum := r.RunArenaPercent + r.QueueArenaPercent + r.QueueFinalizePercent + r.KVCachePercent + r.IdemCachePercent
+		sum := r.RunArenaPercent + r.QueueArenaPercent + r.KVCachePercent + r.IdemCachePercent
 		require.LessOrEqual(t, sum, int64(maxOffHeapReservePercent), "mask=%04b ratios=%+v", mask, r)
 		if hasRun {
 			require.GreaterOrEqual(t, r.RunArenaPercent, int64(defaultNodeRunArenaBudgetPercent))
@@ -808,10 +753,8 @@ func TestNodeOffHeapBudgetRatios(t *testing.T) {
 		if hasQueue {
 			require.GreaterOrEqual(t, r.QueueArenaPercent, int64(defaultNodeQueueArenaBudgetPercent))
 			require.LessOrEqual(t, r.QueueArenaPercent, int64(maxNodeQueueArenaBudgetPercent))
-			require.Equal(t, int64(defaultNodeQueueFinalizeBudgetPercent), r.QueueFinalizePercent)
 		} else {
 			require.Zero(t, r.QueueArenaPercent)
-			require.Zero(t, r.QueueFinalizePercent)
 		}
 		if hasKV || hasQueue {
 			require.Positive(t, r.KVCachePercent)
@@ -846,7 +789,7 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		require.Zero(t, plan.NodeRunArenaBudgetBytes)
 		require.LessOrEqual(t, plan.OffHeapReservedBytes, percentOf(64*GiB, maxOffHeapReservePercent))
 
-		// Joining Queue-only node reserves full 45% Queue arena + 5% finalize + 15% ColdIndex Pebble.
+		// Joining Queue-only node reserves full 45% Queue arena (Go heap) + 15% ColdIndex Pebble.
 		joinPlan, err := PlanNodeMemoryBudget(NodeMemoryBudgetConfig{
 			NodeTotalBytes:       64 * GiB,
 			QueueReplicas:        1,
@@ -855,15 +798,12 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, percentOf(64*GiB, 45), joinPlan.NodeQueueArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 5), joinPlan.NodeQueueFinalizeBudgetBytes)
-		wantJoinOffHeap := percentOf(64*GiB, 45) + percentOf(64*GiB, 5)
+		var wantJoinOffHeap int64
 		if pebbleUsesOffHeapCGO {
-			wantJoinOffHeap += percentOf(64*GiB, 15)
+			wantJoinOffHeap = percentOf(64*GiB, 15)
 		}
 		require.Equal(t, wantJoinOffHeap, joinPlan.OffHeapReservedBytes)
-		if !pebbleUsesOffHeapCGO {
-			require.GreaterOrEqual(t, joinPlan.GoHeapReservedBytes, percentOf(64*GiB, 15))
-		}
+		require.GreaterOrEqual(t, joinPlan.GoHeapReservedBytes, percentOf(64*GiB, 45))
 	})
 
 	t.Run("dedicated_run_only_claims_40_percent_run_arena", func(t *testing.T) {
@@ -939,7 +879,7 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 		require.Equal(t, memKVPlan.NodeTailBudgetBytes/64, memKVPlan.PerShardTailMaxBytes)
 
 		// Run + Queue(mem cold index): neither reserves ColdIndex Pebble weight, giving
-		// RunArena 31% and QueueArena 18% instead of 28%/17%.
+		// RunArena 33% and QueueArena 20%.
 		memColdPlan, err := planNodeMemoryBudget(NodeMemoryBudgetConfig{
 			NodeTotalBytes:        64 * GiB,
 			RunReplicas:           64,
@@ -947,7 +887,7 @@ func TestPlanNodeMemoryBudgetRoleAwareAllocation(t *testing.T) {
 			QueueUsesMemColdIndex: true,
 		}, true)
 		require.NoError(t, err)
-		require.Equal(t, percentOf(64*GiB, 31), memColdPlan.NodeRunArenaBudgetBytes)
-		require.Equal(t, percentOf(64*GiB, 18), memColdPlan.NodeQueueArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 33), memColdPlan.NodeRunArenaBudgetBytes)
+		require.Equal(t, percentOf(64*GiB, 20), memColdPlan.NodeQueueArenaBudgetBytes)
 	})
 }

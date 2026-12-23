@@ -11,7 +11,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/latency"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 )
 
 const (
@@ -1690,7 +1689,7 @@ func (r *binReader) getEnqueueResp() (stqueue.EnqueueResp, error) {
 	return res, nil
 }
 
-func (w *binWriter) putColdLocHint(h coldqueue.ColdLocHint) {
+func (w *binWriter) putColdLocHint(h stqueue.ColdLocHint) {
 	w.putUint32(h.BlockID)
 	w.putUint64(h.BlockEpoch)
 	w.putUint16(h.SlotOrPage)
@@ -1698,8 +1697,8 @@ func (w *binWriter) putColdLocHint(h coldqueue.ColdLocHint) {
 	w.putBool(h.Valid)
 }
 
-func (r *binReader) getColdLocHint() (coldqueue.ColdLocHint, error) {
-	var h coldqueue.ColdLocHint
+func (r *binReader) getColdLocHint() (stqueue.ColdLocHint, error) {
+	var h stqueue.ColdLocHint
 	var err error
 	if h.BlockID, err = r.getUint32(); err != nil {
 		return h, err
@@ -1714,7 +1713,7 @@ func (r *binReader) getColdLocHint() (coldqueue.ColdLocHint, error) {
 	if err != nil {
 		return h, err
 	}
-	h.BlockType = coldqueue.BlockType(bt)
+	h.BlockType = stqueue.BlockType(bt)
 	if h.Valid, err = r.getBool(); err != nil {
 		return h, err
 	}
@@ -1743,7 +1742,7 @@ func (r *binReader) getGroupJobSummary() (stqueue.GroupJobSummary, error) {
 	if err != nil {
 		return s, err
 	}
-	s.PointerHash = coldqueue.PointerHash(ph)
+	s.PointerHash = stqueue.PointerHash(ph)
 	if s.Pointer, err = r.getPointerKey(); err != nil {
 		return s, err
 	}

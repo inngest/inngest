@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"github.com/cockroachdb/pebble/v2"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 )
 
 type memoryPools struct {
@@ -47,13 +46,9 @@ func (n *Node) memoryPools(plan NodeMemoryPlan) memoryPools {
 	n.mu.RUnlock()
 
 	// the shared caches and run index keep their startup caps across mounts.
-	// In Queue v2, the elastic arena is allocated on the Go heap rather than
-	// off-heap, so OffHeapReservedBytes excludes NodeQueueArenaBudgetBytes and
-	// NodeQueueFinalizeBudgetBytes.
+	// Queue's elastic arena is allocated on the Go heap rather than off-heap,
+	// so OffHeapReservedBytes excludes NodeQueueArenaBudgetBytes.
 	fixed := plan.OffHeapReservedBytes - plan.NodeRunArenaBudgetBytes
-	if !plan.QueueV2 {
-		fixed -= plan.NodeQueueArenaBudgetBytes + plan.NodeQueueFinalizeBudgetBytes
-	}
 	index := n.RunIndexBudget()
 	p := memoryPools{mounted: true}
 	p.add(index.LimitBytes(), index.UsedBytes())
@@ -82,27 +77,13 @@ func (n *Node) memoryPools(plan NodeMemoryPlan) memoryPools {
 			stacks += GoroutineReservePerPebbleShardBytes
 		}
 		if ms.kind == ShardKindQueue {
-			if ms.queueGroup != nil {
-				// Queue v2 Arena slabs are allocated on the Go heap, so the Go
-				// runtime already accounts for them inside GOMEMLIMIT; do not
-				// double-count them as off-heap pool capacity.
-				continue
-			}
-			if ms.queue == nil {
+			if ms.queueGroup == nil {
 				return fallback
 			}
-			var bounded bool
-			err := ms.queue.WithTable(func(t *queueengine.Table) error {
-				arena, finalize := t.ArenaMaxBytes(), t.FinalizePoolMaxBytes()
-				bounded = arena > 0 && finalize > 0
-				// unused pages in a mapped slab still need RAM on first write.
-				used := min(t.ArenaMappedBytes(), t.ArenaAllocatedBytes()+t.FinalizePoolAllocatedBytes())
-				p.add(arena+finalize, used)
-				return nil
-			})
-			if err != nil || !bounded {
-				return fallback
-			}
+			// Queue Arena slabs are allocated on the Go heap, so the Go
+			// runtime already accounts for them inside GOMEMLIMIT; do not
+			// double-count them as off-heap pool capacity.
+			continue
 		}
 	}
 	if n.tablePtr.Load() != table {

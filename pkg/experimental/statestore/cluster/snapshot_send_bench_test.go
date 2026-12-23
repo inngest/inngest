@@ -17,10 +17,9 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -288,38 +287,36 @@ func BenchmarkForegroundP99DuringSnapshotSend(b *testing.B) {
 		coord := wal.NewNodeWALCoordinator(w, clk)
 		defer func() { _ = coord.Close() }()
 
-		coldFS, err := sys.NewOSFileStore(filepath.Join(dir, "q-cold"))
-		require.NoError(b, err)
-		coldStore, err := coldqueue.Open(coldqueue.Options{
-			FS:     coldFS,
-			Clock:  clk,
-			SyncIO: true,
-		})
-		require.NoError(b, err)
-		defer func() { _ = coldStore.Close() }()
-
-		coldIdx, err := queueengine.OpenPebbleColdIndex(queueengine.PebbleColdIndexOptions{
-			Dir:           filepath.Join(dir, "q-idx"),
-			FS:            vfs.Default,
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:               filepath.Join(dir, "q-pool"),
+			FS:                vfs.Default,
+			NumDBs:            1,
+			Class:             pebblepool.ClassQueue,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(b, err)
-		defer func() { _ = coldIdx.Close() }()
+		defer func() { _ = pool.Close() }()
 
 		const shardID uint32 = 7102
-		qs, err := OpenQueueShard(QueueShardConfig{
-			ShardID:       shardID,
-			VShard:        coldqueue.VShardID(shardID),
-			Clock:         clk,
-			WAL:           w,
-			WALCoord:      coord,
-			ColdStore:     coldStore,
-			ColdIndex:     coldIdx,
-			ArenaMaxBytes: 16 << 20,
-			DeferApply:    false,
+		const partID partition.PartitionID = 1
+		const epoch partition.OwnershipEpoch = 1
+		qs, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:          shardID,
+			Clock:            clk,
+			WAL:              w,
+			WALCoord:         coord,
+			PebbleDB:         pool.DBForGroup(shardID),
+			PebbleFS:         vfs.Default,
+			SnapshotDir:      filepath.Join(dir, "pebble-snap"),
+			DeferEngineApply: false,
+			ColdLogFSFactory: func(pid partition.PartitionID) (sys.FileStore, error) {
+				return sys.NewOSFileStore(filepath.Join(dir, "q-cold", fmt.Sprintf("part-%d", pid)))
+			},
 		})
 		require.NoError(b, err)
 		defer func() { _ = qs.Close() }()
+		require.NoError(b, syncTestDefaultQueuePartition(qs))
+		qs.Unfence(1)
 
 		var scope stqueue.ScopePath
 		scope.L1[0] = 7
@@ -329,12 +326,12 @@ func BenchmarkForegroundP99DuringSnapshotSend(b *testing.B) {
 		nowMS := clk.NowMS()
 
 		// populate ~24 MiB of incompressible queue items across 6 flush batches so
-		// items spill cleanly into real cold blocks + Pebble ColdIndex SSTs.
+		// items spill cleanly into real coldlog segments + Pebble SSTs.
 		rng := rand.New(rand.NewPCG(7102, 2))
 		payload := make([]byte, 16<<10)
 		for i := range 1536 {
 			fillIncompressible(rng, payload)
-			_, eErr := qs.Table().Enqueue(ctx, stqueue.EnqueueReq{
+			_, eErr := qs.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(fmt.Sprintf("seed-%06d", i)),
@@ -354,7 +351,7 @@ func BenchmarkForegroundP99DuringSnapshotSend(b *testing.B) {
 		fgPayload := make([]byte, 512)
 		fillIncompressible(rng, fgPayload)
 		runForegroundP99DuringSnapshotSend(b, qs, snapLSN, minSnapBytes, func(ctx context.Context, seq uint64) error {
-			_, err := qs.Table().Enqueue(ctx, stqueue.EnqueueReq{
+			_, err := qs.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 				Pointer: ptr,
 				GroupID: gid,
 				ItemID:  []byte(fmt.Sprintf("fg-%08d", seq)),

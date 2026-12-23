@@ -56,11 +56,14 @@ func TestNodePebbleCompactionOptions(t *testing.T) {
 	for _, row := range rows {
 		require.NoError(t, errs[row.ShardID])
 	}
-	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + 1 Queue ColdIndex DB = 6.
-	require.Equal(t, 2+pebblepool.DefaultKVNumDBs, n.pebbleCompactions.Stats().RegisteredDBs)
-	paths := []string{"shard-1/idem", "shard-3/queue-idx"}
+	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + DefaultQueueNumDBs (4) Queue pool DBs.
+	require.Equal(t, 1+pebblepool.DefaultKVNumDBs+pebblepool.DefaultQueueNumDBs, n.pebbleCompactions.Stats().RegisteredDBs)
+	paths := []string{"shard-1/idem"}
 	for i := range pebblepool.DefaultKVNumDBs {
 		paths = append(paths, fmt.Sprintf("kvpool/db-%d", i))
+	}
+	for i := range pebblepool.DefaultQueueNumDBs {
+		paths = append(paths, fmt.Sprintf("queuepool/db-%d", i))
 	}
 	for _, path := range paths {
 		files, err := filepath.Glob(filepath.Join(dir, path, "OPTIONS-*"))
@@ -161,7 +164,6 @@ func TestNodeConfigBudgetAndDiskValidation(t *testing.T) {
 		{name: "negative_node_mem", mutate: func(c *NodeConfig) { c.NodeMemoryTotalBytes = -1 }, substr: "NodeMemoryTotalBytes"},
 		{name: "negative_run_arena_budget", mutate: func(c *NodeConfig) { c.NodeRunArenaBudgetBytes = -1 }, substr: "NodeRunArenaBudgetBytes"},
 		{name: "negative_queue_arena_budget", mutate: func(c *NodeConfig) { c.NodeQueueArenaBudgetBytes = -1 }, substr: "NodeQueueArenaBudgetBytes"},
-		{name: "negative_queue_finalize_budget", mutate: func(c *NodeConfig) { c.NodeQueueFinalizeBudgetBytes = -1 }, substr: "NodeQueueFinalizeBudgetBytes"},
 		{name: "negative_tail_budget", mutate: func(c *NodeConfig) { c.NodeTailBudgetBytes = -1 }, substr: "NodeTailBudgetBytes"},
 		{name: "negative_staging_budget", mutate: func(c *NodeConfig) { c.NodeStagingBudgetBytes = -1 }, substr: "NodeStagingBudgetBytes"},
 		{name: "negative_idem_memtable", mutate: func(c *NodeConfig) { c.IdemPebbleMemTableBytes = -1 }, substr: "IdemPebbleMemTableBytes"},
@@ -278,7 +280,7 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	tbl1 := buildTable(1, []uint32{1}, []uint32{101})
 	require.NoError(t, node.ReconcileTable(ctx, tbl1))
 	require.Equal(t, int64(128<<20), node.lastPerShardRunArenaBytes.Load())
-	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
+	require.Equal(t, int64(16<<20), node.QueueArenaBudget().TotalBytes())
 	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
 	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
 
@@ -286,9 +288,7 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	tbl2 := buildTable(2, []uint32{1, 2}, []uint32{101, 102})
 	require.NoError(t, node.ReconcileTable(ctx, tbl2))
 	require.Equal(t, int64(64<<20), node.lastPerShardRunArenaBytes.Load())
-	for _, qid := range []uint32{101, 102} {
-		require.Equal(t, int64(8<<20), node.QueueShard(qid).ArenaMaxBytes())
-	}
+	require.Equal(t, int64(16<<20), node.QueueArenaBudget().TotalBytes())
 	for _, sid := range []uint32{1, 2, 101, 102} {
 		require.Equal(t, 2<<20, node.Replica(sid).Tail().MaxBytes())
 	}
@@ -298,11 +298,10 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.NoError(t, node.ReconcileTable(ctx, tbl3))
 	require.Equal(t, int64(32<<20), node.lastPerShardRunArenaBytes.Load())
 	for _, qid := range []uint32{101, 102, 103, 104} {
-		require.Equal(t, int64(4<<20), node.QueueShard(qid).ArenaMaxBytes())
 		// Elastic ReadyHub budget shares the node-wide cap (400) with a
 		// clamped floor of 400 / 4 = 100 per shard while retaining full
 		// per-scope (150) and per-L1 (80) caps.
-		hub := node.QueueShard(qid).ReadyHub()
+		hub := node.QueueGroup(qid).ReadyHub()
 		require.Equal(t, 400, hub.MaxEntries())
 		require.Equal(t, 150, hub.MaxEntriesPerScope())
 		require.Equal(t, 80, hub.MaxEntriesPerL1())
@@ -346,9 +345,9 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("initial-run-payload")}, secs.Events)
 
-	// Enqueue and inspect on a tightened Queue shard.
-	qs := node.QueueShard(101)
-	require.NotNil(t, qs)
+	// Enqueue and inspect on a tightened Queue group.
+	qg := node.QueueGroup(101)
+	require.NotNil(t, qg)
 	var groupScope [16]byte
 	binary.BigEndian.PutUint64(groupScope[8:], 42)
 	var groupID [16]byte
@@ -358,32 +357,24 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		BucketVer: 1,
 		BucketID:  1,
 	}
-	var enqLSN uint64
-	err = qs.WithTable(func(qtbl *queueengine.Table) error {
-		resp, enqErr := qtbl.Enqueue(ctx, stqueue.EnqueueReq{
-			Pointer: ptr,
-			ItemID:  []byte("item-tight-1"),
-			GroupID: groupID,
-			AtMS:    nowMS,
-			Payload: []byte("tight-queue-payload"),
-		})
-		if enqErr != nil {
-			return enqErr
-		}
-		enqLSN = resp.LSN
-		return nil
+	enqResp, err := queueGroupEnqueueTestItem(ctx, t, tbl3, qg, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("item-tight-1"),
+		GroupID: groupID,
+		AtMS:    nowMS,
+		Payload: []byte("tight-queue-payload"),
 	})
 	require.NoError(t, err)
-	require.Positive(t, enqLSN)
+	require.Positive(t, enqResp.Seq)
 
 	// unmount back down to 1 Run + 1 Queue shard -> caps expand cleanly.
 	tbl4 := buildTable(4, []uint32{1}, []uint32{101})
 	require.NoError(t, node.ReconcileTable(ctx, tbl4))
 	require.Equal(t, int64(128<<20), node.lastPerShardRunArenaBytes.Load())
-	require.Equal(t, int64(16<<20), node.QueueShard(101).ArenaMaxBytes())
+	require.Equal(t, int64(16<<20), node.QueueArenaBudget().TotalBytes())
 	require.Equal(t, 4<<20, node.Replica(1).Tail().MaxBytes())
 	require.Equal(t, 4<<20, node.Replica(101).Tail().MaxBytes())
-	hub := node.QueueShard(101).ReadyHub()
+	hub := node.QueueGroup(101).ReadyHub()
 	require.Equal(t, 400, hub.MaxEntries())
 	require.Equal(t, 150, hub.MaxEntriesPerScope())
 }
@@ -398,11 +389,10 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 	const addr = "127.0.0.1:19112"
 
 	const (
-		runBudget      int64 = 128 << 20 // 2 Run -> 64 MiB; 1 Run -> 128 MiB
-		queueBudget    int64 = 96 << 20  // 12 Queue -> 8 MiB; 1 Queue -> 96 MiB
-		finalizeBudget int64 = 48 << 20  // 12 Queue -> 4 MiB (< 16 MiB default!); 1 Queue -> 16 MiB
-		tailBudget     int64 = 32 << 20  // 16 total -> 2 MiB; 4 total -> 8 MiB
-		stagingBudget  int64 = 64 << 20  // 16 total -> 4 MiB; 4 total -> 16 MiB
+		runBudget     int64 = 128 << 20 // 2 Run -> 64 MiB; 1 Run -> 128 MiB
+		queueBudget   int64 = 96 << 20  // node-shared Queue arena budget
+		tailBudget    int64 = 32 << 20  // 16 total -> 2 MiB; 4 total -> 8 MiB
+		stagingBudget int64 = 64 << 20  // 16 total -> 4 MiB; 4 total -> 16 MiB
 	)
 
 	node, err := NewNode(NodeConfig{
@@ -431,7 +421,6 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 		NodeMemoryTotalBytes:            64 << 30,
 		NodeRunArenaBudgetBytes:         runBudget,
 		NodeQueueArenaBudgetBytes:       queueBudget,
-		NodeQueueFinalizeBudgetBytes:    finalizeBudget,
 		NodeTailBudgetBytes:             tailBudget,
 		NodeStagingBudgetBytes:          stagingBudget,
 		EngineOpts:                      []engine.Option{engine.WithMaxOverflowBytes(8 << 20)},
@@ -483,11 +472,10 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 	}
 
 	plan := NodeMemoryPlan{
-		NodeRunArenaBudgetBytes:      runBudget,
-		NodeQueueArenaBudgetBytes:    queueBudget,
-		NodeQueueFinalizeBudgetBytes: finalizeBudget,
-		OffHeapReservedBytes:         runBudget + queueBudget + finalizeBudget,
-		GoHeapReservedBytes:          tailBudget + stagingBudget,
+		NodeRunArenaBudgetBytes:   runBudget,
+		NodeQueueArenaBudgetBytes: queueBudget,
+		OffHeapReservedBytes:      runBudget,
+		GoHeapReservedBytes:       queueBudget + tailBudget + stagingBudget,
 	}
 	require.Equal(t, startupPools(plan), node.memoryPools(plan))
 
@@ -508,19 +496,18 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 		require.Equal(t, 2<<20, node.Replica(rid).Tail().MaxBytes())
 	}
 
-	// Queue arena, finalize pool, overlay, tail, and elastic ReadyHub budget at 12 shards.
+	// Queue shared arena, overlay, tail, and elastic ReadyHub budget at 12 shards.
 	require.NotNil(t, node.ReadyHubBudget())
 	require.Equal(t, 12, node.ReadyHubBudget().Stats().RegisteredHubs)
 	require.Equal(t, int64(queueengine.DefaultReadyHubBudgetPerHubFloor), node.ReadyHubBudget().EffectiveFloor())
+	require.Equal(t, queueBudget, node.QueueArenaBudget().TotalBytes())
 	for _, qid := range queueIDs {
-		qs := node.QueueShard(qid)
-		require.NotNil(t, qs)
-		require.Equal(t, int64(8<<20), qs.ArenaMaxBytes())
-		require.Equal(t, int64(4<<20), qs.FinalizePoolMaxBytes())
-		require.Equal(t, int64(4<<20), qs.MaxOverlayBytes())
+		qg := node.QueueGroup(qid)
+		require.NotNil(t, qg)
+		require.Equal(t, int64(4<<20), qg.maxOverlayBytes.Load())
 		require.Equal(t, 2<<20, node.Replica(qid).Tail().MaxBytes())
 
-		hub := qs.ReadyHub()
+		hub := qg.ReadyHub()
 		require.NotNil(t, hub)
 		require.Equal(t, 100_000, hub.MaxEntries())
 		require.Equal(t, 10_000, hub.MaxEntriesPerScope())
@@ -544,19 +531,18 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 
 	pools = node.memoryPools(plan)
 	require.True(t, pools.mounted)
-	require.Equal(t, runBudget+queueBudget+DefaultQueueFinalizePoolPerShardBytes, pools.capacity)
+	require.Equal(t, runBudget, pools.capacity)
 
 	require.Equal(t, int64(128<<20), node.Engine(runIDs[0]).MaxActiveArenaBytes())
 	require.Equal(t, int64(16<<20), node.Engine(runIDs[0]).MaxFollowerStagingBytes())
 	require.Equal(t, 8<<20, node.Replica(runIDs[0]).Tail().MaxBytes())
 
-	qs0 := node.QueueShard(queueIDs[0])
-	require.Equal(t, int64(96<<20), qs0.ArenaMaxBytes())
-	require.Equal(t, DefaultQueueFinalizePoolPerShardBytes, qs0.FinalizePoolMaxBytes())
-	require.Equal(t, int64(16<<20), qs0.MaxOverlayBytes())
+	qg0 := node.QueueGroup(queueIDs[0])
+	require.Equal(t, queueBudget, node.QueueArenaBudget().TotalBytes())
+	require.Equal(t, int64(16<<20), qg0.maxOverlayBytes.Load())
 	require.Equal(t, 8<<20, node.Replica(queueIDs[0]).Tail().MaxBytes())
-	require.Equal(t, 100_000, qs0.ReadyHub().MaxEntries())
-	require.Equal(t, 10_000, qs0.ReadyHub().MaxEntriesPerScope())
+	require.Equal(t, 100_000, qg0.ReadyHub().MaxEntries())
+	require.Equal(t, 10_000, qg0.ReadyHub().MaxEntriesPerScope())
 
 	require.Equal(t, int64(16<<20), node.KVShard(kvIDs[0]).MaxOverlayBytes())
 	require.Equal(t, int64(16<<20), node.KVShard(kvIDs[0]).Table().OverlayBudget())
@@ -636,7 +622,7 @@ func TestRebalanceTightensReadyHubL1BeforeGlobalCap(t *testing.T) {
 	rep1.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
 	require.True(t, rep1.IsOpen())
 
-	qs1 := node.QueueShard(201)
+	qs1 := node.QueueGroup(201)
 	require.NotNil(t, qs1)
 	hub1 := qs1.ReadyHub()
 	require.NotNil(t, hub1)
@@ -691,7 +677,7 @@ func TestRebalanceTightensReadyHubL1BeforeGlobalCap(t *testing.T) {
 	require.NotNil(t, rep2)
 	rep2.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
 	require.True(t, rep2.IsOpen())
-	qs2 := node.QueueShard(202)
+	qs2 := node.QueueGroup(202)
 	require.NotNil(t, qs2)
 	hub2 := qs2.ReadyHub()
 	require.NotNil(t, hub2)

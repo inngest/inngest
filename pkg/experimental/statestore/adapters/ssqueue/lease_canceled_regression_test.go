@@ -16,19 +16,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSSQueueV2_LeaseBehind64CanceledItems verifies B11 end-to-end on a real
+// TestSSQueue_LeaseBehind64CanceledItems verifies B11 end-to-end on a real
 // Queue v2 cluster: Shard.Lease MUST succeed when a live job sits behind >=64
 // canceled items on the same pointer (covering both CancelGroup and CancelItem
 // in hot and cold tiers).
-func TestSSQueueV2_LeaseBehind64CanceledItems(t *testing.T) {
-	tc := newSSQueueV2RF3Cluster(t, 3, 1, 1, 2, 3)
+func TestSSQueue_LeaseBehind64CanceledItems(t *testing.T) {
+	tc := newSSQueueRF3Cluster(t, 3, 1, 1, 2, 3)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	sh, err := ssqueue.NewCluster(
 		ssqueue.NewClusterQueueClient(tc.client),
 		ssqueue.NewClusterKVBackend(tc.client),
-		ssqueue.WithName("ssqueue-v2-lease-behind-canceled"),
+		ssqueue.WithName("ssqueue-lease-behind-canceled"),
 		ssqueue.WithClientID("worker-v2-lease-behind-canceled"),
 		ssqueue.WithClock(tc.clk),
 		ssqueue.WithClaimBatchSize(8),

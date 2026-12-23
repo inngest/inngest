@@ -60,7 +60,6 @@ func TestA15MountQueueGroupSkipsDefaultPartitionWhenNeedsCatchup(t *testing.T) {
 		KVCacheBytes:                32 << 20,
 		KVMinBlockCacheBytes:        4 << 20,
 		KVMemTableBytes:             2 << 20,
-		QueueV2:                     true,
 		QueueUseMemCold:             true,
 		QueueUseMemColdIndex:        true,
 		QueueColdIndexMemTableBytes: 2 << 20,

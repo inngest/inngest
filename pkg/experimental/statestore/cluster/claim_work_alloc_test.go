@@ -73,7 +73,7 @@ func openAllocTestNode(tb testing.TB, numShards int) (*Node, *Table, []uint32, s
 	for time.Now().Before(deadline) {
 		allReady := true
 		for _, sid := range tbl.QueueShardIDs {
-			qs := n.QueueShard(sid)
+			qs := n.QueueGroup(sid)
 			if qs == nil || qs.ReadyHub().IsResyncing() {
 				allReady = false
 				break
@@ -403,6 +403,26 @@ func TestQueueEnqueueBorrowed_WireBufferMutationAfterHandleRPCDoesNotCorruptStor
 	// Simulate immediate pooled TCP receive buffer reuse by clobbering every byte.
 	for i := range reqWire {
 		reqWire[i] = 0xAA
+	}
+
+	// Verify initial Enqueue KeySample was copied intact into bucket telemetry before
+	// CommitLease later drains and recreates the pointer descriptor.
+	qgInit := node.QueueGroup(sid)
+	initPIDs := qgInit.PrimaryPartitionIDs()
+	if len(initPIDs) == 0 {
+		t.Fatalf("no primary partitions on shard %d", sid)
+	}
+	initEp, _ := qgInit.PartitionEpoch(initPIDs[0])
+	initInsp, initOK, initErr := qgInit.InspectBucket(ctx, initPIDs[0], initEp, ptr)
+	if initErr != nil || !initOK {
+		t.Fatalf("InspectBucket(initial %+v) not found (err=%v)", ptr, initErr)
+	}
+	initSamples := map[string]bool{}
+	for _, tk := range initInsp.TopKeys {
+		initSamples[string(tk.KeySample)] = true
+	}
+	if !initSamples[string(wantSample)] {
+		t.Fatalf("expected initial KeySample %q in bucket telemetry TopKeys, got %+v", string(wantSample), initSamples)
 	}
 
 	// Claim the item back and verify every field is completely intact.
@@ -750,15 +770,21 @@ func TestQueueEnqueueBorrowed_WireBufferMutationAfterHandleRPCDoesNotCorruptStor
 	}
 
 	// Verify KeySample values stored in bucket telemetry were also copied intact.
-	insp, ok := node.QueueShard(sid).Table().InspectBucket(ptr)
-	if !ok {
-		t.Fatalf("InspectBucket(%+v) not found", ptr)
+	qg := node.QueueGroup(sid)
+	pids := qg.PrimaryPartitionIDs()
+	if len(pids) == 0 {
+		t.Fatalf("no primary partitions on shard %d", sid)
+	}
+	ep, _ := qg.PartitionEpoch(pids[0])
+	insp, ok, iErr := qg.InspectBucket(ctx, pids[0], ep, ptr)
+	if iErr != nil || !ok {
+		t.Fatalf("InspectBucket(%+v) not found (err=%v)", ptr, iErr)
 	}
 	foundSamples := map[string]bool{}
 	for _, tk := range insp.TopKeys {
 		foundSamples[string(tk.KeySample)] = true
 	}
-	for _, want := range []string{string(wantSample), string(succ1Sample), string(succ2Sample), string(singleSuccSample)} {
+	for _, want := range []string{string(succ1Sample), string(succ2Sample), string(singleSuccSample)} {
 		if !foundSamples[want] {
 			t.Fatalf("expected KeySample %q in bucket telemetry TopKeys, got %+v", want, foundSamples)
 		}

@@ -14,7 +14,6 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
-	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 func testReadyHubPtr(scopeByte byte, bucketID uint64) queue.PointerKey {
@@ -26,6 +25,92 @@ func testReadyHubPtr(scopeByte byte, bucketID uint64) queue.PointerKey {
 		Scope:    queue.ScopePath{L1: l1, L2: l2, L4: l4},
 		BucketID: bucketID,
 	}
+}
+
+// testScopeControl is an in-memory priority resolver helper for ReadyHub tests.
+type testScopeControl struct {
+	mu         sync.RWMutex
+	hasAnyPrio atomic.Bool
+	scopePrios map[scopeKey]scopePriorityEntry
+	ptrPrios   map[queue.PointerKey]scopePriorityEntry
+}
+
+func newScopeControl() *testScopeControl {
+	return &testScopeControl{
+		scopePrios: make(map[scopeKey]scopePriorityEntry),
+		ptrPrios:   make(map[queue.PointerKey]scopePriorityEntry),
+	}
+}
+
+func (sc *testScopeControl) ApplySetPriority(level uint8, scopeID [16]byte, ptr queue.PointerKey, priority uint16, version uint64, explicit bool) bool {
+	var zeroScope [16]byte
+	if level < queue.ScopeLevelL1 || level > queue.ScopeLevelPointer || (level != queue.ScopeLevelPointer && scopeID == zeroScope) {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if level == queue.ScopeLevelPointer {
+		if priority == 0 && (!explicit || version == 0) {
+			delete(sc.ptrPrios, ptr)
+		} else {
+			sc.ptrPrios[ptr] = scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+		}
+	} else {
+		k := scopeKey{level: level, scopeID: scopeID}
+		if priority == 0 && (!explicit || version == 0) {
+			delete(sc.scopePrios, k)
+		} else {
+			sc.scopePrios[k] = scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+		}
+	}
+	sc.hasAnyPrio.Store(len(sc.scopePrios) > 0 || len(sc.ptrPrios) > 0)
+	return true
+}
+
+func (sc *testScopeControl) ResolvePriority(ptr queue.PointerKey) uint16 {
+	if !sc.hasAnyPrio.Load() {
+		return queue.DefaultScopePriority
+	}
+	var zeroScope [16]byte
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	if e, ok := sc.ptrPrios[ptr]; ok && e.priority > 0 {
+		return e.priority
+	}
+	for _, pair := range []struct {
+		lvl uint8
+		id  [16]byte
+	}{
+		{queue.ScopeLevelL4, ptr.Scope.L4},
+		{queue.ScopeLevelL3, ptr.Scope.L3},
+		{queue.ScopeLevelL2, ptr.Scope.L2},
+		{queue.ScopeLevelL1, ptr.Scope.L1},
+	} {
+		if pair.id != zeroScope {
+			if e, ok := sc.scopePrios[scopeKey{level: pair.lvl, scopeID: pair.id}]; ok && e.priority > 0 {
+				return e.priority
+			}
+		}
+	}
+	return queue.DefaultScopePriority
+}
+
+func (sc *testScopeControl) ResolveScopePriority(level uint8, scope queue.ScopePath) uint16 {
+	var zeroScope [16]byte
+	defaultPrio := queue.DefaultScopePriority
+	id := scopeIDAtLevel(scope, level)
+	if level == queue.ScopeLevelL1 && id != zeroScope {
+		defaultPrio = queue.PriorityAccountFree
+	}
+	if !sc.hasAnyPrio.Load() || id == zeroScope {
+		return defaultPrio
+	}
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	if e, ok := sc.scopePrios[scopeKey{level: level, scopeID: id}]; ok && e.priority > 0 {
+		return e.priority
+	}
+	return defaultPrio
 }
 
 func TestReadyHub_EventsSyncAndDeferredRelease(t *testing.T) {
@@ -352,168 +437,6 @@ func TestReadyHub_SetResyncing(t *testing.T) {
 	}
 }
 
-func TestReadyHub_TableSyncReadyHubConcurrent(t *testing.T) {
-	ctx := context.Background()
-	baseTime := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
-	clk := sim.NewSimClock(baseTime)
-	hub := NewReadyHub(clk, 64, 4)
-	defer hub.Close()
-
-	ll := NewLocalLog()
-	tbl, err := NewTable(TableOptions{
-		VShard:   1,
-		Log:      ll,
-		Clock:    clk,
-		Observer: hub,
-	})
-	if err != nil {
-		t.Fatalf("NewTable: %v", err)
-	}
-	defer func() { _ = tbl.Close() }()
-	ll.BindTable(tbl)
-
-	// Set a custom priority override and a paused scope to verify SyncReadyHub
-	// binds ResolvePriority and excludes paused pointers.
-	pausedPtr := testReadyHubPtr(250, 1)
-	if err := tbl.PauseScope(ctx, queue.PauseScopeReq{Level: queue.ScopeLevelL4, ScopeID: pausedPtr.Scope.L4}); err != nil {
-		t.Fatalf("PauseScope: %v", err)
-	}
-	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-		Pointer: pausedPtr,
-		ItemID:  []byte("paused-item"),
-		AtMS:    clk.NowMS(),
-		Payload: []byte("p"),
-	}); err != nil {
-		t.Fatalf("Enqueue paused: %v", err)
-	}
-
-	highPrioScope := testReadyHubPtr(1, 1).Scope.L4
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level:    queue.ScopeLevelL4,
-		ScopeID:  highPrioScope,
-		Priority: 777,
-		Version:  1,
-		Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority: %v", err)
-	}
-
-	const (
-		numWorkers    = 4
-		ptrsPerWorker = 40
-		totalLivePtrs = numWorkers * ptrsPerWorker
-	)
-	expectedPtrs := make(map[queue.PointerKey]struct{}, totalLivePtrs)
-	for w := range numWorkers {
-		for i := range ptrsPerWorker {
-			expectedPtrs[testReadyHubPtr(byte(w+1), uint64(i+1))] = struct{}{}
-		}
-	}
-
-	var stopResync atomic.Bool
-	var resyncCount atomic.Int64
-	var wg sync.WaitGroup
-
-	// Concurrent resync loop: hammers Table.SyncReadyHub(hub) under
-	// coldGateMu [17] -> cmu [18] -> QueueStripe [19] / QueueReady [36]
-	// while writers concurrently enqueue and emit ReadyEvents under cmu [18] -> QueueReady [36].
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for !stopResync.Load() {
-			hub.SetResyncing(true)
-			tbl.SyncReadyHub(hub)
-			hub.SetResyncing(false)
-			resyncCount.Add(1)
-		}
-	}()
-
-	// Concurrent reader/waiter hammering SelectNext + WaitForReadyWithAbort.
-	abortCh := make(chan struct{})
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for !stopResync.Load() {
-			_, _, _, _, ok := hub.SelectNext(clk.NowMS(), 0)
-			if !ok {
-				_ = hub.WaitForReadyWithAbort(ctx, abortCh, 0, 0, 5*time.Millisecond)
-			}
-		}
-	}()
-
-	// Concurrent Enqueue writers across totalLivePtrs distinct pointers.
-	var writeWg sync.WaitGroup
-	errCh := make(chan error, totalLivePtrs)
-	for w := range numWorkers {
-		writeWg.Add(1)
-		go func(worker int) {
-			defer writeWg.Done()
-			for i := range ptrsPerWorker {
-				ptr := testReadyHubPtr(byte(worker+1), uint64(i+1))
-				if _, enqErr := tbl.Enqueue(ctx, queue.EnqueueReq{
-					Pointer: ptr,
-					ItemID:  []byte(fmt.Sprintf("item-%d-%d", worker, i)),
-					AtMS:    clk.NowMS(),
-					Payload: []byte("payload"),
-				}); enqErr != nil {
-					errCh <- enqErr
-					return
-				}
-			}
-		}(w)
-	}
-
-	writeWg.Wait()
-	stopResync.Store(true)
-	close(abortCh)
-	hub.WakeAll()
-	wg.Wait()
-	close(errCh)
-
-	for enqErr := range errCh {
-		t.Fatalf("concurrent Enqueue error: %v", enqErr)
-	}
-	if resyncCount.Load() == 0 {
-		// Ensure at least one SyncReadyHub ran even on very fast runs.
-		tbl.SyncReadyHub(hub)
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after concurrent resync: %v", err)
-	}
-
-	// Verify priority resolver was bound by SyncReadyHub.
-	if got := hub.EffectivePriority(testReadyHubPtr(1, 1)); got != 777 {
-		t.Fatalf("EffectivePriority = %d, want 777", got)
-	}
-
-	// WITHOUT running any extra SyncReadyHub after writers finished, drain all
-	// pointers from hub and prove ZERO ready events were lost and pausedPtr is absent.
-	found := make(map[queue.PointerKey]struct{}, totalLivePtrs)
-	for {
-		ptr, _, _, ver, ok := hub.SelectNext(clk.NowMS(), 0)
-		if !ok {
-			break
-		}
-		if ptr == pausedPtr {
-			t.Fatalf("paused pointer %+v leaked into ReadyHub", ptr)
-		}
-		found[ptr] = struct{}{}
-		if !hub.EvictIfVersion(ptr, ver) {
-			t.Fatalf("EvictIfVersion failed for %+v", ptr)
-		}
-	}
-
-	if len(found) != len(expectedPtrs) {
-		t.Fatalf("ReadyHub has %d pointers after concurrent Enqueue+SyncReadyHub, want %d (lost %d ready events)",
-			len(found), len(expectedPtrs), len(expectedPtrs)-len(found))
-	}
-	for ptr := range expectedPtrs {
-		if _, ok := found[ptr]; !ok {
-			t.Fatalf("missing pointer %+v in ReadyHub after concurrent Enqueue+SyncReadyHub", ptr)
-		}
-	}
-}
-
 func testReadyHubPtrID(scopeID uint32, bucketID uint64) queue.PointerKey {
 	var l1, l2, l4 [16]byte
 	l1[0] = 1
@@ -716,83 +639,6 @@ func TestReadyHub_WeightedDistributionAcrossFullDueSet(t *testing.T) {
 			t.Errorf("tier %d weighted share = %.4f (%d/%d), want %.4f (±0.015)",
 				tier, got, tierPicks[tier], weightedTotal, want)
 		}
-	}
-
-	// Verify out-of-band Table.SetScopePriority immediately updates due Fenwick
-	// weights for already-due scopes (L4, Pointer, and L1 levels).
-	ctx := context.Background()
-	ll := NewLocalLog()
-	tblHub := NewReadyHub(clk, 16, 4)
-	defer tblHub.Close()
-	tbl, err := NewTable(TableOptions{
-		VShard:   1,
-		Log:      ll,
-		Clock:    clk,
-		Observer: tblHub,
-	})
-	if err != nil {
-		t.Fatalf("NewTable: %v", err)
-	}
-	defer func() { _ = tbl.Close() }()
-	ll.BindTable(tbl)
-	tblHub.SetPriorityResolver(tbl.ResolvePriority)
-
-	pA := testReadyHubPtrID(1, 1)
-	pB := testReadyHubPtrID(2, 1)
-	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: pA, ItemID: []byte("a"), AtMS: nowMS - 200, Payload: []byte("p")}); err != nil {
-		t.Fatalf("Enqueue A: %v", err)
-	}
-	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{Pointer: pB, ItemID: []byte("b"), AtMS: nowMS - 100, Payload: []byte("p")}); err != nil {
-		t.Fatalf("Enqueue B: %v", err)
-	}
-	// Promote both into the due Fenwick tree.
-	if _, _, _, _, ok := tblHub.SelectNext(nowMS, 0); !ok {
-		t.Fatal("expected initial SelectNext ok=true")
-	}
-	if err := tblHub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants before SetScopePriority: %v", err)
-	}
-
-	// Boost pB via L4 priority AFTER it is already in dueTree.
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL4, ScopeID: pB.Scope.L4, Priority: 900, Version: 1, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4: %v", err)
-	}
-	if err := tblHub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after SetScopePriority L4: %v", err)
-	}
-
-	bWeighted := 0
-	totalWeighted := 0
-	for range 4000 {
-		seqBefore := tblHub.SelectSeq()
-		gotPtr, _, _, _, ok := tblHub.SelectNext(nowMS, 0)
-		if !ok {
-			t.Fatal("expected SelectNext ok=true")
-		}
-		if seqBefore%queue.EarliestDuePickInterval == 0 {
-			continue
-		}
-		totalWeighted++
-		if gotPtr == pB {
-			bWeighted++
-		}
-	}
-	// Expected pB share: 900 / (100 + 900) = 0.90.
-	gotBShare := float64(bWeighted) / float64(totalWeighted)
-	if math.Abs(gotBShare-0.90) > 0.03 {
-		t.Fatalf("pB weighted share after live SetScopePriority = %.4f (%d/%d), want ~0.90", gotBShare, bWeighted, totalWeighted)
-	}
-
-	// Update L1 priority (affects pA since pB has an L4 override) and verify invariants.
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL1, ScopeID: pA.Scope.L1, Priority: 900, Version: 1, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L1: %v", err)
-	}
-	if err := tblHub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after SetScopePriority L1: %v", err)
 	}
 }
 
@@ -1066,101 +912,6 @@ func TestReadyHub_FenwickDynamicMutationsAndSwapRemove(t *testing.T) {
 	}
 }
 
-func TestReadyHub_OpenShardLiveSetScopePriorityForwardsThroughAdapter(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC))
-	fs := sim.NewSimFS(sim.NewRand(0xBEEF))
-	w, err := wal.Open(fs, wal.WithClock(clk), wal.WithPerShardLSN(true))
-	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
-	}
-	defer func() { _ = w.Close() }()
-
-	hub := NewReadyHub(clk, 16, 4)
-	defer hub.Close()
-
-	sh, err := OpenShard(ctx, ShardOptions{
-		ShardID:  1,
-		VShard:   1,
-		WAL:      w,
-		Clock:    clk,
-		Observer: hub,
-	})
-	if err != nil {
-		t.Fatalf("OpenShard: %v", err)
-	}
-	defer func() { _ = sh.Close() }()
-
-	tbl := sh.Table()
-	if err := tbl.SyncReadyHubErr(hub); err != nil {
-		t.Fatalf("SyncReadyHubErr: %v", err)
-	}
-
-	nowMS := clk.NowMS()
-	pA := testReadyHubPtrID(1, 1)
-	pB := testReadyHubPtrID(2, 1)
-	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-		Pointer: pA,
-		ItemID:  []byte("shard-prio-a"),
-		AtMS:    nowMS - 200,
-		Payload: []byte("a"),
-	}); err != nil {
-		t.Fatalf("Enqueue A: %v", err)
-	}
-	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-		Pointer: pB,
-		ItemID:  []byte("shard-prio-b"),
-		AtMS:    nowMS - 100,
-		Payload: []byte("b"),
-	}); err != nil {
-		t.Fatalf("Enqueue B: %v", err)
-	}
-
-	// Promote both due scopes into dueTree.
-	if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
-		t.Fatal("expected initial SelectNext ok=true")
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants before SetScopePriority: %v", err)
-	}
-
-	// Live SetScopePriority must forward through adapterTableObserver to ReadyHub.
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level:    queue.ScopeLevelL4,
-		ScopeID:  pB.Scope.L4,
-		Priority: 900,
-		Version:  1,
-		Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4: %v", err)
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after live SetScopePriority: %v", err)
-	}
-
-	bWeighted := 0
-	totalWeighted := 0
-	for range 4000 {
-		seqBefore := hub.SelectSeq()
-		gotPtr, _, _, _, ok := hub.SelectNext(nowMS, 0)
-		if !ok {
-			t.Fatal("expected SelectNext ok=true")
-		}
-		if seqBefore%queue.EarliestDuePickInterval == 0 {
-			continue
-		}
-		totalWeighted++
-		if gotPtr == pB {
-			bWeighted++
-		}
-	}
-	// Expected pB share: 900 / (100 + 900) = 0.90.
-	gotBShare := float64(bWeighted) / float64(totalWeighted)
-	if math.Abs(gotBShare-0.90) > 0.03 {
-		t.Fatalf("OpenShard live SetScopePriority: pB weighted share = %.4f (%d/%d), want ~0.90", gotBShare, bWeighted, totalWeighted)
-	}
-}
-
 func BenchmarkReadyHubSelectNext(b *testing.B) {
 	for _, numScopes := range []int{100, 1_000, 10_000} {
 		b.Run(fmt.Sprintf("G=%d", numScopes), func(b *testing.B) {
@@ -1291,224 +1042,6 @@ func TestReadyHub_IntraL4NoScopeCapStarvation(t *testing.T) {
 	gotBeyond := float64(beyondScopeCapWeighted) / float64(weightedTotal)
 	if math.Abs(gotBeyond-wantBeyond) > 0.01 {
 		t.Fatalf("buckets #%d..#%d weighted share = %.4f, want %.4f (±0.01)", scopeCap+1, numBuckets, gotBeyond, wantBeyond)
-	}
-}
-
-func TestReadyHub_IntraL4HeterogeneousPointerPriority(t *testing.T) {
-	ctx := context.Background()
-	baseTime := time.Date(2026, 12, 16, 17, 30, 0, 0, time.UTC)
-	clk := sim.NewSimClock(baseTime)
-	ll := NewLocalLog()
-	hub := NewReadyHub(clk, 0, 16)
-	defer hub.Close()
-
-	tbl, err := NewTable(TableOptions{
-		VShard:   1,
-		Log:      ll,
-		Clock:    clk,
-		Observer: hub,
-	})
-	if err != nil {
-		t.Fatalf("NewTable: %v", err)
-	}
-	defer func() { _ = tbl.Close() }()
-	ll.BindTable(tbl)
-	hub.SetPriorityResolver(tbl.ResolvePriority)
-
-	nowMS := clk.NowMS()
-	const numBuckets = 100
-	ptrs := make([]queue.PointerKey, numBuckets)
-	for i := range numBuckets {
-		ptrs[i] = testReadyHubPtrID(7, uint64(i+1))
-		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: ptrs[i],
-			ItemID:  []byte(fmt.Sprintf("item-%d", i)),
-			AtMS:    nowMS - 100,
-			Payload: []byte("p"),
-		}); err != nil {
-			t.Fatalf("Enqueue %d: %v", i, err)
-		}
-	}
-
-	// Warm up both earliest-due (seq=0) and weighted pick (seq=1) to sync duePtrs.
-	for range 2 {
-		if _, _, _, _, ok := hub.SelectNext(nowMS, 0); !ok {
-			t.Fatal("initial SelectNext returned ok=false")
-		}
-	}
-	l4 := ptrs[0].Scope.L4
-	hub.mu.Lock()
-	g := hub.rawL4Groups[l4].solo
-	if g.ptrs == nil || g.ptrs.totalWeight() != uint64(numBuckets)*uint64(queue.DefaultScopePriority) {
-		hub.mu.Unlock()
-		t.Fatalf("expected initial inner B+Tree totalWeight=%d", uint64(numBuckets)*uint64(queue.DefaultScopePriority))
-	}
-	hub.mu.Unlock()
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants uniform: %v", err)
-	}
-
-	// Edge case: pointer override numerically equal to current default weight,
-	// followed by an L4 priority change must diverge cleanly (ptr[0]=100, others=200).
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelPointer, Pointer: ptrs[0], Priority: queue.DefaultScopePriority, Version: 1, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority ptr[0]=default: %v", err)
-	}
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 200, Version: 1, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4=200: %v", err)
-	}
-	hub.mu.Lock()
-	wantDiverged := uint64(queue.DefaultScopePriority) + uint64(numBuckets-1)*200
-	if gotW := g.ptrs.totalWeight(); gotW != wantDiverged {
-		hub.mu.Unlock()
-		t.Fatalf("after equal-value pointer + L4=200: totalWeight=%d, want %d", gotW, wantDiverged)
-	}
-	hub.mu.Unlock()
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after equal-value pointer + L4 diverge: %v", err)
-	}
-
-	// Reset L4 back to 100 and boost 10 pointers (indices 0..9) to 900.
-	// Expected weights: 10*900 = 9,000 (50%) vs 90*100 = 9,000 (50%).
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 100, Version: 2, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4=100: %v", err)
-	}
-	for i := range 10 {
-		ver := uint64(1)
-		if i == 0 {
-			ver = 2
-		}
-		if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-			Level: queue.ScopeLevelPointer, Pointer: ptrs[i], Priority: 900, Version: ver, Explicit: true,
-		}); err != nil {
-			t.Fatalf("SetScopePriority ptr[%d]=900: %v", i, err)
-		}
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after 10 pointer overrides: %v", err)
-	}
-
-	// Exhaustively verify weighted lookup boundaries across all due entries in g.
-	hub.mu.Lock()
-	var acc uint64
-	g.ptrs.forEach(func(e *readyEntry) bool {
-		lo := acc
-		hi := acc + uint64(e.treeWeight) - 1
-		if got := g.ptrs.findByWeight(lo); got != e {
-			hub.mu.Unlock()
-			t.Fatalf("findByWeight(%d) returned bucket %d, want %d", lo, got.ptr.BucketID, e.ptr.BucketID)
-		}
-		if got := g.ptrs.findByWeight(hi); got != e {
-			hub.mu.Unlock()
-			t.Fatalf("findByWeight(%d) returned bucket %d, want %d", hi, got.ptr.BucketID, e.ptr.BucketID)
-		}
-		acc += uint64(e.treeWeight)
-		return true
-	})
-	if acc != 18_000 || g.ptrs.totalWeight() != 18_000 {
-		hub.mu.Unlock()
-		t.Fatalf("g.ptrs.totalWeight = %d (sum=%d), want 18000", g.ptrs.totalWeight(), acc)
-	}
-	hub.mu.Unlock()
-
-	sampleRatio := func(picks int) (boostedShare float64, minBucketCount int) {
-		counts := make([]int, numBuckets)
-		boosted := 0
-		weighted := 0
-		for range picks {
-			seqBefore := hub.SelectSeq()
-			ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
-			if !ok {
-				t.Fatal("SelectNext returned ok=false")
-			}
-			if seqBefore%queue.EarliestDuePickInterval == 0 {
-				continue
-			}
-			idx := int(ptr.BucketID - 1)
-			counts[idx]++
-			weighted++
-			if idx < 10 {
-				boosted++
-			}
-		}
-		minCount := counts[0]
-		for _, c := range counts[1:] {
-			if c < minCount {
-				minCount = c
-			}
-		}
-		return float64(boosted) / float64(weighted), minCount
-	}
-
-	share, minCnt := sampleRatio(40_000)
-	if math.Abs(share-0.50) > 0.015 {
-		t.Fatalf("boosted share (900 vs 100) = %.4f, want 0.50 (±0.015)", share)
-	}
-	if minCnt == 0 {
-		t.Fatal("some default-priority bucket received 0 picks")
-	}
-
-	// Live L4 priority change to 300: 10*900 = 9,000 (25%) vs 90*300 = 27,000 (75%).
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 300, Version: 3, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4=300: %v", err)
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after L4=300: %v", err)
-	}
-	share, minCnt = sampleRatio(40_000)
-	if math.Abs(share-0.25) > 0.015 {
-		t.Fatalf("boosted share after L4=300 = %.4f, want 0.25 (±0.015)", share)
-	}
-	if minCnt == 0 {
-		t.Fatal("some bucket received 0 picks after L4=300")
-	}
-
-	// Clear all 10 pointer overrides and update L4 priority -> must collapse dueBit back to nil.
-	for i := range 10 {
-		ver := uint64(2)
-		if i == 0 {
-			ver = 3
-		}
-		if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-			Level: queue.ScopeLevelPointer, Pointer: ptrs[i], Priority: 0, Version: ver, Explicit: true,
-		}); err != nil {
-			t.Fatalf("clear pointer override %d: %v", i, err)
-		}
-	}
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL4, ScopeID: l4, Priority: 250, Version: 4, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L4=250: %v", err)
-	}
-	hub.mu.Lock()
-	if gotW := g.ptrs.totalWeight(); gotW != uint64(numBuckets)*250 {
-		hub.mu.Unlock()
-		t.Fatalf("after clearing overrides & L4=250: totalWeight=%d, want %d", gotW, uint64(numBuckets)*250)
-	}
-	hub.mu.Unlock()
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after collapse: %v", err)
-	}
-
-	// L1 priority change and resolver clearing must preserve invariants.
-	if err := tbl.SetScopePriority(ctx, queue.SetScopePriorityReq{
-		Level: queue.ScopeLevelL1, ScopeID: ptrs[0].Scope.L1, Priority: 400, Version: 1, Explicit: true,
-	}); err != nil {
-		t.Fatalf("SetScopePriority L1=400: %v", err)
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after L1=400: %v", err)
-	}
-	hub.SetPriorityResolver(nil)
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after SetPriorityResolver(nil): %v", err)
 	}
 }
 
@@ -2818,234 +2351,6 @@ func TestReadyHub_StrictPerTierPriorityNoDownwardLeakage(t *testing.T) {
 			t.Fatalf("prod share within paying L1 = %.4f (prod=%d preview=%d), want ~%.4f (4:1)", gotProdWithinPay, prodW, previewW, wantProd)
 		}
 	})
-}
-
-func TestTable_PriorityHooksEndToEnd(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Date(2026, 12, 18, 20, 15, 0, 0, time.UTC))
-	ll := NewLocalLog()
-	hub := NewReadyHub(clk, 0, 4)
-	defer hub.Close()
-
-	tbl, err := NewTable(TableOptions{
-		VShard:   1,
-		Log:      ll,
-		Clock:    clk,
-		Observer: hub,
-	})
-	if err != nil {
-		t.Fatalf("NewTable: %v", err)
-	}
-	defer func() { _ = tbl.Close() }()
-	ll.BindTable(tbl)
-	if err := tbl.SyncReadyHubErr(hub); err != nil {
-		t.Fatalf("SyncReadyHubErr: %v", err)
-	}
-
-	makePtr := func(l1, l2, l3, l4 uint32) queue.PointerKey {
-		var s1, s2, s3, s4 [16]byte
-		binary.BigEndian.PutUint32(s1[12:], l1)
-		binary.BigEndian.PutUint32(s2[12:], l2)
-		binary.BigEndian.PutUint32(s3[12:], l3)
-		binary.BigEndian.PutUint32(s4[12:], l4)
-		return queue.PointerKey{
-			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
-			BucketID: 1,
-		}
-	}
-
-	nowMS := clk.NowMS()
-	entProd := makePtr(1, 11, 101, 1001)
-	entPreview := makePtr(1, 12, 102, 1002)
-	freeFn := makePtr(2, 21, 201, 2001)
-
-	for i, p := range []queue.PointerKey{entProd, entPreview, freeFn} {
-		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: p,
-			ItemID:  []byte(fmt.Sprintf("item-%d", i)),
-			AtMS:    nowMS - 10,
-			Payload: []byte("p"),
-		}); err != nil {
-			t.Fatalf("Enqueue %d: %v", i, err)
-		}
-	}
-
-	// Apply recommended priority hooks end-to-end through Table -> ReadyHub.
-	if err := tbl.SetScopePriority(ctx, queue.SetAccountPriorityReq(entProd.Scope.L1, queue.PriorityAccountEnterprise, 1)); err != nil {
-		t.Fatalf("SetAccountPriorityReq enterprise: %v", err)
-	}
-	if err := tbl.SetScopePriority(ctx, queue.SetAccountPriorityReq(freeFn.Scope.L1, queue.PriorityAccountFree, 1)); err != nil {
-		t.Fatalf("SetAccountPriorityReq free: %v", err)
-	}
-	if err := tbl.SetScopePriority(ctx, queue.SetProductionEnvPriorityReq(entProd.Scope.L2, 1)); err != nil {
-		t.Fatalf("SetProductionEnvPriorityReq: %v", err)
-	}
-	if err := tbl.SetScopePriority(ctx, queue.SetPreviewEnvPriorityReq(entPreview.Scope.L2, 1)); err != nil {
-		t.Fatalf("SetPreviewEnvPriorityReq: %v", err)
-	}
-
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants: %v", err)
-	}
-	if got := tbl.ResolveScopePriority(queue.ScopeLevelL1, entProd.Scope); got != queue.PriorityAccountEnterprise {
-		t.Fatalf("ResolveScopePriority(L1, ent) = %d, want %d", got, queue.PriorityAccountEnterprise)
-	}
-	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entProd.Scope); got != queue.PriorityEnvProduction {
-		t.Fatalf("ResolveScopePriority(L2, entProd) = %d, want %d", got, queue.PriorityEnvProduction)
-	}
-	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entPreview.Scope); got != queue.PriorityEnvPreview {
-		t.Fatalf("ResolveScopePriority(L2, entPreview) = %d, want %d", got, queue.PriorityEnvPreview)
-	}
-
-	entProdHits, entPrevHits, freeHits := 0, 0, 0
-	for range 8000 {
-		seq := hub.SelectSeq()
-		p, _, _, _, ok := hub.SelectNext(nowMS, 0)
-		if !ok {
-			t.Fatal("SelectNext returned ok=false")
-		}
-		if seq%queue.EarliestDuePickInterval == 0 {
-			continue
-		}
-		switch p {
-		case entProd:
-			entProdHits++
-		case entPreview:
-			entPrevHits++
-		case freeFn:
-			freeHits++
-		}
-	}
-	entTotal := entProdHits + entPrevHits
-	entShare := float64(entTotal) / float64(entTotal+freeHits)
-	// Enterprise (500) vs Free (150) => 500/650 = 76.92%.
-	wantEntShare := float64(queue.PriorityAccountEnterprise) / float64(queue.PriorityAccountEnterprise+queue.PriorityAccountFree)
-	if math.Abs(entShare-wantEntShare) > 0.025 {
-		t.Fatalf("enterprise weighted share = %.4f, want ~%.4f", entShare, wantEntShare)
-	}
-	prodShare := float64(entProdHits) / float64(entTotal)
-	// Prod (400) vs Preview (100) => 400/500 = 80.00% (4:1).
-	wantProdShare := float64(queue.PriorityEnvProduction) / float64(queue.PriorityEnvProduction+queue.PriorityEnvPreview)
-	if math.Abs(prodShare-wantProdShare) > 0.025 {
-		t.Fatalf("prod weighted share within enterprise = %.4f, want ~%.4f", prodShare, wantProdShare)
-	}
-
-	// Verify tunable PriorityProfile normalization and partial override builders.
-	customProfile := (queue.PriorityProfile{
-		AccountEnterprise: 900,
-		EnvProduction:     800,
-	}).Normalized()
-	if customProfile.AccountEnterprise != 900 ||
-		customProfile.AccountPro != queue.PriorityAccountPro ||
-		customProfile.AccountFree != queue.PriorityAccountFree ||
-		customProfile.EnvProduction != 800 ||
-		customProfile.EnvPreview != queue.PriorityEnvPreview {
-		t.Fatalf("unexpected normalized PriorityProfile: %+v", customProfile)
-	}
-	if err := tbl.SetScopePriority(ctx, customProfile.EnterpriseAccountPriorityReq(entProd.Scope.L1, 2)); err != nil {
-		t.Fatalf("custom EnterpriseAccountPriorityReq: %v", err)
-	}
-	if err := tbl.SetScopePriority(ctx, customProfile.ProductionEnvPriorityReq(entProd.Scope.L2, 2)); err != nil {
-		t.Fatalf("custom ProductionEnvPriorityReq: %v", err)
-	}
-	if got := tbl.ResolveScopePriority(queue.ScopeLevelL1, entProd.Scope); got != 900 {
-		t.Fatalf("custom ResolveScopePriority(L1) = %d, want 900", got)
-	}
-	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entProd.Scope); got != 800 {
-		t.Fatalf("custom ResolveScopePriority(L2) = %d, want 800", got)
-	}
-}
-
-func TestProbeOverflowIntoHub_DRAMPerL1Quota(t *testing.T) {
-	ctx := context.Background()
-	clk := sim.NewSimClock(time.Date(2026, 12, 18, 20, 20, 0, 0, time.UTC))
-	ll := NewLocalLog()
-
-	// Bounded hub with MaxEntries=16, MaxEntriesPerScope=4, MaxEntriesPerL1=4.
-	hub := NewReadyHubWithOptions(ReadyHubOptions{
-		Clock:              clk,
-		MaxEntries:         16,
-		MaxEntriesPerScope: 4,
-		MaxEntriesPerL1:    4,
-	})
-	defer hub.Close()
-
-	tbl, err := NewTable(TableOptions{
-		VShard: 1,
-		Log:    ll,
-		Clock:  clk,
-	})
-	if err != nil {
-		t.Fatalf("NewTable: %v", err)
-	}
-	defer func() { _ = tbl.Close() }()
-	ll.BindTable(tbl)
-
-	makePtr := func(l1, l4 uint32) queue.PointerKey {
-		var s1, s2, s3, s4 [16]byte
-		binary.BigEndian.PutUint32(s1[12:], l1)
-		s2[15] = 1
-		s3[15] = 1
-		binary.BigEndian.PutUint32(s4[12:], l4)
-		return queue.PointerKey{
-			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
-			BucketID: 1,
-		}
-	}
-
-	nowMS := clk.NowMS()
-	// Enqueue 40 distinct L4 functions for whale L1=1 (all individually under MaxEntriesPerScope=4),
-	// followed by 2 functions for small tenant L1=2.
-	for fn := uint32(1); fn <= 40; fn++ {
-		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: makePtr(1, fn),
-			ItemID:  []byte(fmt.Sprintf("whale-%d", fn)),
-			AtMS:    nowMS - 100,
-			Payload: []byte("w"),
-		}); err != nil {
-			t.Fatalf("Enqueue whale %d: %v", fn, err)
-		}
-	}
-	small1 := makePtr(2, 1001)
-	small2 := makePtr(2, 1002)
-	for i, p := range []queue.PointerKey{small1, small2} {
-		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: p,
-			ItemID:  []byte(fmt.Sprintf("small-%d", i)),
-			AtMS:    nowMS - 50,
-			Payload: []byte("s"),
-		}); err != nil {
-			t.Fatalf("Enqueue small %d: %v", i, err)
-		}
-	}
-
-	// Mark hub as DRAM-overflowed with an empty ready set so ProbeOverflowIntoHub
-	// runs a single rotating DRAM pass. Without the per-L1 quota in runDRAMScan,
-	// whale L1=1's 40 distinct L4s would fill all targetDue=8 slots before reaching L1=2.
-	hub.SyncReadyBounded(nil, true, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0)
-	res, err := tbl.ProbeOverflowIntoHub(hub, nowMS, 0, true)
-	if err != nil {
-		t.Fatalf("ProbeOverflowIntoHub: %v", err)
-	}
-	if res.Seeded == 0 {
-		t.Fatal("expected ProbeOverflowIntoHub to seed entries")
-	}
-
-	hub.mu.Lock()
-	_, hasSmall1 := hub.ready[small1]
-	_, hasSmall2 := hub.ready[small2]
-	whaleCount := hub.l1TotalCount[l1GroupKey{id: makePtr(1, 1).Scope.L1}]
-	hub.mu.Unlock()
-	if !hasSmall1 && !hasSmall2 {
-		t.Fatalf("small tenant L1=2 was crowded out of single rotating DRAM probe (whaleCount=%d, foundDue=%d, seeded=%d)",
-			whaleCount, res.FoundDue, res.Seeded)
-	}
-	if whaleCount > 4 {
-		t.Fatalf("whaleCount = %d, exceeds MaxEntriesPerL1=4", whaleCount)
-	}
-	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants: %v", err)
-	}
 }
 
 func TestReadyHub_StrictLevelLocalNoPriorityInversion(t *testing.T) {

@@ -26,8 +26,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
-	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -6350,52 +6348,22 @@ func TestKVShardRuntimePebbleBatchCoalescing(t *testing.T) {
 	}
 }
 
-// TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime verifies B3: foreground
-// Queue Table operations (waitOverlayOutcome) MUST route apply through
-// shard.Runtime (via runtimeApplyDriver.driveRuntimeApplyOnce), advancing
+// TestQueueGroupWaitOverlayOutcomeRoutesThroughRuntime verifies B3: foreground
+// Queue operations MUST route apply through shard.Runtime, advancing
 // Runtime.Watermarks().A and emitting Runtime apply trace events rather than
-// bypassing shard.Runtime via direct Table.drainCommittedLocked.
-func TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime(t *testing.T) {
+// bypassing shard.Runtime.
+func TestQueueGroupWaitOverlayOutcomeRoutesThroughRuntime(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
-	walFS := sim.NewSimFS(sim.NewRand(9321))
-	coldFS := sim.NewSimFS(sim.NewRand(9322))
-	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
 
-	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
-	require.NoError(t, err)
-	wc := wal.NewNodeWALCoordinator(w, clk)
-	defer func() { _ = wc.Close() }()
-
-	coldStore, err := coldqueue.Open(coldqueue.Options{
-		FS:                    coldFS,
-		Clock:                 clk,
-		SyncIO:                true,
-		PromoteThresholdBytes: 4 << 10,
-		MaxStagingBytes:       64 << 10,
+	// DeferEngineApply=false disables the background applier goroutine so ONLY
+	// foreground waitApplied drives shard.Runtime apply.
+	qs, _, _ := openTestQueueGroup(t, clk, 9321, 9321, false, func(c *QueueGroupConfig) {
+		c.DeferEngineApply = false
+		c.CommitTracking = false
+		c.OverlayBytes = 2 << 20
 	})
-	require.NoError(t, err)
-
-	// DeferApply=false disables the background applier goroutine so ONLY
-	// Table.waitOverlayOutcome -> runtimeApplyDriver can drive shard.Runtime apply.
-	qs, err := OpenQueueShard(QueueShardConfig{
-		ShardID:                 9321,
-		VShard:                  coldqueue.VShardID(9321),
-		Clock:                   clk,
-		WALCoord:                wc,
-		ColdStore:               coldStore,
-		ColdIndex:               queueengine.NewMemColdIndex(),
-		DeferApply:              false,
-		CommitTracking:          false,
-		OverlayBytes:            2 << 20,
-		MaxKHot:                 16,
-		MinKHot:                 8,
-		L0SlotMaxBytes:          1024,
-		DefaultProvisionalTTLMS: 2000,
-		DefaultLeaseTTLMS:       5000,
-	})
-	require.NoError(t, err)
-	defer func() { _ = qs.Close() }()
+	qs.Unfence(1)
 
 	var runtimeApplyEvents atomic.Int32
 	qs.Runtime().SetTraceSink(func(ev shard.TraceEvent) {
@@ -6409,7 +6377,7 @@ func TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime(t *testing.T) {
 	ptr := queueTestPtr(1, 1, 9321)
 	var gid [16]byte
 	gid[15] = 1
-	resp, err := qs.Table().Enqueue(ctx, stqueue.EnqueueReq{
+	resp, err := qs.Enqueue(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.EnqueueReq{
 		Pointer: ptr,
 		GroupID: gid,
 		ItemID:  []byte("b3-route-item"),
@@ -6417,15 +6385,14 @@ func TestQueueShardWaitOverlayOutcomeRoutesThroughRuntime(t *testing.T) {
 		Payload: []byte("b3-payload"),
 	})
 	require.NoError(t, err)
-	require.Greater(t, resp.LSN, uint64(0))
+	require.Greater(t, uint64(resp.Seq), uint64(0))
 
-	// If waitOverlayOutcome bypassed runtimeApplyDriver and called
-	// drainCommittedLocked directly, Runtime.Watermarks().A would remain 0 and
-	// zero Runtime apply trace events would be emitted!
-	require.Equal(t, resp.LSN, qs.Runtime().Watermarks().A,
-		"waitOverlayOutcome must advance shard.Runtime applied watermark via runtimeApplyDriver")
+	_, durLSN, _, _ := qs.WALState()
+	require.Greater(t, durLSN, uint64(0))
+	require.Equal(t, durLSN, qs.Runtime().Watermarks().A,
+		"QueueGroup foreground enqueue must advance shard.Runtime applied watermark")
 	require.GreaterOrEqual(t, runtimeApplyEvents.Load(), int32(1),
-		"waitOverlayOutcome must route apply through shard.Runtime and emit ApplyComplete* trace events")
+		"QueueGroup foreground enqueue must route apply through shard.Runtime and emit ApplyComplete* trace events")
 }
 
 type twoPhasePinSpyBackend struct {

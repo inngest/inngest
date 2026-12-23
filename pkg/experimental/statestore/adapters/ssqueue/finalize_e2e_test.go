@@ -124,19 +124,15 @@ func newSSQueueFinalizeProdCluster(t *testing.T, arenaMaxBytes int64) *ssqueueTC
 			ReportInterval:              reportInterval,
 			KeyTTL:                      24 * time.Hour,
 			ClaimTTL:                    24 * time.Hour,
-			KVCacheBytes:                64 << 20,
+			KVCacheBytes:                96 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
 			KVPebblePoolDBs:             2,
-			QueueUseMemCold:             false, // real ODirectFIFOWheelStore
-			QueueUseMemColdIndex:        false, // real PebbleColdIndex
+			QueueUseMemCold:             false,
+			QueueUseMemColdIndex:        false,
 			QueueColdIndexMemTableBytes: 4 << 20,
-			QueueTableOpts: func(_ uint32) queueengine.TableOptions {
-				return queueengine.TableOptions{
-					OverlayBytes:  4 << 20,
-					ArenaMaxBytes: arenaMaxBytes,
-				}
-			},
+			QueueOverlayBytes:           4 << 20,
+			QueueArenaMaxBytes:          arenaMaxBytes,
 			QueueLeaderInterval:        50 * time.Millisecond,
 			QueueMaintInterval:         250 * time.Millisecond,
 			KVCommitPersistInterval:    25 * time.Millisecond,

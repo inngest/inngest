@@ -790,7 +790,7 @@ func TestQueueLeaseOpsAcrossLivePartitionMove(t *testing.T) {
 //  3. Node Queue v2 handlers consult authoritative local QueueGroup partition
 //     state BEFORE cached node table routing so a stale node table never
 //     mis-rejects a locally owned partition or hides a local freeze/reclaim.
-func TestNodeQueueV2FrozenRetryBudgetAndStaleNodeTable(t *testing.T) {
+func TestNodeQueueFrozenRetryBudgetAndStaleNodeTable(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("FrozenRetryBudgetExceedsMaxRetriesAndRedirects", func(t *testing.T) {
@@ -1125,7 +1125,7 @@ func TestNodeQueueV2FrozenRetryBudgetAndStaleNodeTable(t *testing.T) {
 // hosting 0 active partitions (after all partitions migrated away) handles
 // Cancel*, ParkBucket, WakeGroup, MutateItemByID, and Scavenge cleanly without
 // returning ErrPartNotFound.
-func TestNodeQueueV2DrainingZeroPartitionPrimaryGroup(t *testing.T) {
+func TestNodeQueueDrainingZeroPartitionPrimaryGroup(t *testing.T) {
 	ctx := context.Background()
 	clk := newOffsetWallClock()
 	tc := newQueueV2TCPCluster(t, queueV2TCPClusterOpts{
@@ -1348,7 +1348,7 @@ func TestNodeQueueV2DrainingZeroPartitionPrimaryGroup(t *testing.T) {
 // runQueueGroupMaintTick still runs RunColdGC to recycle dead segments when
 // UnhealthyError reports recoverable space pressure (ENOSPC/EDQUOT), while
 // continuing to skip non-space-pressure fatal unhealthy errors.
-func TestNodeQueueV2MaintTickRunsGCUnderRecoverableSpacePressure(t *testing.T) {
+func TestNodeQueueMaintTickRunsGCUnderRecoverableSpacePressure(t *testing.T) {
 	ctx := context.Background()
 	clk := newOffsetWallClock()
 	tc := newQueueV2TCPCluster(t, queueV2TCPClusterOpts{
@@ -1418,7 +1418,7 @@ func TestNodeQueueV2MaintTickRunsGCUnderRecoverableSpacePressure(t *testing.T) {
 	priNode.queueMaintDirty.MarkDirty(sid)
 	priNode.runQueueMaintPass(ctx)
 	require.Equal(t, beforeVisits+1, priNode.queueMaintVisitedShards.Load(), "maint pass must not skip recoverable ENOSPC")
-	vm := qg.V2MetricsSnapshot()
+	vm := qg.MetricsSnapshot()
 	require.Greater(t, vm.ColdLogRecycledTotal, uint64(0), "RunColdGC must recycle dead segments under recoverable ENOSPC")
 
 	// Non-space-pressure fatal unhealthy error on shard 1 must still be skipped
