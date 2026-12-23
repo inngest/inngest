@@ -129,13 +129,16 @@ describe('createThreadReader', () => {
 
 describe('runsOfThread', () => {
   const id = (n: number) => `01MAHRC80N9JWRJTXCC2GJ8DA${n}`;
-  const row = (n: number, thread_key: string) => ({ id: id(n), thread_key } as ThreadRunRow);
+  const row = (n: number, function_slug: string, thread_key: string) =>
+    ({ id: id(n), function_slug, thread_key } as ThreadRunRow);
   const child = `app/enrichment:${id(1)}.0.tag.app%2Flead`;
   const rows = [
-    row(1, 'conv'),
-    row(2, child),
-    row(3, `app/helper:${id(2)}.1.tag.app%2Fenrichment`),
-    row(4, `app/support:${id(1)}.2.tag.app%2Flead`),
+    row(1, 'app-lead', 'conv'),
+    row(2, 'app-enrichment', child),
+    row(3, 'app-helper', `app/helper:${id(2)}.1.tag.app%2Fenrichment`),
+    row(4, 'app-support', `app/support:${id(1)}.2.tag.app%2Flead`),
+    // Woken by the child's reply.
+    row(5, 'app-lead', child),
   ];
 
   it('keeps the whole conversation when opened by its own key', () => {

@@ -32,7 +32,11 @@ const time = (value: string | number | null): number =>
 // by its own key keeps its runs and those of the threads it went on to start.
 export function runsOfThread(key: string, root: string | undefined, rows: ThreadRunRow[]) {
   if (root === undefined || root === key) return rows;
-  const kept = new Set(rows.filter((row) => row.thread_key === key).map((row) => row.id));
+  // The agent that asked is woken by the reply under this key too, but that run
+  // is not part of this thread.
+  const slug = key.split(':')[0]?.replace('/', '-');
+  const own = rows.filter((row) => row.thread_key === key && row.function_slug === slug);
+  const kept = new Set(own.map((row) => row.id));
   for (let size = -1; size !== kept.size; ) {
     size = kept.size;
     for (const row of rows) {
