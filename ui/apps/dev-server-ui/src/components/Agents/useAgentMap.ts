@@ -3,6 +3,7 @@ import type { ThreadFilters } from '@inngest/components/Agents/threadsQuery';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { agentMapSql, toAgentMap, type AgentMapRow } from './agentMapQuery';
+import { ifChanged } from './ifChanged';
 import { queryInsights } from './insights';
 
 // Whom the agent asked and what it called in the threads its page lists, for
@@ -10,12 +11,14 @@ import { queryInsights } from './insights';
 export function useAgentMap(filters: ThreadFilters, name: string) {
   return useQuery({
     queryKey: ['agents', 'map', filters],
-    queryFn: async () =>
-      (
-        await Promise.all(
-          agentMapSql(filters).map((sql) => queryInsights<AgentMapRow>(sql)),
-        )
-      ).flat(),
+    queryFn: (context) =>
+      ifChanged(context, async () =>
+        (
+          await Promise.all(
+            agentMapSql(filters).map((sql) => queryInsights<AgentMapRow>(sql)),
+          )
+        ).flat(),
+      ),
     select: (rows): AgentMapData =>
       toAgentMap(rows, { functionSlug: filters.agent, name }, filters),
     // Another filter keeps the last answer up. Another agent's does not.

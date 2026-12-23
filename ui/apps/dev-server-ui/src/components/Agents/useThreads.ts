@@ -20,52 +20,61 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useRouterState } from '@tanstack/react-router';
 import { useLayoutEffect, useState } from 'react';
 
+import { ifChanged } from './ifChanged';
 import { queryInsights } from './insights';
 
 export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
   return useQuery({
     queryKey: ['agents', 'threads', filters, sort],
-    queryFn: async (): Promise<{
-      threads: ThreadSummary[];
-      totals: ThreadTotals;
-    }> => {
-      const now = Date.now();
-      const scope = devServerThreadsScope;
-      // An agent's page shows no cards, so nothing there needs the total cost.
-      const own = filters.includeAsked;
-      const [rows, totals, totalCost] = await Promise.all([
-        queryInsights<ThreadsRow>(threadsSql(scope, filters, sort, now)),
-        queryInsights<ThreadTotalsRow>(threadTotalsSql(scope, filters, now)),
-        // Cost reads step output as JSON; the list stands without it.
-        own
-          ? []
-          : queryInsights<{ cost_usd: number }>(
-              totalCostSql(scope, filters, now),
-            ).catch(() => []),
-      ]);
-      // A thread another agent started is read by its own key, the rest whole.
-      const read = async (asked: boolean) => {
-        const keys = rows
-          .filter((row) => Boolean(row.parent_thread) === asked)
-          .map((row) => row.thread);
-        if (keys.length === 0) return [[], []] as const;
-        return Promise.all([
-          queryInsights<ThreadToolsRow>(threadToolCallsSql(scope, keys, asked)),
-          queryInsights<ThreadCostRow>(threadCostSql(scope, keys, asked)).catch(
-            () => [],
-          ),
-        ]);
-      };
-      const [whole, asked] = await Promise.all([read(false), read(true)]);
-      return {
-        threads: toThreadSummaries(
-          rows,
-          [...whole[0], ...asked[0]],
-          [...whole[1], ...asked[1]],
-        ),
-        totals: toThreadTotals(totals[0], totalCost[0]?.cost_usd),
-      };
-    },
+    queryFn: (context) =>
+      ifChanged(
+        context,
+        async (): Promise<{
+          threads: ThreadSummary[];
+          totals: ThreadTotals;
+        }> => {
+          const now = Date.now();
+          const scope = devServerThreadsScope;
+          // An agent's page shows no cards, so nothing there needs the total cost.
+          const own = filters.includeAsked;
+          const [rows, totals, totalCost] = await Promise.all([
+            queryInsights<ThreadsRow>(threadsSql(scope, filters, sort, now)),
+            queryInsights<ThreadTotalsRow>(
+              threadTotalsSql(scope, filters, now),
+            ),
+            // Cost reads step output as JSON; the list stands without it.
+            own
+              ? []
+              : queryInsights<{ cost_usd: number }>(
+                  totalCostSql(scope, filters, now),
+                ).catch(() => []),
+          ]);
+          // A thread another agent started is read by its own key, the rest whole.
+          const read = async (asked: boolean) => {
+            const keys = rows
+              .filter((row) => Boolean(row.parent_thread) === asked)
+              .map((row) => row.thread);
+            if (keys.length === 0) return [[], []] as const;
+            return Promise.all([
+              queryInsights<ThreadToolsRow>(
+                threadToolCallsSql(scope, keys, asked),
+              ),
+              queryInsights<ThreadCostRow>(
+                threadCostSql(scope, keys, asked),
+              ).catch(() => []),
+            ]);
+          };
+          const [whole, asked] = await Promise.all([read(false), read(true)]);
+          return {
+            threads: toThreadSummaries(
+              rows,
+              [...whole[0], ...asked[0]],
+              [...whole[1], ...asked[1]],
+            ),
+            totals: toThreadTotals(totals[0], totalCost[0]?.cost_usd),
+          };
+        },
+      ),
     placeholderData: keepPreviousData,
     refetchInterval: 2000,
     retry: false,

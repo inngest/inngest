@@ -21,6 +21,7 @@ import {
 } from '@tanstack/react-query';
 
 import { client } from '@/store/baseApi';
+import { ifChanged } from './ifChanged';
 import { queryInsights } from './insights';
 
 const functionsQuery = `
@@ -193,15 +194,16 @@ const emptyStats: AgentStats = {
 export function useThreadTotals(time: string) {
   return useQuery({
     queryKey: ['agents', 'thread-totals', time],
-    queryFn: async (): Promise<ThreadTotals> => {
-      const rows = await queryInsights<ThreadTotalsRow>(
-        threadTotalsSql(devServerThreadsScope, {
-          ...defaultThreadFilters,
-          time,
-        }),
-      );
-      return toThreadTotals(rows[0]);
-    },
+    queryFn: (context) =>
+      ifChanged(context, async (): Promise<ThreadTotals> => {
+        const rows = await queryInsights<ThreadTotalsRow>(
+          threadTotalsSql(devServerThreadsScope, {
+            ...defaultThreadFilters,
+            time,
+          }),
+        );
+        return toThreadTotals(rows[0]);
+      }),
     placeholderData: keepPreviousData,
     refetchInterval: 5000,
     retry: false,
@@ -216,50 +218,59 @@ export function useAgents(time = '') {
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: ['agents', 'list', time],
-    queryFn: async (): Promise<ListedAgent[]> => {
-      const now = Date.now();
-      const [{ functions }, stats, threads, steps, costs] = await Promise.all([
-        client.request<FunctionsResult>(functionsQuery),
-        queryInsights<StatsRow>(statsSql(time, now)),
-        queryInsights<{ lead_agent: string; threads: number }>(
-          agentThreadsSql(devServerThreadsScope, time, now),
-        ),
-        queryInsights<StepsRow>(stepsSql(time, now)),
-        // Cost reads step output as JSON; the list stands without it.
-        queryInsights<{ fn: string; cost_usd: number }>(
-          costSql(time, now),
-        ).catch(() => []),
-      ]);
-      const costBySlug = new Map(
-        costs.map((row) => [row.fn, Number(row.cost_usd) || undefined]),
+    queryFn: async (context) => {
+      // Syncing an app records no run.
+      const { functions } = await client.request<FunctionsResult>(
+        functionsQuery,
       );
-      const threadsBySlug = new Map(
-        threads.map((row) => [row.lead_agent, Number(row.threads)]),
-      );
-      const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
-      const bySlug = new Map<string, AgentStats>(
-        stats.map((row) => [
-          row.function_slug,
-          {
-            threads: threadsBySlug.get(row.function_slug) ?? 0,
-            runs: Number(row.runs),
-            failedRuns: Number(row.failed_runs),
-            toolCalls: Number(
-              stepsBySlug.get(row.function_slug)?.tool_calls ?? 0,
+      return ifChanged(
+        context,
+        async (): Promise<ListedAgent[]> => {
+          const now = Date.now();
+          const [stats, threads, steps, costs] = await Promise.all([
+            queryInsights<StatsRow>(statsSql(time, now)),
+            queryInsights<{ lead_agent: string; threads: number }>(
+              agentThreadsSql(devServerThreadsScope, time, now),
             ),
-            avgModelMs:
-              stepsBySlug.get(row.function_slug)?.model_ms == null
-                ? null
-                : Number(stepsBySlug.get(row.function_slug)?.model_ms),
-            lastActivityAt: row.last_activity_at ?? null,
-          },
-        ]),
+            queryInsights<StepsRow>(stepsSql(time, now)),
+            // Cost reads step output as JSON; the list stands without it.
+            queryInsights<{ fn: string; cost_usd: number }>(
+              costSql(time, now),
+            ).catch(() => []),
+          ]);
+          const costBySlug = new Map(
+            costs.map((row) => [row.fn, Number(row.cost_usd) || undefined]),
+          );
+          const threadsBySlug = new Map(
+            threads.map((row) => [row.lead_agent, Number(row.threads)]),
+          );
+          const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
+          const bySlug = new Map<string, AgentStats>(
+            stats.map((row) => [
+              row.function_slug,
+              {
+                threads: threadsBySlug.get(row.function_slug) ?? 0,
+                runs: Number(row.runs),
+                failedRuns: Number(row.failed_runs),
+                toolCalls: Number(
+                  stepsBySlug.get(row.function_slug)?.tool_calls ?? 0,
+                ),
+                avgModelMs:
+                  stepsBySlug.get(row.function_slug)?.model_ms == null
+                    ? null
+                    : Number(stepsBySlug.get(row.function_slug)?.model_ms),
+                lastActivityAt: row.last_activity_at ?? null,
+              },
+            ]),
+          );
+          return parseAgents(functions).map((agent) => ({
+            ...agent,
+            ...(bySlug.get(agent.slug) ?? emptyStats),
+            costUsd: costBySlug.get(agent.slug),
+          }));
+        },
+        JSON.stringify(functions),
       );
-      return parseAgents(functions).map((agent) => ({
-        ...agent,
-        ...(bySlug.get(agent.slug) ?? emptyStats),
-        costUsd: costBySlug.get(agent.slug),
-      }));
     },
     // A page opened from another list already knows its agents: no blank frame.
     placeholderData: (previous) =>

@@ -22,6 +22,7 @@ import {
 import type { ThreadStatus } from '@inngest/components/Agents/types';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
+import { ifChanged } from './ifChanged';
 import { queryInsights } from './insights';
 
 const windowMs: Record<string, number> = {
@@ -88,39 +89,40 @@ export function useAgentOverview(
 ) {
   return useQuery({
     queryKey: ['agents', 'overview', filters, address, full],
-    queryFn: async (): Promise<AgentOverviewData> => {
-      const now = Date.now();
-      // Attention follows a status filter that can match it.
-      const attention =
-        filters.status === ''
-          ? 'Attention'
-          : ['Attention', 'Failed', 'Cancelled'].includes(filters.status)
-          ? filters.status
-          : undefined;
-      const [totals, recent, needy, cost, helpers] = await Promise.all([
-        counts(filters, now),
-        full ? rows(filters, now) : [],
-        attention ? rows({ ...filters, status: attention }, now) : [],
-        // Cost reads step output as JSON; the page stands without it.
-        full
-          ? queryInsights<{ cost_usd: number | null }>(
-              overviewCostSql(scope, filters, now),
-            ).catch(() => [])
-          : [],
-        full && address
-          ? queryInsights<{ function_slug: string }>(
-              helpersSql(address, filters.time, now),
-            )
-          : [],
-      ]);
-      return {
-        ...totals,
-        recent,
-        attention: needy,
-        helpers: helpers.map((row) => row.function_slug),
-        costUsd: Number(cost[0]?.cost_usd) || undefined,
-      };
-    },
+    queryFn: (context) =>
+      ifChanged(context, async (): Promise<AgentOverviewData> => {
+        const now = Date.now();
+        // Attention follows a status filter that can match it.
+        const attention =
+          filters.status === ''
+            ? 'Attention'
+            : ['Attention', 'Failed', 'Cancelled'].includes(filters.status)
+            ? filters.status
+            : undefined;
+        const [totals, recent, needy, cost, helpers] = await Promise.all([
+          counts(filters, now),
+          full ? rows(filters, now) : [],
+          attention ? rows({ ...filters, status: attention }, now) : [],
+          // Cost reads step output as JSON; the page stands without it.
+          full
+            ? queryInsights<{ cost_usd: number | null }>(
+                overviewCostSql(scope, filters, now),
+              ).catch(() => [])
+            : [],
+          full && address
+            ? queryInsights<{ function_slug: string }>(
+                helpersSql(address, filters.time, now),
+              )
+            : [],
+        ]);
+        return {
+          ...totals,
+          recent,
+          attention: needy,
+          helpers: helpers.map((row) => row.function_slug),
+          costUsd: Number(cost[0]?.cost_usd) || undefined,
+        };
+      }),
     enabled,
     // Another filter keeps the last answer up. Another agent's does not, nor
     // do the header's bare counts stand in for the whole page.
