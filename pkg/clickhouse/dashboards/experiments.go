@@ -234,7 +234,8 @@ attributed_emissions AS (
     sc.span_id AS span_id,
     sc.kind AS kind,
     sc.created_at AS created_at,
-    sc.raw AS raw
+    sc.raw AS raw,
+    JSONExtractString(sc.raw, 'experiment') != '' AS is_explicit
   FROM base AS sc
   INNER JOIN experiments AS e USING (run_id, span_id)
   WHERE sc.kind != 'experiment'
@@ -259,7 +260,7 @@ attributed_emissions AS (
 latest_scores AS (
   SELECT run_id, span_id, kind, created_at, raw
   FROM attributed_emissions
-  ORDER BY created_at DESC, raw DESC
+  ORDER BY is_explicit DESC, created_at DESC, raw DESC
   LIMIT 1 BY run_id, span_id, kind
 ),
 raw_scores AS (

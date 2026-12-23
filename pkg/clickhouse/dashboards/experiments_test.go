@@ -479,6 +479,9 @@ func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) 
 	emit("experiment", map[string]any{"name": "exp-b", "variant": "vb"}, 4*time.Microsecond)
 	emit("score.accuracy", map[string]any{"value": 0.2, "experiment": "exp-b"}, 5*time.Microsecond)
 	emit("score.only_b", map[string]any{"value": 20, "experiment": "exp-b"}, 6*time.Microsecond)
+	// A later unlabelled run-level score with the same key must never overwrite
+	// an explicitly attributed experiment score.
+	emit("score.accuracy", map[string]any{"value": 0.01}, 7*time.Microsecond)
 
 	require.Equal(t, []dashboards.ExperimentVariant{{
 		Name: "va", RunCount: 1,
