@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/inngest/inngest/pkg/config"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/pubsub"
@@ -41,6 +42,11 @@ type APIServiceOptions struct {
 	RequireKeys bool
 
 	Logger logger.Logger
+
+	// Events, when set, stores each accepted event before it is published.
+	// HTTP 200 then means the event row exists even if the process dies
+	// before the runner handles the in-memory message.
+	Events cqrs.Manager
 }
 
 // NewServer creates the HTTP server of the event API, with every mount in
@@ -50,6 +56,7 @@ func NewServer(ctx context.Context, opts APIServiceOptions) (*Server, error) {
 	s := &Server{
 		config: opts.Config,
 		log:    opts.Logger,
+		events: opts.Events,
 	}
 
 	api, err := NewAPI(Options{
@@ -85,6 +92,7 @@ type Server struct {
 	api       *API
 	publisher pubsub.Publisher
 	log       logger.Logger
+	events    cqrs.Manager
 }
 
 // Run serves HTTP until ctx is done.
@@ -128,6 +136,14 @@ func (a *Server) handleEvent(
 		"event", trackedEvent.GetEvent(),
 	)
 
+	if a.events != nil {
+		if err := a.events.InsertEvent(ctx, cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())); err != nil {
+			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			span.SetStatus(codes.Error, err.Error())
+			return "", err
+		}
+	}
+
 	carrier := itrace.NewTraceCarrier()
 	itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 
@@ -145,6 +161,12 @@ func (a *Server) handleEvent(
 	)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
+		if a.events != nil {
+			// The row is already durable. Acknowledge the sender so a retry
+			// does not mint a second internal ID for the same request.
+			l.Error("error publishing persisted event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			return trackedEvent.GetInternalID().String(), nil
+		}
 	}
 
 	return trackedEvent.GetInternalID().String(), err

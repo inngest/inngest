@@ -190,6 +190,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Mounts:         mounts,
 		LocalEventKeys: p.Opts.EventKeys,
 		Logger:         p.Log,
+		Events:         p.CQRS,
 	})
 	if err != nil {
 		return servicefx.Task{}, err

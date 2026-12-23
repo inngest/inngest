@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -1624,6 +1625,12 @@ func (w wrapper) UpdateFunctionConfig(ctx context.Context, arg cqrs.UpdateFuncti
 //
 
 func (w wrapper) InsertEvent(ctx context.Context, e cqrs.Event) error {
+	if _, err := w.q.GetEventByInternalID(ctx, e.ID); err == nil {
+		return nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
 	data, err := json.Marshal(e.EventData)
 	if err != nil {
 		return err

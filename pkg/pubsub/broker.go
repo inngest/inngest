@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/inngest/inngest/pkg/config"
 	"github.com/inngest/inngest/pkg/logger"
@@ -27,11 +28,12 @@ func NewSubscriber(ctx context.Context, c config.MessagingService) (Subscriber, 
 
 func NewPublishSubscriber(ctx context.Context, c config.MessagingService) (PublishSubscriber, error) {
 	b := &broker{
-		conf:   c,
-		topics: map[string]*pubsub.Topic{},
-		tl:     &sync.RWMutex{},
-		mux:    pubsub.DefaultURLMux(),
-		log:    logger.StdlibLogger(ctx),
+		conf:          c,
+		topics:        map[string]*pubsub.Topic{},
+		subscriptions: map[string]*pubsub.Subscription{},
+		tl:            &sync.RWMutex{},
+		mux:           pubsub.DefaultURLMux(),
+		log:           logger.StdlibLogger(ctx),
 	}
 	return b, nil
 }
@@ -42,6 +44,9 @@ type broker struct {
 	conf config.MessagingService
 	// topics stores a list of opened topics.
 	topics map[string]*pubsub.Topic
+	// subscriptions stores opened subscriptions so a topic can accept
+	// messages before SubscribeN starts receiving.
+	subscriptions map[string]*pubsub.Subscription
 	// tl locks topics within the broker.
 	tl *sync.RWMutex
 	// mux is the concrete mux router which each implementation is registered
@@ -90,17 +95,49 @@ func (b *broker) Subscribe(ctx context.Context, topic string, run PerformFunc) e
 	return b.SubscribeN(ctx, topic, run, 1)
 }
 
-// Subscribe subscribes to the given topic and runs the passed function each time
-// an event is received.  It blocks until the given context is cancelled, and returns
-// a nil error when shutting down from a cancelled context.
-func (b *broker) SubscribeN(ctx context.Context, topic string, run PerformFunc, concurrency int64) error {
+// PrepareSubscription opens the subscription for topic without receiving.
+// mempubsub drops a publish when the topic has no subscribers, so the runner
+// must call this before the event API starts accepting events.
+func (b *broker) PrepareSubscription(ctx context.Context, topic string) error {
+	_, err := b.openSubscription(ctx, topic)
+	return err
+}
+
+func (b *broker) openSubscription(ctx context.Context, topic string) (*pubsub.Subscription, error) {
 	url := b.conf.TopicURL(topic, config.URLTypeSubscribe)
+
+	b.tl.RLock()
+	existing, ok := b.subscriptions[url]
+	b.tl.RUnlock()
+	if ok {
+		return existing, nil
+	}
 
 	subs, err := b.mux.OpenSubscription(ctx, url)
 	if err != nil {
 		// NOTE: Most message systems require the topic to be created via config;
 		// this may error if you haven't yet created the particular topic.
-		return fmt.Errorf("error opening subscription: %w", err)
+		return nil, fmt.Errorf("error opening subscription: %w", err)
+	}
+
+	b.tl.Lock()
+	if existing, ok := b.subscriptions[url]; ok {
+		b.tl.Unlock()
+		_ = subs.Shutdown(ctx)
+		return existing, nil
+	}
+	b.subscriptions[url] = subs
+	b.tl.Unlock()
+	return subs, nil
+}
+
+// Subscribe subscribes to the given topic and runs the passed function each time
+// an event is received.  It blocks until the given context is cancelled, and returns
+// a nil error when shutting down from a cancelled context.
+func (b *broker) SubscribeN(ctx context.Context, topic string, run PerformFunc, concurrency int64) error {
+	subs, err := b.openSubscription(ctx, topic)
+	if err != nil {
+		return err
 	}
 
 	// we need a waitgroup to wait for all in-flight events to be processed
@@ -165,13 +202,18 @@ func (b *broker) SubscribeN(ctx context.Context, topic string, run PerformFunc, 
 				return
 			}
 
-			// Run the message only if we've decoded items.
-			err := run(ctx, *m)
+			// Finish in-flight work after shutdown cancels the receive loop.
+			// The parent ctx is already cancelled at that point, which would
+			// abort InsertEvent and drop an event the API already acknowledged.
+			runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			err := run(runCtx, *m)
+			cancel()
 			if err == nil {
 				msg.Ack()
 				return
 			}
 
+			b.log.Error("error handling pubsub message", "error", err)
 			if msg.Nackable() {
 				msg.Nack()
 			} else {
@@ -179,6 +221,8 @@ func (b *broker) SubscribeN(ctx context.Context, topic string, run PerformFunc, 
 			}
 		}(msg)
 	}
+
+	wg.Wait()
 
 	if errors.Is(unrecoverableErr, context.Canceled) {
 		// There's no need to error here, and an implicit race on sem acquisition

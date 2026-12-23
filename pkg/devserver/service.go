@@ -450,6 +450,13 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 		"event", trackedEvent.GetEvent(),
 	)
 
+	if d.Data != nil {
+		if err := d.Data.InsertEvent(ctx, cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())); err != nil {
+			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			return "", err
+		}
+	}
+
 	carrier := itrace.NewTraceCarrier()
 	itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 
@@ -465,6 +472,10 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 			},
 		},
 	)
+	if err != nil && d.Data != nil {
+		l.Error("error publishing persisted event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+		return trackedEvent.GetInternalID().String(), nil
+	}
 
 	return trackedEvent.GetInternalID().String(), err
 }

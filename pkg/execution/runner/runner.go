@@ -134,6 +134,15 @@ func NewService(ctx context.Context, c config.Config, opts ...Opt) (Runner, erro
 	if err != nil {
 		return nil, err
 	}
+	// Open the subscription before the API starts. mempubsub drops a publish
+	// when the topic has no subscribers, which is the startup loss window.
+	if prep, ok := s.pubsub.(interface {
+		PrepareSubscription(context.Context, string) error
+	}); ok {
+		if err := prep.PrepareSubscription(ctx, s.config.EventStream.Service.TopicName()); err != nil {
+			return nil, err
+		}
+	}
 
 	if s.state == nil {
 		s.state, err = s.config.State.Service.Concrete.SingleClusterManager(ctx, nil)

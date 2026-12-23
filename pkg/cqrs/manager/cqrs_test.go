@@ -3930,3 +3930,26 @@ func TestRollupSpanMetadataFromFragmentsSetsIsUser(t *testing.T) {
 		require.Equal(t, isUser, md.IsUser, kind)
 	}
 }
+
+func TestInsertEventIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	id := ulid.MustNew(ulid.Now(), rand.Reader)
+	evt := cqrs.Event{
+		ID:        id,
+		EventID:   id.String(),
+		EventName: "demo/event",
+		EventData: map[string]any{"n": 1},
+		EventUser: map[string]any{},
+		EventTS:   time.Now().UnixMilli(),
+	}
+	require.NoError(t, cm.InsertEvent(ctx, evt))
+	require.NoError(t, cm.InsertEvent(ctx, evt))
+
+	got, err := cm.GetEventsByInternalIDs(ctx, []ulid.ULID{id})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "demo/event", got[0].EventName)
+}
