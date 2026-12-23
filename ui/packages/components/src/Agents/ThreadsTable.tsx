@@ -42,7 +42,7 @@ export function askedKey(key: string): string {
   return run ? `${shortId(run)}.${count}` : shortThreadKey(key);
 }
 
-const columns: ListColumn<Thread>[] = [
+export const threadColumns: ListColumn<Thread>[] = [
   {
     id: 'status',
     header: 'Status',
@@ -129,7 +129,7 @@ const columns: ListColumn<Thread>[] = [
 ];
 
 // On an agent's own page, in the lead agent's place.
-const startedByColumn: ListColumn<Thread> = {
+export const startedByColumn: ListColumn<Thread> = {
   id: 'startedBy',
   header: 'Started by',
   width: 140,
@@ -153,16 +153,34 @@ const startedByOptions = [
   { value: 'agent', label: 'Another agent' },
 ];
 
-const statusOptions = [
+export const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
   { value: 'Completed', label: 'Completed' },
   { value: 'Failed', label: 'Failed' },
   { value: 'Cancelled', label: 'Cancelled' },
+  { value: 'Attention', label: 'Failed or cancelled' },
 ];
 
 // Whether the environment records cost, so loading holds the right number of cards.
 let seenCost = true;
+
+// The search box answers at once; the query follows when typing pauses.
+export function useSearchDraft(
+  filters: ThreadFilters,
+  onFiltersChange: (filters: ThreadFilters) => void
+) {
+  const [search, setSearch] = useState(filters.search);
+  useEffect(() => {
+    setSearch(filters.search);
+  }, [filters.search]);
+  useEffect(() => {
+    if (search === filters.search) return;
+    const timer = setTimeout(() => onFiltersChange({ ...filters, search }), 300);
+    return () => clearTimeout(timer);
+  }, [search, filters, onFiltersChange]);
+  return [search, setSearch] as const;
+}
 
 type Props = {
   // The page of threads the filters and sort select; the query applies both.
@@ -212,16 +230,7 @@ export function ThreadsTable({
   getThreadHref,
   onOpen,
 }: Props) {
-  // The search box answers at once; the query follows when typing pauses.
-  const [search, setSearch] = useState(filters.search);
-  useEffect(() => {
-    setSearch(filters.search);
-  }, [filters.search]);
-  useEffect(() => {
-    if (search === filters.search) return;
-    const timer = setTimeout(() => onFiltersChange({ ...filters, search }), 300);
-    return () => clearTimeout(timer);
-  }, [search, filters, onFiltersChange]);
+  const [search, setSearch] = useSearchDraft(filters, onFiltersChange);
 
   // Most agents only ever start one way, so it is offered once another agent has.
   const [seenAsked, setSeenAsked] = useState(false);
@@ -252,7 +261,7 @@ export function ThreadsTable({
     : totals?.cost_usd !== undefined;
   const hasCost = known ? costed : seenCost;
   if (known) seenCost = hasCost;
-  const shownColumns = columns
+  const shownColumns = threadColumns
     .flatMap((c) => (withStartedBy && c.id === 'thread' ? [c, startedByColumn] : [c]))
     .filter((c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent'));
   const hidden = totals ? totals.matching - threads.length : 0;

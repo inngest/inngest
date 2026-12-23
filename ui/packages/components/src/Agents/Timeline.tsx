@@ -283,7 +283,7 @@ export function Timeline({
         <div className="flex items-center gap-3">
           <h2
             className="text-basis text-base font-medium leading-6"
-            title="Working time only: waits between steps are not drawn"
+            title="Working time only: waits between runs are not drawn"
           >
             Timeline
           </h2>
