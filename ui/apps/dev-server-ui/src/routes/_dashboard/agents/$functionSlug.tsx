@@ -123,6 +123,7 @@ function AgentPage() {
             ),
           },
         ]}
+        loading={isPending}
       />
       <ClientOnly>
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">

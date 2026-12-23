@@ -5,6 +5,7 @@ import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
 
 import { useThread } from '@/components/Agents/useThread';
+import { shortError } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/threads/$thread')({
@@ -27,7 +28,7 @@ function ThreadPage() {
       <ClientOnly>
         <div className="bg-canvasBase min-h-0 flex-1 overflow-hidden">
           {error && !data ? (
-            <ErrorCard error={error} reset={() => refetch()} />
+            <ErrorCard error={shortError(error)} reset={() => refetch()} />
           ) : data ? (
             <ThreadView
               key={key}

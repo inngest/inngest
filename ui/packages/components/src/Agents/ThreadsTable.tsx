@@ -191,8 +191,10 @@ export function ThreadsTable({
     { value: '', label: 'All' },
     ...tools.map((name) => ({ value: name, label: name })),
   ];
-  const hasCost = totals ? totals.cost_usd !== undefined : seenCost;
-  if (totals) seenCost = hasCost;
+  // A filter that matches nothing has no cost to tell by.
+  const known = totals && totals.matching > 0;
+  const hasCost = known ? totals.cost_usd !== undefined : seenCost;
+  if (known) seenCost = hasCost;
   const shownColumns = columns.filter(
     (c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent')
   );
