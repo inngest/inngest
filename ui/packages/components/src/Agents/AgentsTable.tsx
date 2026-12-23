@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn } from './ListTable';
@@ -17,6 +17,7 @@ import {
   linkClass,
   percent,
 } from './primitives';
+import { historyKey } from './threadShared';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
 
 function errorRate(a: AgentSummary): number {
@@ -27,6 +28,9 @@ type Agent = AgentSummary & { costUsd?: number };
 
 // Whether the environment records cost, so loading holds the right number of cards.
 let seenCost = true;
+
+// The search and tool filter per history entry, so Back returns to them.
+const narrowing = new Map<string, { search: string; tool: string }>();
 
 const columns: ListColumn<Agent>[] = [
   {
@@ -130,8 +134,13 @@ export function AgentsTable({
   getAgentHref,
   onOpen,
 }: Props) {
-  const [search, setSearch] = useState('');
-  const [tool, setTool] = useState('');
+  const [entry] = useState(() => historyKey('agents'));
+  const [saved] = useState(() => (entry ? narrowing.get(entry) : undefined));
+  const [search, setSearch] = useState(saved?.search ?? '');
+  const [tool, setTool] = useState(saved?.tool ?? '');
+  useEffect(() => {
+    if (entry) narrowing.set(entry, { search, tool });
+  }, [entry, search, tool]);
 
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();

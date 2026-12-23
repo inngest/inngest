@@ -68,6 +68,7 @@ function compact(value: unknown, depth = 0): string {
 // "4m ago", short enough for the run header's fixed column.
 export function ago(at: number, now = Date.now()): string {
   const seconds = Math.max(Math.round((now - at) / 1000), 0);
+  if (seconds < 5) return 'Now';
   if (seconds < 60) return `${seconds}s ago`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
@@ -400,4 +401,12 @@ export function ErrorText({ error, className }: { error: string; className?: str
       )}
     </span>
   );
+}
+
+// Names this visit to a page, so what the reader had set on it can be put back.
+export function historyKey(scope: string): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const state = window.history.state as { __TSR_key?: string; key?: string } | null;
+  const entry = state?.__TSR_key ?? state?.key;
+  return entry && `${entry}:${scope}`;
 }

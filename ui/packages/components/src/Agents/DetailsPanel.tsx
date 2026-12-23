@@ -109,7 +109,9 @@ type Hrefs = {
 
 function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
   const agents = [...new Map(thread.runs.map((run) => [run.functionSlug, run])).values()];
-  const lead = thread.runs.find((run) => !run.nested)?.functionSlug;
+  // The thread's own runs: a helper's turns are numbered in its own thread.
+  const own = thread.runs.filter((run) => !run.nested);
+  const lead = own[0]?.functionSlug;
   const cost = threadCost(thread);
   return (
     <>
@@ -131,8 +133,8 @@ function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
         </Pair>
       </Two>
       <Two>
-        <Pair label="Runs">{thread.runs.filter((run) => !run.nested).length}</Pair>
-        <Pair label="Turns">{thread.turns}</Pair>
+        <Pair label="Runs">{own.length}</Pair>
+        <Pair label="Turns">{own.reduce((total, run) => total + turnsOf(run).length, 0)}</Pair>
       </Two>
       <Two>
         <Pair label="Run time" mono>

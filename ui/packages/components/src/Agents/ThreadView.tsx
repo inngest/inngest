@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { EmptyMatches, RunCard } from './Conversation';
@@ -17,6 +17,7 @@ import {
   StatusLabel,
   errorSummary,
   findFailure,
+  historyKey,
   matchingKeys,
   noFilters,
   pathTo,
@@ -31,6 +32,8 @@ function options(label: string, values: string[]) {
   return [{ value: '', label }, ...[...new Set(values)].map((value) => ({ value, label: value }))];
 }
 
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 type View = {
   selected?: string;
   panelOpen: boolean;
@@ -42,13 +45,6 @@ type View = {
 
 // What the reader had open, per history entry, so Back returns to it.
 const views = new Map<string, View>();
-
-function historyKey(threadKey: string): string | undefined {
-  if (typeof window === 'undefined') return undefined;
-  const state = window.history.state as { __TSR_key?: string; key?: string } | null;
-  const entry = state?.__TSR_key ?? state?.key;
-  return entry && `${entry}:${threadKey}`;
-}
 
 type Props = {
   thread: Thread;
@@ -78,6 +74,7 @@ export function ThreadView({
   const anchor = useRef<{ element: Element; top: number }>();
   // A row to scroll to once it has been drawn.
   const [scrollTo, setScrollTo] = useState<string>();
+  const drawn = useRef(false);
   const item = findItem(thread, selected);
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
 
@@ -91,11 +88,27 @@ export function ThreadView({
   }, [selected]);
 
   useEffect(() => {
+    drawn.current = true;
+  }, []);
+
+  // A failure that arrives while watching opens into place rather than shoving
+  // the page down. Scroll anchoring holds a reader who is further down.
+  const openIn = useCallback((element: HTMLDivElement | null) => {
+    if (!element || !drawn.current || reducedMotion()) return;
+    element.animate(
+      [
+        { height: 0, marginTop: '-16px', opacity: 0 },
+        { height: `${element.offsetHeight}px`, marginTop: 0, opacity: 1 },
+      ],
+      { duration: 240, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+    );
+  }, []);
+
+  useEffect(() => {
     if (!scrollTo) return;
-    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     document
       .getElementById(scrollTo)
-      ?.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+      ?.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
     setScrollTo(undefined);
   }, [scrollTo]);
 
@@ -192,14 +205,16 @@ export function ThreadView({
             <h1 className="text-basis break-all font-mono text-base">{thread.key}</h1>
           </div>
           {failure && (
-            <div className="bg-error flex items-center gap-4 rounded-lg border border-[#e5574d] p-4 text-sm dark:border-[#cb2a1d] dark:bg-[#3a1411]">
-              <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-                <span className="text-error font-medium">This thread failed</span>
-                <span className="text-basis line-clamp-3 break-words">
-                  {errorSummary(failure.error)}
-                </span>
+            <div ref={openIn} className="shrink-0 overflow-hidden">
+              <div className="bg-error flex items-center gap-4 rounded-lg border border-[#e5574d] p-4 text-sm dark:border-[#cb2a1d] dark:bg-[#3a1411]">
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                  <span className="text-error font-medium">This thread failed</span>
+                  <span className="text-basis line-clamp-3 break-words">
+                    {errorSummary(failure.error)}
+                  </span>
+                </div>
+                <Button onClick={() => viewError(failure.key)}>View error</Button>
               </div>
-              <Button onClick={() => viewError(failure.key)}>View error</Button>
             </div>
           )}
           {thread.truncated && (

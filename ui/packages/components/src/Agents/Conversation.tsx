@@ -223,6 +223,8 @@ function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; 
   );
 }
 
+const isRunning = (call: ThreadToolCall) => call.status === 'RUNNING';
+
 const childRuns = (thread: Thread, call: ThreadToolCall) =>
   thread.runs.filter((run) => call.childRunIds.includes(run.id));
 
@@ -317,7 +319,7 @@ function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: R
           </div>
         ) : null
       )}
-      {run.status === 'RUNNING' && <Working starting={run.queued} />}
+      {run.status === 'RUNNING' && !calls.some(isRunning) && <Working starting={run.queued} />}
     </div>
   );
 }
@@ -465,7 +467,10 @@ export function RunCard({
   const items = visibleItems(run, rows.matching);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
   const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
-  const trailing = run.status === 'RUNNING' || runError;
+  // A running turn or call already shows its ring.
+  const waiting =
+    run.status === 'RUNNING' &&
+    !turnsOf(run).some((turn) => turn.status === 'RUNNING' || turn.toolCalls.some(isRunning));
   const trigger = first && sender(first);
 
   return (
@@ -541,7 +546,8 @@ export function RunCard({
       {!collapsed && (
         <div className="px-4 pt-4">
           {items.map((item, index) => {
-            const last = index === items.length - 1 && !trailing;
+            // The rail runs on only while more is coming.
+            const last = index === items.length - 1 && !waiting;
             const from = item.kind === 'message' ? sender(item).agent : undefined;
             return item.kind === 'message' ? (
               <Node
@@ -602,7 +608,7 @@ export function RunCard({
               </Node>
             );
           })}
-          {run.status === 'RUNNING' && (
+          {waiting && (
             <div className="pb-4 pl-10">
               <Working starting={run.queued} />
             </div>
