@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Listbox } from '@headlessui/react';
 import { cn } from '@inngest/components/utils/classNames';
 import { formatMilliseconds } from '@inngest/components/utils/date';
@@ -8,6 +9,29 @@ export function duration(ms: number): string {
   if (ms < 1000) return `${Math.max(Math.round(ms), 0)}ms`;
   if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
   return formatMilliseconds(ms);
+}
+
+function ago(value: string): string {
+  const minutes = Math.floor((Date.now() - new Date(value).getTime()) / 60_000);
+  if (minutes < 1) return 'Now';
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+  return `${Math.floor(minutes / 1440)}d ago`;
+}
+
+// "4m ago", with the exact time on hover.
+export function Ago({ value }: { value: string }) {
+  // An unchanged list does not render again by itself.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick((n) => n + 1), 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <time dateTime={value} title={new Date(value).toLocaleString()}>
+      {ago(value)}
+    </time>
+  );
 }
 
 // The design's one-pixel hairline: the same grey as canvasMuted in both themes.

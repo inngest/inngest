@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Time } from '@inngest/components/Time';
+import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn } from './ListTable';
 import type { AgentSummary } from './agentTypes';
 import {
+  Ago,
   FilterBar,
   FilterSearch,
   FilterSelect,
@@ -11,6 +12,7 @@ import {
   StatCard,
   StatCards,
   duration,
+  linkClass,
 } from './primitives';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
 
@@ -26,9 +28,11 @@ const columns: ListColumn<AgentSummary>[] = [
     header: 'Agent',
     sortValue: (a) => a.name,
     cell: (a) => (
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-2.5">
         <IconBox kind="agent" />
-        <span className="font-mono">{a.name}</span>
+        <span className="truncate font-mono" title={a.name}>
+          {a.name}
+        </span>
       </div>
     ),
   },
@@ -36,6 +40,7 @@ const columns: ListColumn<AgentSummary>[] = [
     id: 'threads',
     header: 'Threads',
     align: 'right',
+    width: 88,
     sortValue: (a) => a.threads,
     cell: (a) => <span className={num}>{a.threads}</span>,
   },
@@ -43,6 +48,7 @@ const columns: ListColumn<AgentSummary>[] = [
     id: 'errorRate',
     header: 'Error rate',
     align: 'right',
+    width: 96,
     sortValue: errorRate,
     cell: (a) => (
       <span className={num}>{a.runs > 0 ? `${Math.round(errorRate(a) * 100)}%` : '-'}</span>
@@ -52,6 +58,7 @@ const columns: ListColumn<AgentSummary>[] = [
     id: 'avgModel',
     header: 'Avg model time',
     align: 'right',
+    width: 130,
     sortValue: (a) => a.avgModelMs ?? -1,
     cell: (a) => (
       <span className="text-muted font-mono text-xs">
@@ -63,6 +70,7 @@ const columns: ListColumn<AgentSummary>[] = [
     id: 'toolCalls',
     header: 'Tool calls',
     align: 'right',
+    width: 96,
     sortValue: (a) => a.toolCalls,
     cell: (a) => <span className={num}>{a.toolCalls.toLocaleString()}</span>,
   },
@@ -70,10 +78,11 @@ const columns: ListColumn<AgentSummary>[] = [
     id: 'lastActivity',
     header: 'Last activity',
     align: 'right',
+    width: 110,
     sortValue: (a) => (a.lastActivityAt ? new Date(a.lastActivityAt).getTime() : 0),
     cell: (a) => (
-      <span className="text-muted flex justify-end">
-        {a.lastActivityAt ? <Time value={a.lastActivityAt} format="relative" /> : '-'}
+      <span className="text-muted text-xs">
+        {a.lastActivityAt ? <Ago value={a.lastActivityAt} /> : '-'}
       </span>
     ),
   },
@@ -117,7 +126,7 @@ export function AgentsTable({
   };
 
   return (
-    <div className="flex flex-col gap-4 p-6">
+    <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
       <StatCards>
         <StatCard label="Agents" value={agents.length} />
         <StatCard
@@ -140,8 +149,14 @@ export function AgentsTable({
           }
         />
       </StatCards>
-      <FilterBar onClear={search || time !== defaultTime ? clear : undefined}>
-        <FilterSelect label="Stats" value={time} options={timeOptions} onChange={onTimeChange} />
+      <FilterBar onClear={clear}>
+        <FilterSelect
+          label="Time"
+          value={time}
+          defaultValue={defaultTime}
+          options={timeOptions}
+          onChange={onTimeChange}
+        />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
       <ListTable
@@ -154,15 +169,11 @@ export function AgentsTable({
         defaultSort={{ id: 'lastActivity', desc: true }}
         empty={
           agents.length === 0 ? (
-            'No agents yet. Agents appear here after an app that defines them syncs.'
+            'No agents yet.'
           ) : (
             <>
               No agents match this search.
-              <button
-                type="button"
-                className="text-link ml-2 hover:underline"
-                onClick={() => setSearch('')}
-              >
+              <button type="button" className={cn('ml-2', linkClass)} onClick={() => setSearch('')}>
                 Clear search
               </button>
             </>

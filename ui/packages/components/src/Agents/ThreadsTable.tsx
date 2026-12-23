@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
-import { StatusDot } from '@inngest/components/Status/StatusDot';
-import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
-import { Time } from '@inngest/components/Time';
+import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn, type ListSort } from './ListTable';
 import {
+  Ago,
   FilterBar,
   FilterSearch,
   FilterSelect,
   StatCard,
   StatCards,
+  StatusLabel,
   duration,
+  linkClass,
   type FilterOption,
 } from './primitives';
 import {
@@ -34,21 +35,14 @@ const columns: ListColumn<ThreadSummary>[] = [
   {
     id: 'status',
     header: 'Status',
-    cell: (row) => {
-      const status = row.status.toUpperCase();
-      return (
-        <div className="flex items-center gap-2">
-          <StatusDot status={status} size="small" />
-          <span className={getStatusTextClass(status)}>{row.status}</span>
-        </div>
-      );
-    },
+    width: 116,
+    cell: (row) => <StatusLabel status={row.status} />,
   },
   {
     id: 'thread',
     header: 'Thread',
     cell: (row) => (
-      <span className="block max-w-[220px] truncate font-mono" title={row.thread}>
+      <span className="block truncate font-mono" title={row.thread}>
         {row.thread}
       </span>
     ),
@@ -56,12 +50,18 @@ const columns: ListColumn<ThreadSummary>[] = [
   {
     id: 'agent',
     header: 'Lead agent',
-    cell: (row) => <span className="font-mono">{agentName(row)}</span>,
+    width: 140,
+    cell: (row) => (
+      <span className="block truncate font-mono" title={agentName(row)}>
+        {agentName(row)}
+      </span>
+    ),
   },
   {
     id: 'runs',
     header: 'Runs',
     align: 'right',
+    width: 60,
     sortable: true,
     cell: (row) => <span className={num}>{row.runs}</span>,
   },
@@ -69,12 +69,14 @@ const columns: ListColumn<ThreadSummary>[] = [
     id: 'toolCalls',
     header: 'Tool calls',
     align: 'right',
+    width: 84,
     cell: (row) => <span className={num}>{row.toolCalls}</span>,
   },
   {
     id: 'runMs',
     header: 'Run time',
     align: 'right',
+    width: 84,
     sortable: true,
     cell: (row) => <span className="text-muted font-mono text-xs">{duration(row.runMs)}</span>,
   },
@@ -82,10 +84,11 @@ const columns: ListColumn<ThreadSummary>[] = [
     id: 'lastActivity',
     header: 'Last activity',
     align: 'right',
+    width: 104,
     sortable: true,
     cell: (row) => (
-      <span className="text-muted flex justify-end">
-        <Time value={row.lastActivityAt} format="relative" />
+      <span className="text-muted text-xs">
+        <Ago value={row.lastActivityAt} />
       </span>
     ),
   },
@@ -144,12 +147,11 @@ export function ThreadsTable({
     onFiltersChange(defaultThreadFilters);
   };
   const narrowed = Boolean(filters.status || filters.agent || filters.search);
-  const filtered = narrowed || filters.time !== defaultTime;
   const agentOptions = [{ value: '', label: 'All' }, ...agents];
   const hidden = totals ? totals.matching - threads.length : 0;
 
   return (
-    <div className="flex flex-col gap-4 p-6">
+    <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
       <StatCards>
         <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
         <StatCard label="Running" value={totals ? totals.running.toLocaleString() : '-'} />
@@ -169,10 +171,11 @@ export function ThreadsTable({
           }
         />
       </StatCards>
-      <FilterBar onClear={filtered || search ? clear : undefined}>
+      <FilterBar onClear={clear}>
         <FilterSelect
           label="Time"
           value={filters.time}
+          defaultValue={defaultTime}
           options={timeOptions}
           onChange={(time) => set({ time })}
         />
@@ -183,7 +186,7 @@ export function ThreadsTable({
           onChange={(status) => set({ status })}
         />
         <FilterSelect
-          label="Lead agent"
+          label="Agent"
           value={filters.agent}
           options={agentOptions}
           onChange={(agent) => set({ agent })}
@@ -214,7 +217,7 @@ export function ThreadsTable({
               No threads in this time range.
               <button
                 type="button"
-                className="text-link ml-2 hover:underline"
+                className={cn('ml-2', linkClass)}
                 onClick={() => set({ time: '' })}
               >
                 Show all time
@@ -223,7 +226,7 @@ export function ThreadsTable({
           ) : (
             <>
               No threads match these filters.
-              <button type="button" className="text-link ml-2 hover:underline" onClick={clear}>
+              <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
                 Clear filters
               </button>
             </>

@@ -1,11 +1,15 @@
 import { useMemo, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
-import { RiArrowDownSLine, RiArrowUpSLine } from '@remixicon/react';
+
+import { AgentIcon } from './AgentIcon';
+import { focusRing, hairline } from './primitives';
 
 export type ListColumn<T> = {
   id: string;
   header: string;
   align?: 'left' | 'right';
+  // Pixels, padding included. Columns without one share what is left.
+  width?: number;
   cell: (row: T) => React.ReactNode;
   // Present when the column can be sorted by clicking its header.
   sortValue?: (row: T) => number | string;
@@ -14,6 +18,8 @@ export type ListColumn<T> = {
 };
 
 export type ListSort = { id: string; desc: boolean };
+
+const flexibleMinWidth = 200;
 
 // A grey tray holding a header row and an inner card of clickable rows.
 export function ListTable<T>({
@@ -60,31 +66,53 @@ export function ListTable<T>({
   }, [rows, columns, sort, onSortChange]);
 
   const toggle = (column: ListColumn<T>) => {
-    if (!canSort(column)) return;
     const next =
       sort?.id === column.id ? { id: column.id, desc: !sort.desc } : { id: column.id, desc: true };
     if (onSortChange) onSortChange(next);
     else setSort(next);
   };
 
-  const cellClass = (column: ListColumn<T>) =>
-    cn('px-4 py-3 text-sm', column.align === 'right' ? 'text-right' : 'text-left');
+  const padding = (c: number) => cn('px-2', c === 0 && 'pl-4', c === columns.length - 1 && 'pr-4');
+  const align = (column: ListColumn<T>) => (column.align === 'right' ? 'text-right' : 'text-left');
+  const minWidth = columns.reduce((sum, c) => sum + (c.width ?? flexibleMinWidth), 0);
+
+  // The card's border and corners are drawn by its edge cells.
+  const edge = (r: number, c: number, last: number) =>
+    cn(
+      'border-t',
+      hairline,
+      c === 0 && 'border-l',
+      c === columns.length - 1 && 'border-r',
+      r === 0 && c === 0 && 'rounded-tl-[10px]',
+      r === 0 && c === columns.length - 1 && 'rounded-tr-[10px]',
+      r === last && 'border-b',
+      r === last && c === 0 && 'rounded-bl-[10px]',
+      r === last && c === columns.length - 1 && 'rounded-br-[10px]'
+    );
 
   return (
-    <section className="bg-canvasSubtle overflow-x-auto rounded-lg p-1">
-      <table className="w-full border-separate border-spacing-0 whitespace-nowrap">
+    <section className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
+      <table
+        className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
+        style={{ minWidth }}
+      >
+        <colgroup>
+          {columns.map((column) => (
+            <col key={column.id} style={{ width: column.width }} />
+          ))}
+        </colgroup>
         <thead>
           <tr>
-            {columns.map((column) => {
+            {columns.map((column, c) => {
               const active = sort?.id === column.id;
+              // The order the list opens in needs no mark until it is changed.
+              const marked =
+                active && !(sort?.id === defaultSortId(defaultSort) && sort?.desc === true);
               return (
                 <th
                   key={column.id}
                   scope="col"
-                  className={cn(
-                    'text-muted px-4 py-2.5 text-sm font-normal',
-                    column.align === 'right' ? 'text-right' : 'text-left'
-                  )}
+                  className={cn('text-muted py-2.5 font-normal', padding(c), align(column))}
                   aria-sort={active ? (sort?.desc ? 'descending' : 'ascending') : undefined}
                 >
                   {canSort(column) ? (
@@ -92,17 +120,23 @@ export function ListTable<T>({
                       type="button"
                       onClick={() => toggle(column)}
                       className={cn(
-                        'hover:text-basis inline-flex items-center gap-0.5',
-                        active && 'text-basis'
+                        'hover:text-basis group/sort inline-flex items-center gap-1 rounded',
+                        column.align === 'right' && 'flex-row-reverse',
+                        marked && 'text-basis',
+                        focusRing
                       )}
                     >
                       {column.header}
-                      {active &&
-                        (sort?.desc ? (
-                          <RiArrowDownSLine className="h-4 w-4" />
-                        ) : (
-                          <RiArrowUpSLine className="h-4 w-4" />
-                        ))}
+                      <AgentIcon
+                        name="down"
+                        className={cn(
+                          'h-2.5 w-2.5',
+                          active && !sort?.desc && 'rotate-180',
+                          !marked && 'hidden group-hover/sort:block group-focus-visible/sort:block',
+                          !marked && column.align !== 'right' && '-mr-3.5',
+                          !marked && column.align === 'right' && '-ml-3.5'
+                        )}
+                      />
                     </button>
                   ) : (
                     column.header
@@ -112,32 +146,37 @@ export function ListTable<T>({
             })}
           </tr>
         </thead>
-        <tbody className="bg-canvasBase">
-          {sorted.map((row, index) => (
+        <tbody>
+          {sorted.map((row, r) => (
             <tr
               key={rowKey(row)}
               tabIndex={0}
               role="link"
-              onClick={() => onOpen(row)}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey) {
+                  window.open(rowHref(row), '_blank');
+                } else onOpen(row);
+              }}
+              onAuxClick={(event) => {
+                // The first cell's link opens itself on a middle click.
+                if (event.button === 1 && !(event.target as Element).closest('a')) {
+                  window.open(rowHref(row), '_blank');
+                }
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') onOpen(row);
               }}
-              className="hover:bg-canvasMuted focus-visible:bg-canvasMuted group cursor-pointer outline-none"
+              className="group cursor-pointer outline-none"
             >
               {columns.map((column, c) => (
                 <td
                   key={column.id}
                   className={cn(
-                    cellClass(column),
-                    'border-subtle text-basis border-x-0 border-b',
-                    index === 0 && 'border-t',
-                    index === 0 && c === 0 && 'rounded-tl-md',
-                    index === 0 && c === columns.length - 1 && 'rounded-tr-md',
-                    index === sorted.length - 1 && 'border-b',
-                    index === sorted.length - 1 && c === 0 && 'rounded-bl-md',
-                    index === sorted.length - 1 && c === columns.length - 1 && 'rounded-br-md',
-                    c === 0 && 'border-l',
-                    c === columns.length - 1 && 'border-r'
+                    'bg-canvasBase text-basis group-hover:bg-canvasSubtle group-focus-visible:bg-canvasSubtle overflow-hidden py-3',
+                    'group-focus-visible:shadow-[inset_0_2px_0_rgb(var(--color-foreground-link)),inset_0_-2px_0_rgb(var(--color-foreground-link))]',
+                    padding(c),
+                    align(column),
+                    edge(r, c, sorted.length - 1)
                   )}
                 >
                   {c === 0 ? (
@@ -163,16 +202,26 @@ export function ListTable<T>({
               ))}
             </tr>
           ))}
+          {sorted.length === 0 && (
+            <tr>
+              <td
+                colSpan={columns.length}
+                className={cn(
+                  'bg-canvasBase text-muted whitespace-normal rounded-[10px] border px-4 py-3',
+                  hairline
+                )}
+              >
+                {isLoading ? 'Loading...' : empty}
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
-      {sorted.length === 0 && (
-        <div className="bg-canvasBase border-subtle text-muted rounded-md border px-4 py-8 text-center text-sm">
-          {isLoading ? 'Loading...' : empty}
-        </div>
-      )}
-      {footer && sorted.length > 0 && (
-        <div className="text-muted px-4 py-2.5 text-xs">{footer}</div>
-      )}
+      {footer && sorted.length > 0 && <div className="text-muted px-3 pt-2 text-xs">{footer}</div>}
     </section>
   );
+}
+
+function defaultSortId(sort: ListSort | undefined): string {
+  return sort?.id ?? 'lastActivity';
 }
