@@ -524,6 +524,13 @@ describe('timeline view modes', () => {
     expect(panView(range, 10_000, [2000, 5000], 0.1)).toMatchObject({ band: [2500, 4500] });
   });
 
+  it('still names what was picked after sliding away from it', () => {
+    const window = windowOf(item, 10_000, running(10_000));
+    const once = panView(item, 10_000, window, -0.1);
+    const twice = panView(once, 10_000, (once as { window: typeof window }).window, -0.1);
+    expect(twice).toMatchObject({ mode: 'range', item: (item as { item: object }).item });
+  });
+
   it('restores the mode on Back, so a running item is followed again', () => {
     let history = visit(newHistory(), item);
     history = visitPan(history, { mode: 'range', window: [3000, 9000] });

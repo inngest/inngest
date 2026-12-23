@@ -5,7 +5,7 @@ import * as Portal from '@radix-ui/react-portal';
 import { AgentIcon } from './AgentIcon';
 import { timeLabel, type CrumbTrail, type PlannedBlock } from './buildThread';
 import { focusRing } from './primitives';
-import type { Selection } from './threadShared';
+import { shortId, type Selection } from './threadShared';
 import type { ItemStatus, Thread } from './threadTypes';
 import { useLiveTimeline, zoomMs } from './useLiveTimeline';
 
@@ -201,7 +201,7 @@ function runCrumb(run: CrumbTrail['run']) {
         aria-label={run.status}
         className={cn('h-2.5 w-2.5 rounded-full', dot[run.status])}
       />
-      {run.id}
+      {shortId(run.id)}
     </>
   );
 }
@@ -213,7 +213,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
   const { els } = controller;
 
   const { view } = chrome;
-  const item = view.mode === 'item' ? view.item : undefined;
+  const item = view.mode === 'all' ? undefined : view.item;
   const band = view.mode === 'item' ? undefined : view.band;
   const run = item?.type === 'run' ? thread.runs.find((r) => r.id === item.id) : undefined;
   const picked = item?.type === 'block' ? item.id : undefined;

@@ -905,7 +905,8 @@ export type TimelineItem = { type: 'block' | 'run'; id: string };
 export type TimelineView =
   | { mode: 'all'; band?: AxisWindow }
   | { mode: 'item'; item: TimelineItem }
-  | { mode: 'range'; window: AxisWindow; band?: AxisWindow };
+  // `item` is what was picked before sliding away: still named, no longer followed.
+  | { mode: 'range'; window: AxisWindow; band?: AxisWindow; item?: TimelineItem };
 
 // The stretch of work a view shows now; none is the whole thread. `span` says
 // where an item currently starts and ends.
@@ -930,18 +931,21 @@ export function panView(
   if (!window) return view;
   const next = panBy(total, window, delta);
   if (Math.abs(next[0] - window[0]) < 1e-3 && Math.abs(next[1] - window[1]) < 1e-3) return view;
-  return { mode: 'range', window: next, band: view.mode === 'range' ? view.band : undefined };
+  const band = view.mode === 'range' ? view.band : undefined;
+  return { mode: 'range', window: next, band, item: view.mode === 'all' ? undefined : view.item };
 }
 
 const sameSpan = (a?: AxisWindow, b?: AxisWindow) =>
   a === b || (!!a && !!b && Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3);
 
+const sameItem = (a?: TimelineItem, b?: TimelineItem) => a?.type === b?.type && a?.id === b?.id;
+
 export function sameView(a: TimelineView, b: TimelineView): boolean {
-  if (a.mode === 'item') {
-    return b.mode === 'item' && a.item.type === b.item.type && a.item.id === b.item.id;
-  }
+  if (a.mode === 'item') return b.mode === 'item' && sameItem(a.item, b.item);
   if (b.mode === 'item' || a.mode !== b.mode || !sameSpan(a.band, b.band)) return false;
-  return a.mode !== 'range' || sameSpan(a.window, (b as typeof a).window);
+  if (a.mode !== 'range') return true;
+  const other = b as typeof a;
+  return sameSpan(a.window, other.window) && sameItem(a.item, other.item);
 }
 
 // Views gone through, for Back and Forward. An entry keeps the mode, so going

@@ -453,22 +453,23 @@ function createController(onChrome: (chrome: Chrome) => void) {
   const blocksOf = (next: TimelineView) =>
     next.mode === 'item' && next.item.type === 'run' ? runBlocks(plan, runs, next.item.id) : [];
 
-  // Moves to a new view, easing the window there.
-  function apply(next: TimelineView) {
+  // Moves to a new view, easing the window there. `keep` is for a change that
+  // leaves the window alone, so what is under the pointer stays lit.
+  function apply(next: TimelineView, keep?: boolean) {
     const moved = !sameView(next, view);
     view = next;
     runIds = blocksOf(view);
     if (moved) {
       if (!reduced()) tween = { ...transform, start: performance.now() };
-      hideHover();
+      if (!keep) hideHover();
     }
     publish();
     kick();
   }
 
-  function go(next: TimelineView) {
+  function go(next: TimelineView, keep?: boolean) {
     history = visit(history, next);
-    apply(next);
+    apply(next, keep);
   }
 
   function travel(by: number) {
@@ -574,7 +575,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
         }
         kick();
       } else if (done.block) zoomBlock(done.block);
-      else if (view.mode !== 'item' && view.band) go({ ...view, band: undefined });
+      else if (view.mode !== 'item' && view.band) go({ ...view, band: undefined }, true);
     },
     cancel() {
       press = undefined;
@@ -784,7 +785,7 @@ export function useLiveTimeline(thread: Thread) {
   });
   const [controller] = useState(() => createController(setChrome));
   const key = useRef(thread.key);
-  const item = chrome.view.mode === 'item' ? chrome.view.item : undefined;
+  const item = chrome.view.mode === 'all' ? undefined : chrome.view.item;
   const trail =
     item?.type === 'block'
       ? crumbsFor(plan, thread.runs, item.id) ??
