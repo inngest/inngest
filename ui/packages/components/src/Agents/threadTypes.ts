@@ -116,4 +116,6 @@ export type Thread = {
   lastActivityAt: number;
   // Set when the thread has more runs or steps than were loaded.
   truncated?: boolean;
+  // When the read that found this was made: what is still going was so then.
+  readAt?: number;
 };

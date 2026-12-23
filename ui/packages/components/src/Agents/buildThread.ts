@@ -908,13 +908,18 @@ export function runBlocks(plan: TimelinePlan, runs: ThreadRun[], runId: string):
 // The timeline is drawn as the thread stood a moment ago. By then a read has
 // told what happened, so every bar starts, grows at one rate and stops where it
 // should, and nothing has to catch up when a read lands.
-export type Playhead = { at: number; delay: number };
+export type Playhead = { at: number; delay: number; rate?: number };
 
 export const startDelayMs = 2000;
 const minDelayMs = 1500;
-const maxDelayMs = 4000;
+const maxDelayMs = 15_000;
 
-// The delay that covers how late the recent reads were in telling of things.
+// A run's last writes can reach a read this much after they happened.
+export const ingestMs = 500;
+// How long before the horizon the playhead starts to slow.
+const easeInMs = 500;
+
+// The delay that covers how old what is known gets before the next read lands.
 export function playheadDelay(lateness: number[]): number {
   if (lateness.length === 0) return startDelayMs;
   return Math.min(maxDelayMs, Math.max(minDelayMs, Math.max(...lateness) + 300));
@@ -922,18 +927,26 @@ export function playheadDelay(lateness: number[]): number {
 
 // Moves the playhead on by one frame. It closes in on its delay by running up to
 // a tenth fast or slow, which cannot be seen, unless it is hopelessly behind.
+// Held back by slow reads, it makes up the time at up to twice the pace instead.
+// It never passes `horizon`, past which a bar might have to be taken back: it
+// slows as it nears it, picks up again gently, and never goes backwards.
 export function advancePlayhead(
-  { at, delay }: Playhead,
+  { at, delay, rate: was }: Playhead,
   now: number,
   dt: number,
-  target: number
+  target: number,
+  horizon = Infinity
 ): Playhead {
   const nextDelay = delay + Math.max(-100 * dt, Math.min(100 * dt, target - delay));
   // How far it would be from its place if it ran this frame at the clock's pace.
   const error = now - nextDelay - at - dt * 1000;
-  if (Math.abs(error) > 10_000) return { at: now - nextDelay, delay: nextDelay };
-  const rate = 1 + Math.max(-0.1, Math.min(0.1, error / 4000));
-  return { at: at + dt * 1000 * rate, delay: nextDelay };
+  const live = horizon !== Infinity;
+  if (!live && Math.abs(error) > 10_000) return { at: now - nextDelay, delay: nextDelay };
+  const most = live ? Math.max(0.1, Math.min(1, (error - 4000) / 6000)) : 0.1;
+  const wanted = 1 + Math.max(-0.1, Math.min(most, error / 4000));
+  const eased = was === undefined ? wanted : was + Math.max(-dt, Math.min(dt, wanted - was));
+  const rate = Math.min(eased, Math.max(horizon - at, 0) / easeInMs);
+  return { at: at + dt * 1000 * rate, delay: nextDelay, rate };
 }
 
 // A bar as it is about to be drawn, in places on the axis.
@@ -985,18 +998,6 @@ export function easeCorrection({ x, v }: Correction, dt: number, growth?: number
   const next = x + speed * dt;
   if (Math.abs(next) < 1 || Math.sign(next) !== Math.sign(x)) return { x: 0, v: 0 };
   return { x: next, v: speed };
-}
-
-// When the things a thread records as over ended, for judging how late reads are.
-export function recordedEnds(thread: Thread): number[] {
-  return thread.runs.flatMap((run) => [
-    ...(run.status === 'RUNNING' ? [] : [run.endedAt]),
-    ...run.items.flatMap((item) =>
-      item.kind !== 'turn'
-        ? []
-        : [item.endedAt, ...item.toolCalls.flatMap((c) => c.attempts.map((a) => a.endedAt))]
-    ),
-  ]);
 }
 
 // What the timeline is showing: everything, one item for as long as it lasts

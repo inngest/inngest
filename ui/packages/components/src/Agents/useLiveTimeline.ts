@@ -7,6 +7,7 @@ import {
   cubicBezier,
   easeCorrection,
   fitLabel,
+  ingestMs,
   keepApart,
   measureTimeline,
   newHistory,
@@ -14,7 +15,6 @@ import {
   placesOf,
   planTimeline,
   playheadDelay,
-  recordedEnds,
   runBlocks,
   sameView,
   startDelayMs,
@@ -57,7 +57,7 @@ type Placed = {
   name: HTMLElement;
   time: HTMLElement;
   left: Correction;
-  width: Correction;
+  right: Correction;
   // Where it was last put, to spare writes that could not be seen.
   drawn: Drawn;
   hidden: boolean;
@@ -125,10 +125,12 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
   let loading = false;
   let head: Playhead = { at: 0, delay: startDelayMs };
   let running = false;
+  // How far the playhead may go, and when the read that said so was made.
+  let horizon = Infinity;
+  let readAt: number | undefined;
   // When the playhead passed the end of a thread with nothing open.
   let overSince: number | undefined;
   let lateness: number[] = [];
-  let newestEnd = 0;
   let going: ReadonlySet<string> = new Set();
   let nextEnd = Infinity;
   // The screen shows fraction `p` of the axis at `(p * s - o) * width`.
@@ -285,9 +287,10 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
   const reached = (block: PlannedBlock) => (plan.times[block.from] ?? 0) <= head.at;
 
   // Where a bar is drawn, in work: what was measured, plus any correction.
-  function drawnSpan({ block, left, width: wide }: Placed): AxisWindow {
-    const from = (measured.work[block.from] ?? 0) + left.x;
-    return [from, from + Math.max(length(block) + wide.x, 0)];
+  function drawnSpan({ block, left, right }: Placed): AxisWindow {
+    const start = measured.work[block.from] ?? 0;
+    const from = start + left.x;
+    return [from, Math.max(start + length(block) + right.x, from)];
   }
 
   // Where an item is now. A run that was starting has since taken its own id.
@@ -362,12 +365,12 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     const dt = Math.min(Math.max(stamp - last, 0), 100) / 1000;
     const unwatched = stamp - last > unwatchedMs;
     last = stamp;
-    head = advancePlayhead(head, Date.now(), dt, playheadDelay(lateness));
+    head = advancePlayhead(head, Date.now(), dt, playheadDelay(lateness), horizon);
     // Back from a hidden tab or an idle spell: show how things stand, at once.
     if (unwatched) {
-      head = { ...head, at: Math.max(head.at, Date.now() - head.delay) };
+      head = { ...head, at: caughtUp() };
       totalFix = still();
-      for (const item of placed.values()) item.left = item.width = still();
+      for (const item of placed.values()) item.left = item.right = still();
     }
     const was = measured.total;
     measured = measureTimeline(plan, head.at);
@@ -383,8 +386,8 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     const whole = total || 1;
     for (const item of placed.values()) {
       item.left = easeCorrection(item.left, dt, growth);
-      item.width = easeCorrection(item.width, dt, growth);
-      if (item.left.x !== 0 || item.width.x !== 0) moving = true;
+      item.right = easeCorrection(item.right, dt, growth);
+      if (item.left.x !== 0 || item.right.x !== 0) moving = true;
     }
     shown = windowOf(view, total, span);
     const [a, b] = placesOf(total, shown);
@@ -488,10 +491,13 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     frame = 0;
     if (draw(stamp) && !frame) frame = requestAnimationFrame(step);
   }
+  // Where the playhead belongs after time in which nothing was drawn.
+  const caughtUp = () => Math.max(head.at, Math.min(Date.now() - head.delay, horizon));
+
   function kick() {
     if (frame) return;
     // Nothing moved while idle, so the playhead takes its place again.
-    head = { ...head, at: Math.max(head.at, Date.now() - head.delay) };
+    head = { ...head, at: caughtUp() };
     last = performance.now();
     frame = requestAnimationFrame(step);
   }
@@ -713,18 +719,24 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     load(nextPlan: typeof plan, thread: Thread) {
       const first = placed.size === 0;
       const now = Date.now();
+      const wasRunning = running;
       running = thread.status === 'RUNNING';
-      const ends = recordedEnds(thread);
-      const fresh = ends.filter((end) => end > newestEnd);
-      if (!first && fresh.length > 0) {
-        const late = now - Math.min(...fresh);
-        if (late < 5000) lateness = [...lateness.slice(-19), late];
+      // How old the last read's news had become when this one landed.
+      if (wasRunning && readAt !== undefined && thread.readAt !== readAt) {
+        lateness = [...lateness.slice(-19), now - readAt + ingestMs + 300];
       }
-      newestEnd = ends.reduce((max, end) => Math.max(max, end), newestEnd);
+      readAt = thread.readAt;
+      const lastMoment = nextPlan.times[nextPlan.times.length - 1] ?? 0;
+      // What is over is all known, so it can be played to its end.
+      horizon =
+        readAt === undefined
+          ? Infinity
+          : running
+          ? readAt - ingestMs
+          : Math.max(lastMoment + 2000, readAt - ingestMs);
       // A thread is opened where the playhead is, and a finished one complete.
       if (first) {
-        const lastMoment = nextPlan.times[nextPlan.times.length - 1] ?? 0;
-        head = { at: now - head.delay, delay: head.delay };
+        head = { at: Math.min(now - head.delay, horizon), delay: head.delay };
         if (!running) head.at = Math.max(head.at, lastMoment);
       }
 
@@ -754,22 +766,23 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
         if (!block || !label || !name || !time) return;
         const old = placed.get(id);
         let left = still();
-        let wide = still();
+        let right = still();
         if (old) {
           const span = (b: PlannedBlock, m: typeof before) => {
             const from = m.work[b.from] ?? m.total;
-            return [from, (m.work[b.to] ?? m.total) - from] as const;
+            return [from, m.work[b.to] ?? m.total] as const;
           };
-          const [wasLeft, wasWide] = span(old.block, before);
-          const [isLeft, isWide] = span(block, after);
+          const [wasLeft, wasRight] = span(old.block, before);
+          const [isLeft, isRight] = span(block, after);
+          // Each end on its own, so that one which has not moved stays put.
           left = carry(old.left, wasLeft, isLeft);
-          wide = carry(old.width, wasWide, isWide);
+          right = carry(old.right, wasRight, isRight);
         } else if (ease) {
           // A new bar shares the correction under way, so that it fits the axis.
           const from = after.work[block.from] ?? after.total;
           const share = totalFix.x / (after.total || 1);
           left = { x: share * from, v: 0 };
-          wide = { x: share * ((after.work[block.to] ?? after.total) - from), v: 0 };
+          right = { x: share * (after.work[block.to] ?? after.total), v: 0 };
         }
         const late = (nextPlan.times[block.from] ?? 0) < head.at - 300;
         if (!old && ease && moving) {
@@ -787,7 +800,7 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
           name,
           time,
           left,
-          width: wide,
+          right,
           // An element already in place is only written again if it has moved.
           ...(old?.el === el
             ? { drawn: old.drawn, hidden: old.hidden }
@@ -833,7 +846,9 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
       overSince = undefined;
       head = { at: 0, delay: startDelayMs };
       lateness = [];
-      newestEnd = 0;
+      horizon = Infinity;
+      readAt = undefined;
+      running = false;
       going = new Set();
       publish();
     },

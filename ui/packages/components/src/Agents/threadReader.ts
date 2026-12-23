@@ -129,6 +129,7 @@ export function createThreadReader(key: string, queries: Queries) {
     );
     last = {
       ...buildThread(key, runs, ordered, now),
+      readAt: now,
       truncated: runs.length >= pageSize || steps.size >= maxSteps,
     };
     return last;

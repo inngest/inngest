@@ -482,7 +482,7 @@ describe('playhead', () => {
     expect(playheadDelay([])).toBe(2000);
     expect(playheadDelay([900, 1600, 1200])).toBe(1900);
     expect(playheadDelay([100])).toBe(1500);
-    expect(playheadDelay([9000])).toBe(4000);
+    expect(playheadDelay([20_000])).toBe(15_000);
   });
 
   const settle = (x: number, growth?: number) => {
