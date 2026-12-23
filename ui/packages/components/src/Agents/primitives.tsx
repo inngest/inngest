@@ -1,12 +1,131 @@
-import { Select } from '@inngest/components/Select/Select';
+import { Listbox } from '@headlessui/react';
 import { cn } from '@inngest/components/utils/classNames';
 import { formatMilliseconds } from '@inngest/components/utils/date';
-import { RiSearchLine, RiSettings3Line, RiTeamLine, RiUserLine } from '@remixicon/react';
+
+import { AgentIcon, type AgentIconName } from './AgentIcon';
 
 export function duration(ms: number): string {
   if (ms < 1000) return `${Math.max(Math.round(ms), 0)}ms`;
   if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
   return formatMilliseconds(ms);
+}
+
+// The design's one-pixel hairline: the same grey as canvasMuted in both themes.
+export const hairline = 'border-[rgb(var(--color-background-canvas-muted))]';
+
+export const focusRing =
+  'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[rgb(var(--color-foreground-link))]';
+
+export const linkClass = cn('text-link cursor-pointer font-medium hover:underline', focusRing);
+
+export function buttonClass({
+  kind = 'secondary',
+  size = 'base',
+  iconOnly = false,
+}: {
+  kind?: 'secondary' | 'primary';
+  size?: 'base' | 'small';
+  iconOnly?: boolean;
+} = {}) {
+  return cn(
+    'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium disabled:cursor-default disabled:opacity-40',
+    size === 'small' ? 'h-6 px-2 text-xs' : 'h-8 px-3 text-sm',
+    iconOnly && (size === 'small' ? 'w-6 px-0' : 'w-8 px-0'),
+    kind === 'primary'
+      ? 'border-[#1a7f4b] bg-[#1a7f4b] text-white hover:brightness-110 dark:border-[#7fd6a8] dark:bg-[#7fd6a8]'
+      : 'border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle',
+    focusRing
+  );
+}
+
+export function Button({
+  kind,
+  size,
+  iconOnly,
+  className,
+  type = 'button',
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & Parameters<typeof buttonClass>[0]) {
+  return (
+    <button
+      type={type}
+      className={cn(buttonClass({ kind, size, iconOnly }), className)}
+      {...props}
+    />
+  );
+}
+
+export function Pill({
+  tone = 'default',
+  square = false,
+  className,
+  children,
+}: {
+  tone?: 'default' | 'error';
+  square?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <span
+      className={cn(
+        'inline-flex h-5 items-center px-2 text-xs font-medium',
+        square ? 'rounded' : 'rounded-full',
+        tone === 'error' ? 'bg-status-failed text-white' : 'bg-[rgb(var(--color-border-subtle))]',
+        className
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+const statuses: Record<string, { dot: string; text: string }> = {
+  completed: {
+    dot: 'bg-[#5fb98b] dark:bg-[#3f9a6d]',
+    text: 'text-[#1a7f4b] dark:text-[#7fd6a8]',
+  },
+  failed: { dot: 'bg-status-failed', text: 'text-error' },
+  running: { dot: 'border-2 border-[rgb(var(--color-foreground-link))]', text: 'text-link' },
+  queued: { dot: 'border-2 border-[#9173c4] dark:border-[#b79be6]', text: '' },
+  cancelled: { dot: 'bg-[#a3a3a3] dark:bg-[#7a7a7a]', text: '' },
+};
+
+function statusStyle(status: string) {
+  const key = status.toLowerCase();
+  return statuses[key === 'stopped' ? 'cancelled' : key] ?? statuses.cancelled!;
+}
+
+// Running and queued are rings, every other status a solid dot.
+export function StatusDot({ status, className }: { status: string; className?: string }) {
+  return (
+    <span
+      role="img"
+      aria-label={status}
+      className={cn('block h-2.5 w-2.5 shrink-0 rounded-full', statusStyle(status).dot, className)}
+    />
+  );
+}
+
+export function StatusLabel({
+  status,
+  label,
+  className,
+}: {
+  status: string;
+  // Defaults to the status itself.
+  label?: React.ReactNode;
+  className?: string;
+}) {
+  const style = statusStyle(status);
+  return (
+    <span
+      className={cn('inline-flex items-center gap-1.5 whitespace-nowrap', style.text, className)}
+    >
+      <span aria-hidden="true" className={cn('h-2.5 w-2.5 shrink-0 rounded-full', style.dot)} />
+      {label ?? status}
+    </span>
+  );
 }
 
 // A titled grey tray holding a bordered card: the container every section of
@@ -25,11 +144,12 @@ export function Panel({
   // Lets children supply their own cards (e.g. one per run).
   flush?: boolean;
 }) {
+  const header = Boolean(title || action);
   return (
-    <section className={cn('bg-canvasSubtle rounded-lg p-1', className)}>
-      {(title || action) && (
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <h2 className="text-basis text-base">{title}</h2>
+    <section className={cn('bg-canvasSubtle rounded-xl px-1 pb-1', !header && 'pt-1', className)}>
+      {header && (
+        <div className="flex min-h-[48px] items-center justify-between gap-3 pl-4 pr-3">
+          <h2 className="text-basis text-base font-medium">{title}</h2>
           {action && <div className="text-muted text-xs">{action}</div>}
         </div>
       )}
@@ -50,14 +170,14 @@ export function PanelCard({
   className?: string;
 }) {
   return (
-    <div className={cn('bg-canvasBase border-subtle overflow-hidden rounded-md border', className)}>
+    <div className={cn('bg-canvasBase overflow-hidden rounded-[10px] border', hairline, className)}>
       {children}
     </div>
   );
 }
 
 export function StatCards({ children }: { children: React.ReactNode }) {
-  return <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">{children}</div>;
+  return <div className="flex flex-wrap gap-4">{children}</div>;
 }
 
 export function StatCard({
@@ -74,32 +194,48 @@ export function StatCard({
   tone?: 'default' | 'error';
 }) {
   return (
-    <div className="bg-canvasBase border-subtle relative flex flex-col gap-1 rounded-md border px-5 py-4">
-      <span className="text-basis text-sm">{label}</span>
+    <div
+      className={cn(
+        'bg-canvasBase flex min-w-[10rem] flex-1 items-center gap-2 rounded-md border px-[18px] py-3.5 shadow-[0_1px_2px_#0000000d]',
+        hairline
+      )}
+    >
+      <div className="text-basis min-w-0 flex-1 text-sm">
+        {label}
+        <div className="mt-0.5 flex items-baseline gap-2">
+          <b
+            className={cn(
+              'text-2xl font-normal leading-8',
+              tone === 'error' ? 'text-error' : 'text-basis'
+            )}
+          >
+            {value}
+          </b>
+          {detail && <span className="text-muted text-xs">{detail}</span>}
+        </div>
+      </div>
       {action && (
-        <button
-          type="button"
-          onClick={action.onClick}
-          className="text-link absolute right-5 top-1/2 -translate-y-1/2 text-sm hover:underline"
-        >
+        <button type="button" onClick={action.onClick} className={cn('text-sm', linkClass)}>
           {action.label}
         </button>
       )}
-      <span className="flex items-baseline gap-2">
-        <span className={cn('text-2xl', tone === 'error' ? 'text-error' : 'text-basis')}>
-          {value}
-        </span>
-        {detail && <span className="text-muted text-xs">{detail}</span>}
-      </span>
     </div>
   );
 }
 
-export function Field({ label, children }: { label: string; children: React.ReactNode }) {
+export function Field({
+  label,
+  children,
+  mono = false,
+}: {
+  label: string;
+  children: React.ReactNode;
+  mono?: boolean;
+}) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <span className="text-muted text-xs">{label}</span>
-      <span className="text-basis text-sm">{children}</span>
+      <span className={cn('text-basis text-sm', mono && 'font-mono')}>{children}</span>
     </div>
   );
 }
@@ -112,35 +248,55 @@ export function FilterSelect({
   value,
   options,
   onChange,
+  defaultValue = '',
 }: {
   label: string;
   value: string;
   options: FilterOption[];
   onChange: (value: string) => void;
+  // The value is drawn muted until it differs from this.
+  defaultValue?: string;
 }) {
   const selected = options.find((option) => option.value === value) ?? options[0];
-  const asOption = (option: FilterOption) => ({ id: option.value, name: option.label });
   return (
-    <Select
-      size="small"
-      label={label}
-      value={selected ? asOption(selected) : null}
-      onChange={(option) => onChange(option.id)}
-      className="bg-canvasBase"
-    >
-      <Select.Button size="small" className="min-w-[5rem] max-w-[12rem]">
-        <span className={cn('truncate', value === '' ? 'text-muted' : 'text-basis')}>
-          {selected?.label}
-        </span>
-      </Select.Button>
-      <Select.Options className="max-h-72 overflow-auto">
-        {options.map((option) => (
-          <Select.Option key={option.value} option={asOption(option)}>
-            {option.label}
-          </Select.Option>
-        ))}
-      </Select.Options>
-    </Select>
+    <Listbox value={value} onChange={onChange}>
+      <div className="border-muted bg-canvasBase relative inline-flex h-6 items-center rounded border text-xs">
+        <Listbox.Label className="border-muted text-basis whitespace-nowrap border-r px-1.5 leading-[22px]">
+          {label}
+        </Listbox.Label>
+        <Listbox.Button
+          className={cn(
+            'flex h-[22px] cursor-pointer items-center gap-1.5 rounded-r-[3px] px-1.5',
+            value === defaultValue ? 'text-muted' : 'text-basis',
+            focusRing
+          )}
+        >
+          <span className="max-w-[12rem] truncate">{selected?.label}</span>
+          <AgentIcon name="down" className="h-2.5 w-2.5" />
+        </Listbox.Button>
+        <Listbox.Options
+          className={cn(
+            'bg-canvasBase absolute left-0 top-7 z-20 max-h-72 min-w-[140px] overflow-auto whitespace-nowrap rounded-md border p-1 shadow-[0_4px_12px_#0000001f] focus:outline-none',
+            hairline
+          )}
+        >
+          {options.map((option) => (
+            <Listbox.Option
+              key={option.value}
+              value={option.value}
+              className={({ active, selected }) =>
+                cn(
+                  'text-basis cursor-pointer rounded px-2 py-1 leading-[18px]',
+                  (active || selected) && 'bg-canvasSubtle'
+                )
+              }
+            >
+              {option.label}
+            </Listbox.Option>
+          ))}
+        </Listbox.Options>
+      </div>
+    </Listbox>
   );
 }
 
@@ -154,15 +310,16 @@ export function FilterSearch({
   placeholder: string;
 }) {
   return (
-    <label className="border-muted bg-canvasBase flex h-7 w-64 items-center gap-1.5 rounded border px-2">
-      <RiSearchLine className="text-muted h-3.5 w-3.5 shrink-0" />
-      <input
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder={placeholder}
-        className="text-basis placeholder:text-disabled h-full w-full border-0 bg-transparent p-0 text-xs focus:ring-0"
-      />
-    </label>
+    <input
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      aria-label={placeholder}
+      placeholder={placeholder}
+      className={cn(
+        'border-muted bg-canvasBase text-basis placeholder:text-muted h-6 w-60 rounded border px-1.5 py-0 text-xs focus:border-[rgb(var(--color-border-muted))] focus:ring-0',
+        focusRing
+      )}
+    />
   );
 }
 
@@ -171,7 +328,7 @@ export function FilterBar({
   onClear,
 }: {
   children: React.ReactNode;
-  // Shown only when a filter is set.
+  // Shown only when given.
   onClear?: () => void;
 }) {
   return (
@@ -181,7 +338,7 @@ export function FilterBar({
         <button
           type="button"
           onClick={onClear}
-          className="text-basis ml-auto text-xs hover:underline"
+          className={cn('text-basis ml-auto rounded text-xs font-medium', focusRing)}
         >
           Clear filters
         </button>
@@ -190,7 +347,12 @@ export function FilterBar({
   );
 }
 
-const icons = { agent: RiTeamLine, tool: RiSettings3Line, user: RiUserLine };
+const tileSizes = {
+  small: { box: 'h-6 w-6 rounded-md', icon: 'h-3 w-3' },
+  base: { box: 'h-6 w-6 rounded-md', icon: 'h-3 w-3' },
+  medium: { box: 'h-7 w-7 rounded-lg', icon: 'h-3.5 w-3.5' },
+  large: { box: 'h-9 w-9 rounded-[10px]', icon: 'h-4 w-4' },
+};
 
 // The small rounded square that marks who or what a row is.
 export function IconBox({
@@ -198,25 +360,28 @@ export function IconBox({
   filled = false,
   failed = false,
   size = 'base',
+  className,
 }: {
-  kind: keyof typeof icons;
+  kind: AgentIconName;
+  // The lead agent's inverted tile.
   filled?: boolean;
   failed?: boolean;
-  size?: 'small' | 'base';
+  size?: keyof typeof tileSizes;
+  className?: string;
 }) {
-  const Icon = icons[kind];
   return (
     <span
       className={cn(
-        'flex shrink-0 items-center justify-center rounded-md border',
-        size === 'base' ? 'h-6 w-6' : 'h-5 w-5',
+        'flex shrink-0 items-center justify-center border shadow-[0_1px_2px_#0000000f]',
+        tileSizes[size].box,
         filled
           ? 'bg-contrast text-onContrast border-transparent'
-          : 'bg-canvasBase border-muted text-subtle',
-        failed && 'border-error text-error'
+          : cn('bg-canvasBase text-basis', hairline),
+        failed && 'text-error border-[1.5px] border-[#e5574d] dark:border-[#cb2a1d]',
+        className
       )}
     >
-      <Icon className={size === 'base' ? 'h-3.5 w-3.5' : 'h-3 w-3'} />
+      <AgentIcon name={kind} className={tileSizes[size].icon} />
     </span>
   );
 }
