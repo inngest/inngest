@@ -406,8 +406,8 @@ function tone(status: ItemStatus): PlannedBlock['tone'] {
 function recordedPieces(run: ThreadRun): Piece[] {
   const turns = run.items.filter((item): item is ThreadTurn => item.kind === 'turn');
   const open = run.status === 'RUNNING';
-  // A run that ended before its model was called still happened.
-  if (turns.length === 0 && !open) {
+  // A run that failed or was cancelled before its model was called still happened.
+  if (turns.length === 0 && (run.status === 'FAILED' || run.status === 'CANCELLED')) {
     const { key, startedAt, endedAt } = run;
     return [{ id: key, key, label: '', kind: 'model', tone: tone(run.status), startedAt, endedAt }];
   }
