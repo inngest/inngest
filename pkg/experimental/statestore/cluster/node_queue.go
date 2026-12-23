@@ -26,6 +26,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
 const (
@@ -92,9 +93,10 @@ const (
 
 	// queueLoopConcurrency bounds parallel shard ticks in the node's leader and
 	// maintenance loops (8) to utilize multiple cores without starving RPCs.
-	queueLoopConcurrency    = 8
-	queueLeaderShardTimeout = 2 * time.Second
-	queueMaintShardTimeout  = 10 * time.Second
+	queueLoopConcurrency       = 8
+	queueLeaderShardTimeout    = 2 * time.Second
+	queueMaintShardTimeout     = 10 * time.Second
+	maxQueueUnparkPerShardPass = 4096
 )
 
 // ValidateQueueColdIndexMemTableBytes verifies that memTableBytes is either 0
@@ -1162,6 +1164,13 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 				n.queueWakeHub.NotifyTopologyChange(sid)
 			}
 		},
+		OnParkExpiredLag: func(lagMS int64) {
+			metrics.RecordIntHistogramMetric(context.Background(), lagMS, metrics.HistogramOpt{
+				PkgName:     "statestore",
+				MetricName:  "statestore_queue_park_expiry_lag_ms",
+				Description: "Lag in milliseconds between a pointer park deadline and applied conditional unpark",
+			})
+		},
 	}
 
 	qg, err := OpenQueueGroup(qgCfg)
@@ -1238,25 +1247,57 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 	nowMS := n.clock.NowMS()
 	hadErr := false
 	hasPendingDigest := false
-	for _, p := range qg.sortedPartitionsSnapshot() {
+	unparkBudget := maxQueueUnparkPerShardPass
+	hasRemainingExpiredParks := false
+	parts := qg.sortedPartitionsSnapshot()
+	startIdx := qg.NextLeaderMaintStartIdx(len(parts))
+	for i := range parts {
 		if shardCtx.Err() != nil || qg.IsFenced() {
 			break
 		}
+		p := parts[(startIdx+i)%len(parts)]
 		ep, active := p.activePrimaryEpoch()
 		if !active {
 			continue
 		}
-		if _, err := qg.Scavenge(shardCtx, p.partID, ep, stqueue.ScavengeReq{}); err != nil {
-			if errors.Is(err, shard.ErrNeedsCatchup) {
+		_, unparkRes, scavErr, unparkErr := qg.RunPartitionLeaderMaint(
+			shardCtx, p.partID, ep, nowMS, stqueue.ScavengeReq{}, unparkBudget,
+		)
+		if unparkRes.Staged > 0 {
+			if unparkRes.Staged >= unparkBudget {
+				unparkBudget = 0
+			} else {
+				unparkBudget -= unparkRes.Staged
+			}
+		}
+		if unparkRes.HasMore {
+			hasRemainingExpiredParks = true
+		}
+		if scavErr != nil {
+			if errors.Is(scavErr, shard.ErrNeedsCatchup) {
 				n.wakeReport()
 			}
-			if !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
+			if !isIgnorableQueueLoopErr(scavErr) && !isPartitionUnavailableErr(scavErr) {
 				hadErr = true
 				n.log().Warn("cluster: queue Scavenge failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
 					"partition_id", p.partID,
-					"err", err,
+					"err", scavErr,
+				)
+			}
+		}
+		if unparkErr != nil {
+			if errors.Is(unparkErr, shard.ErrNeedsCatchup) {
+				n.wakeReport()
+			}
+			if !isIgnorableQueueLoopErr(unparkErr) && !isPartitionUnavailableErr(unparkErr) {
+				hadErr = true
+				n.log().Warn("cluster: queue UnparkExpired failed",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"partition_id", p.partID,
+					"err", unparkErr,
 				)
 			}
 		}
@@ -1266,7 +1307,11 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 			baselineSeq := max(partition.PartitionSeq(p.lastEmittedDigestAppliedSeq.Load()), partition.PartitionSeq(digestSeq))
 			// Skip idle partitions once a baseline digest is established and all
 			// non-digest mutations have been verified so idle ticks emit 0 WAL ops.
-			needDigest := appliedSeq > 0 && (digestSeq == 0 || appliedSeq > baselineSeq || p.qv2.HasUnverifiedDigestWork())
+			// Include pending deferred applies so a fresh enqueue still in
+			// applyQueue triggers EmitReplicaDigest (which flushes once per 10s
+			// window) without forcing a group-wide apply flush every 50ms.
+			needDigest := (appliedSeq > 0 && (digestSeq == 0 || appliedSeq > baselineSeq || p.qv2.HasUnverifiedDigestWork())) ||
+				qg.needsFlushForPartition(p.partID)
 			if needDigest {
 				lastEmitMS := p.lastDigestEmitMS.Load()
 				if lastEmitMS == 0 || nowMS-lastEmitMS >= queueReplicaDigestIntervalMS {
@@ -1293,6 +1338,9 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 			}
 		}
 	}
+	if hasRemainingExpiredParks && unparkBudget == 0 {
+		qg.RecordParkExpiryBudgetExhausted()
+	}
 	if shardCtx.Err() == nil && !qg.IsFenced() {
 		if _, err := qg.PromoteDueColdPointers(shardCtx, nowMS); err != nil && !isIgnorableQueueLoopErr(err) {
 			hadErr = true
@@ -1307,7 +1355,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 		hub.ReleaseExpiredDeferralsContext(shardCtx, nowMS)
 	}
 	qg.PruneClaimReplays(nowMS)
-	if qg.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || qg.HasLeaderWork() || hasPendingDigest) {
+	if qg.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || hasRemainingExpiredParks || qg.HasLeaderWork() || hasPendingDigest) {
 		n.queueLeaderDirty.MarkDirty(ms.shardID)
 	}
 }
@@ -1372,4 +1420,3 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 		n.queueMaintDirty.MarkDirty(ms.shardID)
 	}
 }
-

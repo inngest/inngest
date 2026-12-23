@@ -74,8 +74,23 @@ func (s ReadyHubSink) OnPointerParked(ptr stqueue.PointerKey, wakeAtMS int64) {
 }
 
 func (s ReadyHubSink) OnPointerUnparked(ptr stqueue.PointerKey, minAtMS int64, count int64) {
-	if s.Hub != nil {
+	if s.Hub != nil && count > 0 {
 		s.Hub.OnPointerReady(ptr, minAtMS, count)
+	}
+}
+
+func (s ReadyHubSink) OnPointerEvent(ev stqueue.ReadyEvent) {
+	if s.Hub == nil {
+		return
+	}
+	switch ev.Kind {
+	case stqueue.ReadyEventEmpty, stqueue.ReadyEventParked:
+		s.Hub.OnReadyEvent(ev)
+	case stqueue.ReadyEventReady:
+		if ev.Count <= 0 && !ev.AwaitingConfirm {
+			return
+		}
+		s.Hub.OnReadyEvent(ev)
 	}
 }
 
@@ -138,6 +153,7 @@ type QueueGroupConfig struct {
 	ReadyHubOpts      *queueengine.ReadyHubOptions
 	ReadySink         queueengine.ReadySink
 	OnLifecycleChange func()
+	OnParkExpiredLag  func(lagMS int64)
 
 	OverlayBytes         int64
 	OverlayPressureBytes int64
@@ -1001,6 +1017,12 @@ type QueueGroup struct {
 	rotateProbeTrigger atomic.Pointer[func(nowMS, lookaheadMS int64)]
 	rotateProbeCursor  atomic.Uint64
 	rotateProbesTotal  atomic.Uint64
+
+	// leaderMaintCursor rotates per-partition leader maintenance traversal
+	// (scavenge + park expiry) across 50ms ticks so no partition starves under
+	// shard-wide expiry budgets.
+	leaderMaintCursor              atomic.Uint64
+	parkExpiryBudgetExhaustedTotal atomic.Uint64
 
 	// syncHubMu serializes SyncReadyHub passes; readyNotifyGen bumps on live
 	// OnPointerReady notifications so SyncReadyHub never drops concurrent enqueues.
@@ -1881,18 +1903,26 @@ type QueueGroupMetrics struct {
 	FollowerExactIndexProbes uint64
 	ApplyErrorsTotal         uint64
 
-	ColdClaimReadsTotal          uint64
-	ColdClaimReadBytesTotal      uint64
-	ColdRelocationReadsTotal     uint64
-	ColdRelocationReadBytesTotal uint64
-	ColdTransferReadsTotal       uint64
-	ColdTransferReadBytesTotal   uint64
-	ArenaLiveBytes               int64
-	ColdSegmentMissingTotal      uint64
-	ReplicaDigestChecksTotal     uint64
-	ReplicaDigestMismatchesTotal uint64
-	ReadyHubOverflowed           bool
-	ReadyHubRotateProbesTotal    uint64
+	ColdClaimReadsTotal            uint64
+	ColdClaimReadBytesTotal        uint64
+	ColdRelocationReadsTotal       uint64
+	ColdRelocationReadBytesTotal   uint64
+	ColdTransferReadsTotal         uint64
+	ColdTransferReadBytesTotal     uint64
+	ArenaLiveBytes                 int64
+	ColdSegmentMissingTotal        uint64
+	ReplicaDigestChecksTotal       uint64
+	ReplicaDigestMismatchesTotal   uint64
+	ReadyHubOverflowed             bool
+	ReadyHubRotateProbesTotal      uint64
+	ParkedPointers                 int64
+	ParkOldestOverdueMS            int64
+	ParkExpiredTotal               uint64
+	ParkExpirySupersededTotal      uint64
+	ParkExpiryBudgetExhaustedTotal uint64
+	ParkExpiryLagSumMS             uint64
+	ParkExpiryLagCount             uint64
+	ParkExpiryLagMaxMS             int64
 }
 
 // QueueGroupPartitionCounters holds monotonic per-partition counters so
@@ -1909,6 +1939,8 @@ type QueueGroupPartitionCounters struct {
 	ColdCountMismatchesTotal     uint64
 	ReplicaDigestChecksTotal     uint64
 	ReplicaDigestMismatchesTotal uint64
+	ParkExpiredTotal             uint64
+	ParkExpirySupersededTotal    uint64
 }
 
 // SetRotateProbeTrigger installs an async callback invoked when ReadyHub is
@@ -2022,13 +2054,19 @@ func (g *QueueGroup) MetricsSnapshot() QueueGroupMetrics {
 		ColdReadBytesTotal: g.coldReadBytesTotal.Load(),
 		ApplyErrorsTotal:   g.applyErrors.Load(),
 
-		ColdClaimReadsTotal:          g.claimReads.Calls.Load(),
-		ColdClaimReadBytesTotal:      g.claimReads.Bytes.Load(),
-		ColdRelocationReadsTotal:     g.relocationReads.Calls.Load(),
-		ColdRelocationReadBytesTotal: g.relocationReads.Bytes.Load(),
-		ColdTransferReadsTotal:       g.transferReads.Calls.Load(),
-		ColdTransferReadBytesTotal:   g.transferReads.Bytes.Load(),
-		ReadyHubRotateProbesTotal:    g.rotateProbesTotal.Load(),
+		ColdClaimReadsTotal:            g.claimReads.Calls.Load(),
+		ColdClaimReadBytesTotal:        g.claimReads.Bytes.Load(),
+		ColdRelocationReadsTotal:       g.relocationReads.Calls.Load(),
+		ColdRelocationReadBytesTotal:   g.relocationReads.Bytes.Load(),
+		ColdTransferReadsTotal:         g.transferReads.Calls.Load(),
+		ColdTransferReadBytesTotal:     g.transferReads.Bytes.Load(),
+		ReadyHubRotateProbesTotal:      g.rotateProbesTotal.Load(),
+		ParkExpiryBudgetExhaustedTotal: g.parkExpiryBudgetExhaustedTotal.Load(),
+	}
+	isPrimary := g.Role() == queueengine.RolePrimary
+	var nowMS int64
+	if isPrimary && g.clock != nil {
+		nowMS = g.clock.NowMS()
 	}
 	if g.readyHub != nil {
 		out.ReadyHubOverflowed = g.readyHub.IsOverflowed()
@@ -2069,6 +2107,22 @@ func (g *QueueGroup) MetricsSnapshot() QueueGroupMetrics {
 			out.ColdSegmentMissingTotal += p.qv2.ColdSegmentMissingCount()
 			out.ReplicaDigestChecksTotal += p.qv2.DigestChecks()
 			out.ReplicaDigestMismatchesTotal += p.qv2.DigestMismatches()
+			pm := p.qv2.ParkExpiryMetrics(nowMS)
+			out.ParkExpiredTotal += pm.ParkExpiredTotal
+			out.ParkExpirySupersededTotal += pm.ParkExpirySuperseded
+			out.ParkExpiryLagSumMS += pm.ParkExpiryLagSumMS
+			out.ParkExpiryLagCount += pm.ParkExpiryLagCount
+			if pm.ParkExpiryLagMaxMS > out.ParkExpiryLagMaxMS {
+				out.ParkExpiryLagMaxMS = pm.ParkExpiryLagMaxMS
+			}
+			if isPrimary {
+				if _, active := p.activePrimaryEpoch(); active {
+					out.ParkedPointers += pm.ParkedPointers
+					if pm.OldestOverdueMS > out.ParkOldestOverdueMS {
+						out.ParkOldestOverdueMS = pm.OldestOverdueMS
+					}
+				}
+			}
 			if ar := p.qv2.Arena(); ar != nil {
 				out.ArenaLiveBytes += ar.Stats().LiveBytes
 			}
@@ -2105,6 +2159,9 @@ func (g *QueueGroup) PartitionCountersSnapshot() map[partition.PartitionID]Queue
 			c.ColdSegmentMissingTotal = p.qv2.ColdSegmentMissingCount()
 			c.ReplicaDigestChecksTotal = p.qv2.DigestChecks()
 			c.ReplicaDigestMismatchesTotal = p.qv2.DigestMismatches()
+			pm := p.qv2.ParkExpiryMetrics(0)
+			c.ParkExpiredTotal = pm.ParkExpiredTotal
+			c.ParkExpirySupersededTotal = pm.ParkExpirySuperseded
 		}
 		out[p.partID] = c
 	}
@@ -3643,6 +3700,7 @@ func (g *QueueGroup) buildPartitionEnginesWithColdLog(
 		OnStageEnvelope: func(callCtx context.Context, env partition.MutationEnvelope) (func(context.Context) error, bool, error) {
 			return g.stagePrimaryQueueEnvelope(callCtx, part, env)
 		},
+		OnParkExpiredLag: g.cfg.OnParkExpiredLag,
 	}
 	qv2, err := queueengine.Open(ctx, qv2Cfg)
 	if err != nil {
@@ -5715,6 +5773,103 @@ func (g *QueueGroup) Scavenge(ctx context.Context, partID partition.PartitionID,
 		g.rt.LatchNeedsCatchup()
 	}
 	return resp, err
+}
+
+// UnparkExpired stages bounded conditional wakes for parked pointers on partID
+// whose WakeAtMS <= nowMS (all expired pointers when maxPointers <= 0).
+func (g *QueueGroup) UnparkExpired(ctx context.Context, partID partition.PartitionID, epoch partition.OwnershipEpoch, nowMS int64, maxPointers int) (int, bool, error) {
+	part := g.partition(partID)
+	if part != nil && !part.retired.Load() && part.qv2 != nil && !part.qv2.HasExpiredParks(nowMS) {
+		if !g.deferEngineApply || !g.needsFlushForPartition(partID) {
+			return 0, false, nil
+		}
+	}
+	part, err := g.preparePrimaryWrite(ctx, partID, epoch)
+	if err != nil {
+		return 0, false, err
+	}
+	defer part.endWrite()
+
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
+		return 0, false, err
+	}
+	return part.qv2.UnparkExpiredLimit(ctx, nowMS, maxPointers)
+}
+
+// NextLeaderMaintStartIdx returns the next round-robin starting partition index
+// for periodic leader maintenance across n partitions.
+func (g *QueueGroup) NextLeaderMaintStartIdx(n int) int {
+	if g == nil || n <= 1 {
+		return 0
+	}
+	return int((g.leaderMaintCursor.Add(1) - 1) % uint64(n))
+}
+
+// RecordParkExpiryBudgetExhausted increments the shard-level counter tracking
+// leader passes that exhausted the park-expiry budget with expired parks still
+// remaining.
+func (g *QueueGroup) RecordParkExpiryBudgetExhausted() {
+	if g != nil {
+		g.parkExpiryBudgetExhaustedTotal.Add(1)
+	}
+}
+
+// RunPartitionLeaderMaint runs lease scavenging and deadline-driven park expiry
+// for partID under a single shared primary write preparation, avoiding extra
+// group-wide apply flushes when neither leases nor parks are expired.
+func (g *QueueGroup) RunPartitionLeaderMaint(
+	ctx context.Context,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	nowMS int64,
+	scavengeReq stqueue.ScavengeReq,
+	unparkLimit int,
+) (scavengeResp stqueue.ScavengeResp, unparkRes queueengine.UnparkExpiredResult, scavengeErr error, unparkErr error) {
+	part := g.partition(partID)
+	if part == nil || part.retired.Load() || part.qv2 == nil {
+		return stqueue.ScavengeResp{}, queueengine.UnparkExpiredResult{}, nil, nil
+	}
+	needScavenge := part.qv2.HasExpiredLeases(nowMS)
+	needUnpark := part.qv2.HasExpiredParks(nowMS)
+	if !needScavenge && (!needUnpark || unparkLimit <= 0) {
+		return stqueue.ScavengeResp{}, queueengine.UnparkExpiredResult{HasMore: needUnpark && unparkLimit <= 0}, nil, nil
+	}
+
+	part, err := g.preparePrimaryWrite(ctx, partID, epoch)
+	if err != nil {
+		if needScavenge {
+			return stqueue.ScavengeResp{}, queueengine.UnparkExpiredResult{HasMore: needUnpark}, err, nil
+		}
+		return stqueue.ScavengeResp{}, queueengine.UnparkExpiredResult{HasMore: needUnpark}, nil, err
+	}
+	func() {
+		defer part.endWrite()
+		if ferr := g.flushPartitionIfNeeded(ctx, part); ferr != nil {
+			if needScavenge {
+				scavengeErr = ferr
+			} else {
+				unparkErr = ferr
+			}
+			unparkRes.HasMore = needUnpark
+			return
+		}
+		if ctx.Err() == nil && part.qv2.HasExpiredLeases(nowMS) {
+			scavengeResp, scavengeErr = part.qv2.Scavenge(ctx, scavengeReq)
+		}
+		if ctx.Err() == nil && part.qv2.HasExpiredParks(nowMS) {
+			if unparkLimit > 0 {
+				unparkRes, unparkErr = part.qv2.UnparkExpiredLimitStats(ctx, nowMS, unparkLimit)
+			} else {
+				unparkRes.HasMore = true
+			}
+		} else if part.qv2.HasExpiredParks(nowMS) {
+			unparkRes.HasMore = true
+		}
+	}()
+	if errors.Is(scavengeErr, shard.ErrNeedsCatchup) || errors.Is(unparkErr, shard.ErrNeedsCatchup) {
+		g.rt.LatchNeedsCatchup()
+	}
+	return scavengeResp, unparkRes, scavengeErr, unparkErr
 }
 
 // EmitReplicaDigest stages one replicated OpReplicaDigest record on partID

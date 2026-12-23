@@ -956,6 +956,7 @@ func (h *singleCutFuzzHarness) stepRandom() {
 		{"commit_lease", 6},
 		{"requeue", 10},
 		{"unclaim_batch", 6},
+		{"park_unpark", 6},
 		{"cancel_item", 6},
 		{"cancel_group", 5},
 		{"cancel_pointer", 4},
@@ -1263,6 +1264,9 @@ func (h *singleCutFuzzHarness) stepRandom() {
 		if h.rng.Intn(2) == 0 {
 			req.RequeueAtMS = h.makeAtMS(h.rng.Intn(2) == 0)
 		}
+		if h.rng.Intn(3) == 0 {
+			req.ParkTTLMS = int64(200 + h.rng.Intn(2_500))
+		}
 		if err := p.UnclaimAndPark(ctx, req); err != nil {
 			anyExpired := false
 			for _, it := range its {
@@ -1282,6 +1286,25 @@ func (h *singleCutFuzzHarness) stepRandom() {
 			}
 			it.leased = false
 			it.prov = false
+		}
+
+	case "park_unpark":
+		switch h.rng.Intn(3) {
+		case 0:
+			ptr := h.ptrs[h.rng.Intn(len(h.ptrs))]
+			ttl := int64(200 + h.rng.Intn(3_000))
+			if err := p.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr, TTLMS: ttl}); err != nil {
+				h.t.Fatalf("seed %d step %d ParkBucket: %v", h.seed, h.stepNum, err)
+			}
+		case 1:
+			if _, _, err := p.UnparkExpiredLimit(ctx, now, 32); err != nil {
+				h.t.Fatalf("seed %d step %d UnparkExpiredLimit: %v", h.seed, h.stepNum, err)
+			}
+		default:
+			ptr := h.ptrs[h.rng.Intn(len(h.ptrs))]
+			if err := p.WakeGroup(ctx, queue.WakeGroupReq{Pointer: &ptr}); err != nil {
+				h.t.Fatalf("seed %d step %d WakeGroup: %v", h.seed, h.stepNum, err)
+			}
 		}
 
 	case "cancel_item":
@@ -1493,6 +1516,9 @@ func (h *singleCutFuzzHarness) stepRandom() {
 		now = h.clk.NowMS()
 		if _, err := p.Scavenge(ctx, queue.ScavengeReq{MaxItems: 100_000}); err != nil {
 			h.t.Fatalf("seed %d step %d Scavenge: %v", h.seed, h.stepNum, err)
+		}
+		if _, _, err := p.UnparkExpiredLimit(ctx, now, 100_000); err != nil {
+			h.t.Fatalf("seed %d step %d UnparkExpiredLimit: %v", h.seed, h.stepNum, err)
 		}
 		for _, it := range h.sortedOracle(leased) {
 			if it.expiresMS > now {
@@ -1934,6 +1960,53 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 		}
 	}
 
+	// Verify exact parkedIndex heap/atomic/descriptor bijection after every step!
+	p.commitMu.Lock()
+	var descParkedCount int64
+	var descMinWake int64 = math.MaxInt64
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		for qid := range st.liveQIDs {
+			dh, d, ok := st.store.LookupByID(qid)
+			if !ok || !d.HasFlag(desc.FlagParked) {
+				continue
+			}
+			ptr, hasPtr := st.store.PointerKeyFor(d)
+			if !hasPtr {
+				st.mu.Unlock()
+				p.commitMu.Unlock()
+				fail("parked descriptor qid=%d missing PointerKey", qid)
+			}
+			ps, hasPark := st.store.GetParkSide(dh)
+			if !hasPark {
+				st.mu.Unlock()
+				p.commitMu.Unlock()
+				fail("parked descriptor qid=%d missing ParkSide", qid)
+			}
+			heapWake, inHeap := p.parked.Lookup(ptr)
+			if !inHeap || heapWake != ps.WakeAtMS {
+				st.mu.Unlock()
+				p.commitMu.Unlock()
+				fail("parkedIndex mismatch for ptr=%v: inHeap=%v heapWake=%d descWake=%d", ptr.BucketID, inHeap, heapWake, ps.WakeAtMS)
+			}
+			descParkedCount++
+			if ps.WakeAtMS < descMinWake {
+				descMinWake = ps.WakeAtMS
+			}
+		}
+		st.mu.Unlock()
+	}
+	heapLen := p.parked.Len()
+	heapMin := p.parked.EarliestWakeMS()
+	p.commitMu.Unlock()
+	if heapLen != descParkedCount || p.liveParkedPtrs.Load() != descParkedCount {
+		fail("parked count mismatch: heap=%d atomic=%d descs=%d", heapLen, p.liveParkedPtrs.Load(), descParkedCount)
+	}
+	if heapMin != descMinWake || p.earliestParkWakeMS.Load() != descMinWake {
+		fail("earliestParkWakeMS mismatch: heap=%d atomic=%d descs=%d", heapMin, p.earliestParkWakeMS.Load(), descMinWake)
+	}
+
 	// =========================================================================
 	// 3. In-memory descriptor & counter parity + Cold payload readability/CRC
 	// =========================================================================
@@ -2283,6 +2356,12 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 			it.prov = false
 		}
 	}
+	if _, _, err := p.UnparkExpiredLimit(ctx, now, 100_000); err != nil {
+		h.t.Fatalf("seed %d drain UnparkExpiredLimit: %v", h.seed, err)
+	}
+	if got := p.ParkedPointerCount(); got != 0 {
+		h.t.Fatalf("seed %d drain left %d parked pointers after UnparkExpiredLimit", h.seed, got)
+	}
 	h.assertFullStorageInvariants(fuzzPhaseSteady, "drain/post-scavenge")
 
 	allPtrs := make([]queue.PointerKey, 0, len(h.ptrs)+len(h.finPtrs))
@@ -2456,9 +2535,15 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 	remItems := len(p.tracker.removedItems)
 	fifoPtrs := len(p.tracker.fifoPointers)
 	p.tracker.mu.Unlock()
-	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || remItems != 0 || fifoPtrs != 0 || p.itemPtrHint.Len() != 0 || p.inProg.Len() != 0 || p.runs.PendingFinalizeCount() != 0 {
-		h.t.Fatalf("seed %d post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d removedItems=%d fifoPtrs=%d itemPtrHint=%d inProg=%d pendingFin=%d",
-			h.seed, gPtrs, pGroups, sPtrs, dCold, remItems, fifoPtrs, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount())
+	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || remItems != 0 || fifoPtrs != 0 || p.itemPtrHint.Len() != 0 || p.inProg.Len() != 0 || p.runs.PendingFinalizeCount() != 0 || p.ParkedPointerCount() != 0 {
+		h.t.Fatalf("seed %d post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d removedItems=%d fifoPtrs=%d itemPtrHint=%d inProg=%d pendingFin=%d parked=%d",
+			h.seed, gPtrs, pGroups, sPtrs, dCold, remItems, fifoPtrs, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount(), p.ParkedPointerCount())
+	}
+	p.commitMu.Lock()
+	parkedLeaked := p.parked.Len() != 0 || p.parked.byPtr != nil || p.parked.heap != nil || p.earliestParkWakeMS.Load() != math.MaxInt64
+	p.commitMu.Unlock()
+	if parkedLeaked {
+		h.t.Fatalf("seed %d post-drain parkedIndex did not release backing memory", h.seed)
 	}
 
 	// Assert coldlog segment count & disk usage returned to baseline.

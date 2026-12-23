@@ -41,13 +41,24 @@ type ReadySink interface {
 	OnPointerUnparked(ptr queue.PointerKey, minAtMS int64, count int64)
 }
 
+// ReadyEventSink is an optional extension of ReadySink that receives full
+// ReadyEvent payloads (including AwaitingConfirm, ProvisionalCount,
+// ProvisionalLeaseUntilMS, and Priority) for ready, awaiting-confirm, and
+// unpark transitions.
+type ReadyEventSink interface {
+	ReadySink
+	OnPointerEvent(ev queue.ReadyEvent)
+}
+
 type readyNotificationKind uint8
 
 const (
 	notifyReady readyNotificationKind = iota + 1
+	notifyAwaitingConfirm
 	notifyEmpty
 	notifyParked
 	notifyUnparked
+	notifyParkExpiredLag
 )
 
 type readyNotification struct {
@@ -56,6 +67,7 @@ type readyNotification struct {
 	minAtMS  int64
 	count    int64
 	wakeAtMS int64
+	event    queue.ReadyEvent
 }
 
 type scopeKey struct {

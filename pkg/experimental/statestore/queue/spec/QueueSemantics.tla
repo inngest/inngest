@@ -957,16 +957,14 @@ UnclaimAndPark ==
                  seenRing, durableSeen, dupEnqSucceeded, claimSpinCount,
                  hubVer, staleClaimPending, staleClaimSnapVer>>
 
-\* ParkPointer parks an unparked (or already-expired) pointer bounded by
-\* now + MaxParkTTL (e.g. concurrency/throttle backoff).  can commit between
-\* ObserveClaim and ApplyClaim, or between ObserveExpiredPark and
-\* ApplyConditionalUnpark.
+\* ParkPointer parks a pointer (including repeated re-parking with a shorter or
+\* longer deadline, parking a paused pointer, or parking an empty pointer)
+\* bounded by now + MaxParkTTL.  Can commit between ObserveClaim and ApplyClaim,
+\* or between ObserveExpiredPark and ApplyConditionalUnpark.  OnPointerParked
+\* always removes the pointer from ReadyHub regardless of InProgSet.
 ParkPointer ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
-  /\ ~scopePaused
-  /\ (~parked \/ now >= parkedUntil)
-  /\ LiveQueued # {}
   /\ \E d \in 1..MaxParkTTL :
        LET parkTarget == IF BugUnboundedPark
                          THEN now + MaxParkTTL + 1
@@ -977,8 +975,8 @@ ParkPointer ==
        /\ parkedUntil' = parkTarget
        /\ pointerReady' = FALSE
        /\ activePointerListed' = ListedOf(item, TRUE, FALSE)
-       /\ hubHasPtr' = IF InProgSet = {} THEN hubHasPtr ELSE FALSE
-       /\ hubWaiting' = IF InProgSet = {} THEN hubWaiting ELSE FALSE
+       /\ hubHasPtr' = FALSE
+       /\ hubWaiting' = FALSE
   /\ UNCHANGED <<sequential, now, term, termBaseToken, nextToken, nextEnq, item, execLease,
                  backlogSize, pendingScavenge, pendingClaim, pendingUnpark,
                  staleMutationOccurred, renewedLeaseEvicted,
@@ -1760,6 +1758,23 @@ ApplyConditionalUnpark ==
                  seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
                  staleClaimPending, staleClaimSnapVer>>
 
+\* FailConditionalUnpark models a non-crash error, timeout, or leadership loss
+\* between ObserveExpiredPark (non-destructive CollectExpired) and WAL apply.
+\* parked and parkedUntil stay intact so a later ObserveExpiredPark retries
+\* cleanly without stranding the expired pointer.
+FailConditionalUnpark ==
+  /\ UNCHANGED tvars
+  /\ pendingUnpark
+  /\ pendingUnpark' = FALSE
+  /\ UNCHANGED <<sequential, now, term, termBaseToken, nextToken, nextEnq, item, execLease,
+                 backlogSize, parked, parkStart, parkedUntil, pointerReady,
+                 pendingScavenge, pendingClaim, staleMutationOccurred,
+                 renewedLeaseEvicted, claimedWhileParked,
+                 prematureUnparkOccurred, scopePaused, claimedWhilePaused,
+                 seenRing, durableSeen, dupEnqSucceeded, provLeaseCount,
+                 claimSpinCount, activePointerListed, hubHasPtr, hubWaiting, hubVer,
+                 staleClaimPending, staleClaimSnapVer>>
+
 WakePointer ==
   /\ UNCHANGED tvars
   /\ ~(staleClaimPending /\ hubVer > staleClaimSnapVer)
@@ -1791,7 +1806,7 @@ PtrNext ==
   \/ TakeCheckpoint \/ CrashRestart \/ RetryDuplicateEnqueue
   \/ PauseScope \/ UnpauseScope \/ ClaimWorkPollUnclaimable
   \/ StartStaleClaim \/ FinishStaleClaim
-  \/ AdvanceTime \/ ObserveExpiredPark \/ ApplyConditionalUnpark \/ WakePointer
+  \/ AdvanceTime \/ ObserveExpiredPark \/ FailConditionalUnpark \/ ApplyConditionalUnpark \/ WakePointer
 
 -----------------------------------------------------------------------------
 \* FinSpec models the run tracker, the finalize job F, and the singleton lock.

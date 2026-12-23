@@ -1946,14 +1946,22 @@ func (d *triadFuzzDriver) runStep(
 		}
 
 	case roll < 84:
-		// ParkBucket / WakeGroup.
+		// ParkBucket / WakeGroup / UnparkExpired (RunPartitionLeaderMaint).
 		ptr := d.ptrs[d.rng.IntN(len(d.ptrs))]
 		pid := d.ptrOwner[ptr]
 		ep, ok := qg.partition(pid).activePrimaryEpoch()
 		require.True(d.t, ok)
 		pk := triadPtrKey{pid, ptr}
-		if d.rng.IntN(2) == 0 {
-			wakeAt := nowMS + int64(1_000+d.rng.IntN(6_000))
+		switch d.rng.IntN(3) {
+		case 0:
+			// Include short (100..600ms) and longer (1..6s) deadlines, plus
+			// repeated re-parks on already-parked pointers.
+			var wakeAt int64
+			if d.rng.IntN(2) == 0 {
+				wakeAt = nowMS + int64(100+d.rng.IntN(500))
+			} else {
+				wakeAt = nowMS + int64(1_000+d.rng.IntN(6_000))
+			}
 			if wakeAt > d.maxAtMS {
 				d.maxAtMS = wakeAt
 			}
@@ -1962,7 +1970,18 @@ func (d *triadFuzzDriver) runStep(
 			}), "step %d ParkBucket\n%s", step, d.dumpTrace())
 			d.parked[pk] = wakeAt
 			d.logf("step=%d PARK part=%d wakeAt=%d", step, pid, wakeAt)
-		} else {
+		case 1:
+			// Deadline-driven conditional unpark via shared leader maintenance.
+			_, unpRes, scavErr, unpErr := qg.RunPartitionLeaderMaint(ctx, pid, ep, nowMS, stqueue.ScavengeReq{MaxItems: 32}, 64)
+			require.NoError(d.t, scavErr, "step %d RunPartitionLeaderMaint scavenge\n%s", step, d.dumpTrace())
+			require.NoError(d.t, unpErr, "step %d RunPartitionLeaderMaint unpark\n%s", step, d.dumpTrace())
+			for k, wakeAt := range d.parked {
+				if k.partID == pid && wakeAt <= nowMS {
+					delete(d.parked, k)
+				}
+			}
+			d.logf("step=%d UNPARK_EXPIRED part=%d unparked=%d", step, pid, unpRes.Unparked)
+		default:
 			req := stqueue.WakeGroupReq{GroupScope: ptr.Scope.L4}
 			if d.rng.IntN(2) == 0 {
 				pCopy := ptr
@@ -2051,7 +2070,7 @@ func (d *triadFuzzDriver) runStep(
 		}
 
 	case roll < 95:
-		// Advance clock + PromoteDueColdPointers + Scavenge.
+		// Advance clock + PromoteDueColdPointers + RunPartitionLeaderMaint (Scavenge + UnparkExpired).
 		adv := time.Duration(1+d.rng.IntN(8)) * time.Second
 		advanceWallFn(adv)
 		curMS := nowMSFn()
@@ -2060,8 +2079,14 @@ func (d *triadFuzzDriver) runStep(
 			if !ok {
 				continue
 			}
-			_, err := qg.Scavenge(ctx, pid, ep, stqueue.ScavengeReq{MaxItems: 64})
-			require.NoError(d.t, err, "step %d Scavenge\n%s", step, d.dumpTrace())
+			_, _, scavErr, unpErr := qg.RunPartitionLeaderMaint(ctx, pid, ep, curMS, stqueue.ScavengeReq{MaxItems: 64}, 256)
+			require.NoError(d.t, scavErr, "step %d RunPartitionLeaderMaint scavenge\n%s", step, d.dumpTrace())
+			require.NoError(d.t, unpErr, "step %d RunPartitionLeaderMaint unpark\n%s", step, d.dumpTrace())
+			for k, wakeAt := range d.parked {
+				if k.partID == pid && wakeAt <= curMS {
+					delete(d.parked, k)
+				}
+			}
 		}
 		_, err := qg.PromoteDueColdPointers(ctx, curMS)
 		require.NoError(d.t, err, "step %d PromoteDueColdPointers\n%s", step, d.dumpTrace())
@@ -2093,6 +2118,36 @@ func (d *triadFuzzDriver) runStep(
 		if onCrashOrFailover != nil {
 			onCrashOrFailover()
 		}
+	}
+
+	// Per-step parkedIndex <-> descriptor <-> ReadyHub invariant check.
+	if qg.Role() == queueengine.RolePrimary && !qg.IsFenced() {
+		d.assertParkedAndReadyHubInvariants(qg, step)
+	}
+}
+
+func (d *triadFuzzDriver) assertParkedAndReadyHubInvariants(qg *QueueGroup, step int) {
+	d.t.Helper()
+	var totalParked int64
+	for _, pid := range d.partIDs {
+		part := qg.partition(pid)
+		if part == nil || part.retired.Load() || part.qv2 == nil {
+			continue
+		}
+		snap := part.qv2.ParkedPointersSnapshot()
+		require.Equal(d.t, int64(len(snap)), part.qv2.ParkedPointerCount(),
+			"step %d part=%d parked snapshot len != atomic count\n%s", step, pid, d.dumpTrace())
+		totalParked += int64(len(snap))
+		for _, info := range snap {
+			_, _, _, _, parked, exists := part.qv2.PointerCounts(info.Pointer)
+			require.True(d.t, exists && parked,
+				"step %d part=%d parkedIndex entry not parked on descriptor (exists=%v parked=%v)\n%s",
+				step, pid, exists, parked, d.dumpTrace())
+		}
+	}
+	if !qg.HasPendingApply() {
+		require.Equal(d.t, totalParked, qg.MetricsSnapshot().ParkedPointers,
+			"step %d MetricsSnapshot.ParkedPointers mismatch\n%s", step, d.dumpTrace())
 	}
 }
 
@@ -2198,34 +2253,30 @@ func (d *triadFuzzDriver) unblockAndDrainAll(
 		delete(d.paused, sk)
 	}
 
-	// 2. Wake EVERY parked pointer across all partitions.
-	for _, pid := range d.partIDs {
-		ep, ok := qg.partition(pid).activePrimaryEpoch()
-		require.True(d.t, ok)
-		for _, l4 := range d.l4Scopes {
-			require.NoError(d.t, qg.WakeGroup(ctx, pid, ep, stqueue.WakeGroupReq{GroupScope: l4}))
-		}
-	}
-	clear(d.parked)
-
-	// 3. Advance clock well past ALL future AtMS, ParkWakeAtMS, and LeaseExpiresAtMS.
+	// 2. Advance clock well past ALL future AtMS, ParkWakeAtMS, and LeaseExpiresAtMS,
+	// then run deadline-driven leader maintenance (Scavenge + UnparkExpired) so
+	// expired parks drain through the real production path rather than explicit WakeGroup.
 	targetMS := max(d.maxAtMS, d.maxLeaseMS) + 60_000
 	if cur := nowMSFn(); targetMS > cur {
 		advanceWallFn(time.Duration(targetMS-cur) * time.Millisecond)
 	}
 
-	// 4. Scavenge all active leases back to queued state + flush cold SSTs + promote cold.
+	// 3. Scavenge all active leases and expire all parked pointers via production
+	// RunPartitionLeaderMaint + flush cold SSTs + promote cold.
 	for _, pid := range d.partIDs {
 		ep, ok := qg.partition(pid).activePrimaryEpoch()
 		require.True(d.t, ok)
-		for range 8 {
-			sc, err := qg.Scavenge(ctx, pid, ep, stqueue.ScavengeReq{MaxItems: 256})
-			require.NoError(d.t, err)
-			if sc.Requeued == 0 && sc.DroppedCanceled == 0 && sc.ScavengeDropped == 0 {
+		for range 16 {
+			sc, unpRes, scavErr, unpErr := qg.RunPartitionLeaderMaint(ctx, pid, ep, nowMSFn(), stqueue.ScavengeReq{MaxItems: 256}, 4096)
+			require.NoError(d.t, scavErr)
+			require.NoError(d.t, unpErr)
+			if sc.Requeued == 0 && sc.DroppedCanceled == 0 && sc.ScavengeDropped == 0 && unpRes.Unparked == 0 && !unpRes.HasMore {
 				break
 			}
 		}
+		require.Zero(d.t, qg.partition(pid).qv2.ParkedPointerCount(), "partition %d must have 0 parked pointers after deadline-driven expiry", pid)
 	}
+	clear(d.parked)
 	clear(d.leases)
 	_, err := qg.FlushColdPendingSST(ctx)
 	require.NoError(d.t, err)
@@ -2757,7 +2808,7 @@ func TestQueueReadyHubTriadConcurrentRaceStress(t *testing.T) {
 		for i := range 80 {
 			ptr := ptrs[r.IntN(len(ptrs))]
 			pid := ptrOwner[ptr]
-			switch r.IntN(5) {
+			switch r.IntN(6) {
 			case 0:
 				lvl := uint8(1 + r.IntN(4))
 				var sid [16]byte
@@ -2775,7 +2826,7 @@ func TestQueueReadyHubTriadConcurrentRaceStress(t *testing.T) {
 				_ = g.PauseScope(ctx, pid, 1, stqueue.PauseScopeReq{Level: lvl, ScopeID: sid, Version: nextPauseVer(sk)})
 				_ = g.UnpauseScope(ctx, pid, 1, stqueue.PauseScopeReq{Level: lvl, ScopeID: sid, Version: nextPauseVer(sk)})
 			case 1:
-				_ = g.ParkBucket(ctx, pid, 1, stqueue.ParkBucketReq{Pointer: ptr, WakeAtMS: clk.NowMS() + 2_000})
+				_ = g.ParkBucket(ctx, pid, 1, stqueue.ParkBucketReq{Pointer: ptr, WakeAtMS: clk.NowMS() + 200 + int64(r.IntN(1800))})
 			case 2:
 				_ = g.WakeGroup(ctx, pid, 1, stqueue.WakeGroupReq{GroupScope: ptr.Scope.L4})
 			case 3:
@@ -2783,6 +2834,8 @@ func TestQueueReadyHubTriadConcurrentRaceStress(t *testing.T) {
 					part.qv2.TryReclaimBytes(32 << 10)
 				}
 				_, _ = g.PromoteDueColdPointers(ctx, clk.NowMS())
+			case 4:
+				_, _, _, _ = g.RunPartitionLeaderMaint(ctx, pid, 1, clk.NowMS(), stqueue.ScavengeReq{MaxItems: 32}, 64)
 			default:
 				_, _ = g.Scavenge(ctx, pid, 1, stqueue.ScavengeReq{MaxItems: 32})
 			}

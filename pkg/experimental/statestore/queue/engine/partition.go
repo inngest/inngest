@@ -106,6 +106,11 @@ type Config struct {
 	// pipeline across WAL flush and replication RTTs. When externallyApplied is
 	// true, the caller's ordered apply loop drives ApplyCommittedBySeq.
 	OnStageEnvelope func(ctx context.Context, env partition.MutationEnvelope) (finish func(context.Context) error, externallyApplied bool, err error)
+
+	// OnParkExpiredLag is optionally invoked on primary when a deadline-driven
+	// conditional unpark clears FlagParked, receiving the lag in milliseconds
+	// between the park deadline and the applied unpark timestamp.
+	OnParkExpiredLag func(lagMS int64)
 }
 
 func (c *Config) normalize() error {
@@ -349,6 +354,7 @@ type applyOutcome struct {
 	confirmTokens        []queue.LogicalLeaseToken
 	confirmExpiresList   []int64
 	scavengeResp         queue.ScavengeResp
+	unparkedCount        int
 	singletonPrevGroupID [16]byte
 	singletonReleased    bool
 	prevalidatedReject   bool
@@ -442,10 +448,27 @@ type Partition struct {
 	lastAppliedNowMS         int64
 	lastAppliedNowMSAtomic   atomic.Int64
 
-	// Lock-free O(1) live state counters for HasLeaderWork.
-	liveHotItems   atomic.Int64
-	liveColdItems  atomic.Int64
-	liveParkedPtrs atomic.Int64
+	// Lock-free O(1) live state counters for HasLeaderWork and park expiry.
+	liveHotItems       atomic.Int64
+	liveColdItems      atomic.Int64
+	liveParkedPtrs     atomic.Int64
+	earliestParkWakeMS atomic.Int64
+
+	// readyEventSeq stamps monotonic EventSeq numbers under st.mu on pointer
+	// readiness notifications so off-lock dispatch races between commitMu paths
+	// and volatile provisional release paths cannot install stale ReadyHub state.
+	readyEventSeq atomic.Uint64
+
+	// Derived per-partition park expiry min-heap, guarded by commitMu.
+	// Descriptors' FlagParked + ParkSide remain authoritative.
+	parked parkedIndex
+
+	// Park expiry observability counters (lock-free atomic reads).
+	parkExpiredTotal          atomic.Uint64
+	parkExpirySupersededTotal atomic.Uint64
+	parkExpiryLagSumMS        atomic.Uint64
+	parkExpiryLagCount        atomic.Uint64
+	parkExpiryLagMaxMS        atomic.Int64
 
 	// Observability & invariant counters.
 	followerColdPayloadReads atomic.Uint64
@@ -575,6 +598,7 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 	p.role.Store(uint32(cfg.Role))
 	p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
+	p.earliestParkWakeMS.Store(math.MaxInt64)
 	for i := range p.stripes {
 		p.stripes[i].store = desc.NewStore()
 		p.stripes[i].liveQIDs = make(map[uint64]struct{})
@@ -679,6 +703,8 @@ func (p *Partition) Close() error {
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
 	p.liveParkedPtrs.Store(0)
+	p.parked.Clear()
+	p.earliestParkWakeMS.Store(math.MaxInt64)
 	p.commitMu.Unlock()
 
 	p.prov.ClearAll()
@@ -839,6 +865,10 @@ func (p *Partition) coldRewriteGenFor(ptr queue.PointerKey) uint64 {
 	return p.stripes[ptr.StripeIndex()].coldRewriteGen.Load()
 }
 
+func (p *Partition) syncEarliestParkWakeLocked() {
+	p.earliestParkWakeMS.Store(p.parked.EarliestWakeMS())
+}
+
 func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, wakeAtMS int64) {
 	wasParked := d.HasFlag(desc.FlagParked)
 	var oldWakeAtMS int64
@@ -855,6 +885,8 @@ func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *
 			p.parkedDigest.sub(parkedPointerDigest(ptrHash, oldWakeAtMS))
 		}
 		p.parkedDigest.add(parkedPointerDigest(ptrHash, wakeAtMS))
+		p.parked.Set(ptr, wakeAtMS)
+		p.syncEarliestParkWakeLocked()
 	}
 	if !wasParked {
 		p.liveParkedPtrs.Add(1)
@@ -871,6 +903,8 @@ func (p *Partition) clearParkedLocked(st *partitionStripe, h desc.QueueHandle, d
 	}
 	if ptr, hasPtr := st.store.PointerKeyFor(d); hasPtr {
 		p.parkedDigest.sub(parkedPointerDigest(ptr.PointerHash(), oldWakeAtMS))
+		p.parked.Delete(ptr)
+		p.syncEarliestParkWakeLocked()
 	}
 	_ = st.store.ClearFlag(h, desc.FlagParked)
 	_ = st.store.ClearParkSide(h)
@@ -1874,7 +1908,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		return ClaimBatchResp{}, nil
 	}
 	if d.HasFlag(desc.FlagParked) {
-		if ps, hasPark := st.store.GetParkSide(h); hasPark && nowMS < ps.WakeAtMS {
+		ps, hasPark := st.store.GetParkSide(h)
+		assertInvariant(hasPark, "parked descriptor missing ParkSide in ClaimBatch")
+		if !hasPark || nowMS < ps.WakeAtMS {
 			st.mu.Unlock()
 			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS}, nil
 		}
@@ -2522,7 +2558,8 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			!p.tracker.isPointerPaused(req.Pointer) {
 			if !d.HasFlag(desc.FlagParked) || func() bool {
 				ps, has := st.store.GetParkSide(h)
-				return !has || nowMS >= ps.WakeAtMS
+				assertInvariant(has, "parked descriptor missing ParkSide in ClaimBatch provisional reserve")
+				return has && nowMS >= ps.WakeAtMS
 			}() {
 				for _, c := range live {
 					if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
@@ -3394,6 +3431,216 @@ func (p *Partition) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error
 		return err
 	}
 	return out.err
+}
+
+// DefaultMaxUnparkExpiredBatch caps the number of conditional OpWakeGroup ops
+// packed into a single replicated WAL envelope during expired-park sweeps.
+const DefaultMaxUnparkExpiredBatch = 512
+
+// ParkExpiryMetrics reports lock-free per-partition park expiry observability.
+type ParkExpiryMetrics struct {
+	ParkedPointers       int64
+	OldestOverdueMS      int64
+	ParkExpiredTotal     uint64
+	ParkExpirySuperseded uint64
+	ParkExpiryLagSumMS   uint64
+	ParkExpiryLagCount   uint64
+	ParkExpiryLagMaxMS   int64
+}
+
+// ParkedPointerCount returns the current number of parked pointers in O(1)
+// without acquiring any lock.
+func (p *Partition) ParkedPointerCount() int64 {
+	if p == nil || p.closedAtomic.Load() {
+		return 0
+	}
+	return p.liveParkedPtrs.Load()
+}
+
+// HasExpiredLeases reports in O(1) time whether at least one provisional
+// reservation or confirmed lease has LeaseExpiresAtMS <= nowMS.
+func (p *Partition) HasExpiredLeases(nowMS int64) bool {
+	if p == nil || p.closedAtomic.Load() {
+		return false
+	}
+	return p.prov.HasExpired(nowMS) || p.inProg.HasExpired(nowMS)
+}
+
+// HasExpiredParks reports in lock-free O(1) time whether at least one parked
+// pointer has WakeAtMS <= nowMS.
+func (p *Partition) HasExpiredParks(nowMS int64) bool {
+	if p == nil || p.closedAtomic.Load() {
+		return false
+	}
+	return p.liveParkedPtrs.Load() > 0 && p.earliestParkWakeMS.Load() <= nowMS
+}
+
+// OldestOverdueParkMS returns max(0, nowMS - earliestWakeAtMS) in lock-free O(1)
+// time, or 0 when no parked pointers are overdue.
+func (p *Partition) OldestOverdueParkMS(nowMS int64) int64 {
+	if p == nil || p.closedAtomic.Load() {
+		return 0
+	}
+	if p.liveParkedPtrs.Load() <= 0 {
+		return 0
+	}
+	earliest := p.earliestParkWakeMS.Load()
+	if earliest == math.MaxInt64 || nowMS <= earliest {
+		return 0
+	}
+	return nowMS - earliest
+}
+
+// ParkExpiryMetrics returns a lock-free snapshot of park-expiry gauges and
+// counters evaluated at nowMS.
+func (p *Partition) ParkExpiryMetrics(nowMS int64) ParkExpiryMetrics {
+	if p == nil || p.closedAtomic.Load() {
+		return ParkExpiryMetrics{}
+	}
+	return ParkExpiryMetrics{
+		ParkedPointers:       p.liveParkedPtrs.Load(),
+		OldestOverdueMS:      p.OldestOverdueParkMS(nowMS),
+		ParkExpiredTotal:     p.parkExpiredTotal.Load(),
+		ParkExpirySuperseded: p.parkExpirySupersededTotal.Load(),
+		ParkExpiryLagSumMS:   p.parkExpiryLagSumMS.Load(),
+		ParkExpiryLagCount:   p.parkExpiryLagCount.Load(),
+		ParkExpiryLagMaxMS:   p.parkExpiryLagMaxMS.Load(),
+	}
+}
+
+// ParkedPointersSnapshot returns a copy of all currently parked pointers and
+// their wakeup deadlines in O(parked) time without scanning descriptor stripes.
+func (p *Partition) ParkedPointersSnapshot() []ParkedPointerInfo {
+	if p == nil || p.closedAtomic.Load() || p.liveParkedPtrs.Load() == 0 {
+		return nil
+	}
+	p.commitMu.Lock()
+	snap := p.parked.Snapshot()
+	p.commitMu.Unlock()
+	return snap
+}
+
+func (p *Partition) recordParkExpiryLagAtomics(lagMS int64) int64 {
+	if lagMS < 0 {
+		lagMS = 0
+	}
+	p.parkExpiryLagSumMS.Add(uint64(lagMS))
+	p.parkExpiryLagCount.Add(1)
+	for {
+		cur := p.parkExpiryLagMaxMS.Load()
+		if lagMS <= cur || p.parkExpiryLagMaxMS.CompareAndSwap(cur, lagMS) {
+			break
+		}
+	}
+	return lagMS
+}
+
+// UnparkExpiredResult summarizes one bounded UnparkExpiredLimitStats sweep.
+type UnparkExpiredResult struct {
+	Staged   int  // number of conditional OpWakeGroup WAL ops submitted
+	Unparked int  // number of pointers whose FlagParked was actually cleared
+	HasMore  bool // true if additional expired parks remain
+}
+
+// UnparkExpired stages conditional pointer-scoped OpWakeGroup WAL records for
+// every parked pointer whose WakeAtMS <= nowMS.
+func (p *Partition) UnparkExpired(ctx context.Context, nowMS int64) (int, error) {
+	res, err := p.UnparkExpiredLimitStats(ctx, nowMS, 0)
+	return res.Unparked, err
+}
+
+// UnparkExpiredLimit stages conditional pointer-scoped OpWakeGroup WAL records
+// for up to maxPointers earliest parked pointers whose WakeAtMS <= nowMS.
+func (p *Partition) UnparkExpiredLimit(ctx context.Context, nowMS int64, maxPointers int) (int, bool, error) {
+	res, err := p.UnparkExpiredLimitStats(ctx, nowMS, maxPointers)
+	return res.Unparked, res.HasMore, err
+}
+
+// UnparkExpiredLimitStats stages conditional pointer-scoped OpWakeGroup WAL
+// records for up to maxPointers earliest parked pointers whose WakeAtMS <= nowMS
+// (all expired pointers when maxPointers <= 0), chunked into envelopes of at
+// most DefaultMaxUnparkExpiredBatch ops.
+//
+// Collection is strictly non-destructive: expired entries remain in the heap
+// until the replicated WAL op applies via clearParkedLocked, so timeout,
+// cancellation, or ownership change never strands an expired park.
+func (p *Partition) UnparkExpiredLimitStats(ctx context.Context, nowMS int64, maxPointers int) (UnparkExpiredResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.closedAtomic.Load() {
+		return UnparkExpiredResult{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return UnparkExpiredResult{}, ErrNotPrimary
+	}
+	if nowMS <= 0 {
+		nowMS = p.clock.NowMS()
+	}
+	if err := ctx.Err(); err != nil {
+		return UnparkExpiredResult{HasMore: p.HasExpiredParks(nowMS)}, err
+	}
+	if !p.HasExpiredParks(nowMS) {
+		return UnparkExpiredResult{}, nil
+	}
+
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return UnparkExpiredResult{}, queue.ErrClosed
+	}
+	expired, hasMore := p.parked.CollectExpired(nowMS, maxPointers)
+	p.commitMu.Unlock()
+	if len(expired) == 0 {
+		return UnparkExpiredResult{}, nil
+	}
+
+	var res UnparkExpiredResult
+	res.HasMore = hasMore
+	ops := make([]WALOp, 0, min(len(expired), DefaultMaxUnparkExpiredBatch))
+	for start := 0; start < len(expired); start += DefaultMaxUnparkExpiredBatch {
+		if p.closedAtomic.Load() {
+			res.HasMore = true
+			return res, queue.ErrClosed
+		}
+		if p.Role() != RolePrimary {
+			res.HasMore = true
+			return res, ErrNotPrimary
+		}
+		if err := ctx.Err(); err != nil {
+			res.HasMore = true
+			return res, err
+		}
+		end := min(start+DefaultMaxUnparkExpiredBatch, len(expired))
+		ops = ops[:0]
+		for _, ptr := range expired[start:end] {
+			ops = append(ops, WALOp{
+				Kind:                OpWakeGroup,
+				NowMS:               nowMS,
+				ScopeID:             ptr.Scope.L4,
+				HasWakePointer:      true,
+				WakePointer:         ptr,
+				ConditionalOnExpiry: true,
+			})
+		}
+		res.Staged += len(ops)
+		out, err := p.submitPrimaryOps(ctx, ops)
+		if err != nil {
+			res.HasMore = true
+			return res, err
+		}
+		if out != nil {
+			res.Unparked += out.unparkedCount
+			if out.err != nil {
+				res.HasMore = hasMore || end < len(expired) || p.HasExpiredParks(nowMS)
+				return res, out.err
+			}
+		}
+	}
+	if !res.HasMore && p.HasExpiredParks(nowMS) {
+		res.HasMore = true
+	}
+	return res, nil
 }
 
 // Scavenge expires stale volatile provisional reservations in DRAM and stages

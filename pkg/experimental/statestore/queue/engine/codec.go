@@ -52,9 +52,10 @@ type WALOp struct {
 
 	NowMS int64
 
-	Pointer        queue.PointerKey
-	HasWakePointer bool
-	WakePointer    queue.PointerKey
+	Pointer             queue.PointerKey
+	HasWakePointer      bool
+	WakePointer         queue.PointerKey
+	ConditionalOnExpiry bool
 
 	ItemID         []byte
 	ItemKey        queue.ItemKey
@@ -298,6 +299,7 @@ const (
 	opBitExplicit
 	opBitHasTokenEpoch
 	opBitHasExt
+	opBitConditionalOnExpiry
 
 	opKnownBitsMask = opBitHasWakePointer |
 		opBitHasFlags |
@@ -310,7 +312,8 @@ const (
 		opBitDropItem |
 		opBitExplicit |
 		opBitHasTokenEpoch |
-		opBitHasExt
+		opBitHasExt |
+		opBitConditionalOnExpiry
 )
 
 const (
@@ -362,6 +365,12 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 			return nil, fmt.Errorf("%w: wake pointer only valid on OpWakeGroup (kind=%d)", ErrCorruptOp, op.Kind)
 		}
 		bits |= opBitHasWakePointer
+	}
+	if op.ConditionalOnExpiry {
+		if op.Kind != OpWakeGroup || !op.HasWakePointer {
+			return nil, fmt.Errorf("%w: conditional expiry only valid on pointer-scoped OpWakeGroup (kind=%d, hasWakePtr=%v)", ErrCorruptOp, op.Kind, op.HasWakePointer)
+		}
+		bits |= opBitConditionalOnExpiry
 	}
 	if op.HasFlags {
 		bits |= opBitHasFlags
@@ -600,6 +609,10 @@ func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int,
 		wakePtr = queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
 		pos += queue.PointerKeyWireLen
 	}
+	conditionalOnExpiry := bits&opBitConditionalOnExpiry != 0
+	if conditionalOnExpiry && (kind != OpWakeGroup || !hasWakePtr) {
+		return WALOp{}, 0, fmt.Errorf("%w: conditional expiry bit invalid on op kind %d (hasWakePtr=%v)", ErrCorruptOp, kind, hasWakePtr)
+	}
 
 	itemID, err := readBytes(queue.MaxItemIDBytes)
 	if err != nil {
@@ -805,6 +818,7 @@ func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int,
 		Pointer:             ptr,
 		HasWakePointer:      hasWakePtr,
 		WakePointer:         wakePtr,
+		ConditionalOnExpiry: conditionalOnExpiry,
 		ItemID:              itemID,
 		ItemKey:             itemKey,
 		GroupID:             groupID,

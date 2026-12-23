@@ -2193,6 +2193,8 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
 	p.liveParkedPtrs.Store(0)
+	p.parked.Clear()
+	p.earliestParkWakeMS.Store(math.MaxInt64)
 	p.parkedDigest = logicalDigest{}
 	p.digestSeq = 0
 	p.digestSeqAtomic.Store(0)
@@ -2216,6 +2218,8 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			p.liveHotItems.Store(0)
 			p.liveColdItems.Store(0)
 			p.liveParkedPtrs.Store(0)
+			p.parked.Clear()
+			p.earliestParkWakeMS.Store(math.MaxInt64)
 			p.parkedDigest = logicalDigest{}
 			p.digestSeq = 0
 			p.digestSeqAtomic.Store(0)

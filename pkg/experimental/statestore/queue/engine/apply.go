@@ -2328,7 +2328,7 @@ func (p *Partition) applyOneOpLocked(
 		return nil
 
 	case OpWakeGroup:
-		p.applyWakeGroupLocked(op, notifications)
+		out.unparkedCount += p.applyWakeGroupLocked(op, notifications)
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
@@ -2867,7 +2867,9 @@ func (p *Partition) applyClaimLocked(
 		// ConfirmLease confirms an already-reserved provisional claim and must not
 		// fail on or unpark a subsequently parked pointer.
 		if op.Kind != OpConfirmLease && d.HasFlag(desc.FlagParked) {
-			if ps, hasPark := st.store.GetParkSide(h); hasPark && op.NowMS < ps.WakeAtMS {
+			ps, hasPark := st.store.GetParkSide(h)
+			assertInvariant(hasPark, "parked descriptor missing ParkSide in applyClaimLocked")
+			if !hasPark || op.NowMS < ps.WakeAtMS {
 				return queue.ErrNotFound
 			}
 			p.clearParkedLocked(st, h, d)
@@ -3371,22 +3373,22 @@ func (p *Partition) finishRemovedLeaseMemoryLocked(entry InProgEntry, removeSeq 
 		if d.InProgCount() > 0 {
 			_, _ = st.store.SubInProg(h, 1)
 		}
+		clearedPark := false
 		if isAck {
 			recordPointerAckTelemetryLocked(st, h, nowMS, maxInt64(0, nowMS-entry.ClaimedAtMS))
 			if d.HasFlag(desc.FlagParked) {
+				// QueueSemantics.tla:847 intentionally clears FlagParked on
+				// successful ACK; compute 3-way readiness afterward so FIFO
+				// blocking, AwaitingConfirm, pauses, and empty release stay exact.
 				p.clearParkedLocked(st, h, d)
-				if p.sink != nil && notifications != nil {
-					cnt := int64(d.HotLen()) + int64(d.ColdCount())
-					*notifications = append(*notifications, readyNotification{
-						kind:    notifyUnparked,
-						ptr:     entry.Pointer,
-						minAtMS: p.pointerMinAtLocked(st, h, d),
-						count:   cnt,
-					})
-				}
+				clearedPark = true
 			}
 		}
-		p.recordPointerReadyNotificationLocked(st, h, d, entry.Pointer, notifications)
+		if clearedPark {
+			p.recordUnparkedReadyNotificationLocked(st, h, d, entry.Pointer, notifications)
+		} else {
+			p.recordPointerReadyNotificationLocked(st, h, d, entry.Pointer, notifications)
+		}
 		p.maybeReleaseEmptyPointerLocked(st, h, d)
 	}
 	st.mu.Unlock()
@@ -4038,10 +4040,17 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 	if err == nil {
 		packed = packQID(int(op.Pointer.StripeIndex()), d.QueueID())
 		p.setParkedLocked(st, h, d, op.ParkWakeAtMS)
+		seq := p.readyEventSeq.Add(1)
 		*notifications = append(*notifications, readyNotification{
 			kind:     notifyParked,
 			ptr:      op.Pointer,
 			wakeAtMS: op.ParkWakeAtMS,
+			event: queue.ReadyEvent{
+				Kind:     queue.ReadyEventParked,
+				Pointer:  op.Pointer,
+				WakeAtMS: op.ParkWakeAtMS,
+				EventSeq: seq,
+			},
 		})
 	}
 	st.mu.Unlock()
@@ -4050,28 +4059,44 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 	}
 }
 
-func (p *Partition) applyWakeGroupLocked(op *WALOp, notifications *[]readyNotification) {
+func (p *Partition) applyWakeGroupLocked(op *WALOp, notifications *[]readyNotification) int {
+	unparked := 0
 	unparkDesc := func(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, ptr queue.PointerKey) {
 		if !d.HasFlag(desc.FlagParked) {
 			return
 		}
-		p.clearParkedLocked(st, h, d)
-		cnt := int64(d.HotLen()) + int64(d.ColdCount())
-		minAt := p.pointerMinAtLocked(st, h, d)
-		*notifications = append(*notifications, readyNotification{
-			kind:    notifyUnparked,
-			ptr:     ptr,
-			minAtMS: minAt,
-			count:   cnt,
-		})
-		if cnt > 0 {
-			*notifications = append(*notifications, readyNotification{
-				kind:    notifyReady,
-				ptr:     ptr,
-				minAtMS: minAt,
-				count:   cnt,
-			})
+		var parkWakeAtMS int64
+		if op.ConditionalOnExpiry {
+			ps, hasPark := st.store.GetParkSide(h)
+			assertInvariant(hasPark, "parked descriptor missing ParkSide in conditional OpWakeGroup")
+			if !hasPark {
+				return
+			}
+			if ps.WakeAtMS > op.NowMS {
+				// A fresh ParkBucket/UnclaimAndPark/ConfirmLeaseBatch(Park)
+				// moved WakeAtMS into the future before this conditional wake
+				// applied: deterministic no-op across every replica.
+				if p.Role() == RolePrimary {
+					p.parkExpirySupersededTotal.Add(1)
+				}
+				return
+			}
+			parkWakeAtMS = ps.WakeAtMS
 		}
+		p.clearParkedLocked(st, h, d)
+		unparked++
+		if op.ConditionalOnExpiry && p.Role() == RolePrimary {
+			p.parkExpiredTotal.Add(1)
+			lagMS := p.recordParkExpiryLagAtomics(op.NowMS - parkWakeAtMS)
+			if p.cfg.OnParkExpiredLag != nil && notifications != nil {
+				*notifications = append(*notifications, readyNotification{
+					kind:     notifyParkExpiredLag,
+					wakeAtMS: lagMS,
+				})
+			}
+		}
+		p.recordUnparkedReadyNotificationLocked(st, h, d, ptr, notifications)
+		p.maybeReleaseEmptyPointerLocked(st, h, d)
 	}
 
 	if op.HasWakePointer {
@@ -4082,7 +4107,7 @@ func (p *Partition) applyWakeGroupLocked(op *WALOp, notifications *[]readyNotifi
 			unparkDesc(st, h, d, ptr)
 		}
 		st.mu.Unlock()
-		return
+		return unparked
 	}
 
 	var qidBuf [16]uint64
@@ -4098,6 +4123,7 @@ func (p *Partition) applyWakeGroupLocked(op *WALOp, notifications *[]readyNotifi
 		}
 		st.mu.Unlock()
 	}
+	return unparked
 }
 
 func (p *Partition) applyScavengeLocked(
@@ -4185,6 +4211,95 @@ func (p *Partition) pointerMinAtLocked(st *partitionStripe, h desc.QueueHandle, 
 	return minAt
 }
 
+type pointerReadinessKind uint8
+
+const (
+	pointerReadinessParked pointerReadinessKind = iota + 1
+	pointerReadinessRemove
+	pointerReadinessAwaitingConfirm
+	pointerReadinessEligible
+)
+
+// pointerReadinessLocked is the single authoritative 3-way readiness calculation
+// shared across ProbeReadyPointers, ReadyPointers, enqueue, requeue, scavenge,
+// ACK, explicit wake, and conditional park expiry. Caller must hold st.mu.
+//
+// Outcomes:
+//   - pointerReadinessParked: descriptor has FlagParked (caller suppresses notifications)
+//   - pointerReadinessRemove: empty, paused, or confirmed FIFO head (remove from selection)
+//   - pointerReadinessAwaitingConfirm: provisionally blocked FIFO head or all items
+//     provisionally reserved (preserve/establish AwaitingConfirm with ProvisionalLeaseUntilMS)
+//   - pointerReadinessEligible: unreserved work available (publish one ReadyEvent with
+//     the unreserved count)
+func (p *Partition) pointerReadinessLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+) (queue.ReadyEvent, pointerReadinessKind) {
+	if d.HasFlag(desc.FlagParked) {
+		return queue.ReadyEvent{}, pointerReadinessParked
+	}
+	return p.pointerReadinessUnparkedLocked(st, h, d, ptr)
+}
+
+// pointerReadinessUnparkedLocked computes the 3-way readiness state of a
+// descriptor ignoring FlagParked (shared by pointerReadinessLocked and
+// ExpiredParkedReadyEvents so paused/FIFO/provisional/AwaitingConfirm logic
+// cannot drift). Caller must hold st.mu.
+func (p *Partition) pointerReadinessUnparkedLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+) (queue.ReadyEvent, pointerReadinessKind) {
+	if p.tracker.isPointerPaused(ptr) {
+		return queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr}, pointerReadinessRemove
+	}
+	seq := d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))
+	if seq && d.InProgCount() > 0 {
+		return queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr}, pointerReadinessRemove
+	}
+	total := int64(d.HotLen()) + int64(d.ColdCount())
+	if total <= 0 {
+		return queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr}, pointerReadinessRemove
+	}
+	provCnt := int64(d.ProvisionalCount())
+	var unreserved int64
+	var awaiting bool
+	if seq && provCnt > 0 {
+		// FIFO head is provisionally leased: queued items behind it are
+		// head-locked until the provisional lease finishes or expires.
+		unreserved = 0
+		awaiting = true
+	} else {
+		unreserved = maxInt64(0, total-provCnt)
+		awaiting = unreserved == 0 && provCnt > 0
+	}
+	minAt := p.pointerMinAtLocked(st, h, d)
+	prio := p.tracker.resolvePriority(ptr)
+	if awaiting {
+		return queue.ReadyEvent{
+			Kind:                    queue.ReadyEventReady,
+			Pointer:                 ptr,
+			MinAtMS:                 minAt,
+			Count:                   0,
+			Priority:                prio,
+			ProvisionalCount:        provCnt,
+			AwaitingConfirm:         true,
+			ProvisionalLeaseUntilMS: p.prov.MaxExpiryForPointer(ptr),
+		}, pointerReadinessAwaitingConfirm
+	}
+	return queue.ReadyEvent{
+		Kind:             queue.ReadyEventReady,
+		Pointer:          ptr,
+		MinAtMS:          minAt,
+		Count:            unreserved,
+		Priority:         prio,
+		ProvisionalCount: provCnt,
+	}, pointerReadinessEligible
+}
+
 func (p *Partition) recordPointerReadyNotificationLocked(
 	st *partitionStripe,
 	h desc.QueueHandle,
@@ -4192,39 +4307,60 @@ func (p *Partition) recordPointerReadyNotificationLocked(
 	ptr queue.PointerKey,
 	notifications *[]readyNotification,
 ) {
+	p.recordReadinessNotificationLocked(st, h, d, ptr, false, notifications)
+}
+
+func (p *Partition) recordUnparkedReadyNotificationLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+	notifications *[]readyNotification,
+) {
+	p.recordReadinessNotificationLocked(st, h, d, ptr, true, notifications)
+}
+
+func (p *Partition) recordReadinessNotificationLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+	unparked bool,
+	notifications *[]readyNotification,
+) {
 	if p.sink == nil || notifications == nil {
 		return
 	}
-	if d.HasFlag(desc.FlagParked) {
+	ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+	switch state {
+	case pointerReadinessParked:
 		return
-	}
-	seq := d.HasFlag(desc.FlagSequential)
-	if seq && d.InProgCount() > 0 {
+	case pointerReadinessRemove:
+		ev.EventSeq = p.readyEventSeq.Add(1)
 		*notifications = append(*notifications, readyNotification{
-			kind: notifyEmpty,
-			ptr:  ptr,
+			kind:  notifyEmpty,
+			ptr:   ptr,
+			event: ev,
 		})
-		return
-	}
-	cnt := int64(d.HotLen()) + int64(d.ColdCount())
-	unreserved := max(int64(0), cnt-int64(d.ProvisionalCount()))
-	if seq && d.ProvisionalCount() > 0 {
-		unreserved = 0
-	}
-	if cnt > 0 && unreserved == 0 {
-		return
-	}
-	if unreserved > 0 {
+	case pointerReadinessAwaitingConfirm:
+		ev.EventSeq = p.readyEventSeq.Add(1)
 		*notifications = append(*notifications, readyNotification{
-			kind:    notifyReady,
+			kind:  notifyAwaitingConfirm,
+			ptr:   ptr,
+			event: ev,
+		})
+	case pointerReadinessEligible:
+		ev.EventSeq = p.readyEventSeq.Add(1)
+		kind := notifyReady
+		if unparked {
+			kind = notifyUnparked
+		}
+		*notifications = append(*notifications, readyNotification{
+			kind:    kind,
 			ptr:     ptr,
-			minAtMS: p.pointerMinAtLocked(st, h, d),
-			count:   unreserved,
-		})
-	} else {
-		*notifications = append(*notifications, readyNotification{
-			kind: notifyEmpty,
-			ptr:  ptr,
+			minAtMS: ev.MinAtMS,
+			count:   ev.Count,
+			event:   ev,
 		})
 	}
 }
@@ -4246,19 +4382,55 @@ func (p *Partition) maybeReleaseEmptyPointerLocked(st *partitionStripe, h desc.Q
 }
 
 func (p *Partition) dispatchReadyNotifications(notifications []readyNotification) {
-	if p.sink == nil || len(notifications) == 0 {
+	if len(notifications) == 0 {
 		return
 	}
+	var (
+		evSink    ReadyEventSink
+		hasEvSink bool
+	)
+	if p.sink != nil {
+		evSink, hasEvSink = p.sink.(ReadyEventSink)
+	}
 	for _, n := range notifications {
+		if n.kind == notifyParkExpiredLag {
+			if p.cfg.OnParkExpiredLag != nil {
+				p.cfg.OnParkExpiredLag(n.wakeAtMS)
+			}
+			continue
+		}
+		if p.sink == nil {
+			continue
+		}
 		switch n.kind {
 		case notifyReady:
-			p.sink.OnPointerReady(n.ptr, n.minAtMS, n.count)
+			if hasEvSink {
+				evSink.OnPointerEvent(n.event)
+			} else {
+				p.sink.OnPointerReady(n.ptr, n.minAtMS, n.count)
+			}
+		case notifyAwaitingConfirm:
+			if hasEvSink {
+				evSink.OnPointerEvent(n.event)
+			}
 		case notifyEmpty:
-			p.sink.OnPointerEmpty(n.ptr)
+			if hasEvSink {
+				evSink.OnPointerEvent(n.event)
+			} else {
+				p.sink.OnPointerEmpty(n.ptr)
+			}
 		case notifyParked:
-			p.sink.OnPointerParked(n.ptr, n.wakeAtMS)
+			if hasEvSink {
+				evSink.OnPointerEvent(n.event)
+			} else {
+				p.sink.OnPointerParked(n.ptr, n.wakeAtMS)
+			}
 		case notifyUnparked:
-			p.sink.OnPointerUnparked(n.ptr, n.minAtMS, n.count)
+			if hasEvSink {
+				evSink.OnPointerEvent(n.event)
+			} else {
+				p.sink.OnPointerUnparked(n.ptr, n.minAtMS, n.count)
+			}
 		}
 	}
 }

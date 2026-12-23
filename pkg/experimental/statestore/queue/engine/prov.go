@@ -413,6 +413,18 @@ func (s *provStore) DeleteByBulkCancel(scopeL4 [16]byte, startMS, endMS int64, m
 	return removed
 }
 
+// HasExpired reports in O(1) time whether at least one provisional reservation
+// has LeaseExpiresAtMS <= nowMS.
+func (s *provStore) HasExpired(nowMS int64) bool {
+	if s.count.Load() == 0 {
+		return false
+	}
+	s.mu.Lock()
+	expired := len(s.expHeap) > 0 && s.expHeap[0].entry.LeaseExpiresAtMS <= nowMS
+	s.mu.Unlock()
+	return expired
+}
+
 func (s *provStore) PopExpired(nowMS int64, limit int) []provEntry {
 	if limit <= 0 {
 		return nil

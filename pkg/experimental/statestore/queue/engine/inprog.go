@@ -421,6 +421,18 @@ func (s *inProgStore) RemoveByBulkCancel(scopeL4 [16]byte, startMS, endMS int64,
 	return removed
 }
 
+// HasExpired reports in O(1) time whether at least one confirmed lease has
+// LeaseExpiresAtMS <= nowMS.
+func (s *inProgStore) HasExpired(nowMS int64) bool {
+	if s.count.Load() == 0 {
+		return false
+	}
+	s.mu.Lock()
+	expired := len(s.expHeap) > 0 && s.expHeap[0].entry.LeaseExpiresAtMS <= nowMS
+	s.mu.Unlock()
+	return expired
+}
+
 // DetectExpired returns up to maxItems leases with LeaseExpiresAtMS <= nowMS
 // in ascending (LeaseExpiresAtMS, ItemKey) order without removing them.
 func (s *inProgStore) DetectExpired(nowMS int64, maxItems int) []InProgEntry {

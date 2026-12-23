@@ -1463,39 +1463,10 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 			examined++
 			h, d, ok := st.store.LookupByID(qid)
 			if ok {
-				if ptr, okPtr := st.store.PointerKeyFor(d); okPtr &&
-					!d.HasFlag(desc.FlagParked) &&
-					!p.tracker.isPointerPaused(ptr) &&
-					(!d.HasFlag(desc.FlagSequential) || d.InProgCount() == 0) {
-					total := int64(d.HotLen()) + int64(d.ColdCount())
-					if total > 0 {
-						provCnt := int64(d.ProvisionalCount())
-						var unreserved int64
-						var awaiting bool
-						if d.HasFlag(desc.FlagSequential) && provCnt > 0 {
-							// FIFO head is provisionally leased: queued items behind
-							// it are head-locked until the provisional lease finishes
-							// or expires.
-							unreserved = 0
-							awaiting = true
-						} else {
-							unreserved = maxInt64(0, total-provCnt)
-							awaiting = unreserved == 0 && provCnt > 0
-						}
-						var leaseUntil int64
-						if awaiting {
-							leaseUntil = p.prov.MaxExpiryForPointer(ptr)
-						}
-						out = append(out, queue.ReadyEvent{
-							Kind:                    queue.ReadyEventReady,
-							Pointer:                 ptr,
-							MinAtMS:                 p.pointerMinAtLocked(st, h, d),
-							Count:                   unreserved,
-							Priority:                p.tracker.resolvePriority(ptr),
-							ProvisionalCount:        provCnt,
-							AwaitingConfirm:         awaiting,
-							ProvisionalLeaseUntilMS: leaseUntil,
-						})
+				if ptr, okPtr := st.store.PointerKeyFor(d); okPtr {
+					ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+					if state == pointerReadinessEligible || state == pointerReadinessAwaitingConfirm {
+						out = append(out, ev)
 					}
 				}
 			}
@@ -1527,47 +1498,60 @@ func (p *Partition) ReadyPointers() []queue.ReadyEvent {
 			if !okPtr {
 				continue
 			}
-			if d.HasFlag(desc.FlagParked) || p.tracker.isPointerPaused(ptr) {
-				continue
+			ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+			if state == pointerReadinessEligible || state == pointerReadinessAwaitingConfirm {
+				out = append(out, ev)
 			}
-			if d.HasFlag(desc.FlagSequential) && d.InProgCount() > 0 {
-				continue
-			}
-			total := int64(d.HotLen()) + int64(d.ColdCount())
-			if total == 0 {
-				continue
-			}
-			provCnt := int64(d.ProvisionalCount())
-			var unreserved int64
-			var awaiting bool
-			if d.HasFlag(desc.FlagSequential) && provCnt > 0 {
-				// FIFO head is provisionally leased: queued items behind it
-				// are head-locked until the provisional lease finishes or
-				// expires.
-				unreserved = 0
-				awaiting = true
-			} else {
-				unreserved = maxInt64(0, total-provCnt)
-				awaiting = unreserved == 0 && provCnt > 0
-			}
-			var leaseUntil int64
-			if awaiting {
-				leaseUntil = p.prov.MaxExpiryForPointer(ptr)
-			}
-			out = append(out, queue.ReadyEvent{
-				Kind:                    queue.ReadyEventReady,
-				Pointer:                 ptr,
-				MinAtMS:                 p.pointerMinAtLocked(st, h, d),
-				Count:                   unreserved,
-				Priority:                p.tracker.resolvePriority(ptr),
-				ProvisionalCount:        provCnt,
-				AwaitingConfirm:         awaiting,
-				ProvisionalLeaseUntilMS: leaseUntil,
-			})
 		}
 		st.mu.Unlock()
 	}
 	return out
+}
+
+// ExpiredParkedReadyEvents inspects only currently parked pointers in O(parked)
+// time (avoiding a full 256-stripe ListPointers scan) and returns ReadyEvents
+// for expired parked pointers with eligible/awaiting work, along with whether
+// any future-parked pointer holds pending work.
+func (p *Partition) ExpiredParkedReadyEvents(nowMS int64) (events []queue.ReadyEvent, hasFutureParked bool) {
+	if p == nil || p.closedAtomic.Load() || p.liveParkedPtrs.Load() == 0 {
+		return nil, false
+	}
+	snap := p.ParkedPointersSnapshot()
+	if len(snap) == 0 {
+		return nil, false
+	}
+	for _, info := range snap {
+		ptr := info.Pointer
+		st := &p.stripes[ptr.StripeIndex()]
+		st.mu.Lock()
+		h, d, found := st.store.LookupByPointer(ptr)
+		if !found || !d.HasFlag(desc.FlagParked) {
+			st.mu.Unlock()
+			continue
+		}
+		ps, hasPark := st.store.GetParkSide(h)
+		assertInvariant(hasPark, "parked descriptor missing ParkSide in ExpiredParkedReadyEvents")
+		if !hasPark {
+			st.mu.Unlock()
+			continue
+		}
+		ev, state := p.pointerReadinessUnparkedLocked(st, h, d, ptr)
+		if state != pointerReadinessEligible && state != pointerReadinessAwaitingConfirm {
+			st.mu.Unlock()
+			continue
+		}
+		if ps.WakeAtMS > nowMS {
+			hasFutureParked = true
+			st.mu.Unlock()
+			continue
+		}
+		if ps.WakeAtMS > ev.MinAtMS {
+			ev.MinAtMS = ps.WakeAtMS
+		}
+		st.mu.Unlock()
+		events = append(events, ev)
+	}
+	return events, hasFutureParked
 }
 
 // ItemsByGroup returns all live tracked jobs for groupID across inProg, hot,
@@ -2113,10 +2097,20 @@ func (p *Partition) ClientDeathStats() queue.ClientDeathSnapshot {
 }
 
 func (p *Partition) eligibleAgeLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, ptr queue.PointerKey, nowMS int64) int64 {
-	if d.HasFlag(desc.FlagParked) || p.tracker.isPointerPaused(ptr) {
+	if p.tracker.isPointerPaused(ptr) {
 		return 0
 	}
-	if d.HasFlag(desc.FlagSequential) && d.InProgCount() > 0 {
+	var parkWakeAtMS int64
+	if d.HasFlag(desc.FlagParked) {
+		ps, hasPark := st.store.GetParkSide(h)
+		assertInvariant(hasPark, "parked descriptor missing ParkSide in eligibleAgeLocked")
+		if !hasPark || nowMS < ps.WakeAtMS {
+			return 0
+		}
+		parkWakeAtMS = ps.WakeAtMS
+	}
+	seq := d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))
+	if seq && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
 		return 0
 	}
 	total := int64(d.HotLen()) + int64(d.ColdCount())
@@ -2124,10 +2118,17 @@ func (p *Partition) eligibleAgeLocked(st *partitionStripe, h desc.QueueHandle, d
 		return 0
 	}
 	minAt := p.pointerMinAtLocked(st, h, d)
-	if minAt == desc.EmptyWatermarkMS || nowMS <= minAt {
+	if minAt == desc.EmptyWatermarkMS {
 		return 0
 	}
-	return nowMS - minAt
+	effectiveAt := minAt
+	if parkWakeAtMS > effectiveAt {
+		effectiveAt = parkWakeAtMS
+	}
+	if nowMS <= effectiveAt {
+		return 0
+	}
+	return nowMS - effectiveAt
 }
 
 // LatencySnapshotForScope returns the rolling per-scope latency histograms,

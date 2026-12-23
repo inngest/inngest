@@ -751,9 +751,16 @@ func (p *Partition) SnapshotLogicalState(ctx context.Context, opts LogicalSnapsh
 			ptrHash := ptr.PointerHash()
 
 			if d.HasFlag(desc.FlagParked) {
-				var wakeAtMS int64
-				if ps, hasPark := st.store.GetParkSide(h); hasPark {
-					wakeAtMS = ps.WakeAtMS
+				ps, hasPark := st.store.GetParkSide(h)
+				if !hasPark {
+					st.mu.Unlock()
+					return LogicalStateSnapshot{}, fmt.Errorf("queue/engine: parked descriptor %x missing ParkSide", ptrHash)
+				}
+				wakeAtMS := ps.WakeAtMS
+				if heapWake, inHeap := p.parked.Lookup(ptr); !inHeap || heapWake != wakeAtMS {
+					st.mu.Unlock()
+					return LogicalStateSnapshot{}, fmt.Errorf("queue/engine: parked heap mismatch for %x: inHeap=%v heapWake=%d descWake=%d",
+						ptrHash, inHeap, heapWake, wakeAtMS)
 				}
 				parkedPtrs = append(parkedPtrs, LogicalParkedPointerSnapshot{
 					PointerHash: ptrHash,
@@ -822,6 +829,14 @@ func (p *Partition) SnapshotLogicalState(ctx context.Context, opts LogicalSnapsh
 	if p.parkedDigest != recParked {
 		return LogicalStateSnapshot{}, fmt.Errorf("queue/engine: parked incremental digest mismatch: inc=%016x%016x rec=%016x%016x",
 			p.parkedDigest[0], p.parkedDigest[1], recParked[0], recParked[1])
+	}
+	if p.parked.Len() != int64(len(parkedPtrs)) || p.liveParkedPtrs.Load() != int64(len(parkedPtrs)) {
+		return LogicalStateSnapshot{}, fmt.Errorf("queue/engine: parked index count mismatch: heap=%d atomic=%d descriptors=%d",
+			p.parked.Len(), p.liveParkedPtrs.Load(), len(parkedPtrs))
+	}
+	if p.earliestParkWakeMS.Load() != p.parked.EarliestWakeMS() {
+		return LogicalStateSnapshot{}, fmt.Errorf("queue/engine: earliestParkWakeMS mismatch: atomic=%d heap=%d",
+			p.earliestParkWakeMS.Load(), p.parked.EarliestWakeMS())
 	}
 
 	incTotal := p.enumerableDigestLocked()

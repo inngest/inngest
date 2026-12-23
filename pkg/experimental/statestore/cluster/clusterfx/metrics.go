@@ -236,12 +236,13 @@ type queuePartCounterSample struct {
 }
 
 type queueGroupCounterSample struct {
-	reads                     [3]coldReadSample
-	qg                        *cluster.QueueGroup
-	coldReadsTotal            uint64
-	coldReadBytesTotal        uint64
-	applyErrorsTotal          uint64
-	readyHubRotateProbesTotal uint64
+	reads                          [3]coldReadSample
+	qg                             *cluster.QueueGroup
+	coldReadsTotal                 uint64
+	coldReadBytesTotal             uint64
+	applyErrorsTotal               uint64
+	readyHubRotateProbesTotal      uint64
+	parkExpiryBudgetExhaustedTotal uint64
 }
 
 type queueMetricsState struct {
@@ -270,21 +271,26 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 		readPoolInUseBytes int64
 		readPoolWaitsDelta int64
 
-		recycledDelta            int64
-		relocatedDelta           int64
-		coldReadsDelta           int64
-		coldReadBytesDelta       int64
-		readCalls, readBytes     [3]int64
-		sstIngestsDelta          int64
-		sstWriteStallsDelta      int64
-		followerColdReadsDelta   int64
-		followerExactProbesDelta int64
-		coldSegmentMissingDelta  int64
-		coldCountMismatchDelta   int64
-		digestChecksDelta        int64
-		digestMismatchesDelta    int64
-		applyErrorsDelta         int64
-		rotateProbesDelta        int64
+		recycledDelta                  int64
+		relocatedDelta                 int64
+		coldReadsDelta                 int64
+		coldReadBytesDelta             int64
+		readCalls, readBytes           [3]int64
+		sstIngestsDelta                int64
+		sstWriteStallsDelta            int64
+		followerColdReadsDelta         int64
+		followerExactProbesDelta       int64
+		coldSegmentMissingDelta        int64
+		coldCountMismatchDelta         int64
+		digestChecksDelta              int64
+		digestMismatchesDelta          int64
+		applyErrorsDelta               int64
+		rotateProbesDelta              int64
+		parkedPointers                 int64
+		parkOldestOverdueMS            int64
+		parkExpiredDelta               int64
+		parkExpirySupersededDelta      int64
+		parkExpiryBudgetExhaustedDelta int64
 	)
 
 	if node := s.nodePtr.Load(); node != nil {
@@ -335,8 +341,9 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 							{vm.ColdRelocationReadsTotal, vm.ColdRelocationReadBytesTotal},
 							{vm.ColdTransferReadsTotal, vm.ColdTransferReadBytesTotal},
 						},
-						applyErrorsTotal:          vm.ApplyErrorsTotal,
-						readyHubRotateProbesTotal: vm.ReadyHubRotateProbesTotal,
+						applyErrorsTotal:               vm.ApplyErrorsTotal,
+						readyHubRotateProbesTotal:      vm.ReadyHubRotateProbesTotal,
+						parkExpiryBudgetExhaustedTotal: vm.ParkExpiryBudgetExhaustedTotal,
 					}
 					for pid, pc := range qg.PartitionCountersSnapshot() {
 						partSamples[queuePartKey{shardID: sid, partID: pid}] = queuePartCounterSample{
@@ -359,6 +366,10 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 						readyHubOverflowedGroups++
 					}
 					pendingDelta += vm.PendingDeltaEntries
+					parkedPointers += vm.ParkedPointers
+					if vm.ParkOldestOverdueMS > parkOldestOverdueMS {
+						parkOldestOverdueMS = vm.ParkOldestOverdueMS
+					}
 				}
 
 				deltaU64 := func(cur, prev uint64) int64 {
@@ -381,6 +392,7 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 					}
 					applyErrorsDelta += deltaU64(cur.applyErrorsTotal, base.applyErrorsTotal)
 					rotateProbesDelta += deltaU64(cur.readyHubRotateProbesTotal, base.readyHubRotateProbesTotal)
+					parkExpiryBudgetExhaustedDelta += deltaU64(cur.parkExpiryBudgetExhaustedTotal, base.parkExpiryBudgetExhaustedTotal)
 				}
 				// Track partition-owned counters per (shardID, partID) so moving a
 				// partition out of a QueueGroup simply drops its baseline entry
@@ -400,6 +412,8 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 					coldCountMismatchDelta += deltaU64(cur.counters.ColdCountMismatchesTotal, base.ColdCountMismatchesTotal)
 					digestChecksDelta += deltaU64(cur.counters.ReplicaDigestChecksTotal, base.ReplicaDigestChecksTotal)
 					digestMismatchesDelta += deltaU64(cur.counters.ReplicaDigestMismatchesTotal, base.ReplicaDigestMismatchesTotal)
+					parkExpiredDelta += deltaU64(cur.counters.ParkExpiredTotal, base.ParkExpiredTotal)
+					parkExpirySupersededDelta += deltaU64(cur.counters.ParkExpirySupersededTotal, base.ParkExpirySupersededTotal)
 				}
 				s.lastQueue.byGroup = samples
 				s.lastQueue.byPart = partSamples
@@ -564,5 +578,30 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_replica_digest_mismatches_total",
 		Description: "Total Queue runtime enumerable replica digest mismatches detected across mounted Queue groups",
+	})
+	metrics.RecordGaugeMetric(ctx, parkedPointers, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_parked_pointers",
+		Description: "Current number of parked pointers across active primary Queue partitions",
+	})
+	metrics.RecordGaugeMetric(ctx, parkOldestOverdueMS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_park_oldest_overdue_ms",
+		Description: "Age in milliseconds of the oldest overdue parked pointer across active primary Queue partitions",
+	})
+	metrics.RecordCounterMetric(ctx, parkExpiredDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_park_expired_total",
+		Description: "Total deadline-driven conditional park wakes that cleared FlagParked",
+	})
+	metrics.RecordCounterMetric(ctx, parkExpirySupersededDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_park_expiry_superseded_total",
+		Description: "Total deadline-driven conditional park wakes superseded by a fresher park deadline",
+	})
+	metrics.RecordCounterMetric(ctx, parkExpiryBudgetExhaustedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_park_expiry_budget_exhausted_total",
+		Description: "Total leader maintenance passes that hit the per-shard park expiry budget with expired parks remaining",
 	})
 }

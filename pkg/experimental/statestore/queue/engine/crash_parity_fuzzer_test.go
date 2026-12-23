@@ -506,6 +506,49 @@ func sfuzz2AssertRawStorageAndMeta(
 	}
 	p.tracker.mu.Unlock()
 
+	// Verify exact parkedIndex heap/atomic/descriptor bijection after every step
+	// (caller already holds p.coldGateMu and p.commitMu).
+	var descParkedCount int64
+	var descMinWake int64 = math.MaxInt64
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		for qid := range st.liveQIDs {
+			h, d, ok := st.store.LookupByID(qid)
+			if !ok || !d.HasFlag(desc.FlagParked) {
+				continue
+			}
+			ptr, hasPtr := st.store.PointerKeyFor(d)
+			if !hasPtr {
+				st.mu.Unlock()
+				fail("parked descriptor qid=%d missing PointerKey", qid)
+			}
+			ps, hasPark := st.store.GetParkSide(h)
+			if !hasPark {
+				st.mu.Unlock()
+				fail("parked descriptor qid=%d missing ParkSide", qid)
+			}
+			heapWake, inHeap := p.parked.Lookup(ptr)
+			if !inHeap || heapWake != ps.WakeAtMS {
+				st.mu.Unlock()
+				fail("parkedIndex mismatch for ptr=%v: inHeap=%v heapWake=%d descWake=%d", ptr.BucketID, inHeap, heapWake, ps.WakeAtMS)
+			}
+			descParkedCount++
+			if ps.WakeAtMS < descMinWake {
+				descMinWake = ps.WakeAtMS
+			}
+		}
+		st.mu.Unlock()
+	}
+	heapLen := p.parked.Len()
+	heapMin := p.parked.EarliestWakeMS()
+	if heapLen != descParkedCount || p.liveParkedPtrs.Load() != descParkedCount {
+		fail("parked count mismatch: heap=%d atomic=%d descs=%d", heapLen, p.liveParkedPtrs.Load(), descParkedCount)
+	}
+	if heapMin != descMinWake || p.earliestParkWakeMS.Load() != descMinWake {
+		fail("earliestParkWakeMS mismatch: heap=%d atomic=%d descs=%d", heapMin, p.earliestParkWakeMS.Load(), descMinWake)
+	}
+
 	if !verifyPayloads {
 		return nil
 	}
@@ -719,9 +762,15 @@ func sfuzz2AssertPostDrainBaseline(
 
 	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || remItems != 0 || fifoPtrs != 0 ||
 		p.itemPtrHint.Len() != 0 || p.inProg.Len() != 0 || p.runs.PendingFinalizeCount() != 0 ||
-		len(runsSnap) != 0 || len(seenEntries) != 0 {
-		t.Fatalf("%s: post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d removedItems=%d fifoPtrs=%d itemPtrHint=%d inProg=%d pendingFin=%d runs=%d seen=%d",
-			where, gPtrs, pGroups, sPtrs, dCold, remItems, fifoPtrs, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount(), len(runsSnap), len(seenEntries))
+		len(runsSnap) != 0 || len(seenEntries) != 0 || p.ParkedPointerCount() != 0 {
+		t.Fatalf("%s: post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d removedItems=%d fifoPtrs=%d itemPtrHint=%d inProg=%d pendingFin=%d runs=%d seen=%d parked=%d",
+			where, gPtrs, pGroups, sPtrs, dCold, remItems, fifoPtrs, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount(), len(runsSnap), len(seenEntries), p.ParkedPointerCount())
+	}
+	p.commitMu.Lock()
+	parkedLeaked := p.parked.Len() != 0 || p.parked.byPtr != nil || p.parked.heap != nil || p.earliestParkWakeMS.Load() != math.MaxInt64
+	p.commitMu.Unlock()
+	if parkedLeaked {
+		t.Fatalf("%s: post-drain parkedIndex did not release backing memory", where)
 	}
 
 	ds := cstore.DiskStats()
@@ -1478,8 +1527,8 @@ func TestQueueFuzz_PrimaryFollowerAsymmetricParityAndFailover(t *testing.T) {
 						}
 					}
 
-				case op < 80: // PauseScope / UnpauseScope / ParkBucket / WakeGroup / SetScopePriority / ReleaseSingleton
-					switch rng.Intn(5) {
+				case op < 80: // PauseScope / UnpauseScope / ParkBucket / WakeGroup / UnparkExpired / SetScopePriority / ReleaseSingleton
+					switch rng.Intn(6) {
 					case 0:
 						l4 := ptrs[rng.Intn(len(ptrs))].Scope.L4
 						pauseVer++
@@ -1492,7 +1541,8 @@ func TestQueueFuzz_PrimaryFollowerAsymmetricParityAndFailover(t *testing.T) {
 						}
 					case 1:
 						ptr := ptrs[rng.Intn(len(ptrs))]
-						_ = pri.part.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr, TTLMS: 3_000})
+						ttl := int64(500 + rng.Intn(3_000))
+						_ = pri.part.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr, TTLMS: ttl})
 					case 2:
 						ptr := ptrs[rng.Intn(len(ptrs))]
 						if rng.Intn(2) == 0 {
@@ -1509,12 +1559,17 @@ func TestQueueFuzz_PrimaryFollowerAsymmetricParityAndFailover(t *testing.T) {
 					case 4:
 						sk := singKeys[rng.Intn(len(singKeys))]
 						_, _, _ = pri.part.ReleaseSingleton(ctx, queue.ReleaseSingletonReq{ScopeL4: sk.l4, KeyHash: sk.key})
+					case 5:
+						_, _, _ = pri.part.UnparkExpiredLimit(ctx, clk.NowMS(), 64)
 					}
 
-				case op < 85: // Scavenge + clock advance
+				case op < 85: // Scavenge + UnparkExpired + clock advance
 					clk.Advance(time.Duration(1_500+rng.Intn(3_500)) * time.Millisecond)
 					if _, err := pri.part.Scavenge(ctx, queue.ScavengeReq{MaxItems: 64}); err != nil {
 						t.Fatalf("seed=%d step=%d Scavenge: %v", seed, step, err)
+					}
+					if _, _, err := pri.part.UnparkExpiredLimit(ctx, clk.NowMS(), 64); err != nil {
+						t.Fatalf("seed=%d step=%d UnparkExpiredLimit: %v", seed, step, err)
 					}
 
 				case op < 90: // Asymmetric TryReclaimBytes + asymmetric Checkpoint/GC + EmitReplicaDigest!
@@ -3480,8 +3535,8 @@ func TestQueueFuzz_ExtendedOpFamiliesCrashFuzzer(t *testing.T) {
 						}
 					}
 
-				case op < 74: // PauseScope / UnpauseScope & ParkBucket / WakeGroup
-					switch h.rng.Intn(4) {
+				case op < 74: // PauseScope / UnpauseScope & ParkBucket / WakeGroup / UnparkExpired
+					switch h.rng.Intn(5) {
 					case 0:
 						l4 := h.ptrs[h.rng.Intn(len(h.ptrs))].Scope.L4
 						h.pauseVer++
@@ -3502,7 +3557,7 @@ func TestQueueFuzz_ExtendedOpFamiliesCrashFuzzer(t *testing.T) {
 						h.pausedL4[l4] = false
 					case 2:
 						ptr := h.ptrs[h.rng.Intn(len(h.ptrs))]
-						ttl := int64(3_000 + h.rng.Intn(4_000))
+						ttl := int64(500 + h.rng.Intn(4_000))
 						if err := h.part.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr, TTLMS: ttl}); err != nil {
 							t.Fatalf("seed=%d step=%d ParkBucket: %v", seed, step, err)
 						}
@@ -3522,6 +3577,15 @@ func TestQueueFuzz_ExtendedOpFamiliesCrashFuzzer(t *testing.T) {
 								if p2.Scope.L4 == ptr.Scope.L4 {
 									delete(h.parkWakeAt, p2)
 								}
+							}
+						}
+					case 4:
+						if _, _, err := h.part.UnparkExpiredLimit(ctx, now, 64); err != nil {
+							t.Fatalf("seed=%d step=%d UnparkExpiredLimit: %v", seed, step, err)
+						}
+						for p2, wakeAt := range h.parkWakeAt {
+							if wakeAt <= now {
+								delete(h.parkWakeAt, p2)
 							}
 						}
 					}

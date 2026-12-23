@@ -282,7 +282,71 @@ func (s queueGroupReadySink) OnPointerParked(ptr stqueue.PointerKey, wakeAtMS in
 }
 
 func (s queueGroupReadySink) OnPointerUnparked(ptr stqueue.PointerKey, minAtMS int64, count int64) {
+	if count <= 0 {
+		return
+	}
 	s.OnPointerReady(ptr, minAtMS, count)
+}
+
+func (s queueGroupReadySink) OnPointerEvent(ev stqueue.ReadyEvent) {
+	switch ev.Kind {
+	case stqueue.ReadyEventEmpty:
+		if s.part != nil {
+			s.part.deleteQueueIDPointer(ev.Pointer)
+		}
+		if s.group != nil && s.part != nil {
+			s.group.deletePointerPartition(ev.Pointer, s.part.partID)
+		}
+		if s.hub == nil || s.group == nil || s.part == nil {
+			return
+		}
+		if s.group.Role() != queueengine.RolePrimary || s.part.retired.Load() || !s.part.isActiveForReady() {
+			return
+		}
+		s.hub.OnReadyEvent(ev)
+		return
+	case stqueue.ReadyEventParked:
+		if s.hub == nil || s.group == nil || s.part == nil {
+			return
+		}
+		if s.group.Role() != queueengine.RolePrimary || s.part.retired.Load() || !s.part.isActiveForReady() {
+			return
+		}
+		s.hub.OnReadyEvent(ev)
+		return
+	}
+
+	if s.hub == nil || s.group == nil || s.part == nil {
+		return
+	}
+	if s.group.Role() != queueengine.RolePrimary || s.part.retired.Load() || s.part.qv2 == nil {
+		return
+	}
+	if !s.part.isActiveForReady() {
+		return
+	}
+	if isQueuePointerPaused(s.part.qv2, ev.Pointer) {
+		return
+	}
+	if ev.Kind == stqueue.ReadyEventReady && ev.Count <= 0 && !ev.AwaitingConfirm {
+		return
+	}
+	if ev.Priority == 0 {
+		ev.Priority = s.part.qv2.ResolvePriority(ev.Pointer)
+	}
+	if qid, ok := s.part.qv2.LookupQueueID(ev.Pointer); ok {
+		s.part.noteQueueIDPointer(qid, ev.Pointer)
+	}
+	s.group.notePointerPartition(ev.Pointer, s.part.partID)
+	s.group.readyNotifyGen.Add(1)
+	if !ev.AwaitingConfirm && s.group.consumeDeferredWakeCredit() {
+		s.hub.OnReadyEventQuiet(ev)
+	} else {
+		s.hub.OnReadyEvent(ev)
+	}
+	if !ev.AwaitingConfirm {
+		s.part.signalWake()
+	}
 }
 
 func isQueuePointerPaused(qv2 *queueengine.Partition, ptr stqueue.PointerKey) bool {
@@ -893,30 +957,11 @@ func (g *QueueGroup) syncPartitionReadyIntoHub(part *queueGroupPartition) {
 		}
 		events = part.qv2.ReadyPointers()
 		if g.clock != nil {
-			for _, ps := range part.qv2.ListPointers(stqueue.ScopePath{}, 0) {
-				if !ps.Parked || ps.Paused || (ps.Sequential && ps.InProgCount > 0) {
-					continue
-				}
-				unres := ps.HotCount + ps.ColdCount
-				if unres <= 0 {
-					continue
-				}
-				if ps.ParkWakeAtMS > nowMS {
-					hasFutureParked = true
-					continue
-				}
-				minAt := ps.MinAtMS
-				if ps.ParkWakeAtMS > minAt {
-					minAt = ps.ParkWakeAtMS
-				}
-				events = append(events, stqueue.ReadyEvent{
-					Kind:     stqueue.ReadyEventReady,
-					Pointer:  ps.Pointer,
-					MinAtMS:  minAt,
-					Count:    unres,
-					Priority: part.qv2.ResolvePriority(ps.Pointer),
-				})
+			expParked, futureParked := part.qv2.ExpiredParkedReadyEvents(nowMS)
+			if len(expParked) > 0 {
+				events = append(events, expParked...)
 			}
+			hasFutureParked = futureParked
 		}
 		return nil
 	})

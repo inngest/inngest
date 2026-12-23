@@ -362,6 +362,7 @@ type v2QSHarness struct {
 	renewedLeaseEvicted     bool
 	claimedWhileParked      bool
 	prematureUnparkOccurred bool
+	pendingUnpark           bool
 	claimedWhilePaused      bool
 	dupEnqSucceeded         bool
 
@@ -633,7 +634,7 @@ func (h *v2QSHarness) observe(action string) {
 			"pointerReady":            pointerReady,
 			"pendingScavenge":         map[string]any{"active": false, "item": 0, "token": 0},
 			"pendingClaim":            map[string]any{"active": false, "exec": "none", "item": 0, "provisional": false},
-			"pendingUnpark":           false,
+			"pendingUnpark":           h.pendingUnpark,
 			"staleMutationOccurred":   h.staleMutated,
 			"renewedLeaseEvicted":     h.renewedLeaseEvicted,
 			"claimedWhileParked":      h.claimedWhileParked,
@@ -1373,6 +1374,111 @@ func TestQueueCoreSpecsEverystateConform(t *testing.T) {
 		h.observe("AckLease")
 
 		requireCoreSpecConform(t, bin, "QueueV2_QueueSemantics_ConfirmParkScavengeCancel",
+			"QueueSemantics.tla", "QueueSemantics_Conformance.cfg", 4, h.obs)
+	})
+
+	t.Run("QueueSemantics_ConditionalUnparkAndFreshParkRace", func(t *testing.T) {
+		h := newV2QSHarness(t, 6204, false)
+		h.observe("")
+
+		// 1. Enqueue item 1, park for 1 tick, advance clock, observe expired park,
+		// and apply conditional unpark (ObserveExpiredPark -> ApplyConditionalUnpark).
+		h.enqueue(0)
+		h.observe("Enqueue")
+
+		if err := h.rep.part.ParkBucket(h.ctx, queue.ParkBucketReq{
+			Pointer: h.ptr, TTLMS: v2QSTickMS,
+		}); err != nil {
+			t.Fatalf("ParkBucket #1: %v", err)
+		}
+		h.parkStart = h.nowTick()
+		h.observe("ParkPointer")
+
+		h.clk.Advance(time.Duration(v2QSTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		now1 := h.clk.NowMS()
+		h.rep.part.commitMu.Lock()
+		exp1, _ := h.rep.part.parked.CollectExpired(now1, 1)
+		h.rep.part.commitMu.Unlock()
+		if len(exp1) != 1 || exp1[0] != h.ptr {
+			t.Fatalf("CollectExpired #1 = %v, want [%v]", exp1, h.ptr)
+		}
+		h.pendingUnpark = true
+		h.observe("ObserveExpiredPark")
+
+		// Non-crash retry: simulate a transient failure/abort between CollectExpired
+		// and apply (FailConditionalUnpark), confirming parked state and heap remain
+		// intact for a clean subsequent ObserveExpiredPark -> ApplyConditionalUnpark.
+		h.pendingUnpark = false
+		h.observe("FailConditionalUnpark")
+
+		h.rep.part.commitMu.Lock()
+		exp1b, _ := h.rep.part.parked.CollectExpired(now1, 1)
+		h.rep.part.commitMu.Unlock()
+		if len(exp1b) != 1 || exp1b[0] != h.ptr {
+			t.Fatalf("CollectExpired #1b after retry = %v, want [%v]", exp1b, h.ptr)
+		}
+		h.pendingUnpark = true
+		h.observe("ObserveExpiredPark")
+
+		unp1, hasMore1, err := h.rep.part.UnparkExpiredLimit(h.ctx, now1, 10)
+		if err != nil || unp1 != 1 || hasMore1 {
+			t.Fatalf("UnparkExpiredLimit #1: unp=%d more=%v err=%v", unp1, hasMore1, err)
+		}
+		h.pendingUnpark = false
+		h.observe("ApplyConditionalUnpark")
+
+		// 2. Race: park for 1 tick, advance 1 tick, observe expired park, then a
+		// fresh ParkBucket moves parkedUntil into the future BEFORE the stale
+		// conditional wake applies (ObserveExpiredPark -> ParkPointer -> ApplyConditionalUnpark).
+		if err := h.rep.part.ParkBucket(h.ctx, queue.ParkBucketReq{
+			Pointer: h.ptr, TTLMS: v2QSTickMS,
+		}); err != nil {
+			t.Fatalf("ParkBucket #2: %v", err)
+		}
+		h.parkStart = h.nowTick()
+		h.observe("ParkPointer")
+
+		h.clk.Advance(time.Duration(v2QSTickMS) * time.Millisecond)
+		h.observe("AdvanceTime")
+
+		staleNow := h.clk.NowMS()
+		h.rep.part.commitMu.Lock()
+		exp2, _ := h.rep.part.parked.CollectExpired(staleNow, 1)
+		h.rep.part.commitMu.Unlock()
+		if len(exp2) != 1 || exp2[0] != h.ptr {
+			t.Fatalf("CollectExpired #2 = %v, want [%v]", exp2, h.ptr)
+		}
+		h.pendingUnpark = true
+		h.observe("ObserveExpiredPark")
+
+		// Fresh park with TTL = 2 ticks supersedes the in-flight conditional wake.
+		if err := h.rep.part.ParkBucket(h.ctx, queue.ParkBucketReq{
+			Pointer: h.ptr, TTLMS: 2 * v2QSTickMS,
+		}); err != nil {
+			t.Fatalf("fresh ParkBucket: %v", err)
+		}
+		h.parkStart = h.nowTick()
+		h.observe("ParkPointer")
+
+		// Apply the stale conditional OpWakeGroup carrying staleNow: must be a
+		// clean no-op that preserves the fresh park (prematureUnparkOccurred=false).
+		out, err := h.rep.part.submitPrimaryOps(h.ctx, []WALOp{{
+			Kind:                OpWakeGroup,
+			NowMS:               staleNow,
+			ScopeID:             h.ptr.Scope.L4,
+			HasWakePointer:      true,
+			WakePointer:         h.ptr,
+			ConditionalOnExpiry: true,
+		}})
+		if err != nil || out.unparkedCount != 0 {
+			t.Fatalf("stale conditional wake: out=%+v err=%v", out, err)
+		}
+		h.pendingUnpark = false
+		h.observe("ApplyConditionalUnpark")
+
+		requireCoreSpecConform(t, bin, "QueueV2_QueueSemantics_ConditionalUnparkAndFreshParkRace",
 			"QueueSemantics.tla", "QueueSemantics_Conformance.cfg", 4, h.obs)
 	})
 
