@@ -87,7 +87,7 @@ const readStepId = /^thread:read:\d+$/;
 // A start sends its message in a step named after the run and its nth start,
 // and the key of the thread it opens carries the same pair.
 const startStepId = /:sent:([0-9A-Z]{26}\.\d+):/;
-const startedKey = /:(([0-9A-Z]{26})\.\d+)\./;
+export const startedKey = /:(([0-9A-Z]{26})\.\d+)\./;
 
 function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, now: number) {
   const startedAt = ms(row.started_at) ?? ms(row.queued_at) ?? now;
@@ -716,13 +716,17 @@ export function panBy(scale: Scale, window: AxisWindow, delta: number): AxisWind
   return [timeAt(scale, start), timeAt(scale, start + (b - a))];
 }
 
-export function timeLabel(ms: number): string {
+// `step` is how close together neighbouring labels are, for enough decimals to
+// tell them apart.
+export function timeLabel(ms: number, step = 100): string {
   if (ms <= 0) return '0s';
   if (ms < 1000) return `${Math.max(Math.round(ms), 1)}ms`;
-  const s = Math.round(ms / 100) / 10;
+  const places = step >= 100 ? 1 : step >= 10 ? 2 : 3;
+  const round = (value: number) => Math.round(value * 10 ** places) / 10 ** places;
+  const s = round(ms / 1000);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
-  const rest = Math.round((s - m * 60) * 10) / 10;
+  const rest = round(s - m * 60);
   if (m >= 60) return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`;
   return rest ? `${m}m ${rest}s` : `${m}m`;
 }
@@ -762,14 +766,14 @@ export function axisTicks(
   const from = timeAt(scale, a);
   const to = timeAt(scale, b);
   const step = tickStep(to - from);
-  const min = timeLabel(from).length * charWidth + 24;
-  const max = width - timeLabel(to).length * charWidth - 70;
+  const min = timeLabel(from, step).length * charWidth + 24;
+  const max = width - timeLabel(to, step).length * charWidth - 70;
   const ticks: Tick[] = [];
   let clear = min;
   for (let time = Math.ceil(from / step + 1e-9) * step; time < to; time += step) {
     const x = Math.round(((placeAt(scale, time) - a) / (b - a)) * width);
     if (x < clear || x > max) continue;
-    const label = timeLabel(time);
+    const label = timeLabel(time, step);
     ticks.push({ label, x });
     clear = x + label.length * charWidth + 12;
   }

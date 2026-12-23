@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import {
   createThreadReader,
   pageSize,
+  runsOfThread,
   stepsAfterSql,
 } from '@inngest/components/Agents/threadReader';
 import type {
@@ -12,25 +13,33 @@ import { useQuery } from '@tanstack/react-query';
 
 import { queryInsights, sqlString } from './insights';
 
-// Every agent run in the thread, including the runs of agents it started.
+const session = `sessions.id[indexOf(sessions.key, 'agent_session')]`;
+const thread = `sessions.id[indexOf(sessions.key, 'agent_thread')]`;
+
+// Every agent run of the conversation the thread is part of: its own, and
+// those of the agents it started. A started agent's thread shares the session
+// of the conversation it came from.
 function threadRuns(key: string): string {
-  return `sessions.id[indexOf(sessions.key, 'agent_session')] = ${sqlString(
-    key,
-  )} AND function_slug NOT LIKE '%-thread'`;
+  return `${session} IN (
+      SELECT ${session} FROM runs
+      WHERE ${session} = ${sqlString(key)} OR ${thread} = ${sqlString(key)}
+    ) AND function_slug NOT LIKE '%-thread'`;
 }
 
 function threadReader(key: string) {
   return createThreadReader(key, {
-    runs: () =>
-      queryInsights<ThreadRunRow>(`
+    runs: async () => {
+      const rows = await queryInsights<ThreadRunRow & { root: string }>(`
         SELECT id, function_slug, app_name, status, queued_at, started_at,
           ended_at, error,
-          sessions.id[indexOf(sessions.key, 'agent_thread')] AS thread_key
+          ${thread} AS thread_key, ${session} AS root
         FROM runs
         WHERE ${threadRuns(key)}
         ORDER BY queued_at
         LIMIT ${pageSize}
-      `),
+      `);
+      return runsOfThread(key, rows[0]?.root, rows);
+    },
     steps: (runIds, after) =>
       queryInsights<ThreadStepRow>(`
         SELECT run_id, id, name, type, attempt, status, started_at, ended_at,

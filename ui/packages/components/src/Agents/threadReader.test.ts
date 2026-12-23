@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createThreadReader, pageSize, type StepsAfter } from './threadReader';
+import { createThreadReader, pageSize, runsOfThread, type StepsAfter } from './threadReader';
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
 
 const base = 1_800_000_000_000;
@@ -124,5 +124,25 @@ describe('createThreadReader', () => {
     s.addRun('r2', null);
     s.addTurn('r2', 1, base + 1000);
     expect((await s.read(base + 201_000))?.turns).toBe(2);
+  });
+});
+
+describe('runsOfThread', () => {
+  const id = (n: number) => `01MAHRC80N9JWRJTXCC2GJ8DA${n}`;
+  const row = (n: number, thread_key: string) => ({ id: id(n), thread_key } as ThreadRunRow);
+  const child = `app/enrichment:${id(1)}.0.tag.app%2Flead`;
+  const rows = [
+    row(1, 'conv'),
+    row(2, child),
+    row(3, `app/helper:${id(2)}.1.tag.app%2Fenrichment`),
+    row(4, `app/support:${id(1)}.2.tag.app%2Flead`),
+  ];
+
+  it('keeps the whole conversation when opened by its own key', () => {
+    expect(runsOfThread('conv', 'conv', rows)).toEqual(rows);
+  });
+
+  it('keeps a started thread and what it started, however deep', () => {
+    expect(runsOfThread(child, 'conv', rows).map((r) => r.id)).toEqual([id(2), id(3)]);
   });
 });

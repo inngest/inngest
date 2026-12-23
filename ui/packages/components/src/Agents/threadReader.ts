@@ -1,4 +1,4 @@
-import { buildThread } from './buildThread';
+import { buildThread, startedKey } from './buildThread';
 import type { Thread, ThreadRunRow, ThreadStepRow } from './threadTypes';
 
 // Insights returns at most this many rows, whatever LIMIT a query asks for.
@@ -26,6 +26,22 @@ const time = (value: string | number | null): number =>
     : /^\d+$/.test(String(value))
     ? Number(value)
     : Date.parse(String(value));
+
+// The runs of a thread out of those of the whole conversation it is part of. A
+// thread another agent started shares that conversation's session, so opening it
+// by its own key keeps its runs and those of the threads it went on to start.
+export function runsOfThread(key: string, root: string | undefined, rows: ThreadRunRow[]) {
+  if (root === undefined || root === key) return rows;
+  const kept = new Set(rows.filter((row) => row.thread_key === key).map((row) => row.id));
+  for (let size = -1; size !== kept.size; ) {
+    size = kept.size;
+    for (const row of rows) {
+      const starter = startedKey.exec(row.thread_key)?.[2];
+      if (starter && kept.has(starter)) kept.add(row.id);
+    }
+  }
+  return rows.filter((row) => kept.has(row.id));
+}
 
 // Reads one thread again and again, fetching each step once. A finished run
 // never changes, so once its last steps have had time to arrive it is read in
