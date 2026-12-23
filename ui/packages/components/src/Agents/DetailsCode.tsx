@@ -26,7 +26,8 @@ function folded(value: object): string {
   const isList = Array.isArray(value);
   const entries = Object.entries(value);
   if (!entries.some(([, v]) => isContainer(v))) {
-    const count = `${entries.length} ${isList ? 'items' : 'keys'}`;
+    const noun = isList ? 'item' : 'key';
+    const count = `${entries.length} ${noun}${entries.length === 1 ? '' : 's'}`;
     return isList ? `[ ... ] // ${count}` : `{ ... } // ${count}`;
   }
   const lines = entries.map(([key, v]) => {

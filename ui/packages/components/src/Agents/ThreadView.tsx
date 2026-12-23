@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { EmptyMatches, RunCard } from './Conversation';
@@ -31,6 +31,25 @@ function options(label: string, values: string[]) {
   return [{ value: '', label }, ...[...new Set(values)].map((value) => ({ value, label: value }))];
 }
 
+type View = {
+  selected?: string;
+  panelOpen: boolean;
+  filters: Filters;
+  collapsed: string[];
+  openRows: Record<string, boolean>;
+  scrollTop: number;
+};
+
+// What the reader had open, per history entry, so Back returns to it.
+const views = new Map<string, View>();
+
+function historyKey(threadKey: string): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const state = window.history.state as { __TSR_key?: string; key?: string } | null;
+  const entry = state?.__TSR_key ?? state?.key;
+  return entry && `${entry}:${threadKey}`;
+}
+
 type Props = {
   thread: Thread;
   getRunHref: (runId: string) => string;
@@ -46,11 +65,17 @@ export function ThreadView({
   getEventHref = (id) => `/event?eventID=${encodeURIComponent(id)}`,
   getThreadHref = (key) => `/threads/${encodeURIComponent(key)}`,
 }: Props) {
-  const [selected, setSelected] = useState<string>();
-  const [panelOpen, setPanelOpen] = useState(false);
-  const [filters, setFilters] = useState<Filters>(noFilters);
-  const [collapsed, setCollapsed] = useState<string[]>([]);
-  const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  const [entry] = useState(() => historyKey(thread.key));
+  const [saved] = useState(() => (entry ? views.get(entry) : undefined));
+  const [selected, setSelected] = useState(saved?.selected);
+  const [panelOpen, setPanelOpen] = useState(saved?.panelOpen ?? false);
+  const [filters, setFilters] = useState<Filters>(saved?.filters ?? noFilters);
+  const [collapsed, setCollapsed] = useState<string[]>(saved?.collapsed ?? []);
+  const [openRows, setOpenRows] = useState<Record<string, boolean>>(saved?.openRows ?? {});
+  const scroller = useRef<HTMLDivElement>(null);
+  const scrollTop = useRef(saved?.scrollTop ?? 0);
+  // Where something on screen was before the panel changed the column's width.
+  const anchor = useRef<{ element: Element; top: number }>();
   // A row to scroll to once it has been drawn.
   const [scrollTo, setScrollTo] = useState<string>();
   const item = findItem(thread, selected);
@@ -74,8 +99,47 @@ export function ThreadView({
     setScrollTo(undefined);
   }, [scrollTo]);
 
+  useEffect(() => {
+    if (!entry) return;
+    views.set(entry, {
+      selected,
+      panelOpen,
+      filters,
+      collapsed,
+      openRows,
+      scrollTop: scrollTop.current,
+    });
+  }, [entry, selected, panelOpen, filters, collapsed, openRows]);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (element) element.scrollTop = scrollTop.current;
+  }, []);
+
+  // Opening or closing the panel reflows the column: keep `key`, or else the
+  // first thing on screen, where it is.
+  const holdPlace = (key?: string) => {
+    const column = scroller.current;
+    if (!column) return;
+    const view = column.getBoundingClientRect();
+    const onScreen = (e: Element) => {
+      const { top } = e.getBoundingClientRect();
+      return top >= view.top && top < view.bottom;
+    };
+    const named = key ? document.getElementById(key) : null;
+    const element =
+      named && onScreen(named) ? named : [...column.querySelectorAll('[id]')].find(onScreen);
+    anchor.current = element ? { element, top: element.getBoundingClientRect().top } : undefined;
+  };
+  useLayoutEffect(() => {
+    const held = anchor.current;
+    anchor.current = undefined;
+    if (!held || !scroller.current) return;
+    scroller.current.scrollTop += held.element.getBoundingClientRect().top - held.top;
+  }, [panelOpen]);
+
   // Selecting opens the panel; clicking the selected item again deselects it.
   const onSelect = (key: string) => {
+    if (selected !== key && !panelOpen) holdPlace(key);
     if (selected !== key) setPanelOpen(true);
     setSelected(selected === key ? undefined : key);
   };
@@ -90,6 +154,7 @@ export function ThreadView({
     }));
   };
   const onSelectFromTimeline = (key: string) => {
+    if (!panelOpen) holdPlace();
     setSelected(key);
     setPanelOpen(true);
     reveal(key);
@@ -118,7 +183,15 @@ export function ThreadView({
 
   return (
     <div className="flex h-full min-h-0">
-      <div className="min-w-0 flex-1 overflow-y-auto">
+      <div
+        ref={scroller}
+        onScroll={(event) => {
+          scrollTop.current = event.currentTarget.scrollTop;
+          const view = entry ? views.get(entry) : undefined;
+          if (view) view.scrollTop = scrollTop.current;
+        }}
+        className="min-w-0 flex-1 overflow-y-auto"
+      >
         <div className="mx-auto flex w-full max-w-[1084px] flex-col gap-4 px-4 pb-14 pt-8 xl:px-8">
           <div className="flex min-w-0 flex-col items-start gap-0.5">
             <StatusLabel status={thread.status} />
@@ -240,7 +313,10 @@ export function ThreadView({
         thread={thread}
         item={item}
         open={panelOpen}
-        onOpenChange={setPanelOpen}
+        onOpenChange={(open) => {
+          holdPlace(selected);
+          setPanelOpen(open);
+        }}
         getRunHref={getRunHref}
         getAgentHref={getAgentHref}
         getEventHref={getEventHref}

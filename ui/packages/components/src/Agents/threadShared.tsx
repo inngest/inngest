@@ -99,10 +99,10 @@ export function sender(message: ThreadMessage): { eventId?: string; agent?: stri
 export function replyText(message: ThreadMessage): string {
   const data = (message.raw as { data?: Record<string, unknown> } | null)?.data;
   if (typeof data?.outcome !== 'string') return message.text;
-  const envelope = ['agent', 'from', 'messageIds', 'outcome', 'thread', '::agents'];
-  return Object.keys(data).every((key) => envelope.includes(key))
-    ? `No reply (${data.outcome})`
-    : message.text;
+  const envelope = ['agent', 'error', 'from', 'messageIds', 'outcome', 'thread', '::agents'];
+  if (!Object.keys(data).every((key) => envelope.includes(key))) return message.text;
+  const why = typeof data.error === 'string' ? `. ${data.error}` : '';
+  return `No reply (${data.outcome})${why}`;
 }
 
 // The keys the details panel resolves; `index` is the attempt's place in the list.
@@ -122,6 +122,14 @@ export function stepsOf(calls: ThreadToolCall[]): Step[] {
     if (!call.agentAddress) return [{ kind: 'call', call }];
     return call === agents[0] ? [{ kind: 'group', calls: agents }] : [];
   });
+}
+
+// A call that started an agent resolves even when that agent failed; show what
+// became of the agent, as the timeline does.
+export function callStatus(thread: Thread, call: ThreadToolCall): ItemStatus {
+  if (call.status !== 'COMPLETED' || call.childRunIds.length === 0) return call.status;
+  const last = thread.runs.filter((run) => call.childRunIds.includes(run.id)).at(-1);
+  return last?.status === 'FAILED' ? 'FAILED' : call.status;
 }
 
 // The run card and the rows that have to be open for `key` to be on screen.
@@ -168,17 +176,30 @@ export function findFailure(thread: Thread): { key: string; error: string } | un
 
   const within = (run: ThreadRun): { key: string; error?: string } => {
     seen.add(run.id);
+    // A turn that only reports an error usually follows the call that caused it.
+    let reported: { key: string; error: string } | undefined;
     for (const turn of [...turnsOf(run)].reverse()) {
-      if (turn.error) return { key: turn.key, error: turn.error };
-      const call = [...turn.toolCalls].reverse().find((c) => c.status === 'FAILED');
-      if (!call) continue;
-      const child = call.childRunIds
-        .map((id) => byId.get(id))
+      if (turn.error) {
+        reported ??= { key: turn.key, error: turn.error };
+        if (turn.toolCalls.length === 0) continue;
+      }
+      // A call that reports a failed child back resolves fine, so look at both.
+      const failedChild = (c: ThreadToolCall) =>
+        c.childRunIds
+          .map((id) => byId.get(id))
+          .reverse()
+          .find((r) => r && r.status === 'FAILED' && !seen.has(r.id));
+      const call = [...turn.toolCalls]
         .reverse()
-        .find((c) => c && c.status === 'FAILED' && !seen.has(c.id));
+        .find((c) => c.status === 'FAILED' || failedChild(c));
+      if (!call) {
+        if (turn.error) break;
+        continue;
+      }
+      const child = failedChild(call);
       if (child) {
         const deeper = within(child);
-        return { key: deeper.key, error: deeper.error ?? call.error };
+        return { key: deeper.key, error: deeper.error ?? call.error ?? child.error };
       }
       const index = call.attempts.length - 1;
       return {
@@ -186,7 +207,7 @@ export function findFailure(thread: Thread): { key: string; error: string } | un
         error: call.attempts[index]?.error ?? call.error,
       };
     }
-    return { key: run.key, error: run.error };
+    return reported ?? { key: run.key, error: run.error };
   };
 
   const failed = [...thread.runs]

@@ -17,6 +17,7 @@ import {
   StatusLabel,
   ago,
   attemptKey,
+  callStatus,
   groupKey,
   replyText,
   runWorkMs,
@@ -244,7 +245,8 @@ function ToolRow({
   const children = childRuns(rows.thread, call);
   const retried = call.attempts.length > 1;
   const expandable = children.length > 0 || retried;
-  const { open, toggle } = useOpen(rows, call.key, call.status);
+  const status = callStatus(rows.thread, call);
+  const { open, toggle } = useOpen(rows, call.key, status);
   // The thread the started agent works in, which has a page of its own.
   const nested = children.find((run) => run.threadKey !== rows.thread.key);
   const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
@@ -254,7 +256,7 @@ function ToolRow({
       <Row
         id={call.key}
         rows={rows}
-        status={call.status}
+        status={status}
         icon={call.agentAddress ? 'agent' : 'tool'}
         name={name}
         nameDepth={depth}
@@ -279,7 +281,7 @@ function ToolRow({
         }
       />
       {expandable && open && children.length > 0 && (
-        <Nest failed={call.status === 'FAILED'}>
+        <Nest failed={status === 'FAILED'}>
           {children.map((run) => (
             <ChildRun key={run.key} run={run} depth={depth + 1} rows={rows} />
           ))}
@@ -299,7 +301,7 @@ function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: R
       <Steps turnKey={run.key} calls={calls} depth={depth} rows={rows} />
       {turns.map((turn) =>
         turn.error || (calls.length === 0 && turn.text) ? (
-          <div key={turn.key} className="py-1.5 text-sm">
+          <div key={turn.key} id={turn.key} className="py-1.5 text-sm">
             {turn.error ? (
               <ErrorText error={turn.error} />
             ) : (
@@ -327,8 +329,9 @@ function GroupRow({
   rows: Rows;
 }) {
   const status: ItemStatus =
-    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) => calls.some((c) => c.status === s)) ??
-    'COMPLETED';
+    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) =>
+      calls.some((c) => callStatus(rows.thread, c) === s)
+    ) ?? 'COMPLETED';
   const { open, toggle } = useOpen(rows, id, status, true);
   return (
     <>
