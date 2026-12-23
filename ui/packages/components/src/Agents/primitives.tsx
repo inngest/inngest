@@ -320,9 +320,11 @@ export function FilterSelect({
             <Listbox.Option
               key={option.value}
               value={option.value}
+              title={option.label}
               className={({ active, selected }) =>
                 cn(
-                  'text-basis cursor-pointer rounded px-2 py-1 leading-[18px]',
+                  // A name too long for the window would scroll the page sideways.
+                  'text-basis max-w-xs cursor-pointer truncate rounded px-2 py-1 leading-[18px]',
                   (active || selected) && 'bg-canvasSubtle'
                 )
               }

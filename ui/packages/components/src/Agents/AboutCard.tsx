@@ -77,7 +77,8 @@ export function AboutCard({
   return (
     <Panel title="About">
       <div className="flex flex-col gap-4 p-4 [overflow-wrap:anywhere]">
-        {summary && <p className="text-basis text-sm">{summary}</p>}
+        {/* The full definition has all of a long one. */}
+        {summary && <p className={cn('text-basis text-sm', full && 'line-clamp-[8]')}>{summary}</p>}
         {(agent.model || limits) && (
           <div className="flex gap-4 [&>*]:flex-1">
             {agent.model && (
