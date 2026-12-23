@@ -131,7 +131,11 @@ function Row({
     <div
       id={id}
       onClick={onClick}
-      className={cn(rowClass(rows.selected === id), !first && divider)}
+      className={cn(
+        rowClass(rows.selected === id),
+        '[container-type:inline-size]',
+        !first && divider
+      )}
     >
       <button
         type="button"
@@ -144,7 +148,7 @@ function Row({
           title={name}
           style={nameDepth === undefined ? undefined : { width: nameWidth(nameDepth) }}
           className={cn(
-            'shrink-0 truncate',
+            'min-w-0 truncate',
             nameDepth !== undefined && 'font-mono',
             failed ? 'text-error' : 'text-basis'
           )}
@@ -202,7 +206,7 @@ function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; 
             >
               <span className="w-2.5 shrink-0" />
               <StatusDot status={attempt.status} className="mr-3.5" />
-              <span className="text-basis shrink-0 truncate" style={{ width: nameWidth(depth) }}>
+              <span className="text-basis min-w-0 truncate" style={{ width: nameWidth(depth) }}>
                 Attempt {attempt.attempt + 1}
               </span>
               <span className="text-subtle min-w-0 flex-1 truncate">
@@ -273,7 +277,11 @@ function ToolRow({
             <Link
               to={rows.getThreadHref(nested.threadKey) as never}
               onClick={(event: React.MouseEvent) => event.stopPropagation()}
-              className={cn('shrink-0 whitespace-nowrap no-underline', linkClass)}
+              // A narrow row has no room for it; the details panel links there too.
+              className={cn(
+                'shrink-0 whitespace-nowrap no-underline [@container(max-width:440px)]:hidden',
+                linkClass
+              )}
             >
               Open nested thread
             </Link>
