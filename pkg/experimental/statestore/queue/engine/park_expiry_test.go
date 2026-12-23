@@ -636,3 +636,91 @@ func TestUnparkExpiredStagedBudgetCountsSupersededOps(t *testing.T) {
 	require.Equal(t, 1, res.Unparked)
 	require.True(t, res.HasMore)
 }
+
+// TestReleaseStrandedEmptyPointersPopulatesEmptyReadyEvent is the P2 regression
+// test verifying that checkpoint.go's releaseStrandedEmptyPointersLocked
+// populates ReadyEvent{Kind: ReadyEventEmpty, Pointer: ptr, EventSeq: >0} so
+// ReadyEventSink receives a valid eviction event (never a zero-valued event).
+func TestReleaseStrandedEmptyPointersPopulatesEmptyReadyEvent(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1766362000, 0))
+	hub := NewReadyHub(clk, 16, 8)
+	defer hub.Close()
+
+	var (
+		gotEvents []queue.ReadyEvent
+		mu        sync.Mutex
+	)
+	sink := &hubCapturingEventSink{
+		hub: hub,
+		onEv: func(ev queue.ReadyEvent) {
+			mu.Lock()
+			gotEvents = append(gotEvents, ev)
+			mu.Unlock()
+		},
+	}
+	pri := newTestReplica(t, 8403, clk, 1, 1, RolePrimary, func(c *Config) {
+		c.ReadySink = sink
+	})
+	p := pri.part
+	ptr := makePtr(61, 61, 1)
+
+	// Seed an empty unparked descriptor (simulating reconcileColdCounts zeroing
+	// ColdCount) and a resident entry in ReadyHub.
+	p.commitMu.Lock()
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	_, _, _, _, err := p.getOrCreatePointerLocked(st, ptr, false)
+	st.mu.Unlock()
+	require.NoError(t, err)
+
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  ptr,
+		MinAtMS:  clk.NowMS(),
+		Count:    1,
+		Priority: queue.DefaultScopePriority,
+	})
+	require.Equal(t, 1, hub.Len())
+
+	var notifs []readyNotification
+	released := p.releaseStrandedEmptyPointersLocked(&notifs)
+	p.commitMu.Unlock()
+	require.True(t, released)
+
+	p.dispatchReadyNotifications(notifs)
+
+	mu.Lock()
+	require.Len(t, gotEvents, 1)
+	require.Equal(t, queue.ReadyEventEmpty, gotEvents[0].Kind)
+	require.Equal(t, ptr, gotEvents[0].Pointer)
+	require.Greater(t, gotEvents[0].EventSeq, uint64(0))
+	mu.Unlock()
+
+	require.Equal(t, 0, hub.Len(), "ReadyEventEmpty from releaseStrandedEmptyPointersLocked must evict ptr from ReadyHub")
+}
+
+type hubCapturingEventSink struct {
+	hub  *ReadyHub
+	onEv func(queue.ReadyEvent)
+}
+
+func (s *hubCapturingEventSink) OnPointerReady(ptr queue.PointerKey, minAtMS int64, count int64) {
+	s.hub.OnPointerReady(ptr, minAtMS, count)
+}
+func (s *hubCapturingEventSink) OnPointerEmpty(ptr queue.PointerKey) {
+	s.hub.OnPointerEmpty(ptr)
+}
+func (s *hubCapturingEventSink) OnPointerParked(ptr queue.PointerKey, wakeAtMS int64) {
+	s.hub.OnPointerParked(ptr, wakeAtMS)
+}
+func (s *hubCapturingEventSink) OnPointerUnparked(ptr queue.PointerKey, minAtMS int64, count int64) {
+	if count > 0 {
+		s.hub.OnPointerReady(ptr, minAtMS, count)
+	}
+}
+func (s *hubCapturingEventSink) OnPointerEvent(ev queue.ReadyEvent) {
+	if s.onEv != nil {
+		s.onEv(ev)
+	}
+	s.hub.OnReadyEvent(ev)
+}

@@ -2806,16 +2806,21 @@ func (g *QueueGroup) reconcileHubAfterClaim(
 			if minAt == 0 {
 				minAt = nowMS
 			}
-			g.readyHub.OnReadyEvent(stqueue.ReadyEvent{
-				Kind:                    stqueue.ReadyEventReady,
-				Pointer:                 ptr,
-				MinAtMS:                 minAt,
-				Count:                   0,
-				Priority:                prio,
-				ProvisionalCount:        int64(len(batchResp.Items)),
-				AwaitingConfirm:         true,
-				ProvisionalLeaseUntilMS: maxExp,
-			})
+			if snapVer > 0 {
+				g.readyHub.AwaitingConfirmIfVersion(ptr, minAt, maxExp, snapVer)
+			} else if part != nil && part.qv2 != nil {
+				// Direct selection (snapVer == 0) has no ReadyHub version to
+				// compare against; re-read ptr's authoritative readiness under
+				// st.mu (stamped with monotonic EventSeq) so a concurrent
+				// Enqueue, Park, or Cancel is never overwritten by a stale
+				// AwaitingConfirm.
+				if ev, ok := part.qv2.PointerReadinessEvent(ptr); ok {
+					if ev.Kind == stqueue.ReadyEventReady {
+						g.notePointerPartition(ptr, part.partID)
+					}
+					g.readyHub.OnReadyEvent(ev)
+				}
+			}
 		} else {
 			if snapVer > 0 {
 				g.readyHub.EvictIfVersion(ptr, snapVer)

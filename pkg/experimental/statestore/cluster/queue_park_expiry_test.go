@@ -490,3 +490,207 @@ func TestClusterParkExpiryAfterFailoverPromotionAndEmptyRelease(t *testing.T) {
 		require.Equal(t, priSnap, snap)
 	}
 }
+
+// TestClaimWorkVerifiedProvisionalConcurrentEnqueueNotStarvedByAwaitingConfirm
+// is the P1 regression test reproducing the race in reconcileHubAfterClaim:
+//  1. Worker provisionally claims the last available item on non-FIFO pointer A.
+//  2. Concurrently (before reconcileHubAfterClaim runs), another request enqueues
+//     a new item onto A and ReadyHub marks A selectable.
+//  3. reconcileHubAfterClaim must NOT overwrite A with AwaitingConfirm — both
+//     for normal ReadyHub selection (snapVer > 0) and direct selection (snapVer == 0).
+func TestClaimWorkVerifiedProvisionalConcurrentEnqueueNotStarvedByAwaitingConfirm(t *testing.T) {
+	t.Run("ReadyHubSelection_SnapVerPositive", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1766360000, 0))
+		const (
+			partID = partition.PartitionID(1)
+			epoch  = partition.OwnershipEpoch(1)
+		)
+		h := newTriadSingleHarness(t, 9301, clk, &queueengine.ReadyHubOptions{
+			Clock:              clk,
+			MaxEntries:         128,
+			MaxEntriesPerScope: 128,
+		}, partID)
+		g := h.group
+		t0 := clk.NowMS()
+
+		ptrA := triadMakePtr(1, 1, 1, 1, 1)
+		eA1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrA,
+			ItemID:  []byte("a-1"),
+			GroupID: triadScope16(0x9310, 1),
+			AtMS:    t0,
+			Payload: triadMakePayload(9301, 1, 64),
+		})
+		require.NoError(t, err)
+
+		// Enqueue 32 newer competing jobs on unrelated pointers.
+		for i := range 32 {
+			ptrB := triadMakePtr(2, 2, 2, uint64(i+1), 1)
+			_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+				Pointer: ptrB,
+				ItemID:  []byte(fmt.Sprintf("b-%d", i)),
+				GroupID: triadScope16(0x9320, uint64(i+1)),
+				AtMS:    t0 + 500 + int64(i),
+				Payload: triadMakePayload(9302, uint64(i+1), 64),
+			})
+			require.NoError(t, err)
+		}
+
+		// Provisionally claim A-1; inside verifyBeforeRecord (after ClaimBatch
+		// returns RemainingCount=0 and strictly before reconcileHubAfterClaim),
+		// enqueue A-2 onto pointer A.
+		var eA2 queueengine.EnqueueResp
+		cl1, err := g.ClaimWorkVerified(ctx, partID, epoch, stqueue.ClaimWorkReq{
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  10_000,
+			ClientID:    "w-race-1",
+		}, func() error {
+			var eErr error
+			eA2, eErr = g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+				Pointer: ptrA,
+				ItemID:  []byte("a-2"),
+				GroupID: triadScope16(0x9310, 2),
+				AtMS:    t0 + 1,
+				Payload: triadMakePayload(9301, 2, 64),
+			})
+			return eErr
+		})
+		require.NoError(t, err)
+		require.Len(t, cl1.Items, 1)
+		require.Equal(t, eA1.ItemKey, cl1.Items[0].ItemIDHash)
+
+		// A must NOT be overwritten with AwaitingConfirm!
+		require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrA), "stale provisional reconcile must not overwrite freshly enqueued selectable pointer")
+		require.NoError(t, g.ReadyHub().VerifyInvariants())
+
+		// The very next ClaimWork must deliver A-2 immediately (0 of 32 newer jobs ahead of it).
+		clk.Advance(10 * time.Millisecond)
+		cl2, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "w-race-2",
+		})
+		require.NoError(t, err)
+		require.Len(t, cl2.Items, 1)
+		require.Equal(t, eA2.ItemKey, cl2.Items[0].ItemIDHash, "A-2 must be delivered immediately ahead of all 32 newer competing jobs")
+	})
+
+	t.Run("DirectSelection_SnapVerZero", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1766361000, 0))
+		const (
+			partID = partition.PartitionID(1)
+			epoch  = partition.OwnershipEpoch(1)
+		)
+		h := newTriadSingleHarness(t, 9302, clk, &queueengine.ReadyHubOptions{
+			Clock:              clk,
+			MaxEntries:         64,
+			MaxEntriesPerScope: 64,
+		}, partID)
+		g := h.group
+		t0 := clk.NowMS()
+
+		ptrA := triadMakePtr(1, 1, 1, 1, 1)
+		eA1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrA,
+			ItemID:  []byte("direct-a-1"),
+			GroupID: triadScope16(0x9330, 1),
+			AtMS:    t0,
+			Payload: triadMakePayload(9303, 1, 64),
+		})
+		require.NoError(t, err)
+
+		// Evict ptrA from ReadyHub and cap ReadyHub at 0? Better: drive
+		// reconcileHubAfterClaim directly with snapVer == 0 to deterministically
+		// exercise the directPick path under both concurrent-enqueue and idle cases.
+		part := g.partition(partID)
+		require.NotNil(t, part)
+
+		// Case 1: direct pick (snapVer == 0) + concurrent enqueue A-2 before reconcile -> stays selectable!
+		bResp, err := g.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
+			Pointer:     ptrA,
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  10_000,
+			ClientID:    "w-direct-1",
+		})
+		require.NoError(t, err)
+		require.Len(t, bResp.Items, 1)
+		require.Equal(t, eA1.ItemKey, bResp.Items[0].ItemKey)
+		require.Equal(t, int64(0), bResp.RemainingCount)
+
+		g.ReadyHub().OnPointerEmpty(ptrA)
+		eA2, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrA,
+			ItemID:  []byte("direct-a-2"),
+			GroupID: triadScope16(0x9330, 2),
+			AtMS:    t0 + 1,
+			Payload: triadMakePayload(9303, 2, 64),
+		})
+		require.NoError(t, err)
+
+		// Enqueue 32 newer competing jobs, then run reconcileHubAfterClaim with snapVer == 0.
+		for i := range 32 {
+			ptrB := triadMakePtr(2, 2, 2, uint64(i+1), 1)
+			_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+				Pointer: ptrB,
+				ItemID:  []byte(fmt.Sprintf("direct-b-%d", i)),
+				GroupID: triadScope16(0x9340, uint64(i+1)),
+				AtMS:    t0 + 500 + int64(i),
+				Payload: triadMakePayload(9304, uint64(i+1), 64),
+			})
+			require.NoError(t, err)
+		}
+
+		g.reconcileHubAfterClaim(part, ptrA, stqueue.DefaultScopePriority, 0, stqueue.ClaimWorkReq{
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  10_000,
+			ClientID:    "w-direct-1",
+		}, bResp, clk.NowMS())
+
+		require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrA), "direct-selection reconcile must not overwrite freshly enqueued work with AwaitingConfirm")
+		require.NoError(t, g.ReadyHub().VerifyInvariants())
+
+		clk.Advance(10 * time.Millisecond)
+		cl2, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "w-direct-2",
+		})
+		require.NoError(t, err)
+		require.Len(t, cl2.Items, 1)
+		require.Equal(t, eA2.ItemKey, cl2.Items[0].ItemIDHash)
+
+		// Case 2: direct pick (snapVer == 0) with NO concurrent enqueue -> establishes AwaitingConfirm!
+		ptrC := triadMakePtr(3, 3, 3, 3, 1)
+		_, err = g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrC,
+			ItemID:  []byte("direct-c-1"),
+			GroupID: triadScope16(0x9350, 1),
+			AtMS:    t0,
+			Payload: triadMakePayload(9305, 1, 64),
+		})
+		require.NoError(t, err)
+		bRespC, err := g.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
+			Pointer:     ptrC,
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  10_000,
+			ClientID:    "w-direct-c",
+		})
+		require.NoError(t, err)
+		require.Len(t, bRespC.Items, 1)
+		g.ReadyHub().OnPointerEmpty(ptrC)
+		g.reconcileHubAfterClaim(part, ptrC, stqueue.DefaultScopePriority, 0, stqueue.ClaimWorkReq{
+			MaxItems:    1,
+			Provisional: true,
+			LeaseTTLMS:  10_000,
+			ClientID:    "w-direct-c",
+		}, bRespC, clk.NowMS())
+		require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrC), "direct-selection reconcile with no remaining unreserved work must establish AwaitingConfirm")
+		require.NoError(t, g.ReadyHub().VerifyInvariants())
+	})
+}

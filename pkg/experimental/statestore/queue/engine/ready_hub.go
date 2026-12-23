@@ -4534,6 +4534,46 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 	return true
 }
 
+// AwaitingConfirmIfVersion moves ptr into deferred awaitingConfirm state only
+// if its current version still equals snapVer. If a concurrent ReadyEventReady
+// (for example a fresh Enqueue onto a non-FIFO pointer) bumped ptr's version
+// after SelectNext, this is a clean no-op so newly available work stays
+// selectable instead of stalling until confirmDeadlineMS.
+func (h *ReadyHub) AwaitingConfirmIfVersion(
+	ptr queue.PointerKey,
+	minAtMS int64,
+	confirmDeadlineMS int64,
+	snapVer uint64,
+) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return false
+	}
+	e, ok := h.ready[ptr]
+	if !ok || e.ver != snapVer {
+		return false
+	}
+	if minAtMS > e.minAtMS {
+		h.entryLossGen++
+	}
+	h.nextVer++
+	e.ver = h.nextVer
+	e.minAtMS = minAtMS
+	e.count = 0
+	e.awaitingConfirm = true
+	if existing, isDeferred := h.deferred[ptr]; isDeferred && existing.awaitingConfirm {
+		if confirmDeadlineMS > existing.confirmDeadlineMS {
+			existing.confirmDeadlineMS = confirmDeadlineMS
+		}
+	} else {
+		e.confirmDeadlineMS = confirmDeadlineMS
+	}
+	h.removeSelectableLocked(e)
+	h.addOrUpdateDeferredLocked(e)
+	return true
+}
+
 // DeferTransientIfVersion places a brief transient deferral on ptr only if its
 // current version still equals snapVer.
 func (h *ReadyHub) DeferTransientIfVersion(ptr queue.PointerKey, deadlineMS int64, snapVer uint64) bool {

@@ -4300,6 +4300,39 @@ func (p *Partition) pointerReadinessUnparkedLocked(
 	}, pointerReadinessEligible
 }
 
+// PointerReadinessEvent snapshots ptr's authoritative 3-way readiness under
+// st.mu (stamped with monotonic readyEventSeq) for off-lock ReadyHub
+// reconciliation when no ReadyHub snapVer is available (direct selection).
+func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEvent, bool) {
+	if p == nil || p.closedAtomic.Load() {
+		return queue.ReadyEvent{}, false
+	}
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	h, d, found := st.store.LookupByPointer(ptr)
+	if !found {
+		seq := p.readyEventSeq.Add(1)
+		st.mu.Unlock()
+		return queue.ReadyEvent{
+			Kind:     queue.ReadyEventEmpty,
+			Pointer:  ptr,
+			EventSeq: seq,
+		}, true
+	}
+	ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+	seq := p.readyEventSeq.Add(1)
+	st.mu.Unlock()
+	if state == pointerReadinessParked {
+		return queue.ReadyEvent{
+			Kind:     queue.ReadyEventParked,
+			Pointer:  ptr,
+			EventSeq: seq,
+		}, true
+	}
+	ev.EventSeq = seq
+	return ev, true
+}
+
 func (p *Partition) recordPointerReadyNotificationLocked(
 	st *partitionStripe,
 	h desc.QueueHandle,
@@ -4415,13 +4448,26 @@ func (p *Partition) dispatchReadyNotifications(notifications []readyNotification
 			}
 		case notifyEmpty:
 			if hasEvSink {
-				evSink.OnPointerEvent(n.event)
+				ev := n.event
+				assertInvariant(ev.Kind == queue.ReadyEventEmpty, "notifyEmpty missing ReadyEventEmpty payload")
+				if ev.Kind == 0 {
+					ev.Kind = queue.ReadyEventEmpty
+					ev.Pointer = n.ptr
+				}
+				evSink.OnPointerEvent(ev)
 			} else {
 				p.sink.OnPointerEmpty(n.ptr)
 			}
 		case notifyParked:
 			if hasEvSink {
-				evSink.OnPointerEvent(n.event)
+				ev := n.event
+				assertInvariant(ev.Kind == queue.ReadyEventParked, "notifyParked missing ReadyEventParked payload")
+				if ev.Kind == 0 {
+					ev.Kind = queue.ReadyEventParked
+					ev.Pointer = n.ptr
+					ev.WakeAtMS = n.wakeAtMS
+				}
+				evSink.OnPointerEvent(ev)
 			} else {
 				p.sink.OnPointerParked(n.ptr, n.wakeAtMS)
 			}

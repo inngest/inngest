@@ -867,7 +867,15 @@ func (p *Partition) releaseStrandedEmptyPointersLocked(notifications *[]readyNot
 				ptr, hasPtr := st.store.PointerKeyFor(d)
 				if p.maybeReleaseEmptyPointerLocked(st, h, d) {
 					if hasPtr {
-						*notifications = append(*notifications, readyNotification{kind: notifyEmpty, ptr: ptr})
+						*notifications = append(*notifications, readyNotification{
+							kind: notifyEmpty,
+							ptr:  ptr,
+							event: queue.ReadyEvent{
+								Kind:     queue.ReadyEventEmpty,
+								Pointer:  ptr,
+								EventSeq: p.readyEventSeq.Add(1),
+							},
+						})
 					}
 					releasedAny = true
 				}
