@@ -141,4 +141,13 @@ func TestRunsFilterMapsSkippedStatus(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []enums.RunStatus{enums.RunStatusSkipped}, mgr.lastOpt.Filter.Status)
+	require.True(t, mgr.lastOpt.IncludeSkipped, "explicit SKIPPED filter must set IncludeSkipped so SQLite/Postgres and ClickHouse return skipped runs")
+
+	_, err = qr.Runs(context.Background(), 20, nil, nil, models.RunsFilterV2{
+		From:      from,
+		Until:     &until,
+		TimeField: &tf,
+	})
+	require.NoError(t, err)
+	require.False(t, mgr.lastOpt.IncludeSkipped, "unfiltered run list must omit skipped runs by default")
 }

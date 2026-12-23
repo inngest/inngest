@@ -209,7 +209,8 @@ func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
+	reqCtx := r.Context()
+	ctx, cancel := context.WithCancel(reqCtx)
 	defer cancel()
 
 	// Create a new trace that may have a link to a previous one
@@ -263,9 +264,13 @@ func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// A body that fails to parse stops the batch, since the events after it
-	// can't be read.
+	// can't be read. ParseStream also returns nil when the request context is
+	// canceled mid-batch (e.g. during graceful shutdown), so never report HTTP
+	// 200 if the request context was canceled before the batch finished.
 	if err := eg.Wait(); err != nil && firstErr == nil {
 		status, firstErr = http.StatusBadRequest, err
+	} else if firstErr == nil && reqCtx.Err() != nil {
+		status, firstErr = http.StatusServiceUnavailable, reqCtx.Err()
 	}
 
 	if max+1 > len(ids) {

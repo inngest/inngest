@@ -2,15 +2,19 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/config"
+	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
@@ -199,4 +203,41 @@ func TestAPIShutdownForcesCloseOnStuckHandler(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked client request stayed open after Stop forced close")
 	}
+}
+
+func TestReceiveEventCanceledMidBatchDoesNotReturn200(t *testing.T) {
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+
+	handled := 0
+	r, err := NewAPI(Options{
+		Config: config.Config{},
+		Logger: logger.StdlibLogger(context.Background()),
+		EventHandler: func(ctx context.Context, evt *event.Event, seed *event.SeededID) (string, error) {
+			handled++
+			if handled == 1 {
+				// Simulate graceful shutdown canceling the request context after
+				// the first event succeeds, while ParseStream still has more
+				// events queued in the batch.
+				cancelReq()
+			}
+			return fmt.Sprintf("evt-%d", handled), nil
+		},
+	})
+	require.NoError(t, err)
+
+	body := `[{"name":"test/one","data":{}},{"name":"test/two","data":{}},{"name":"test/three","data":{}}]`
+	req := httptest.NewRequest(http.MethodPost, "/e/test-key", strings.NewReader(body)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "mid-batch cancellation must not return HTTP 200")
+	var resp struct {
+		Status int    `json:"status"`
+		Error  string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, http.StatusServiceUnavailable, resp.Status)
+	require.NotEmpty(t, resp.Error)
 }
