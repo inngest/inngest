@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -40,6 +40,59 @@ function fitColumns<T>(columns: ListColumn<T>[], width: number, sortId?: string)
     shown = shown.filter((c) => c !== column);
   }
   return shown;
+}
+
+type Held = { scroller: Element; rows: Array<[string, number]> };
+
+const rowsOf = (element: Element) => [...element.querySelectorAll<HTMLElement>('[data-row]')];
+
+function scrollerOf(element: Element): Element | undefined {
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (/auto|scroll/.test(getComputedStyle(parent).overflowY)) return parent;
+  }
+  return undefined;
+}
+
+// Rows arrive on their own. A reader down in the list keeps the ones on screen
+// where they are. A class, since only one can look before the rows are redrawn.
+class HoldPlace extends Component<{
+  order: string;
+  tray: React.RefObject<HTMLElement>;
+  children: React.ReactNode;
+}> {
+  getSnapshotBeforeUpdate(previous: { order: string }): Held | null {
+    const tray = this.props.tray.current;
+    if (previous.order === this.props.order || !tray) return null;
+    const scroller = scrollerOf(tray);
+    if (!scroller) return null;
+    const view = scroller.getBoundingClientRect();
+    // With the header still in view, what is new should show.
+    if (tray.getBoundingClientRect().top >= view.top) return null;
+    const rows = rowsOf(tray).flatMap((row): Array<[string, number]> => {
+      const { top } = row.getBoundingClientRect();
+      return top >= view.top && top < view.bottom ? [[row.dataset.row!, top]] : [];
+    });
+    return { scroller, rows };
+  }
+
+  componentDidUpdate(_: unknown, __: unknown, held: Held | null) {
+    const tray = this.props.tray.current;
+    if (!held || !tray) return;
+    const now = new Map(rowsOf(tray).map((row) => [row.dataset.row, row]));
+    // The middle shift, so a row that jumped to the top does not take the reader with it.
+    const shifts = held.rows
+      .flatMap(([key, top]) => {
+        const row = now.get(key);
+        return row ? [row.getBoundingClientRect().top - top] : [];
+      })
+      .sort((a, b) => a - b);
+    const shift = shifts[Math.floor(shifts.length / 2)];
+    if (shift) held.scroller.scrollTop += shift;
+  }
+
+  render() {
+    return this.props.children;
+  }
 }
 
 export function ListTable<T>({
@@ -123,7 +176,10 @@ export function ListTable<T>({
     );
 
   return (
-    <section ref={tray} className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
+    <section
+      ref={tray}
+      className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1 [overflow-anchor:none]"
+    >
       <table
         className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
         style={{ minWidth }}
@@ -178,76 +234,79 @@ export function ListTable<T>({
             })}
           </tr>
         </thead>
-        <tbody>
-          {sorted.map((row, r) => (
-            <tr
-              key={rowKey(row)}
-              tabIndex={0}
-              role="link"
-              onClick={(event) => {
-                if (event.metaKey || event.ctrlKey || event.shiftKey) {
-                  window.open(rowHref(row), '_blank');
-                } else onOpen(row);
-              }}
-              onAuxClick={(event) => {
-                // The first cell's link opens itself on a middle click.
-                if (event.button === 1 && !(event.target as Element).closest('a')) {
-                  window.open(rowHref(row), '_blank');
-                }
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') onOpen(row);
-              }}
-              className="group cursor-pointer outline-none"
-            >
-              {columns.map((column, c) => (
+        <HoldPlace order={sorted.map(rowKey).join()} tray={tray}>
+          <tbody>
+            {sorted.map((row, r) => (
+              <tr
+                key={rowKey(row)}
+                data-row={rowKey(row)}
+                tabIndex={0}
+                role="link"
+                onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey || event.shiftKey) {
+                    window.open(rowHref(row), '_blank');
+                  } else onOpen(row);
+                }}
+                onAuxClick={(event) => {
+                  // The first cell's link opens itself on a middle click.
+                  if (event.button === 1 && !(event.target as Element).closest('a')) {
+                    window.open(rowHref(row), '_blank');
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') onOpen(row);
+                }}
+                className="group cursor-pointer outline-none"
+              >
+                {columns.map((column, c) => (
+                  <td
+                    key={column.id}
+                    className={cn(
+                      'bg-canvasBase text-basis group-hover:bg-canvasSubtle group-focus-visible:bg-canvasSubtle overflow-hidden py-3',
+                      'group-focus-visible:shadow-[inset_0_2px_0_rgb(var(--color-foreground-link)),inset_0_-2px_0_rgb(var(--color-foreground-link))]',
+                      padding(c),
+                      align(column),
+                      edge(r, c, sorted.length - 1)
+                    )}
+                  >
+                    {c === 0 ? (
+                      <a
+                        href={rowHref(row)}
+                        onClick={(event) => {
+                          // Let modified clicks open a new tab; plain clicks navigate in-app.
+                          if (event.metaKey || event.ctrlKey || event.shiftKey) {
+                            event.stopPropagation();
+                          } else {
+                            event.preventDefault();
+                          }
+                        }}
+                        className="block"
+                        tabIndex={-1}
+                      >
+                        {column.cell(row)}
+                      </a>
+                    ) : (
+                      column.cell(row)
+                    )}
+                  </td>
+                ))}
+              </tr>
+            ))}
+            {sorted.length === 0 && (
+              <tr>
                 <td
-                  key={column.id}
+                  colSpan={columns.length}
                   className={cn(
-                    'bg-canvasBase text-basis group-hover:bg-canvasSubtle group-focus-visible:bg-canvasSubtle overflow-hidden py-3',
-                    'group-focus-visible:shadow-[inset_0_2px_0_rgb(var(--color-foreground-link)),inset_0_-2px_0_rgb(var(--color-foreground-link))]',
-                    padding(c),
-                    align(column),
-                    edge(r, c, sorted.length - 1)
+                    'bg-canvasBase text-muted whitespace-normal rounded-[10px] border px-4 py-3',
+                    hairline
                   )}
                 >
-                  {c === 0 ? (
-                    <a
-                      href={rowHref(row)}
-                      onClick={(event) => {
-                        // Let modified clicks open a new tab; plain clicks navigate in-app.
-                        if (event.metaKey || event.ctrlKey || event.shiftKey) {
-                          event.stopPropagation();
-                        } else {
-                          event.preventDefault();
-                        }
-                      }}
-                      className="block"
-                      tabIndex={-1}
-                    >
-                      {column.cell(row)}
-                    </a>
-                  ) : (
-                    column.cell(row)
-                  )}
+                  {isLoading ? <Loading /> : empty}
                 </td>
-              ))}
-            </tr>
-          ))}
-          {sorted.length === 0 && (
-            <tr>
-              <td
-                colSpan={columns.length}
-                className={cn(
-                  'bg-canvasBase text-muted whitespace-normal rounded-[10px] border px-4 py-3',
-                  hairline
-                )}
-              >
-                {isLoading ? <Loading /> : empty}
-              </td>
-            </tr>
-          )}
-        </tbody>
+              </tr>
+            )}
+          </tbody>
+        </HoldPlace>
       </table>
       {footer && sorted.length > 0 && <div className="text-muted px-3 pt-2 text-xs">{footer}</div>}
     </section>
