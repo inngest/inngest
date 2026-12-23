@@ -32,13 +32,28 @@ export function cost(usd: number): string {
 }
 
 // "4m ago", with the exact time on hover.
-export function Ago({ value }: { value: string }) {
-  // An unchanged list does not render again by itself.
-  const [, tick] = useState(0);
+const ticking = new Set<() => void>();
+let clock: ReturnType<typeof setInterval> | undefined;
+
+// An unchanged list does not render again by itself. One timer, so ages and an
+// order taken from them change together.
+export function useTick() {
+  const [, setTicks] = useState(0);
   useEffect(() => {
-    const timer = setInterval(() => tick((n) => n + 1), 15_000);
-    return () => clearInterval(timer);
+    const tick = () => setTicks((n) => n + 1);
+    ticking.add(tick);
+    clock ??= setInterval(() => ticking.forEach((each) => each()), 15_000);
+    return () => {
+      ticking.delete(tick);
+      if (ticking.size > 0) return;
+      clearInterval(clock);
+      clock = undefined;
+    };
   }, []);
+}
+
+export function Ago({ value }: { value: string }) {
+  useTick();
   return (
     <time dateTime={value} title={new Date(value).toLocaleString()}>
       {ago(value)}

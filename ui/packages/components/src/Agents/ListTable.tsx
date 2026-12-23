@@ -1,4 +1,4 @@
-import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -184,17 +184,17 @@ export function ListTable<T>({
   const canSort = (column: ListColumn<T>) =>
     Boolean(column.sortValue || (onSortChange && column.sortable));
 
-  const sorted = useMemo(() => {
-    const column = columns.find((c) => c.id === sort?.id);
-    if (!sort || !column?.sortValue) return rows;
-    const value = column.sortValue;
-    return [...rows].sort((a, b) => {
+  // Sorted on every render: a value may depend on the time.
+  let sorted = rows;
+  const value = columns.find((c) => c.id === sort?.id)?.sortValue;
+  if (value) {
+    sorted = [...rows].sort((a, b) => {
       const av = value(a);
       const bv = value(b);
       const result = av < bv ? -1 : av > bv ? 1 : 0;
-      return sort.desc ? -result : result;
+      return sort?.desc ? -result : result;
     });
-  }, [rows, columns, sort]);
+  }
 
   const { still, hold, release } = useStillRows(
     sorted,

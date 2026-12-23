@@ -17,6 +17,7 @@ import {
   duration,
   linkClass,
   percent,
+  useTick,
   withChosen,
 } from './primitives';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
@@ -151,6 +152,8 @@ export function AgentsTable({
   onOpen,
 }: Props) {
   const [search, setSearch] = useSearchDraft(filters, onFiltersChange);
+  // An agent leaves "Now", and its place among them, without any new data.
+  useTick();
   const { time, tool } = filters;
   const set = (patch: Partial<AgentFilters>) => onFiltersChange({ ...filters, ...patch });
 
