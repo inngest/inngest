@@ -24,7 +24,11 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgentMap } from '@/components/Agents/useAgentMap';
-import { useAgentOverview } from '@/components/Agents/useAgentOverview';
+import {
+  useAgentOverview,
+  useHelpers,
+  useNeedsAttention,
+} from '@/components/Agents/useAgentOverview';
 import { useAgents } from '@/components/Agents/useAgents';
 import {
   shortError,
@@ -141,8 +145,13 @@ function AgentPage() {
   const overview = useAgentOverview(
     filters,
     agent?.address,
-    tab === 'overview',
-    !!agent,
+    !!agent && tab === 'overview',
+  );
+  const needsAttention = useNeedsAttention(functionSlug, filters.time);
+  const helpers = useHelpers(
+    agent?.address,
+    filters.time,
+    tab === 'configuration',
   );
   const getHelper = (slug: string) => {
     const helper = data?.find((a) => a.slug === slug);
@@ -211,7 +220,8 @@ function AgentPage() {
               appHref={agent.appID ? `/apps/app?id=${agent.appID}` : undefined}
               tab={tab}
               onTabChange={setTab}
-              needsAttention={Boolean(overview.data?.attention.length)}
+              needsAttention={needsAttention.data}
+              helpers={helpers.data?.flatMap((slug) => getHelper(slug) ?? [])}
               overview={
                 <InsightsGuard>
                   {overview.error && !overview.data ? (
