@@ -8,7 +8,7 @@ export type ListColumn<T> = {
   id: string;
   header: string;
   align?: 'left' | 'right';
-  // Pixels, padding included. Columns without one share what is left.
+  // Pixels at a 16px root, padding included. Columns without one share what is left.
   width?: number;
   cell: (row: T) => React.ReactNode;
   // Present when the column can be sorted by clicking its header.
@@ -25,6 +25,11 @@ export type ListSort = { id: string; desc: boolean };
 const flexibleMinWidth = 195;
 // The tray's side padding, which the columns do not get.
 const trayPadding = 8;
+
+// Widths follow the reader's text size.
+const rem = (px: number) => `${px / 16}rem`;
+const inDesignPixels = (px: number) =>
+  (px * 16) / (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
 
 // A grey tray holding a header row and an inner card of clickable rows.
 const widthOf = <T,>(columns: ListColumn<T>[]) =>
@@ -129,7 +134,7 @@ export function ListTable<T>({
   useLayoutEffect(() => {
     const element = tray.current;
     if (!element) return;
-    const measure = () => setWidth(element.clientWidth - trayPadding);
+    const measure = () => setWidth(inDesignPixels(element.clientWidth - trayPadding));
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
@@ -183,11 +188,11 @@ export function ListTable<T>({
     >
       <table
         className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
-        style={{ minWidth }}
+        style={{ minWidth: rem(minWidth) }}
       >
         <colgroup>
           {columns.map((column) => (
-            <col key={column.id} style={{ width: column.width }} />
+            <col key={column.id} style={{ width: column.width && rem(column.width) }} />
           ))}
         </colgroup>
         <thead>
