@@ -62,11 +62,14 @@ export function ThreadsChart({
   buckets,
   step,
   empty,
+  loading = false,
 }: {
   buckets: Bucket[];
   step: BucketStep;
   // Shown over the plot when no thread is in range.
   empty?: React.ReactNode;
+  // Nothing is known yet, so the axis has no numbers.
+  loading?: boolean;
 }) {
   // While the chart is being read its time axis holds still, so a new bucket
   // does not slide the bars from under the pointer.
@@ -199,7 +202,7 @@ export function ThreadsChart({
                   className="text-muted absolute left-0 text-right font-mono text-xs leading-[18px]"
                   style={{ top: y - 9, width: gutter - 10 }}
                 >
-                  {shortNumber(n * tick)}
+                  {!loading && shortNumber(n * tick)}
                 </span>
               </div>
             );

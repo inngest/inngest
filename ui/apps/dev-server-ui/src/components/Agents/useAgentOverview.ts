@@ -81,11 +81,13 @@ async function rows(filters: ThreadFilters, now: number) {
 // and the attention rows are read, for the header on the other tabs.
 export function useAgentOverview(
   filters: ThreadFilters,
+  // How other agents name this one.
+  address: string | undefined,
   full: boolean,
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ['agents', 'overview', filters, full],
+    queryKey: ['agents', 'overview', filters, address, full],
     queryFn: async (): Promise<AgentOverviewData> => {
       const now = Date.now();
       // Attention follows a status filter that can match it.
@@ -95,7 +97,7 @@ export function useAgentOverview(
           : ['Attention', 'Failed', 'Cancelled'].includes(filters.status)
           ? filters.status
           : undefined;
-      const [totals, recent, needy, cost] = await Promise.all([
+      const [totals, recent, needy, cost, helpers] = await Promise.all([
         counts(filters, now),
         full ? rows(filters, now) : [],
         attention ? rows({ ...filters, status: attention }, now) : [],
@@ -105,11 +107,17 @@ export function useAgentOverview(
               overviewCostSql(scope, filters, now),
             ).catch(() => [])
           : [],
+        full && address
+          ? queryInsights<{ function_slug: string }>(
+              helpersSql(address, filters.time, now),
+            )
+          : [],
       ]);
       return {
         ...totals,
         recent,
         attention: needy,
+        helpers: helpers.map((row) => row.function_slug),
         costUsd: Number(cost[0]?.cost_usd) || undefined,
       };
     },
@@ -120,22 +128,6 @@ export function useAgentOverview(
         ? keepPreviousData(previous)
         : undefined,
     refetchInterval: full ? 3000 : 5000,
-    retry: false,
-  });
-}
-
-// The slugs of the agents this one asked in the time range.
-export function useHelpers(address: string | undefined, time: string) {
-  return useQuery({
-    queryKey: ['agents', 'helpers', address, time],
-    queryFn: async () =>
-      (
-        await queryInsights<{ function_slug: string }>(
-          helpersSql(address!, time, Date.now()),
-        )
-      ).map((row) => row.function_slug),
-    enabled: Boolean(address),
-    refetchInterval: 5000,
     retry: false,
   });
 }
