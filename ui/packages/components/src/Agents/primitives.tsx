@@ -8,7 +8,8 @@ import { AgentIcon, type AgentIconName } from './AgentIcon';
 export function duration(ms: number): string {
   if (ms < 1000) return `${Math.max(Math.round(ms), 0)}ms`;
   if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
-  return formatMilliseconds(ms);
+  // "2m 02s", so a column of them lines up.
+  return formatMilliseconds(ms).replace(/m (\d)s$/, 'm 0$1s');
 }
 
 function ago(value: string): string {
