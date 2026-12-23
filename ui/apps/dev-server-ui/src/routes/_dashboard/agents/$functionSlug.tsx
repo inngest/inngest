@@ -130,17 +130,9 @@ function AgentPage() {
     const { startedBy: _, ...shared } = fromThreadSearch(search).filters;
     return { ...shared, agent: functionSlug };
   }, [search, functionSlug]);
-  const overview = useAgentOverview(
-    filters,
-    agent?.address,
-    !!agent && tab === 'overview',
-  );
+  const overview = useAgentOverview(filters, !!agent && tab === 'overview');
   const needsAttention = useNeedsAttention(functionSlug, filters.time);
-  const helpers = useHelpers(
-    agent?.address,
-    filters.time,
-    tab === 'configuration',
-  );
+  const helpers = useHelpers(agent?.address, filters.time, tab !== 'threads');
   const overviewError = useLoadError(overview);
   const map = useAgentMap(
     filters,
@@ -156,6 +148,8 @@ function AgentPage() {
       href: `${pathCreator.agent({ functionSlug: slug })}${window}`,
     };
   };
+
+  const helperLinks = helpers.data?.flatMap((slug) => getHelper(slug) ?? []);
 
   const show = (nextSearch: AgentSearch, replace = false) =>
     navigate({
@@ -216,7 +210,7 @@ function AgentPage() {
                 tab={tab}
                 onTabChange={setTab}
                 needsAttention={needsAttention.data}
-                helpers={helpers.data?.flatMap((slug) => getHelper(slug) ?? [])}
+                helpers={helperLinks}
                 overview={
                   <InsightsGuard>
                     <AgentOverview
@@ -246,8 +240,11 @@ function AgentPage() {
                         )
                       }
                       // A retry is not waited for again.
-                      mapLoading={!map.data && !map.errorUpdateCount}
-                      getHelper={getHelper}
+                      mapLoading={
+                        (!map.data && !map.errorUpdateCount) ||
+                        helpers.isLoading
+                      }
+                      helpers={helperLinks}
                       getThreadHref={({ thread }) =>
                         pathCreator.thread({ thread })
                       }

@@ -101,14 +101,7 @@ export function useNeedsAttention(agent: string, time: string) {
   });
 }
 
-async function helperSlugs(address: string, time: string, now: number) {
-  const found = await queryInsights<{ function_slug: string }>(
-    helpersSql(address, time, now),
-  );
-  return found.map((row) => row.function_slug);
-}
-
-// The overview's helpers alone, for the Configuration tab.
+// Function slugs of the agents this one asked in the time range.
 export function useHelpers(
   address: string | undefined,
   time: string,
@@ -117,22 +110,25 @@ export function useHelpers(
   return useQuery({
     queryKey: ['agents', 'helpers', address, time],
     queryFn: (context) =>
-      ifChanged(context, () => helperSlugs(address ?? '', time, Date.now())),
+      ifChanged(context, async () => {
+        const found = await queryInsights<{ function_slug: string }>(
+          helpersSql(address ?? '', time, Date.now()),
+        );
+        return found.map((row) => row.function_slug);
+      }),
     enabled: enabled && !!address,
+    // As with the pill: kept over a change of time, not of agent.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === address ? previous : undefined,
     refetchInterval: 5000,
     retry: false,
   });
 }
 
 // `filters.agent` is the agent's function slug.
-export function useAgentOverview(
-  filters: ThreadFilters,
-  // How other agents name this one.
-  address: string | undefined,
-  enabled: boolean,
-) {
+export function useAgentOverview(filters: ThreadFilters, enabled: boolean) {
   return useQuery({
-    queryKey: ['agents', 'overview', filters, address],
+    queryKey: ['agents', 'overview', filters],
     queryFn: (context) =>
       ifChanged(context, async (): Promise<AgentOverviewData> => {
         const now = Date.now();
@@ -143,7 +139,7 @@ export function useAgentOverview(
             : ['Attention', 'Failed', 'Cancelled'].includes(filters.status)
             ? filters.status
             : undefined;
-        const [totals, recent, needy, cost, helpers] = await Promise.all([
+        const [totals, recent, needy, cost] = await Promise.all([
           counts(filters, now),
           rows(filters, now),
           attention ? rows({ ...filters, status: attention }, now) : [],
@@ -151,14 +147,12 @@ export function useAgentOverview(
           queryInsights<{ cost_usd: number | null }>(
             overviewCostSql(scope, filters, now),
           ).catch(() => []),
-          address ? helperSlugs(address, filters.time, now) : [],
         ]);
         return {
           view: JSON.stringify(filters),
           ...totals,
           recent,
           attention: needy,
-          helpers,
           costUsd: Number(cost[0]?.cost_usd) || undefined,
         };
       }),

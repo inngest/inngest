@@ -30,8 +30,6 @@ export type AgentOverviewData = {
   recent: ThreadSummary[];
   // The newest failed and cancelled threads.
   attention: ThreadSummary[];
-  // Function slugs of the agents this one asked in the time range.
-  helpers: string[];
 };
 
 export const overviewRows = 5;
@@ -44,8 +42,8 @@ type Props = {
   data: AgentOverviewData | undefined;
   // Takes the content's place below the filters, which stay usable.
   loadError?: React.ReactNode;
-  // Where a helper's page is, for those that are agents.
-  getHelper: (slug: string) => { name: string; href: string } | undefined;
+  // Agents this one has asked.
+  helpers?: Array<{ name: string; href: string }>;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
   // The Threads tab with these filters and, when given, this status.
@@ -128,7 +126,7 @@ export function AgentOverview({
   onFiltersChange,
   data,
   loadError,
-  getHelper,
+  helpers,
   getThreadHref,
   onOpen,
   threadsHref,
@@ -173,8 +171,6 @@ export function AgentOverview({
   ) : (
     'No threads yet. A thread appears here when this agent takes its first message.'
   );
-
-  const helpers = (data?.helpers ?? []).flatMap((slug) => getHelper(slug) ?? []);
 
   // View all shows the status the rows actually have.
   const attentionStatus = !counts?.Cancelled
