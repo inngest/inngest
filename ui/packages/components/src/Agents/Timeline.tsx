@@ -293,7 +293,7 @@ export function Timeline({
     >
       <style>{motion}</style>
       <div className="flex min-h-[48px] flex-col gap-1.5 pb-2.5 pl-4 pr-3 pt-3">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <h2
             className="text-basis text-base font-medium leading-6"
             title="Working time only: waits between runs are not drawn"
@@ -327,7 +327,7 @@ export function Timeline({
             onClick={controller.reset}
             className={cn(
               focusRing,
-              'border-muted bg-canvasBase text-basis hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40'
+              'border-muted bg-canvasBase text-basis hover:bg-canvasSubtle ml-auto inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40'
             )}
           >
             View full thread
