@@ -156,6 +156,14 @@ WHERE ${inSession} AND s.id LIKE 'agent:model:%' AND ${thread} IN (SELECT thread
 
 export type ThreadCostRow = { thread: string; cost_usd: number | null };
 
+// Whether a run belongs to a thread another agent started: its thread's key then
+// names the run's own function. Such runs are steps of the conversation, not
+// runs of it.
+const startedByAgent = (() => {
+  const thread = "sessions.id[indexOf(sessions.key, 'agent_thread')]";
+  return `(${thread} != sessions.id[indexOf(sessions.key, 'agent_session')] AND replaceOne(splitByChar(':', ${thread})[1], '/', '-') = function_slug)`;
+})();
+
 // One row per top-level thread: the runs of a thread and of every agent it
 // started share the `agent_session` session. The thread-object functions,
 // whose slugs end in `-thread`, are left out.
@@ -174,7 +182,7 @@ function grouped(scope: ThreadsScope, filters: ThreadFilters, withStatus: boolea
   return `
 SELECT
   ${scope.cloud ? 's.id' : "sessions.id[indexOf(sessions.key, 'agent_session')]"} AS thread,
-  count() AS runs,
+  ${scope.cloud ? 'count()' : `countIf(NOT ${startedByAgent})`} AS runs,
   countIf(status = 'Failed') AS failed_runs,
   countIf(ended_at IS NULL) AS open_runs,
   argMax(status, queued_at) AS last_status,

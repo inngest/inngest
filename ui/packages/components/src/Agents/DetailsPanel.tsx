@@ -131,7 +131,7 @@ function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
         </Pair>
       </Two>
       <Two>
-        <Pair label="Runs">{thread.runs.length}</Pair>
+        <Pair label="Runs">{thread.runs.filter((run) => !run.nested).length}</Pair>
         <Pair label="Turns">{thread.turns}</Pair>
       </Two>
       <Two>
