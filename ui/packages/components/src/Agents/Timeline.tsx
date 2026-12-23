@@ -158,7 +158,7 @@ const dot: Record<ItemStatus, string> = {
 
 type Crumb = { id: string; content: React.ReactNode; go?: () => void };
 
-function Path({ crumbs }: { crumbs: Crumb[] }) {
+export function Path({ crumbs }: { crumbs: Crumb[] }) {
   const item = 'inline-flex items-center gap-1.5';
   return (
     <nav
