@@ -28,7 +28,7 @@ function ThreadPage() {
           ...(data?.parent
             ? [
                 {
-                  text: shortThreadKey(data.parent),
+                  text: helperName(data.parent) ?? shortThreadKey(data.parent),
                   href: pathCreator.thread({ thread: data.parent }),
                 },
               ]
