@@ -520,9 +520,27 @@ export function planTimeline(thread: Thread): TimelinePlan {
   const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
   const changes = new Map<number, number>();
   const change = (time: number, by: number) => changes.set(time, (changes.get(time) ?? 0) + by);
+  // An asking agent's unrecorded time is mostly waiting: what those it started
+  // have recorded says how that went, so its own guess starts after theirs.
+  const recordedTo = new Map<string, number>();
+  for (const run of thread.runs) {
+    const last = (pieces.get(run.id) ?? []).reduce(
+      (max, piece) => (piece.live ? max : Math.max(max, endOf(piece))),
+      0
+    );
+    for (const above of runChain(thread.runs, run.id)) {
+      recordedTo.set(above.id, Math.max(recordedTo.get(above.id) ?? 0, last));
+    }
+  }
   for (const run of thread.runs) {
     if (run.queued) change(run.queuedAt, 0);
     for (const piece of pieces.get(run.id) ?? []) {
+      if (piece.live && piece.kind === 'model') {
+        const from = Math.max(piece.startedAt, recordedTo.get(run.id) ?? 0);
+        change(piece.startedAt, 0);
+        change(from, 1);
+        continue;
+      }
       change(piece.startedAt, 1);
       if (!piece.live) change(endOf(piece), -1);
     }

@@ -304,6 +304,29 @@ describe('planTimeline', () => {
   });
 });
 
+describe('live work under a started agent', () => {
+  const child = '01AAAAAAAAAAAAAAAAAAAAAAB1';
+  const live = { status: 'Running', ended_at: null };
+  const runs = (more = {}) => [
+    run(deskRun, 'desk', 0, 0, live),
+    run(child, 'analyst', 500, 0, {
+      thread_key: `app/analyst:${deskRun}.0.tag.app%2Fdesk`,
+      ...more,
+    }),
+  ];
+  const steps = [
+    step(deskRun, 'agent:model:1', 0, 500, { toolCalls: [startCall] }),
+    step(child, 'agent:model:1', 500, 700),
+    step(child, 'agent:model:2', 1700, 2000),
+  ];
+
+  it('leaves out a wait the started agent has recorded, as it will once over', () => {
+    const plan = planTimeline(buildThread('root', runs(live), steps, base + 3000));
+    // 0 to 700, then 1700 to 3000.
+    expect(measureTimeline(plan, base + 3000).total).toBe(2000);
+  });
+});
+
 describe('timeline view', () => {
   const total = 100_000;
 
