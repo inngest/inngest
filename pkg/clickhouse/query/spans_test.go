@@ -640,11 +640,29 @@ func TestGetSpansByRunIDIncludesStepsWhileRunIsInFlight(t *testing.T) {
 	root, err := m.GetSpansByRunID(ctx, runID)
 	require.NoError(t, err)
 	require.Equal(t, "started-span", root.SpanID)
+	require.Nil(t, root.GetParentSpanID(), "fallback root must not point at missing executor.run span")
+	require.True(t, root.GetIsRoot())
 	require.Len(t, root.Children, 2, "sibling steps under missing root must be attached while running")
 	require.Equal(t, "step-1", root.Children[0].SpanID)
+	require.NotNil(t, root.Children[0].GetParentSpanID())
+	require.Equal(t, "started-span", *root.Children[0].GetParentSpanID())
 	require.Equal(t, "step-2", root.Children[1].SpanID)
+	require.NotNil(t, root.Children[1].GetParentSpanID())
+	require.Equal(t, "started-span", *root.Children[1].GetParentSpanID())
 	require.Len(t, root.Children[1].Children, 1)
 	require.Equal(t, "step-2-exec", root.Children[1].Children[0].SpanID)
+	require.NotNil(t, root.Children[1].Children[0].GetParentSpanID())
+	require.Equal(t, "step-2", *root.Children[1].Children[0].GetParentSpanID())
+
+	gqlTrace, err := loader.ConvertRunSpanFor(ctx, m, root)
+	require.NoError(t, err)
+	require.True(t, gqlTrace.IsRoot)
+	require.Nil(t, gqlTrace.ParentSpanID)
+	require.Len(t, gqlTrace.ChildrenSpans, 2)
+	for _, child := range gqlTrace.ChildrenSpans {
+		require.NotNil(t, child.ParentSpanID)
+		require.Equal(t, gqlTrace.SpanID, *child.ParentSpanID)
+	}
 }
 
 func TestGetStepSpanByStepIDPrefersLatestRetryAttempt(t *testing.T) {

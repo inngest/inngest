@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/tracing"
@@ -143,6 +144,70 @@ func TestGetRunDefersResolvesChildRunIDViaEventRunsLookup(t *testing.T) {
 	require.NotNil(t, d.RunID)
 	require.Equal(t, childRunID, *d.RunID)
 	require.Equal(t, "user-3", d.UserlandDeferID)
+}
+
+func TestGetRunDefersResolvesChildRunIDWhenInternalEventIDDiffers(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+
+	// Parent run started 8 days earlier (different ISO week partition from the
+	// internal ULID generated when the parent run later finalized).
+	parentTime := time.Now().UTC().Add(-8 * 24 * time.Hour).Truncate(time.Millisecond)
+	childTime := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(parentTime), rand.Reader)
+	internalEventID := ulid.MustNew(ulid.Timestamp(childTime), rand.Reader)
+	childRunID := ulid.MustNew(ulid.Timestamp(childTime.Add(10*time.Millisecond)), rand.Reader)
+	hashedID := "hash-distinct-internal"
+	dynamicSpanID := tracing.DeferSpanRef(runID, hashedID).DynamicSpanID
+
+	publicEventID, err := event.DeferEventID(runID, hashedID)
+	require.NoError(t, err)
+	require.NotEqual(t, publicEventID, internalEventID)
+
+	addAttrs := deferAttrsJSON(t, map[string]any{
+		meta.Attrs.DynamicSpanID.Key():   dynamicSpanID,
+		meta.Attrs.DeferHashedID.Key():   hashedID,
+		meta.Attrs.DeferUserlandID.Key(): "user-distinct",
+		meta.Attrs.DeferFnSlug.Key():     "deferred-fn",
+		meta.Attrs.DeferStatus.Key():     enums.DeferStatusAfterRun.String(),
+		meta.Attrs.DeferEventID.Key():    publicEventID.String(),
+	})
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: runID, RunQueuedAt: parentTime, TraceID: "t", SpanID: "span-distinct",
+		Name: meta.SpanNameDefer, StartTime: parentTime, EndTime: parentTime, Attributes: addAttrs,
+	}}))
+
+	// executor/service.go publishes inngest/deferred.schedule with EventID=publicEventID
+	// and a fresh random InternalID=internalEventID.
+	require.NoError(t, ins.InsertEvents(ctx, []tracingv3.Event{{
+		AccountID:  accountID,
+		EnvID:      envID,
+		InternalID: internalEventID,
+		EventID:    publicEventID.String(),
+		EventName:  consts.FnDeferScheduleName,
+		EventData:  json.RawMessage(`{}`),
+		EventTS:    childTime,
+		ReceivedAt: childTime,
+	}}))
+
+	// Child run's executor.run.queued records the internal ULID in event_ids.
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: uuid.New(),
+		RunID: childRunID, Name: tracingv3.SpanNameRunQueued,
+		QueuedAt: childTime.Add(10 * time.Millisecond), Status: enums.StepStatusQueued,
+		EventIDs: []string{internalEventID.String()},
+	})
+
+	out, err := m.GetRunDefers(ctx, []ulid.ULID{runID})
+	require.NoError(t, err)
+	require.Len(t, out[runID], 1)
+
+	d := out[runID][0]
+	require.Equal(t, hashedID, d.HashedDeferID)
+	require.NotNil(t, d.RunID)
+	require.Equal(t, childRunID, *d.RunID)
 }
 
 func TestGetRunDefersEmpty(t *testing.T) {

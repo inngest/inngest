@@ -125,8 +125,10 @@ ORDER BY start_time ASC, span_id ASC`,
 		// While a run is still in-flight, the true executor.run root hasn't
 		// been written yet, so executor.run.started/queued and any completed
 		// or waiting steps all share the same unresolved parent_span_id.
-		// Attach all non-lifecycle orphaned spans under the selected fallback
-		// root in start_time order so running traces never hide their steps.
+		// Promote the selected fallback span to a proper root and reparent all
+		// non-lifecycle orphaned spans under it in start_time order so running
+		// traces never hide their steps or report dangling parent_span_ids.
+		root.ParentSpanID = nil
 		for _, c := range candidates {
 			if c.span == root {
 				continue
@@ -134,6 +136,8 @@ ORDER BY start_time ASC, span_id ASC`,
 			if c.span.Name == tracingv3.SpanNameRunQueued || c.span.Name == tracingv3.SpanNameRunStarted {
 				continue
 			}
+			parentID := root.SpanID
+			c.span.ParentSpanID = &parentID
 			root.Children = append(root.Children, c.span)
 		}
 	}

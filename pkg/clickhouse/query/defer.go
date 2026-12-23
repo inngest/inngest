@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/tracing/meta"
@@ -160,27 +161,80 @@ GROUP BY run_id, attributes[?]`,
 	return out, nil
 }
 
-// resolveDeferChildRunIDs resolves every event ID in eventIDs to the child run
-// recorded as triggered by that event via event_runs_lookup.
+// resolveDeferChildRunIDs resolves every deterministic defer event ID in
+// eventIDs to the child run recorded as triggered by that event.
+//
+// In runtime, finalize.go publishes inngest/deferred.schedule with the
+// deterministic DeferEventID as the public event_id, while executor/service.go
+// wraps it via NewBaseTrackedEvent with a separate random internal_id ULID
+// that the child's executor.run.queued span records in event_runs_lookup.
+// We resolve public event_id -> internal_id via the events table (indexed by
+// (account_id, workspace_id, event_name, internal_id)) while also keeping a
+// direct internal_id match for events whose internal_id equals event_id.
 func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, accountID, envID uuid.UUID, eventIDs map[ulid.ULID]struct{}) (map[ulid.ULID]ulid.ULID, error) {
 	if len(eventIDs) == 0 {
 		return nil, nil
 	}
 
-	ids := make([]ulid.ULID, 0, len(eventIDs))
+	publicIDs := make([]ulid.ULID, 0, len(eventIDs))
+	internalToPublic := make(map[ulid.ULID]ulid.ULID, len(eventIDs)*2)
 	for id := range eventIDs {
-		ids = append(ids, id)
+		publicIDs = append(publicIDs, id)
+		internalToPublic[id] = id
+	}
+
+	// Resolve public DeferEventID -> internal_id via events table.
+	evtArgs := make([]any, 0, 3+len(publicIDs))
+	evtArgs = append(evtArgs, accountID.String(), envID.String(), consts.FnDeferScheduleName)
+	for _, id := range publicIDs {
+		evtArgs = append(evtArgs, id.String())
+	}
+	evtQuery := fmt.Sprintf(
+		"SELECT event_id, internal_id FROM events WHERE account_id = ? AND workspace_id = ? AND event_name = ? AND event_id IN (%s)",
+		makePlaceholders(len(publicIDs)),
+	)
+	evtRows, err := m.conn.Query(ctx, evtQuery, evtArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("chquery: querying events for defer child linkage: %w", err)
+	}
+	for evtRows.Next() {
+		var rawPublicID, rawInternalID string
+		if err := evtRows.Scan(&rawPublicID, &rawInternalID); err != nil {
+			_ = evtRows.Close()
+			return nil, fmt.Errorf("chquery: scanning events row for defer child linkage: %w", err)
+		}
+		pubID, err := ulid.Parse(rawPublicID)
+		if err != nil {
+			continue
+		}
+		intID, err := ulid.Parse(rawInternalID)
+		if err != nil {
+			continue
+		}
+		if _, ok := eventIDs[pubID]; ok {
+			internalToPublic[intID] = pubID
+		}
+	}
+	if err := evtRows.Err(); err != nil {
+		_ = evtRows.Close()
+		return nil, fmt.Errorf("chquery: reading events rows for defer child linkage: %w", err)
+	}
+	_ = evtRows.Close()
+
+	lookupIDs := make([]ulid.ULID, 0, len(internalToPublic))
+	for id := range internalToPublic {
+		lookupIDs = append(lookupIDs, id)
 	}
 
 	var where []string
 	var args []any
-	if minMs, maxMs, ok := ulidTimeBounds(ids); ok {
+	if minMs, maxMs, ok := ulidTimeBounds(lookupIDs); ok {
 		where = append(where, "toYearWeek(event_ts) BETWEEN toYearWeek(fromUnixTimestamp64Milli(?)) AND toYearWeek(fromUnixTimestamp64Milli(?))")
 		args = append(args, minMs, maxMs)
 	}
-	where = append(where, "account_id = ?", "env_id = ?", fmt.Sprintf("internal_id IN (%s)", makePlaceholders(len(ids))))
+	where = append(where, "account_id = ?", "env_id = ?", fmt.Sprintf("internal_id IN (%s)", makePlaceholders(len(lookupIDs))))
 	args = append(args, accountID.String(), envID.String())
-	for _, id := range ids {
+	for _, id := range lookupIDs {
 		args = append(args, id.String())
 	}
 
@@ -208,8 +262,8 @@ func (m *Manager) resolveDeferChildRunIDs(ctx context.Context, accountID, envID 
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := eventIDs[eid]; ok {
-			out[eid] = runID
+		if pubID, ok := internalToPublic[eid]; ok {
+			out[pubID] = runID
 		}
 	}
 	if err := rows.Err(); err != nil {
