@@ -71,6 +71,16 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 		"PauseFunction", "ResumeFunction", "PauseFunctions", "ResumeFunctions", "ArchiveFunction", "UnarchiveFunction":
 		destructive = false
 	}
+	// Writes are open-world unless known to neither run user code nor reach external systems.
+	openWorld := !readOnly
+	switch endpoint.MethodName {
+	case "CreateEnv", "PatchEnv", "CreateWebhook", "UpdateWebhook", "CreateScore",
+		"PauseFunction", "PauseFunctions", "ArchiveFunction", "UnarchiveFunction",
+		"CancelRun", "CreateCancellation", "CancelBuild", "CancelDeploy", "DeleteApp",
+		"PauseSandbox", "DestroySandbox", "CreateSandboxSnapshot", "DeleteSandboxSnapshot",
+		"WriteSandboxFile", "SignalSandboxProcess":
+		openWorld = false
+	}
 	return &mcp.Tool{
 		Name:        endpoint.ToolName,
 		Title:       endpoint.Summary,
@@ -80,7 +90,7 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 			ReadOnlyHint:    readOnly,
 			DestructiveHint: new(destructive),
 			IdempotentHint:  idempotent,
-			OpenWorldHint:   new(false),
+			OpenWorldHint:   new(openWorld),
 		},
 	}
 }

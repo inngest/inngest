@@ -217,34 +217,36 @@ func TestToolAnnotations(t *testing.T) {
 		method      string
 		readOnly    bool
 		destructive bool
+		openWorld   bool
 	}{
-		{method: "GetFunctions", readOnly: true, destructive: false},
-		{method: "QueryInsights", readOnly: true, destructive: false},
-		{method: "WaitSandboxProcess", readOnly: true, destructive: false},
-		{method: "SendEvent", readOnly: false, destructive: true},
-		{method: "InvokeFunction", readOnly: false, destructive: true},
-		{method: "Rerun", readOnly: false, destructive: true},
-		{method: "CreateReplay", readOnly: false, destructive: true},
-		{method: "SyncApp", readOnly: false, destructive: true},
-		{method: "CancelRun", readOnly: false, destructive: true},
-		{method: "UpdateWebhook", readOnly: false, destructive: true},
-		{method: "DeleteApp", readOnly: false, destructive: true},
-		{method: "CreateEnv", readOnly: false, destructive: false},
-		{method: "CreateWebhook", readOnly: false, destructive: false},
-		{method: "CreateScore", readOnly: false, destructive: false},
-		{method: "CreateSandboxSnapshot", readOnly: false, destructive: false},
-		{method: "SubmitFeedback", readOnly: false, destructive: false},
-		{method: "PauseFunction", readOnly: false, destructive: false},
-		{method: "PauseFunctions", readOnly: false, destructive: false},
-		{method: "ResumeFunction", readOnly: false, destructive: false},
-		{method: "ResumeFunctions", readOnly: false, destructive: false},
-		{method: "ArchiveFunction", readOnly: false, destructive: false},
-		{method: "UnarchiveFunction", readOnly: false, destructive: false},
+		{method: "GetFunctions", readOnly: true, destructive: false, openWorld: false},
+		{method: "QueryInsights", readOnly: true, destructive: false, openWorld: false},
+		{method: "WaitSandboxProcess", readOnly: true, destructive: false, openWorld: false},
+		{method: "SendEvent", readOnly: false, destructive: true, openWorld: true},
+		{method: "InvokeFunction", readOnly: false, destructive: true, openWorld: true},
+		{method: "Rerun", readOnly: false, destructive: true, openWorld: true},
+		{method: "CreateReplay", readOnly: false, destructive: true, openWorld: true},
+		{method: "SyncApp", readOnly: false, destructive: true, openWorld: true},
+		{method: "CancelRun", readOnly: false, destructive: true, openWorld: false},
+		{method: "UpdateWebhook", readOnly: false, destructive: true, openWorld: false},
+		{method: "DeleteApp", readOnly: false, destructive: true, openWorld: false},
+		{method: "CreateEnv", readOnly: false, destructive: false, openWorld: false},
+		{method: "CreateWebhook", readOnly: false, destructive: false, openWorld: false},
+		{method: "CreateScore", readOnly: false, destructive: false, openWorld: false},
+		{method: "CreateSandboxSnapshot", readOnly: false, destructive: false, openWorld: false},
+		{method: "SubmitFeedback", readOnly: false, destructive: false, openWorld: true},
+		{method: "PauseFunction", readOnly: false, destructive: false, openWorld: false},
+		{method: "PauseFunctions", readOnly: false, destructive: false, openWorld: false},
+		{method: "ResumeFunction", readOnly: false, destructive: false, openWorld: true},
+		{method: "ResumeFunctions", readOnly: false, destructive: false, openWorld: true},
+		{method: "ArchiveFunction", readOnly: false, destructive: false, openWorld: false},
+		{method: "UnarchiveFunction", readOnly: false, destructive: false, openWorld: false},
 	} {
 		t.Run(tt.method, func(t *testing.T) {
 			annotations := Tool(endpointByMethod(t, tt.method)).Annotations
 			require.Equal(t, tt.readOnly, annotations.ReadOnlyHint)
 			require.Equal(t, tt.destructive, *annotations.DestructiveHint)
+			require.Equal(t, tt.openWorld, *annotations.OpenWorldHint)
 		})
 	}
 }
@@ -255,6 +257,7 @@ func TestToolAnnotationsUnknownWrite(t *testing.T) {
 	annotations := Tool(endpoint).Annotations
 	require.False(t, annotations.ReadOnlyHint)
 	require.True(t, *annotations.DestructiveHint)
+	require.True(t, *annotations.OpenWorldHint)
 }
 
 func TestToolOmitsEnvWithoutHeader(t *testing.T) {
