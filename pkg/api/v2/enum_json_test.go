@@ -211,6 +211,22 @@ func TestShortenResponseEnumNamesHandlesNestedArraysAndSkipsPayloads(t *testing.
 	require.Equal(t, "WAITING", body["metadata"].([]any)[0].(map[string]any)["status"])
 }
 
+func TestShortenResponseEnumNamesLeavesFunctionMetadataUntouched(t *testing.T) {
+	data, err := shortenResponseEnumNames([]byte(`{
+		"triggers": [{"type": "FUNCTION_TRIGGER_TYPE_EVENT"}],
+		"metadata": {"type": "agent", "card": {"status": "FUNCTION_RUN_STATUS_FAILED", "tags": ["TRACE_SPAN_STATUS_WAITING"]}}
+	}`))
+	require.NoError(t, err)
+
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(data, &body))
+
+	require.Equal(t, "EVENT", body["triggers"].([]any)[0].(map[string]any)["type"])
+	card := body["metadata"].(map[string]any)["card"].(map[string]any)
+	require.Equal(t, "FUNCTION_RUN_STATUS_FAILED", card["status"])
+	require.Equal(t, "TRACE_SPAN_STATUS_WAITING", card["tags"].([]any)[0])
+}
+
 func TestShortenResponseEnumNamesReturnsDecodeErrors(t *testing.T) {
 	data, err := shortenResponseEnumNames([]byte(`{`))
 	require.Nil(t, data)

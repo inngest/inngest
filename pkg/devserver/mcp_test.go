@@ -70,6 +70,8 @@ func TestMCPToolsMatchGeneratedContractWithCompatibilityTools(t *testing.T) {
 	require.Contains(t, names, "resume_functions")
 	require.Contains(t, names, "list_events")
 	require.Contains(t, names, "get_event")
+	require.Contains(t, names, "list_functions")
+	require.Contains(t, names, "list_env_functions")
 	require.Contains(t, names, "submit_feedback")
 	require.NotContains(t, names, "update_webhook")
 	require.NotContains(t, names, "archive_function")
@@ -363,4 +365,27 @@ func TestMCPFeedbackPointsToCloud(t *testing.T) {
 	require.True(t, result.IsError)
 	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "Inngest Cloud")
 	require.Contains(t, result.Content[0].(*mcp.TextContent).Text, "inngest api --prod submit-feedback --feedback")
+}
+
+func TestMCPListEnvFunctionsCall(t *testing.T) {
+	var gotPath, gotQuery string
+	handler := NewMCPHandler(nil, nil, 0, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"planner","app":{"id":"agents"},"metadata":{"type":"agent"}}],"page":{"hasMore":false,"limit":20}}`))
+	}))
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "functions-test", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_env_functions", Arguments: map[string]any{"metadataType": "agent"}})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	data := result.StructuredContent.(map[string]any)["data"].([]any)
+	require.Equal(t, "agents", data[0].(map[string]any)["app"].(map[string]any)["id"])
+	require.Equal(t, "/api/v2/functions", gotPath)
+	require.Equal(t, "metadataType=agent", gotQuery)
 }

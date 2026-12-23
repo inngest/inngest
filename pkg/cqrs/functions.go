@@ -76,6 +76,9 @@ type GetFunctionsByAppOpts struct {
 	AppName     string
 	Cursor      uuid.UUID
 	Limit       int
+	// Archived selects archived functions instead of active ones. Functions
+	// in archived apps are excluded either way.
+	Archived bool
 }
 
 // DevFunctionManager is a development-only function manager
