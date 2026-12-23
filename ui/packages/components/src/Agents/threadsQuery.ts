@@ -476,7 +476,8 @@ export function validateThreadSearch(search: Record<string, unknown>): ThreadSea
     time: text(search.time),
     status: text(search.status),
     agent: text(search.agent),
-    q: text(search.q),
+    // A link typed by hand carries an all-digit ID as a number.
+    q: text(typeof search.q === 'number' ? String(search.q) : search.q),
     tool: text(search.tool),
     by: text(search.by),
     sort: text(search.sort),
