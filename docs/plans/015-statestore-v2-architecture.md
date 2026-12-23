@@ -582,33 +582,39 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
       with fast, parallel `go test ./cluster/rungroup/...` cycles.
 
 - [ ] **6.1 Align `record/engine` onto shared visibility contract, `coldlog/`, and `PartitionSeq` (and build `cluster/rungroup`)**:
-  - **6.1a — `coldlog/` Run-readiness primitives**: Add oversized single-record
-    segment mode (~50 LOC) if Run payloads exceed 4 MiB, lift per-store
-    `fdCache` to a shared node-wide FD cap for dense `256+`-partition nodes, and
-    wire a Run-specific `UserFooter` (reusing `coldlog` v2 Meta Index + opaque
-    `UserFooter` landed in `statestore/v0.0.4`).
-  - **6.1b — `record/engine` committed-overlay & `PartitionSeq` alignment**:
-    - Retire `VisibilityPrimaryPreCommit` in favor of shared committed-overlay
-      visibility (preserving `RunIndex` 32 B/entry, hot slabs, deltas,
-      `RunIndexBudget`, and `>= 70.5k runs/s` Pure Run baseline).
-    - **Preserve parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2
-      guard)**: Keep `SaveStep` deltas commutative/append-only in the committed
-      overlay—serializing only against `CreateRun`/`DeleteRun` and **never**
-      blocking behind prior uncommitted `SaveStep`s on the same `RunID`—so we
-      avoid re-introducing `waitSlotCommitted` stalls (`+12% to +27%` regression
-      on contended runs).
-    - Adopt `coldlog/` physical primitives while keeping Run-specific placement,
-      delta consolidation, and liveness policies.
-    - Establish the run's stable queue routing identity at creation; preserve it
-      through recovery, checkpointing, live partition moves, and outbox delivery.
-  - **6.1c — `cluster/rungroup` multi-partition group**: Build `RunGroup`
-    directly in `cluster/rungroup` on top of `cluster/partgroup` (`partGroupMeta`,
-    `partLifecycleState`, `partSnapSessionTable` with `coldlog.MovePin` +
-    `ColdLogDigest` 50B `SnapInstall`, `partApplyQueue`, `partGroupRuntime`,
-    `PartGroupStageOrder` below `RunSprig`), wired into `Node`,
-    `node_partition_move.go`, and `cluster/shardconform`, with RF3 failover,
-    `DeferEngineApply`, `G1 -> G2 -> G1` bounce-back, and stateful crash-fuzzer
-    coverage.
+  - Broken into **7 narrow, independently reviewable seams** (~500–1,450 prod LOC each), keeping legacy `RunShard` untouched until Phase 6.3 retires it and preserving `>= 70.5k runs/s` Pure Run throughput, exact 32 B `RunIndexEntry` / 192 B `indexSprig`, and parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2 guard):
+  - [x] **6.1a — `coldlog/` Run-readiness primitives** (~550–700 prod LOC):
+    - **Dedicated auto-sealed oversized single-record segment mode** (`SegFlagOversizedSingle = 1 << 0`, optional `Config.MaxRecordBytes` -> `ErrRecordTooLarge`): records exceeding `SegmentTargetBytes` (4 MiB) write into their own contiguous ephemeral segment (never splitting across blocks like legacy jumbo spanning and never fragmenting `s.active[kind]`) and auto-seal (`Fdatasync #1 -> SyncDir -> v2 Meta Index + UserFooter -> Fdatasync #2`); key `recover()`'s `lastSealed` by `(streamKind, oversized)` to eliminate the fsyncgate recovery hazard and force-seal any crashed unsealed oversized segment on open.
+    - **Chunked `ReadBufferPool` reads**: when `alignedLen > readPool.maxLeaseBytes()`, stream aligned chunks through one bounded pool lease at a time (`AdviseDontNeed` per chunk) so 6–32 MiB records never fail with `ErrBufferTooLarge`.
+    - **Linear `O(N)` `carry` handling** in `coldlog/scrub.go` & `coldlog/pins.go` (fixing quadratic `O(N²)` ~2.1 GiB heap allocation on 16 MiB records).
+    - **4 KiB page-aligned append & offset-only read**: `AppendPageAligned` (using existing `PadMagic`, zero format change) + `ReadRecordAtOffset(ctx, tenantID, segID, offset)` so `RunIndexEntry` stays exact 32 B (`RunColdLoc = [segID:42][pageOff:10][pageCnt:10][isManifest:1][isOversized:1]`) while keeping 1 × 4 KiB Pread `LoadMetadata`.
+    - **Operational helpers**: `RecycleEligibleIDs()`, hoisted canonical `coldlog.SegmentsDigest`, and `SharedFDCache.Stats()` (for dense `256+`-partition FD leak gates).
+    - **Verification**: Extended `coldlog_fuzzer_test.go` (oversized segments, chunked `ReadBufferPool`, multi-store `SharedFDCache` churn, `SimFS` `PowerLossDropAll`/`ReorderSubset`, `ENOSPC`, `fsyncgate`), 16 MiB scrub O(N) alloc bound, `ColdlogRelocationGC.tla` + `Bug*.cfg`, `-race`/`lockrank`/`invariants`.
+  - [ ] **6.1b-1 — `record/engine` committed-overlay, parallel `SaveStep`, `PartitionSeq` & `QueueRoutingKey`** (~1,200–1,450 prod LOC):
+    - Retire `VisibilityPrimaryPreCommit` in `record/engine` onto `runOverlay` (`record/engine/overlay.go`, `VisibilityCommitOverlay`, `A <= C` on both primary and followers, cutting follower decodes `2 -> 1`).
+    - Sparse per-sprig `overlay map[ulid.ULID]*runOverlayChain` replaces existing `_ [8]byte` padding in `indexSprig` (**0 B** idle overhead; `RunIndexEntry == 32 B`, `indexSprig == 192 B`); atomic visibility handoff (`RunIndex` + slab update + `sp.overlay` unlink under one `sp.mu.Lock()`); pooled floor-classified refcounted buffers (`refs = 2`: overlay + `Finish`).
+    - **Parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2 guard)**: `SaveStep` serializes *only* against uncommitted structural ops (`Create`/`Delete`/`Migrate`) or an uncommitted `SaveStep` on the **exact same `stepID`** — never blocking behind concurrent `SaveStep`s for distinct steps (`RunLifecycle.RLock [19]` -> `RunSprig.Lock [20]` -> `PartGroupStageOrder.Lock [21]` -> `RuntimeStage [22]`, all unlocked before `rt.Finish`).
+    - Decouple logical `PartitionSeq` (`hotRunHeader.LastMutSeq` replacing freed `InFlightLSN [208..216)`, `FlushedSeq` in cold metadata & `run.ckpt`) from physical `GroupLSN`; expose `WithPartitionHost`/`ApplyPartitionOp`/`StagePartitionOp` for `cluster/rungroup`.
+    - Persist immutable **`QueueRoutingKey [16]byte` (`Scope.L4`)** in `hotRunHeader`'s existing reserved `[224..240)` (`hdrFlagHasQueueRoute`), WAL `Create`/`Migrate` records, and Cold Page-0 metadata (**0 B** header growth).
+    - **Verification**: Updated `cluster/spec/RunPipeline.tla` + 4 new `RunPipeline_Bug*.cfg` + `everystate conform` (zero `-stutter`), updated `TestRunEngineReplicationMutants`, `TestRunOverlayFuzzer` + concurrent `-race` stress, `TestApplyPurity`, `BenchmarkStage5AppendItemContention` (**<= 5% vs diff-runs**), `BenchmarkStage5FollowerApply` (**1 decode**), Pure Run 1KB floor (`>= 70.5k runs/s`).
+  - [ ] **6.1b-2 — `record/engine` cold substrate migration onto `coldlog/`** (~1,200–1,450 prod LOC, **~-8.5k net LOC**):
+    - Replace custom `record/engine/cold/` physical blocks, 20-bit recycled `BlockID+BlockEpoch`, and multi-block jumbo spanning with `coldlog.Store` across 4 streams (`StreamKindRunData`, `StreamKindRunDelta`, `StreamKindRunTomb`, `StreamKindRunOversized`), 64-bit `RunColdLoc`, 36 B per-record Meta Index entry + 88 B Run `UserFooter` (**0-payload-read** crash recovery & 14-day `SleeperForceDefragAgeSec` scoring).
+    - Preserve Page-0 **1 × 4 KiB Pread `LoadMetadata`**, sorted `StepDir`, `TierColdWithHotDelta` consolidation, off-lock `DefragNext` (`BeginRelocate`/`CommitRelocate`/`AbortRelocate` holding zero `ColdLog*` locks across `RunSprig` callbacks), off-heap `coldRunSegIndex`/`coldTombSegIndex` Tombstone GC safety, `WithColdSharedFDCache`/`ReadBufferPool`/`IOPool`, and `coldlog.BeginPinSnapshot`/`PinAllDurableForMove`/`ColdLogDigest` snapshot install & live-move compatibility.
+    - **Verification**: Always-on deterministic `TestRunColdLogCrashFuzzer` (compound workload + oversized 6–16 MiB steps + `SimFS` power-loss/double crashes + `ENOSPC` + per-step raw-storage invariants + full end-of-seed drain gate), `BenchmarkTieredColdLoadMetadata` (**1 × 4 KiB Pread**), `TestShardEverystateConform`, `-race`/`lockrank`/`invariants`.
+  - [ ] **6.1c-0 — Leaf package readiness (`topology`, `wire`, `partgroup`, `lockrank`)** (~450–650 prod LOC):
+    - `cluster/topology/table.go`: opt-in `RunSlots`, `RunSlotPartitions`, `CmdInit.RunPartitionCount`, `HasRunPartitions`, `RouteRunPartition`, `RouteRunIDPartition`, `syncRunSlotsForPartition`, invariant & migration cutover hooks (legacy `RunPartitionCount == 0` clusters unchanged).
+    - `cluster/wire/attribution.go` + `client_codec.go`: add non-droppable TLV tag `2` (`partitionRoutingTag`: `PartitionID + OwnershipEpoch`) in `finishRecordRequest` (bit-for-bit identical to legacy frames when zero).
+    - `cluster/partgroup/snapshot_store.go` + root `cluster/snapshot_store.go` aliases: move `FileSnapshotStore`, `SnapshotFile`, `SnapshotFileFamily`, `SnapshotEngineTagAcceptor`, `ReusableSnapshotStore` into `cluster/partgroup` so `*rungroup.RunGroup` directly satisfies every `Node` interface with zero root-`cluster` imports.
+    - `internal/lockrank/ranks.go`: add `RunPoolInit` and `RunGroupPartGC`.
+  - [ ] **6.1c-1 — Core isolated `cluster/rungroup` engine, deferred staging & partition control** (~1,200–1,450 prod LOC):
+    - Build `pkg/experimental/statestore/cluster/rungroup` (`group.go`, `control.go`, `rpc.go`) with **zero imports of root `cluster/`**: per-partition `pebblepool` (`nsData` ready for 6.2 `outbox` & 6.3 `idem`) + `coldlog.Store` + `record/engine` partition instance, `rgroup_ckpt.bin` + `GroupWalFloor`, `partgroup.Runtime`/`Meta`/`LifecycleState`/`ApplyQueue`/`StageCoord`/`StagingResetter`, `PartGroupStageOrder` strictly below `RunSprig` (never adding a coarse stage mutex above `RunSprig`), forward hooks for `0xF1` composite `[pebbleOps + runOps]` & `outboxMu`/`outboxStaging`.
+    - Add `cluster/rungroup/apply_purity_test.go`, `parallel_savestep_test.go`, walk `cluster/rungroup` in `wal_lifecycle_guard_test.go`, and add `./pkg/experimental/statestore/cluster/rungroup/` to `Makefile` `statestore-lockrank`.
+  - [ ] **6.1c-2 — `cluster/rungroup` live-move & catchup snapshots + crash fuzzer** (~1,100–1,400 prod LOC):
+    - `cluster/rungroup/snapshot.go`: `partgroup.SnapSessionTable` + `coldlog.MovePin` + 50 B `ColdLogDigest` framed partition-move transfer (`rSnapSec*` manifest/ckpt/PebbleKV/coldlog), group catchup (`pebblepool-run/v1` / `mempool-run/v1`, `FileSnapshotStore`, `ReusableSnapshotStore`, `KeepFS`, `MemGroupSnapStore`), and deferred unpinned `coldlog` close.
+    - Always-on 24-seed `cluster/rungroup/crash_fuzzer_test.go` (`RUNGROUP_FUZZ_{SEEDS,STEPS,TRACE}`, SimFS power-loss + live non-crash retries + per-step raw-storage invariants + post-drain resource-return gate).
+  - [ ] **6.1c-3 — `Node`, `Client`, `node_partition_move`, `shardconform`, & cluster fault/fuzzer wiring** (~950–1,250 prod LOC):
+    - `cluster/node_run_group.go` (shared node-wide `coldlog.SharedFDCache`, lazy `runPool`, RPC dispatch, `runMaintLoop`), minimal opt-in hooks (`tbl.HasRunPartitions() || cfg.UseRunGroups`) in `node.go`, `node_kv.go`, `node_partition_move.go`, `client.go`, `options.go` (zero changes required in `replica.go`, `follower.go`, `controller.go`, `controller_partition_move.go`).
+    - Register `"run-group-mem"` and `"run-group-pebble"` in `cluster/shardconform/factories_test.go`, plug `RunGroup` (`syncApply` + `deferApply`) into `cluster/part_control_fault_fuzzer_test.go`, and add RF3 failover, paused `DeferEngineApply`, `G1 -> G2 -> G1` bounce-back + shared-WAL crash replay, stale-CP retry, and post-drain resource-return cluster tests.
 - [ ] **6.2 Wire `CreateRun + Enqueue` via Phase 3.2 reliable durable outbox**:
   - Implement `PendingEnqueue`, `AbortPendingRun(runID, outboxID)`, implicit
     commit on first run mutation, and primary waiter dedup (`TRANSACTIONS.md`)

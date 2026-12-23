@@ -370,3 +370,149 @@ func (s *Store) ReadRangeLease(ctx context.Context, tenantID uint64, segID uint6
 	ok = true
 	return rl, nil
 }
+
+// ReadRecordAtOffset reads and CRC-verifies a single 4 KiB page-aligned record
+// addressed solely by (segID, offset), without requiring external record length
+// or CRC metadata. It reads the initial 4 KiB page to decode RecordHeader and,
+// if the record spans multiple pages (including oversized records exceeding the
+// ReadBufferPool lease cap), streams the remaining pages via bounded chunks.
+func (s *Store) ReadRecordAtOffset(ctx context.Context, tenantID uint64, segID uint64, offset uint32) (Record, error) {
+	if uint64(offset) < HeaderSize || offset%PageSize != 0 {
+		return Record{}, fmt.Errorf("%w: offset %d must be >= %d and %d-aligned", ErrOffsetOutOfRange, offset, HeaderSize, PageSize)
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return Record{}, ErrClosed
+	}
+	if s.installing {
+		s.metaMu.Unlock()
+		return Record{}, ErrInstallInProgress
+	}
+	seg, ok := s.segments[segID]
+	if !ok || seg.deleting || seg.deleted {
+		s.metaMu.Unlock()
+		return Record{}, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+	}
+	validEndOff := seg.validEndOff
+	if uint64(offset)+RecordHeaderSize > validEndOff {
+		s.metaMu.Unlock()
+		return Record{}, fmt.Errorf("%w: offset %d exceeds validEndOff %d", ErrOffsetOutOfRange, offset, validEndOff)
+	}
+	seg.readPins++
+	segName := seg.name
+	sealed := seg.sealed
+	flushedOff := seg.flushedOff
+	gen := s.installGen
+	s.metaMu.Unlock()
+
+	defer s.releaseReadPinEntry(seg)
+
+	counter := rangeReadCounter(ctx)
+	firstLen := min(uint64(PageSize), validEndOff-uint64(offset))
+	var firstPage []byte
+	var err error
+	if sealed || uint64(offset)+firstLen <= flushedOff {
+		firstPage, err = s.readDiskRange(ctx, counter, tenantID, segName, int64(offset), int(firstLen), sealed, gen)
+	} else {
+		var wasSealed bool
+		firstPage, wasSealed, err = s.readActiveRange(ctx, counter, tenantID, segID, segName, uint64(offset), firstLen, gen)
+		if wasSealed {
+			sealed = true
+		}
+	}
+	if err != nil {
+		if !isNonFatalReadErr(err) {
+			s.latchHalt(err)
+		}
+		return Record{}, err
+	}
+
+	rh := decodeRecordHeader(firstPage[:RecordHeaderSize])
+	if rh.Magic != RecordMagic {
+		corruptErr := fmt.Errorf("%w: bad record magic %#x at seg=%d off=%d", ErrCorruptRecord, rh.Magic, segID, offset)
+		s.latchHalt(corruptErr)
+		return Record{}, corruptErr
+	}
+	if rh.RecordLen < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(rh.MetaLen) > uint64(rh.RecordLen) {
+		corruptErr := fmt.Errorf("%w: invalid record header lengths (recLen=%d metaLen=%d) at seg=%d off=%d",
+			ErrCorruptRecord, rh.RecordLen, rh.MetaLen, segID, offset)
+		s.latchHalt(corruptErr)
+		return Record{}, corruptErr
+	}
+	recEnd := uint64(offset) + uint64(rh.RecordLen)
+	if recEnd > validEndOff {
+		corruptErr := fmt.Errorf("%w: record [%d,%d) exceeds validEndOff %d", ErrCorruptRecord, offset, recEnd, validEndOff)
+		s.latchHalt(corruptErr)
+		return Record{}, corruptErr
+	}
+
+	var raw []byte
+	dedicatedMultiPage := false
+	if uint64(rh.RecordLen) <= firstLen {
+		raw = firstPage[:rh.RecordLen]
+	} else {
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return Record{}, cerr
+			}
+		}
+		remOff := uint64(offset) + firstLen
+		remLen := uint64(rh.RecordLen) - firstLen
+		raw = make([]byte, rh.RecordLen)
+		copy(raw, firstPage)
+		dedicatedMultiPage = true
+
+		if sealed || recEnd <= flushedOff {
+			err = s.readDiskRangeIntoSlice(ctx, counter, tenantID, segName, int64(remOff), raw[firstLen:], sealed, gen)
+		} else {
+			var rest []byte
+			rest, _, err = s.readActiveRange(ctx, counter, tenantID, segID, segName, remOff, remLen, gen)
+			if err == nil {
+				copy(raw[firstLen:], rest)
+			}
+		}
+		if err != nil {
+			if !isNonFatalReadErr(err) {
+				s.latchHalt(err)
+			}
+			return Record{}, err
+		}
+	}
+
+	metaView, payloadView, walSeq, flags, payloadCRC, verr := VerifyRecordView(raw, segID, offset)
+	if verr != nil {
+		s.latchHalt(verr)
+		return Record{}, verr
+	}
+
+	var metaCopy, payloadCopy []byte
+	if len(metaView) > 0 {
+		metaCopy = make([]byte, len(metaView))
+		copy(metaCopy, metaView)
+	}
+	if len(payloadView) > 0 {
+		if dedicatedMultiPage {
+			// raw was freshly allocated exclusively for this multi-page record;
+			// payloadView is a 3-index bounded slice (cap == len), avoiding a
+			// second multi-megabyte allocation while metaCopy is decoupled.
+			payloadCopy = payloadView
+		} else {
+			payloadCopy = make([]byte, len(payloadView))
+			copy(payloadCopy, payloadView)
+		}
+	}
+	return Record{
+		Ref: PayloadRef{
+			SegmentID: segID,
+			Offset:    offset,
+			Length:    rh.RecordLen,
+			CRC32C:    payloadCRC,
+		},
+		WALSeq:  walSeq,
+		Flags:   flags,
+		Meta:    metaCopy,
+		Payload: payloadCopy,
+	}, nil
+}

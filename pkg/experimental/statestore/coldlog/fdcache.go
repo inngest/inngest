@@ -24,6 +24,27 @@ type fdEntry struct {
 	next     *fdEntry
 }
 
+// FDCacheStats reports point-in-time occupancy and cumulative counters for a
+// SharedFDCache.
+type FDCacheStats struct {
+	// OpenCount is the number of active cached FDs currently resident in the
+	// LRU map (len(byKey)). Total live OS FDs held by this cache is
+	// OpenCount + DrainingCount.
+	OpenCount int
+	// DrainingCount is the number of evicted or closing FDs waiting for
+	// in-flight I/O or Close to finish.
+	DrainingCount int
+	// StoreCount is the number of distinct Store instances currently holding
+	// active, draining, or in-flight opening entries in this cache.
+	StoreCount int
+	// Hits is the cumulative count of fast-path cache hits in acquire.
+	Hits uint64
+	// Misses is the cumulative count of cache misses triggering fs.Open.
+	Misses uint64
+	// Evictions is the cumulative count of LRU capacity evictions in acquire.
+	Evictions uint64
+}
+
 // SharedFDCache is a node-wide bounded, refcounted open-file-descriptor LRU
 // cache safe for concurrent use across multiple Store instances. Entries are
 // keyed per store and segment filename so stores never collide, and an entry
@@ -43,6 +64,9 @@ type SharedFDCache struct {
 	openDoneCh      chan struct{}
 	head            *fdEntry
 	tail            *fdEntry
+	hits            uint64
+	misses          uint64
+	evictions       uint64
 }
 
 // NewSharedFDCache creates a SharedFDCache bounded to maxOpen open file
@@ -77,6 +101,37 @@ func (c *SharedFDCache) OpenCount() int {
 		n += len(list)
 	}
 	return n
+}
+
+// Stats returns a point-in-time snapshot of cache occupancy and counters.
+func (c *SharedFDCache) Stats() FDCacheStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	drainingCount := 0
+	for _, list := range c.draining {
+		drainingCount += len(list)
+	}
+	storeCount := len(c.byStore)
+	for sid := range c.drainingByStore {
+		if _, ok := c.byStore[sid]; !ok {
+			storeCount++
+		}
+	}
+	for sid := range c.openingByStore {
+		if _, ok := c.byStore[sid]; !ok {
+			if _, ok2 := c.drainingByStore[sid]; !ok2 {
+				storeCount++
+			}
+		}
+	}
+	return FDCacheStats{
+		OpenCount:     len(c.byKey),
+		DrainingCount: drainingCount,
+		StoreCount:    storeCount,
+		Hits:          c.hits,
+		Misses:        c.misses,
+		Evictions:     c.evictions,
+	}
 }
 
 // Close marks the cache closed, evicts all entries across all stores, and waits
@@ -139,10 +194,12 @@ func (c *SharedFDCache) acquire(fc *fdCache, name string) (*fdEntry, error) {
 	}
 	if e, ok := c.byKey[key]; ok {
 		e.inUse++
+		c.hits++
 		c.moveToFrontLocked(e)
 		c.mu.Unlock()
 		return e, nil
 	}
+	c.misses++
 	fs := fc.fs
 	c.openingCount++
 	c.openingByKey[key]++
@@ -196,6 +253,7 @@ func (c *SharedFDCache) acquire(fc *fdCache, name string) (*fdEntry, error) {
 		if victim == nil {
 			break
 		}
+		c.evictions++
 		c.moveToDrainingLocked(victim)
 		if victim.inUse == 0 {
 			victims = append(victims, victim)

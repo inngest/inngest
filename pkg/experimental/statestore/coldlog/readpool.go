@@ -90,6 +90,20 @@ func (p *ReadBufferPool) maxLeaseBytes() int64 {
 	return p.maxNodeBytes
 }
 
+// MaxChunkLeaseBytes returns the largest page-aligned chunk lease size bounded
+// by poolMaxClass, MaxNodeBytes, and MaxTenantBytes (if set).
+func (p *ReadBufferPool) MaxChunkLeaseBytes() int64 {
+	return p.maxChunkLeaseBytes()
+}
+
+func (p *ReadBufferPool) maxChunkLeaseBytes() int64 {
+	limit := p.maxLeaseBytes()
+	if limit > poolMaxClass {
+		limit = poolMaxClass
+	}
+	return limit
+}
+
 // Acquire reserves credit for size rounded up to a 4 KiB multiple and returns a
 // leased 4 KiB-aligned buffer. It blocks until capacity is available, ctx is
 // canceled, or Close is called.

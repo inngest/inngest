@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -50,6 +51,11 @@ const (
 	// PadMagic marks an explicit sync-padding tail extending to the next 4 KiB page boundary.
 	PadMagic uint32 = 0x43504144
 
+	// SegFlagOversizedSingle marks a dedicated auto-sealed segment holding a
+	// single record whose projected segment size exceeded Config.SegmentTargetBytes.
+	// Stored in the CRC32C-protected 4 KiB header Page 0 Flags field.
+	SegFlagOversizedSingle uint16 = 1 << 0
+
 	// LockFileName is the directory lock name acquired by Open when supported.
 	LockFileName = "coldlog.lock"
 
@@ -67,6 +73,59 @@ var (
 	footerMagic = [4]byte{'C', 'F', 'T', 'R'}
 	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 )
+
+const (
+	segmentsDigestFNVOffset64 uint64 = 14695981039346656037
+	segmentsDigestFNVPrime64  uint64 = 1099511628211
+)
+
+func isOversizedSingle(flags uint16) bool {
+	return flags&SegFlagOversizedSingle != 0
+}
+
+func fnv1aWriteBytes(h uint64, b []byte) uint64 {
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= segmentsDigestFNVPrime64
+	}
+	return h
+}
+
+func fnv1aWriteUint32(h uint64, v uint32) uint64 {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], v)
+	return fnv1aWriteBytes(h, buf[:])
+}
+
+func fnv1aWriteUint64(h uint64, v uint64) uint64 {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], v)
+	return fnv1aWriteBytes(h, buf[:])
+}
+
+// SegmentsDigest computes a deterministic non-zero 64-bit FNV-1a digest over
+// all sealed segments in segs (sorted by SegmentID) so replicas fail closed if
+// any sealed segment is missing or corrupt before acknowledging snapshot install.
+func SegmentsDigest(segs []SegmentInfo) uint64 {
+	sealed := make([]SegmentInfo, 0, len(segs))
+	for _, s := range segs {
+		if s.Sealed {
+			sealed = append(sealed, s)
+		}
+	}
+	sort.Slice(sealed, func(i, j int) bool { return sealed[i].SegmentID < sealed[j].SegmentID })
+	h := segmentsDigestFNVOffset64
+	h = fnv1aWriteUint64(h, uint64(len(sealed)))
+	for _, s := range sealed {
+		h = fnv1aWriteUint64(h, s.SegmentID)
+		h = fnv1aWriteUint64(h, s.FileSize)
+		h = fnv1aWriteUint32(h, s.FullFileCRC32C)
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
 
 // StreamKind distinguishes independent logical streams sharing a single Store.
 type StreamKind uint16

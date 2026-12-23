@@ -3224,7 +3224,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	// (pebblepool disables its own WAL and relies on explicit FlushContext).
 	require.NoError(t, n1.pool.DBForGroup(groupID).FlushContext(ctx))
 	wantSegs := p1Before.coldLog.ListSegments()
-	wantColdDigest := computeColdLogSegmentsDigest(wantSegs)
+	wantColdDigest := coldlog.SegmentsDigest(wantSegs)
 
 	// Close cleanly to simulate a node restart with a much smaller ArenaMaxBytes.
 	n1.close()
@@ -3252,7 +3252,7 @@ func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
 	// P1's coldlog digest and segments must be completely unchanged!
 	gotSegs := p1After.coldLog.ListSegments()
 	require.Equal(t, wantSegs, gotSegs, "frozen partition coldlog segments must not change on low-memory reopen")
-	require.Equal(t, wantColdDigest, computeColdLogSegmentsDigest(gotSegs))
+	require.Equal(t, wantColdDigest, coldlog.SegmentsDigest(gotSegs))
 	require.Zero(t, p1After.coldStore.Stats().SpillPoolInUseBytes)
 	requireRawPebbleColdBijection(t, p1After)
 

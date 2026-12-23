@@ -284,6 +284,7 @@ type fuzzOracleRecord struct {
 type fuzzOracleSegment struct {
 	segID           uint64
 	kind            StreamKind
+	oversized       bool
 	records         []*fuzzOracleRecord // strictly ordered by Offset
 	sealed          bool
 	eligible        bool
@@ -328,6 +329,7 @@ type coldlogFuzzHarness struct {
 	fs       *faultInjectFS
 	clk      *sim.SimClock
 	readPool *ReadBufferPool
+	sharedFD *SharedFDCache
 	st       *Store
 
 	segs                map[uint64]*fuzzOracleSegment
@@ -375,6 +377,10 @@ func newColdlogFuzzHarness(t *testing.T, seed int64, baseMode sim.PowerLossMode)
 		recWork = 2
 	}
 
+	maxFDs := 3 + int(seed%2)
+	sharedFD := NewSharedFDCache(maxFDs)
+	t.Cleanup(func() { sharedFD.Close() })
+
 	h := &coldlogFuzzHarness{
 		t:               t,
 		seed:            seed,
@@ -383,12 +389,13 @@ func newColdlogFuzzHarness(t *testing.T, seed int64, baseMode sim.PowerLossMode)
 		baseMode:        baseMode,
 		targetSz:        targetSz,
 		flushThr:        flushThr,
-		maxFDs:          3 + int(seed%2),
+		maxFDs:          maxFDs,
 		recWork:         recWork,
 		disk:            disk,
 		fs:              fs,
 		clk:             clk,
 		readPool:        readPool,
+		sharedFD:        sharedFD,
 		segs:            make(map[uint64]*fuzzOracleSegment),
 		activeSegByKind: make(map[StreamKind]uint64),
 	}
@@ -408,6 +415,7 @@ func (h *coldlogFuzzHarness) storeConfig() Config {
 		Clock:              h.clk,
 		IOPoolSyncMode:     true,
 		ReadPool:           h.readPool,
+		SharedFDCache:      h.sharedFD,
 		PartitionID:        uint32(10 + h.seed%7),
 		Epoch:              uint64(1 + h.seed%5),
 		MinNextSegID:       h.minNextID,
@@ -738,6 +746,10 @@ func (h *coldlogFuzzHarness) assertColdlogInvariants(phase string) {
 				h.t.Fatalf("seed=%d step=%d [%s]: seg %d sealed=%v want %v",
 					h.seed, h.stepIdx, phase, id, info.Sealed, oseg.sealed)
 			}
+			if isOversizedSingle(info.Flags) != oseg.oversized {
+				h.t.Fatalf("seed=%d step=%d [%s]: seg %d oversized=%v want %v (flags=%#x)",
+					h.seed, h.stepIdx, phase, id, isOversizedSingle(info.Flags), oseg.oversized, info.Flags)
+			}
 			if info.RecordCount != uint64(len(oseg.records)) {
 				h.t.Fatalf("seed=%d step=%d [%s]: seg %d RecordCount=%d want %d",
 					h.seed, h.stepIdx, phase, id, info.RecordCount, len(oseg.records))
@@ -753,6 +765,25 @@ func (h *coldlogFuzzHarness) assertColdlogInvariants(phase string) {
 					h.seed, h.stepIdx, phase, id,
 					info.ReadPins, info.SnapPins, info.MovePins, info.RelocPins,
 					rp, sp, mp, rlp)
+			}
+		}
+
+		// Verify RecycleEligibleIDs matches oracle eligible segments exactly.
+		var wantEligibleIDs []uint64
+		for _, id := range h.sortedSegIDs(true) {
+			if h.segs[id].eligible {
+				wantEligibleIDs = append(wantEligibleIDs, id)
+			}
+		}
+		gotEligibleIDs := h.st.RecycleEligibleIDs()
+		if len(gotEligibleIDs) != len(wantEligibleIDs) {
+			h.t.Fatalf("seed=%d step=%d [%s]: RecycleEligibleIDs=%v want %v",
+				h.seed, h.stepIdx, phase, gotEligibleIDs, wantEligibleIDs)
+		}
+		for i := range wantEligibleIDs {
+			if gotEligibleIDs[i] != wantEligibleIDs[i] {
+				h.t.Fatalf("seed=%d step=%d [%s]: RecycleEligibleIDs=%v want %v",
+					h.seed, h.stepIdx, phase, gotEligibleIDs, wantEligibleIDs)
 			}
 		}
 
@@ -866,23 +897,68 @@ func (h *coldlogFuzzHarness) verifyRecordBothPaths(ctx context.Context, phase st
 			got.Ref, got.WALSeq, got.Flags, len(got.Meta), len(got.Payload))
 	}
 
-	// Path B: ReadRangeLease + VerifyRecordView.
-	rl, err := h.st.ReadRangeLease(ctx, tenantID, rec.ref.SegmentID, uint64(rec.ref.Offset), uint64(rec.ref.Length))
-	if err != nil {
-		h.t.Fatalf("seed=%d step=%d [%s]: ReadRangeLease(seg=%d off=%d len=%d) failed: %v",
-			h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset, rec.ref.Length, err)
+	// Path B: ReadRangeLease + VerifyRecordView (when aligned span fits in a single pool lease).
+	alignedSpan := alignUpU64(uint64(rec.ref.Offset)+uint64(rec.ref.Length), PageSize) - alignDownU64(uint64(rec.ref.Offset), PageSize)
+	if int64(alignedSpan) <= h.readPool.MaxLeaseBytes() {
+		rl, err := h.st.ReadRangeLease(ctx, tenantID, rec.ref.SegmentID, uint64(rec.ref.Offset), uint64(rec.ref.Length))
+		if err != nil {
+			h.t.Fatalf("seed=%d step=%d [%s]: ReadRangeLease(seg=%d off=%d len=%d) failed: %v",
+				h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset, rec.ref.Length, err)
+		}
+		defer rl.Release()
+		metaView, payloadView, gotSeq, gotFlags, gotCRC, verr := VerifyRecordView(rl.Bytes(), rec.ref.SegmentID, rec.ref.Offset)
+		if verr != nil {
+			h.t.Fatalf("seed=%d step=%d [%s]: VerifyRecordView(seg=%d off=%d) failed: %v",
+				h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset, verr)
+		}
+		if gotSeq != rec.walSeq || gotFlags != rec.flags || gotCRC != rec.ref.CRC32C ||
+			!bytes.Equal(metaView, rec.meta) || !bytes.Equal(payloadView, rec.payload) {
+			h.t.Fatalf("seed=%d step=%d [%s]: ReadRangeLease content mismatch for seg=%d off=%d",
+				h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset)
+		}
 	}
-	defer rl.Release()
-	metaView, payloadView, gotSeq, gotFlags, gotCRC, verr := VerifyRecordView(rl.Bytes(), rec.ref.SegmentID, rec.ref.Offset)
-	if verr != nil {
-		h.t.Fatalf("seed=%d step=%d [%s]: VerifyRecordView(seg=%d off=%d) failed: %v",
-			h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset, verr)
+
+	// Path C: ReadRecordAtOffset for every 4 KiB-aligned record (including oversized records!).
+	if rec.ref.Offset%PageSize == 0 {
+		gotAt, err := h.st.ReadRecordAtOffset(ctx, tenantID, rec.ref.SegmentID, rec.ref.Offset)
+		if err != nil {
+			h.t.Fatalf("seed=%d step=%d [%s]: ReadRecordAtOffset(seg=%d off=%d) failed: %v",
+				h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset, err)
+		}
+		if gotAt.Ref != rec.ref || gotAt.WALSeq != rec.walSeq || gotAt.Flags != rec.flags ||
+			!bytes.Equal(gotAt.Meta, rec.meta) || !bytes.Equal(gotAt.Payload, rec.payload) {
+			h.t.Fatalf("seed=%d step=%d [%s]: ReadRecordAtOffset mismatch for seg=%d off=%d",
+				h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset)
+		}
 	}
-	if gotSeq != rec.walSeq || gotFlags != rec.flags || gotCRC != rec.ref.CRC32C ||
-		!bytes.Equal(metaView, rec.meta) || !bytes.Equal(payloadView, rec.payload) {
-		h.t.Fatalf("seed=%d step=%d [%s]: ReadRangeLease content mismatch for seg=%d off=%d",
-			h.seed, h.stepIdx, phase, rec.ref.SegmentID, rec.ref.Offset)
+}
+
+func (h *coldlogFuzzHarness) makeOversizedPayloadAndMeta(kind StreamKind, walSeq uint64) (meta, payload []byte) {
+	meta = make([]byte, 24)
+	binary.LittleEndian.PutUint64(meta[0:8], walSeq)
+	binary.LittleEndian.PutUint16(meta[8:10], uint16(kind))
+	binary.LittleEndian.PutUint64(meta[16:24], uint64(h.seed)^0xDEADBEEF)
+
+	// Exceed both h.targetSz (<= 64 KiB) AND readPool.MaxTenantBytes (64 KiB)
+	// so every oversized record exercises SegFlagOversizedSingle AND chunked ReadBufferPool reads.
+	sz := int(max(h.targetSz, uint64(h.readPool.MaxLeaseBytes()))) + PageSize + 137 + h.rng.Intn(2*PageSize)
+	payload = make([]byte, sz)
+	x := walSeq*0x9E3779B97F4A7C15 ^ uint64(kind)*0xBF58476D1CE4E5B9 ^ uint64(h.seed) ^ 0xA5A5A5A5A5A5A5A5
+	for i := 0; i < sz; i += 8 {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		v := x * 0x2545F4914F6CDD1D
+		rem := sz - i
+		if rem >= 8 {
+			binary.LittleEndian.PutUint64(payload[i:i+8], v)
+		} else {
+			var tmp [8]byte
+			binary.LittleEndian.PutUint64(tmp[:], v)
+			copy(payload[i:], tmp[:rem])
+		}
 	}
+	return meta, payload
 }
 
 // --- Operations ---
@@ -892,16 +968,68 @@ func (h *coldlogFuzzHarness) opAppend() {
 	h.nextWALSeq++
 	walSeq := h.nextWALSeq
 	flags := uint32(walSeq ^ 0x5A5A5A5A)
-	meta, payload := h.makePayloadAndMeta(kind, walSeq)
+	pageAligned := h.rng.Intn(3) == 0
+	oversized := h.rng.Intn(7) == 0
+
+	var meta, payload []byte
+	if oversized {
+		meta, payload = h.makeOversizedPayloadAndMeta(kind, walSeq)
+	} else {
+		meta, payload = h.makePayloadAndMeta(kind, walSeq)
+	}
 	prevActive := h.activeSegByKind[kind]
 
-	ref, err := h.st.Append(kind, walSeq, flags, meta, payload)
-	if err != nil {
-		h.t.Fatalf("seed=%d step=%d Append(kind=%d walSeq=%d len=%d) unexpected error: %v",
-			h.seed, h.stepIdx, kind, walSeq, len(payload), err)
+	var ref PayloadRef
+	var err error
+	if pageAligned {
+		ref, err = h.st.AppendPageAligned(kind, walSeq, flags, meta, payload)
+	} else {
+		ref, err = h.st.Append(kind, walSeq, flags, meta, payload)
 	}
-	h.logf("Append kind=%d walSeq=%d payloadLen=%d -> seg=%d off=%d len=%d",
-		kind, walSeq, len(payload), ref.SegmentID, ref.Offset, ref.Length)
+	if err != nil {
+		h.t.Fatalf("seed=%d step=%d Append(kind=%d walSeq=%d len=%d aligned=%v oversized=%v) unexpected error: %v",
+			h.seed, h.stepIdx, kind, walSeq, len(payload), pageAligned, oversized, err)
+	}
+	if pageAligned && ref.Offset%PageSize != 0 {
+		h.t.Fatalf("seed=%d step=%d AppendPageAligned returned unaligned offset %d", h.seed, h.stepIdx, ref.Offset)
+	}
+	h.logf("Append kind=%d walSeq=%d payloadLen=%d aligned=%v oversized=%v -> seg=%d off=%d len=%d",
+		kind, walSeq, len(payload), pageAligned, oversized, ref.SegmentID, ref.Offset, ref.Length)
+
+	if oversized {
+		if ref.Offset != HeaderSize {
+			h.t.Fatalf("seed=%d step=%d oversized Append offset=%d want %d", h.seed, h.stepIdx, ref.Offset, HeaderSize)
+		}
+		if prevActive != 0 && ref.SegmentID == prevActive {
+			h.t.Fatalf("seed=%d step=%d oversized Append reused active seg %d", h.seed, h.stepIdx, prevActive)
+		}
+		// Active segment on kind must remain untouched and unsealed!
+		if prevActive != 0 {
+			if info, ok := h.st.SegmentInfo(prevActive); !ok || info.Sealed {
+				h.t.Fatalf("seed=%d step=%d oversized Append disturbed active seg %d (ok=%v sealed=%v)",
+					h.seed, h.stepIdx, prevActive, ok, info.Sealed)
+			}
+		}
+		h.segs[ref.SegmentID] = &fuzzOracleSegment{
+			segID:     ref.SegmentID,
+			kind:      kind,
+			oversized: true,
+			sealed:    true,
+			records: []*fuzzOracleRecord{{
+				ref:     ref,
+				kind:    kind,
+				walSeq:  walSeq,
+				flags:   flags,
+				meta:    meta,
+				payload: payload,
+				durable: true,
+			}},
+		}
+		if ref.SegmentID > h.incarnationMaxSegID {
+			h.incarnationMaxSegID = ref.SegmentID
+		}
+		return
+	}
 
 	if prevActive != 0 && prevActive != ref.SegmentID {
 		// Previous active segment was auto-sealed!
@@ -1008,10 +1136,11 @@ func (h *coldlogFuzzHarness) opSeal() {
 }
 
 func (h *coldlogFuzzHarness) opMultiRecordReadRangeInto() {
-	// Exercise ReadRangeInto + AcquireReadBuffer spanning 1..3 contiguous records.
+	// Exercise ReadRangeInto + AcquireReadBuffer spanning 1..3 contiguous records
+	// that fit within a single ReadBufferPool lease.
 	var candidates []*fuzzOracleSegment
 	for _, seg := range h.segs {
-		if len(seg.records) > 0 {
+		if len(seg.records) > 0 && !seg.oversized {
 			candidates = append(candidates, seg)
 		}
 	}
@@ -1231,13 +1360,18 @@ func (h *coldlogFuzzHarness) opRelocateLifecycle() {
 				if aerr != nil {
 					return fmt.Errorf("re-entrant Append in ForEachRecord: %w", aerr)
 				}
-				if prevActive != 0 && prevActive != newRef.SegmentID {
+				if prevActive != 0 && prevActive != newRef.SegmentID && !seg.oversized {
 					h.markSegmentDurableSealed(prevActive)
 				}
 				h.syncSealedFromStore()
 				dseg, ok := h.segs[newRef.SegmentID]
 				if !ok {
-					dseg = &fuzzOracleSegment{segID: newRef.SegmentID, kind: dstKind}
+					dseg = &fuzzOracleSegment{
+						segID:     newRef.SegmentID,
+						kind:      dstKind,
+						oversized: seg.oversized,
+						sealed:    seg.oversized,
+					}
 					h.segs[newRef.SegmentID] = dseg
 				}
 				dseg.records = append(dseg.records, &fuzzOracleRecord{
@@ -1247,9 +1381,11 @@ func (h *coldlogFuzzHarness) opRelocateLifecycle() {
 					flags:   want.flags,
 					meta:    append([]byte(nil), meta...),
 					payload: append([]byte(nil), payload...),
-					durable: false,
+					durable: seg.oversized,
 				})
-				h.activeSegByKind[dstKind] = newRef.SegmentID
+				if !seg.oversized {
+					h.activeSegByKind[dstKind] = newRef.SegmentID
+				}
 				if newRef.SegmentID > h.incarnationMaxSegID {
 					h.incarnationMaxSegID = newRef.SegmentID
 				}
@@ -1631,7 +1767,7 @@ func (h *coldlogFuzzHarness) opScrubAndVerify() {
 // before recovery.
 func (h *coldlogFuzzHarness) opLiveIOFault() {
 	h.totalFaultsInjected++
-	choice := h.rng.Intn(7)
+	choice := h.rng.Intn(9)
 	switch choice {
 	case 0: // Recoverable ENOSPC on Pwrite during Append (keep store ALIVE, retry live!)
 		kind := fuzzStreamKinds[h.rng.Intn(len(fuzzStreamKinds))]
@@ -1956,6 +2092,113 @@ func (h *coldlogFuzzHarness) opLiveIOFault() {
 		h.segs[targetID].deleteUncertain = true
 		h.logf("LiveFault Recycle seg=%d (failRemove=%v) -> halted, crashing", targetID, failRemove)
 		h.crashAndReopen(h.nextCrashMode(), "after-recycle-halt")
+
+	case 7: // Recoverable ENOSPC during oversized Append / AppendPageAligned -> clean unlink, NO halt, live retry!
+		kind := fuzzStreamKinds[h.rng.Intn(len(fuzzStreamKinds))]
+		h.nextWALSeq++
+		walSeq := h.nextWALSeq
+		flags := uint32(walSeq ^ 0xFEEDFACE)
+		meta, payload := h.makeOversizedPayloadAndMeta(kind, walSeq)
+		prevActive := h.activeSegByKind[kind]
+		skip := h.rng.Intn(3) // 0=header, 1=data, 2=meta/footer
+
+		h.fs.InjectPwrite(syscall.ENOSPC, skip, 1)
+		var ref PayloadRef
+		var err error
+		if h.rng.Intn(2) == 0 {
+			ref, err = h.st.AppendPageAligned(kind, walSeq, flags, meta, payload)
+		} else {
+			ref, err = h.st.Append(kind, walSeq, flags, meta, payload)
+		}
+		h.fs.ClearFaults()
+
+		if err == nil {
+			h.segs[ref.SegmentID] = &fuzzOracleSegment{
+				segID: ref.SegmentID, kind: kind, oversized: true, sealed: true,
+				records: []*fuzzOracleRecord{{ref: ref, kind: kind, walSeq: walSeq, flags: flags, meta: meta, payload: payload, durable: true}},
+			}
+			if ref.SegmentID > h.incarnationMaxSegID {
+				h.incarnationMaxSegID = ref.SegmentID
+			}
+			return
+		}
+		if !errors.Is(err, ErrNoSpace) {
+			h.t.Fatalf("seed=%d step=%d ENOSPC oversized Append returned %v, want ErrNoSpace", h.seed, h.stepIdx, err)
+		}
+		if h.st.HaltedErr() != nil {
+			h.t.Fatalf("seed=%d step=%d ENOSPC oversized Append must NOT halt store, got %v", h.seed, h.stepIdx, h.st.HaltedErr())
+		}
+		if h.activeSegByKind[kind] != prevActive {
+			h.t.Fatalf("seed=%d step=%d ENOSPC oversized Append altered active segment on kind %d", h.seed, h.stepIdx, kind)
+		}
+		h.assertColdlogInvariants("after-enospc-oversized-append")
+
+		// Live retry without restart must succeed cleanly!
+		ref, err = h.st.AppendPageAligned(kind, walSeq, flags, meta, payload)
+		if err != nil {
+			h.t.Fatalf("seed=%d step=%d live retry oversized AppendPageAligned failed: %v", h.seed, h.stepIdx, err)
+		}
+		h.segs[ref.SegmentID] = &fuzzOracleSegment{
+			segID: ref.SegmentID, kind: kind, oversized: true, sealed: true,
+			records: []*fuzzOracleRecord{{ref: ref, kind: kind, walSeq: walSeq, flags: flags, meta: meta, payload: payload, durable: true}},
+		}
+		if ref.SegmentID > h.incarnationMaxSegID {
+			h.incarnationMaxSegID = ref.SegmentID
+		}
+		h.logf("LiveFault ENOSPC oversized Append(skip=%d) -> clean unlink + live retry seg=%d", skip, ref.SegmentID)
+
+	case 8: // fsyncgate crash after oversized + normal seal on the SAME StreamKind!
+		kind := fuzzStreamKinds[h.rng.Intn(len(fuzzStreamKinds))]
+		// 1. Ensure a normal active segment exists on kind.
+		if h.activeSegByKind[kind] == 0 {
+			h.nextWALSeq++
+			ws := h.nextWALSeq
+			m, p := h.makePayloadAndMeta(kind, ws)
+			ref, aerr := h.st.Append(kind, ws, 0, m, p)
+			if aerr != nil {
+				h.t.Fatalf("seed=%d step=%d Append normal before oversized fsyncgate: %v", h.seed, h.stepIdx, aerr)
+			}
+			h.segs[ref.SegmentID] = &fuzzOracleSegment{
+				segID: ref.SegmentID, kind: kind,
+				records: []*fuzzOracleRecord{{ref: ref, kind: kind, walSeq: ws, meta: m, payload: p}},
+			}
+			h.activeSegByKind[kind] = ref.SegmentID
+			if ref.SegmentID > h.incarnationMaxSegID {
+				h.incarnationMaxSegID = ref.SegmentID
+			}
+		}
+		normalSegID := h.activeSegByKind[kind]
+
+		// 2. Append an oversized segment on the SAME kind (allocating segID > normalSegID).
+		h.nextWALSeq++
+		ows := h.nextWALSeq
+		om, op := h.makeOversizedPayloadAndMeta(kind, ows)
+		oref, oerr := h.st.AppendPageAligned(kind, ows, 0, om, op)
+		if oerr != nil {
+			h.t.Fatalf("seed=%d step=%d oversized Append before fsyncgate: %v", h.seed, h.stepIdx, oerr)
+		}
+		h.segs[oref.SegmentID] = &fuzzOracleSegment{
+			segID: oref.SegmentID, kind: kind, oversized: true, sealed: true,
+			records: []*fuzzOracleRecord{{ref: oref, kind: kind, walSeq: ows, meta: om, payload: op, durable: true}},
+		}
+		if oref.SegmentID > h.incarnationMaxSegID {
+			h.incarnationMaxSegID = oref.SegmentID
+		}
+
+		// 3. Fail normalSegID's footer Fdatasync with fsyncgate -> Kill -> Open -> PowerLossDropAll!
+		// Because oversized segID > normalSegID on the same StreamKind, recover() MUST
+		// key lastSealed by (kind, oversized) so saveFooter still runs on normalSegID!
+		h.fs.InjectFdatasync(syscall.EIO, 1, 1, true)
+		_, _, serr := h.st.Seal(kind)
+		h.fs.ClearFaults()
+		if !errors.Is(serr, ErrColdHalted) {
+			h.t.Fatalf("seed=%d step=%d Seal(%d) fsyncgate after oversized seg = %v, want ErrColdHalted",
+				h.seed, h.stepIdx, kind, serr)
+		}
+		h.logf("LiveFault fsyncgate normalSeg=%d masked-by oversizedSeg=%d kind=%d -> kill+reopen+dropall",
+			normalSegID, oref.SegmentID, kind)
+		h.killAndReopen("after-oversized-fsyncgate-kill")
+		h.crashAndReopen(sim.PowerLossDropAll, "after-oversized-fsyncgate-dropall")
 	}
 }
 
@@ -2100,10 +2343,11 @@ func (h *coldlogFuzzHarness) reopenAndReconcile(reason string) {
 			surviving[i] = rec
 		}
 		nextSegs[id] = &fuzzOracleSegment{
-			segID:   id,
-			kind:    info.StreamKind,
-			records: surviving,
-			sealed:  info.Sealed,
+			segID:     id,
+			kind:      info.StreamKind,
+			oversized: isOversizedSingle(info.Flags),
+			records:   surviving,
+			sealed:    info.Sealed,
 		}
 		if !info.Sealed {
 			h.activeSegByKind[info.StreamKind] = id
@@ -2323,6 +2567,10 @@ func (h *coldlogFuzzHarness) drainAndVerifyResourceReturn() {
 	}
 	if err := h.st.Close(); err != nil {
 		h.t.Fatalf("seed=%d post-drain Close: %v", h.seed, err)
+	}
+	if stats := h.sharedFD.Stats(); stats.OpenCount != 0 || stats.DrainingCount != 0 || stats.StoreCount != 0 {
+		h.t.Fatalf("seed=%d post-drain SharedFDCache.Stats() = %+v, want OpenCount=0 DrainingCount=0 StoreCount=0",
+			h.seed, stats)
 	}
 	if stats := h.disk.Stats(); stats.OpenHandles != 0 {
 		h.t.Fatalf("seed=%d post-close OpenHandles = %d, want 0", h.seed, stats.OpenHandles)

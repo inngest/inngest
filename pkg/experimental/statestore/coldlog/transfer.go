@@ -516,12 +516,14 @@ func (w *ImportSegmentWriter) Finalize() (SegmentInfo, error) {
 		return failAndClean(err)
 	}
 
-	// For non-install live imports, seal (or retire if empty) any older active
-	// unsealed segment on the same StreamKind before installing a higher segID.
-	// That guarantees a local segment on stream K never seals after a higher-ID
-	// imported segment on stream K, keeping recovery's O(numStreams) lastSealed
-	// footer sync exact.
-	if !w.forInstall {
+	// For non-install live imports of normal segments, seal (or retire if empty)
+	// any older active unsealed segment on the same StreamKind before installing
+	// a higher segID. That guarantees a local normal segment on stream K never
+	// seals after a higher-ID imported normal segment on stream K, keeping
+	// recovery's O(numStreams) lastSealed footer sync exact. Oversized segments
+	// track lastSealed independently via (StreamKind, oversized) and need not
+	// disturb the active segment.
+	if !w.forInstall && !isOversizedSingle(hdr.Flags) {
 		if as := w.store.active[hdr.StreamKind]; as != nil && as.segID < w.segID {
 			if as.recordCount > 0 {
 				if _, err := w.store.sealActiveWriteLocked(as); err != nil {

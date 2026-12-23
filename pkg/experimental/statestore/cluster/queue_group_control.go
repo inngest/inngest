@@ -24,38 +24,6 @@ import (
 // HideAndScheduleReclaimWithMeta in partOpReclaim. Nil in production.
 var qGroupReclaimBeforeHideHook atomic.Pointer[func(partition.PartitionID)]
 
-// computeColdLogSegmentsDigest computes a deterministic digest over all sealed
-// coldlog segments (sorted by SegmentID) so followers fail closed if any
-// segment is missing or corrupt before acknowledging qPartOpSnapInstall.
-func computeColdLogSegmentsDigest(segs []coldlog.SegmentInfo) uint64 {
-	sealed := make([]coldlog.SegmentInfo, 0, len(segs))
-	for _, s := range segs {
-		if s.Sealed {
-			sealed = append(sealed, s)
-		}
-	}
-	slices.SortFunc(sealed, func(a, b coldlog.SegmentInfo) int {
-		if a.SegmentID < b.SegmentID {
-			return -1
-		}
-		if a.SegmentID > b.SegmentID {
-			return 1
-		}
-		return 0
-	})
-	h := partgroup.SnapFNVOffset64
-	h = partgroup.SnapFNVWriteUint64(h, uint64(len(sealed)))
-	for _, s := range sealed {
-		h = partgroup.SnapFNVWriteUint64(h, s.SegmentID)
-		h = partgroup.SnapFNVWriteUint64(h, s.FileSize)
-		h = partgroup.SnapFNVWriteUint32(h, s.FullFileCRC32C)
-	}
-	if h == 0 {
-		h = 1
-	}
-	return h
-}
-
 func computeColdLogManifestDigest(segs []qPartSnapSegMeta) uint64 {
 	sorted := make([]qPartSnapSegMeta, len(segs))
 	copy(sorted, segs)
@@ -152,7 +120,7 @@ func (g *QueueGroup) validateSnapInstallLocalData(partID partition.PartitionID, 
 				got := p.ColdLogDigest
 				p.Mu.RUnlock()
 				if got == 0 {
-					got = computeColdLogSegmentsDigest(p.coldLog.ListSegments())
+					got = coldlog.SegmentsDigest(p.coldLog.ListSegments())
 				}
 				return got
 			}

@@ -24,7 +24,7 @@ var (
 	ErrSegmentRelocating = errors.New("coldlog: segment already relocating")
 	// ErrInvalidConfig is returned when Open or NewReadBufferPool receives invalid settings.
 	ErrInvalidConfig = errors.New("coldlog: invalid config")
-	// ErrRecordTooLarge is returned when a record exceeds the maximum addressable segment offset.
+	// ErrRecordTooLarge is returned when a record exceeds Config.MaxRecordBytes or the maximum addressable segment offset.
 	ErrRecordTooLarge = errors.New("coldlog: record too large")
 	// ErrOffsetOutOfRange is returned when a read or chunk offset is out of bounds.
 	ErrOffsetOutOfRange = errors.New("coldlog: offset out of range")

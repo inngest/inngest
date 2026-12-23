@@ -216,6 +216,28 @@ func (s *Store) RecycleSegment(segID uint64) (bool, error) {
 	return true, nil
 }
 
+// RecycleEligibleIDs returns sorted segment IDs currently marked eligible for
+// recycle (including pin-deferred deletes awaiting zero pins).
+func (s *Store) RecycleEligibleIDs() []uint64 {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if len(s.eligibleSegs) == 0 {
+		return nil
+	}
+	ids := make([]uint64, 0, len(s.eligibleSegs))
+	for id, seg := range s.eligibleSegs {
+		if s.segments[id] != seg || seg.deleting || seg.deleted || !seg.liveRefEligible {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
 // RecycleEligible sweeps all sealed, eligible, unpinned segments and physically
 // removes them, returning the number of deleted segments.
 func (s *Store) RecycleEligible() (int, error) {
@@ -743,6 +765,17 @@ func (s *Store) verifyAndDecodeMetaIndexBlock(
 	return entries, nil
 }
 
+type sealedRecordScanner struct {
+	hdrCarry    []byte // partial record header (< RecordHeaderSize bytes)
+	hdrCarryOff uint64
+
+	// Active multi-chunk record pre-allocated once to exact rh.RecordLen so
+	// scanning oversized records is strictly O(N) rather than O(N^2).
+	recBuf []byte
+	recOff uint64
+	recLen uint32
+}
+
 func (s *Store) forEachSealedRecordChunked(
 	ctx context.Context,
 	tenantID uint64,
@@ -770,8 +803,7 @@ func (s *Store) forEachSealedRecordChunked(
 	var (
 		fileOff   uint64 = HeaderSize
 		endTarget        = HeaderSize + readSpan
-		carry     []byte
-		carryOff  uint64 = HeaderSize
+		sc               = sealedRecordScanner{hdrCarryOff: HeaderSize}
 	)
 
 	for fileOff < endTarget {
@@ -783,14 +815,12 @@ func (s *Store) forEachSealedRecordChunked(
 			step = endTarget - fileOff
 		}
 
-		chunkRecs, nextCarry, nextCarryOff, err := s.readAndDecodeSealedChunk(
-			ctx, tenantID, counter, seg, segID, segName, validEndOff, installGen, doneFlag, fileOff, step, carry, carryOff,
+		chunkRecs, err := s.readAndDecodeSealedChunk(
+			ctx, tenantID, counter, seg, segID, segName, validEndOff, installGen, doneFlag, fileOff, step, &sc,
 		)
 		if err != nil {
 			return err
 		}
-		carry = nextCarry
-		carryOff = nextCarryOff
 
 		for _, rec := range chunkRecs {
 			if cbErr := fn(rec); cbErr != nil {
@@ -800,8 +830,12 @@ func (s *Store) forEachSealedRecordChunked(
 		fileOff += step
 	}
 
-	if len(carry) > 0 {
-		return s.latchHalt(fmt.Errorf("%w: trailing truncated record (%d bytes)", ErrCorruptRecord, len(carry)))
+	if len(sc.hdrCarry) > 0 || sc.recLen > 0 {
+		remLen := len(sc.hdrCarry)
+		if sc.recLen > 0 {
+			remLen = len(sc.recBuf)
+		}
+		return s.latchHalt(fmt.Errorf("%w: trailing truncated record (%d bytes)", ErrCorruptRecord, remLen))
 	}
 	return nil
 }
@@ -817,21 +851,20 @@ func (s *Store) readAndDecodeSealedChunk(
 	installGen uint64,
 	doneFlag *atomic.Bool,
 	fileOff, step uint64,
-	carry []byte,
-	carryOff uint64,
-) ([]Record, []byte, uint64, error) {
+	sc *sealedRecordScanner,
+) ([]Record, error) {
 	var buf []byte
 	if s.readPool != nil {
 		lease, err := s.readPool.Acquire(ctx, tenantID, int(step))
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, err
 		}
 		defer lease.Release()
 		buf = lease.Bytes()
 	} else {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, 0, err
+				return nil, err
 			}
 		}
 		buf = make([]byte, step)
@@ -840,22 +873,22 @@ func (s *Store) readAndDecodeSealedChunk(
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
-		return nil, nil, 0, ErrClosed
+		return nil, ErrClosed
 	}
 	if s.installing || s.installGen != installGen {
 		s.metaMu.Unlock()
-		return nil, nil, 0, ErrInstallInProgress
+		return nil, ErrInstallInProgress
 	}
 	if doneFlag != nil && doneFlag.Load() {
 		s.metaMu.Unlock()
-		return nil, nil, 0, ErrClosed
+		return nil, ErrClosed
 	}
 	if seg.deleting || seg.deleted || s.segments[segID] != seg {
 		s.metaMu.Unlock()
 		if doneFlag != nil {
-			return nil, nil, 0, ErrClosed
+			return nil, ErrClosed
 		}
-		return nil, nil, 0, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+		return nil, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
 	}
 	// Pin the segment for the duration of this chunk's disk read so a concurrent
 	// CommitRelocate/Abort/Recycle cannot delete the file underneath preadAligned.
@@ -884,7 +917,7 @@ func (s *Store) readAndDecodeSealedChunk(
 		return n, nil
 	}()
 	if rerr != nil {
-		return nil, nil, 0, rerr
+		return nil, rerr
 	}
 
 	wantUsable := step
@@ -892,70 +925,157 @@ func (s *Store) readAndDecodeSealedChunk(
 		wantUsable = validEndOff - fileOff
 	}
 	if uint64(n) < wantUsable {
-		return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: truncated sealed segment %d at %d (read=%d want=%d)",
+		return nil, s.latchHalt(fmt.Errorf("%w: truncated sealed segment %d at %d (read=%d want=%d)",
 			ErrCorruptSegment, segID, fileOff, n, wantUsable))
 	}
-	usable := int(wantUsable)
-
-	var window []byte
-	if len(carry) > 0 {
-		window = make([]byte, len(carry)+usable)
-		copy(window, carry)
-		copy(window[len(carry):], buf[:usable])
-	} else {
-		window = buf[:usable]
-		carryOff = fileOff
-	}
+	usable := buf[:int(wantUsable)]
+	curOff := fileOff
 
 	var recs []Record
+
+	decodeOwnedRecord := func(raw []byte, recOff uint32) (Record, error) {
+		metaView, payloadView, walSeq, flags, payloadCRC, verr := VerifyRecordView(raw, segID, recOff)
+		if verr != nil {
+			return Record{}, verr
+		}
+		var metaCopy, payloadCopy []byte
+		if len(metaView) > 0 {
+			metaCopy = make([]byte, len(metaView))
+			copy(metaCopy, metaView)
+		}
+		if len(payloadView) > 0 {
+			// raw was freshly allocated exclusively for this multi-chunk record;
+			// payloadView is a 3-index slice (cap == len), avoiding a second
+			// multi-megabyte allocation while metaCopy is decoupled.
+			payloadCopy = payloadView
+		}
+		return Record{
+			Ref: PayloadRef{
+				SegmentID: segID,
+				Offset:    recOff,
+				Length:    uint32(len(raw)),
+				CRC32C:    payloadCRC,
+			},
+			WALSeq:  walSeq,
+			Flags:   flags,
+			Meta:    metaCopy,
+			Payload: payloadCopy,
+		}, nil
+	}
+
+	// 1. Continue an in-progress multi-chunk record directly into its single
+	// pre-allocated buffer (zero O(N^2) carry reallocations).
+	if sc.recLen > 0 {
+		need := int(sc.recLen) - len(sc.recBuf)
+		take := min(need, len(usable))
+		sc.recBuf = append(sc.recBuf, usable[:take]...)
+		usable = usable[take:]
+		curOff += uint64(take)
+		if len(sc.recBuf) < int(sc.recLen) {
+			return recs, nil
+		}
+		rec, decErr := decodeOwnedRecord(sc.recBuf, uint32(sc.recOff))
+		sc.recBuf = nil
+		sc.recLen = 0
+		if decErr != nil {
+			return nil, s.latchHalt(decErr)
+		}
+		recs = append(recs, rec)
+	}
+
+	// 2. Complete a partial record header carried across the previous chunk boundary.
+	if len(sc.hdrCarry) > 0 {
+		need := RecordHeaderSize - len(sc.hdrCarry)
+		if len(usable) < need {
+			sc.hdrCarry = append(sc.hdrCarry, usable...)
+			return recs, nil
+		}
+		var hdrBuf [RecordHeaderSize]byte
+		copy(hdrBuf[:], sc.hdrCarry)
+		copy(hdrBuf[len(sc.hdrCarry):], usable[:need])
+		absPos := sc.hdrCarryOff
+		sc.hdrCarry = nil
+		usable = usable[need:]
+		curOff += uint64(need)
+
+		rh := decodeRecordHeader(hdrBuf[:])
+		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(rh.MetaLen) > uint64(rh.RecordLen) {
+			return nil, s.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
+		}
+		if absPos+uint64(rh.RecordLen) > validEndOff {
+			return nil, s.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, validEndOff))
+		}
+
+		recBuf := make([]byte, 0, rh.RecordLen)
+		recBuf = append(recBuf, hdrBuf[:]...)
+		remBody := int(rh.RecordLen) - RecordHeaderSize
+		take := min(remBody, len(usable))
+		recBuf = append(recBuf, usable[:take]...)
+		usable = usable[take:]
+		curOff += uint64(take)
+		if len(recBuf) < int(rh.RecordLen) {
+			sc.recBuf = recBuf
+			sc.recOff = absPos
+			sc.recLen = rh.RecordLen
+			return recs, nil
+		}
+		rec, decErr := decodeOwnedRecord(recBuf, uint32(absPos))
+		if decErr != nil {
+			return nil, s.latchHalt(decErr)
+		}
+		recs = append(recs, rec)
+	}
+
+	// 3. Scan records starting inside this chunk.
 	consumed := 0
-	for consumed < len(window) {
-		absPos := carryOff + uint64(consumed)
+	for consumed < len(usable) {
+		absPos := curOff + uint64(consumed)
 		pageRem := int(PageSize - (absPos % PageSize))
 		if pageRem < PageSize {
 			if pageRem < 4 {
-				if consumed+pageRem <= len(window) && isAllZero(window[consumed:consumed+pageRem]) {
+				if consumed+pageRem <= len(usable) && isAllZero(usable[consumed:consumed+pageRem]) {
 					consumed += pageRem
 					continue
 				}
-			} else if consumed+4 <= len(window) && binary.LittleEndian.Uint32(window[consumed:consumed+4]) == PadMagic {
-				if consumed+pageRem > len(window) || !isAllZero(window[consumed+4:consumed+pageRem]) {
-					return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos))
+			} else if consumed+4 <= len(usable) && binary.LittleEndian.Uint32(usable[consumed:consumed+4]) == PadMagic {
+				if consumed+pageRem > len(usable) || !isAllZero(usable[consumed+4:consumed+pageRem]) {
+					return nil, s.latchHalt(fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos))
 				}
 				consumed += pageRem
 				continue
 			}
 		}
-		if consumed+RecordHeaderSize > len(window) {
+		if consumed+RecordHeaderSize > len(usable) {
+			sc.hdrCarry = append([]byte(nil), usable[consumed:]...)
+			sc.hdrCarryOff = absPos
 			break
 		}
-		rh := decodeRecordHeader(window[consumed : consumed+RecordHeaderSize])
-		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize {
-			return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
+		rh := decodeRecordHeader(usable[consumed : consumed+RecordHeaderSize])
+		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(rh.MetaLen) > uint64(rh.RecordLen) {
+			return nil, s.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
 		}
 		if absPos+uint64(rh.RecordLen) > validEndOff {
-			return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, validEndOff))
+			return nil, s.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, validEndOff))
 		}
-		if consumed+int(rh.RecordLen) > len(window) {
+		if consumed+int(rh.RecordLen) > len(usable) {
+			// Record spans into subsequent chunks: pre-allocate exact buffer once.
+			recBuf := make([]byte, 0, rh.RecordLen)
+			recBuf = append(recBuf, usable[consumed:]...)
+			sc.recBuf = recBuf
+			sc.recOff = absPos
+			sc.recLen = rh.RecordLen
 			break
 		}
 		recOff := uint32(absPos)
-		rec, decErr := decodeAndVerifyRecord(window[consumed:consumed+int(rh.RecordLen)], segID, recOff)
+		rec, decErr := decodeAndVerifyRecord(usable[consumed:consumed+int(rh.RecordLen)], segID, recOff)
 		if decErr != nil {
-			return nil, nil, 0, s.latchHalt(decErr)
+			return nil, s.latchHalt(decErr)
 		}
 		recs = append(recs, rec)
 		consumed += int(rh.RecordLen)
 	}
 
-	rem := len(window) - consumed
-	var nextCarry []byte
-	if rem > 0 {
-		nextCarry = make([]byte, rem)
-		copy(nextCarry, window[consumed:])
-		carryOff += uint64(consumed)
-	}
-	return recs, nextCarry, carryOff, nil
+	return recs, nil
 }
 
 // CommitRelocate marks the relocated segment eligible for recycle, decrements

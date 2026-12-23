@@ -3865,7 +3865,7 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 			return 0, err
 		}
 		if part.ColdLogDigest == 0 {
-			part.ColdLogDigest = computeColdLogSegmentsDigest(part.coldLog.ListSegments())
+			part.ColdLogDigest = coldlog.SegmentsDigest(part.coldLog.ListSegments())
 		}
 
 		// Determine durable covered sequence: if queue_v2_checkpoint.bin +

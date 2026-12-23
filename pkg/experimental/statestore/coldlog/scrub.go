@@ -46,8 +46,19 @@ type scrubCursor struct {
 	wantRecCount   uint64
 	runningCRC     uint32
 	recordCount    uint64
-	carry          []byte
+	carry          []byte // partial record header (< RecordHeaderSize bytes)
 	carryOff       uint64
+
+	// Incremental O(1)-memory CRC32C streaming state for multi-chunk records.
+	recActive     bool
+	recOff        uint64
+	recLen        uint32
+	recMetaEnd    uint32
+	recRead       uint32
+	recWantRecCRC uint32
+	recWantPayCRC uint32
+	recGotRecCRC  uint32
+	recGotPayCRC  uint32
 }
 
 func (c *scrubCursor) resetActive() {
@@ -68,6 +79,15 @@ func (c *scrubCursor) resetActive() {
 	c.recordCount = 0
 	c.carry = nil
 	c.carryOff = HeaderSize
+	c.recActive = false
+	c.recOff = 0
+	c.recLen = 0
+	c.recMetaEnd = 0
+	c.recRead = 0
+	c.recWantRecCRC = 0
+	c.recWantPayCRC = 0
+	c.recGotRecCRC = 0
+	c.recGotPayCRC = 0
 }
 
 // ScrubNextSegment incrementally reads and CRC-verifies sealed segments
@@ -461,6 +481,9 @@ func verifyScrubChunk(cur *scrubCursor, chunkStart, chunkEnd uint64, chunkData [
 
 	// 3. Validate footer page and full-file checksum when reaching end of segment.
 	if chunkEnd == cur.fileSize {
+		if cur.recActive {
+			return recordsVerified, cur.recOff, fmt.Errorf("%w: trailing truncated record (%d/%d bytes) at offset %d", ErrCorruptRecord, cur.recRead, cur.recLen, cur.recOff)
+		}
 		if len(cur.carry) > 0 {
 			return recordsVerified, cur.carryOff, fmt.Errorf("%w: trailing truncated record (%d bytes) at offset %d", ErrCorruptRecord, len(cur.carry), cur.carryOff)
 		}
@@ -495,55 +518,167 @@ func verifyScrubChunk(cur *scrubCursor, chunkStart, chunkEnd uint64, chunkData [
 	return recordsVerified, 0, nil
 }
 
+func startScrubRecord(cur *scrubCursor, absPos uint64, hdrBytes []byte) error {
+	rh := decodeRecordHeader(hdrBytes)
+	if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(rh.MetaLen) > uint64(rh.RecordLen) {
+		return fmt.Errorf("%w: bad record header at offset %d", ErrCorruptRecord, absPos)
+	}
+	if absPos+uint64(rh.RecordLen) > cur.validEndOff {
+		return fmt.Errorf("%w: record length %d exceeds validEndOff %d at offset %d", ErrCorruptRecord, rh.RecordLen, cur.validEndOff, absPos)
+	}
+	loc := recordLocationPrefix(cur.activeSegID, uint32(absPos))
+	recCRC := crc32.Update(0, crc32cTable, loc[:])
+	recCRC = crc32.Update(recCRC, crc32cTable, hdrBytes[0:28])
+	cur.recActive = true
+	cur.recOff = absPos
+	cur.recLen = rh.RecordLen
+	cur.recMetaEnd = RecordHeaderSize + rh.MetaLen
+	cur.recRead = RecordHeaderSize
+	cur.recWantRecCRC = rh.RecordCRC32C
+	cur.recWantPayCRC = rh.PayloadCRC32C
+	cur.recGotRecCRC = recCRC
+	cur.recGotPayCRC = 0
+	return nil
+}
+
+func feedScrubActiveRecord(cur *scrubCursor, data []byte) (consumed int, completed bool, corruptOff uint64, err error) {
+	rem := int(cur.recLen - cur.recRead)
+	take := min(rem, len(data))
+	if take > 0 {
+		chunk := data[:take]
+		cur.recGotRecCRC = crc32.Update(cur.recGotRecCRC, crc32cTable, chunk)
+		payStart := 0
+		if cur.recRead < cur.recMetaEnd {
+			payStart = int(cur.recMetaEnd - cur.recRead)
+		}
+		if payStart < take {
+			cur.recGotPayCRC = crc32.Update(cur.recGotPayCRC, crc32cTable, chunk[payStart:take])
+		}
+		cur.recRead += uint32(take)
+	}
+	if cur.recRead < cur.recLen {
+		return take, false, 0, nil
+	}
+	off := cur.recOff
+	wantRec := cur.recWantRecCRC
+	gotRec := cur.recGotRecCRC
+	wantPay := cur.recWantPayCRC
+	gotPay := cur.recGotPayCRC
+	cur.recActive = false
+	if gotRec != wantRec {
+		return take, false, off, fmt.Errorf("%w: record crc mismatch at seg=%d off=%d (want=%#x got=%#x)",
+			ErrCorruptRecord, cur.activeSegID, off, wantRec, gotRec)
+	}
+	if gotPay != wantPay {
+		return take, false, off, fmt.Errorf("%w: payload crc mismatch at seg=%d off=%d (want=%#x got=%#x)",
+			ErrCorruptRecord, cur.activeSegID, off, wantPay, gotPay)
+	}
+	return take, true, 0, nil
+}
+
 func verifyScrubRecords(cur *scrubCursor, sliceStart uint64, usable []byte) (uint64, uint64, error) {
-	var window []byte
-	var windowOff uint64
-	if len(cur.carry) > 0 {
-		window = make([]byte, len(cur.carry)+len(usable))
-		copy(window, cur.carry)
-		copy(window[len(cur.carry):], usable)
-		windowOff = cur.carryOff
-	} else {
-		window = usable
-		windowOff = sliceStart
+	var verified uint64
+	curOff := sliceStart
+
+	// 1. Continue an in-progress multi-chunk record with O(1) memory.
+	if cur.recActive {
+		take, done, corruptOff, err := feedScrubActiveRecord(cur, usable)
+		if err != nil {
+			return verified, corruptOff, err
+		}
+		usable = usable[take:]
+		curOff += uint64(take)
+		if !done {
+			return verified, 0, nil
+		}
+		verified++
+		cur.recordCount++
+		cur.carryOff = curOff
 	}
 
-	var verified uint64
+	// 2. Complete a partial record header carried across the previous chunk boundary.
+	if len(cur.carry) > 0 {
+		need := RecordHeaderSize - len(cur.carry)
+		if len(usable) < need {
+			cur.carry = append(cur.carry, usable...)
+			return verified, 0, nil
+		}
+		var hdrBuf [RecordHeaderSize]byte
+		copy(hdrBuf[:], cur.carry)
+		copy(hdrBuf[len(cur.carry):], usable[:need])
+		absPos := cur.carryOff
+		cur.carry = nil
+		usable = usable[need:]
+		curOff += uint64(need)
+
+		if err := startScrubRecord(cur, absPos, hdrBuf[:]); err != nil {
+			return verified, absPos, err
+		}
+		take, done, corruptOff, err := feedScrubActiveRecord(cur, usable)
+		if err != nil {
+			return verified, corruptOff, err
+		}
+		usable = usable[take:]
+		curOff += uint64(take)
+		if !done {
+			return verified, 0, nil
+		}
+		verified++
+		cur.recordCount++
+		cur.carryOff = curOff
+	}
+
+	// 3. Verify records starting inside this chunk.
 	consumed := 0
-	for consumed < len(window) {
-		absPos := windowOff + uint64(consumed)
+	for consumed < len(usable) {
+		absPos := curOff + uint64(consumed)
 		pageRem := int(PageSize - (absPos % PageSize))
 		if pageRem < PageSize {
 			if pageRem < 4 {
-				if consumed+pageRem <= len(window) && isAllZero(window[consumed:consumed+pageRem]) {
+				if consumed+pageRem <= len(usable) && isAllZero(usable[consumed:consumed+pageRem]) {
 					consumed += pageRem
 					continue
 				}
-			} else if consumed+4 <= len(window) && binary.LittleEndian.Uint32(window[consumed:consumed+4]) == PadMagic {
-				if consumed+pageRem > len(window) {
-					break
+			} else if consumed+4 <= len(usable) && binary.LittleEndian.Uint32(usable[consumed:consumed+4]) == PadMagic {
+				if consumed+pageRem > len(usable) {
+					cur.carry = append([]byte(nil), usable[consumed:]...)
+					cur.carryOff = absPos
+					return verified, 0, nil
 				}
-				if !isAllZero(window[consumed+4 : consumed+pageRem]) {
+				if !isAllZero(usable[consumed+4 : consumed+pageRem]) {
 					return verified, absPos, fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos)
 				}
 				consumed += pageRem
 				continue
 			}
 		}
-		if consumed+RecordHeaderSize > len(window) {
-			break
+		if consumed+RecordHeaderSize > len(usable) {
+			cur.carry = append([]byte(nil), usable[consumed:]...)
+			cur.carryOff = absPos
+			return verified, 0, nil
 		}
-		rh := decodeRecordHeader(window[consumed : consumed+RecordHeaderSize])
-		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize {
+		rh := decodeRecordHeader(usable[consumed : consumed+RecordHeaderSize])
+		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(rh.MetaLen) > uint64(rh.RecordLen) {
 			return verified, absPos, fmt.Errorf("%w: bad record header at offset %d", ErrCorruptRecord, absPos)
 		}
 		if absPos+uint64(rh.RecordLen) > cur.validEndOff {
 			return verified, absPos, fmt.Errorf("%w: record length %d exceeds validEndOff %d at offset %d", ErrCorruptRecord, rh.RecordLen, cur.validEndOff, absPos)
 		}
-		if consumed+int(rh.RecordLen) > len(window) {
-			break
+		if consumed+int(rh.RecordLen) > len(usable) {
+			// Record spans into subsequent chunks: stream-verify CRCs incrementally
+			// with zero heap allocations.
+			if err := startScrubRecord(cur, absPos, usable[consumed:consumed+RecordHeaderSize]); err != nil {
+				return verified, absPos, err
+			}
+			consumed += RecordHeaderSize
+			_, done, corruptOff, err := feedScrubActiveRecord(cur, usable[consumed:])
+			if err != nil {
+				return verified, corruptOff, err
+			}
+			assertInvariant(!done, "partial chunk record unexpectedly completed")
+			return verified, 0, nil
 		}
-		if _, _, _, _, _, err := VerifyRecordView(window[consumed:consumed+int(rh.RecordLen)], cur.activeSegID, uint32(absPos)); err != nil {
+		if _, _, _, _, _, err := VerifyRecordView(usable[consumed:consumed+int(rh.RecordLen)], cur.activeSegID, uint32(absPos)); err != nil {
 			return verified, absPos, err
 		}
 		verified++
@@ -551,15 +686,7 @@ func verifyScrubRecords(cur *scrubCursor, sliceStart uint64, usable []byte) (uin
 		consumed += int(rh.RecordLen)
 	}
 
-	rem := len(window) - consumed
-	if rem > 0 {
-		nextCarry := make([]byte, rem)
-		copy(nextCarry, window[consumed:])
-		cur.carry = nextCarry
-		cur.carryOff = windowOff + uint64(consumed)
-	} else {
-		cur.carry = nil
-		cur.carryOff = windowOff + uint64(consumed)
-	}
+	cur.carry = nil
+	cur.carryOff = curOff + uint64(consumed)
 	return verified, 0, nil
 }
