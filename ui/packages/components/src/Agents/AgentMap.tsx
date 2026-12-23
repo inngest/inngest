@@ -42,6 +42,9 @@ type View = { down: string[]; expanded: boolean };
 // Kept per history entry, so Back returns to the same view.
 const views = new Map<string, View>();
 
+// The maps already shown: one of these does not make its entrance again.
+const seen = new Set<string>();
+
 export type ToolAction = { label: string; run: () => void };
 
 type Props = {
@@ -522,6 +525,25 @@ export function AgentMap({
       : undefined;
   const gone = useLeaving(layout?.tiles ?? [], still);
 
+  const arrival = useRef<{ key: string; back: boolean }>();
+  const arrived = useRef(false);
+  if (layout && !arrival.current) {
+    const key = `${window.location.pathname} ${data?.root}`;
+    arrival.current = { key, back: seen.has(key) };
+  }
+  // The first drawing of a map that has been seen before has no motion.
+  const quiet = Boolean(arrival.current?.back) && !arrived.current;
+  useLayoutEffect(() => {
+    if (!arrival.current) return;
+    arrived.current = true;
+    seen.add(arrival.current.key);
+  });
+  const arrive = (fadeIn: (element: Element) => void) => (element: Element | null) => {
+    if (!element || element.hasAttribute('data-shown')) return;
+    element.setAttribute('data-shown', '');
+    if (!quiet) fadeIn(element);
+  };
+
   // Lines fade out, and are drawn again once the tiles are nearly there.
   const shape = layout
     ? `${centre} ${view.expanded} ${layout.tiles.map((t) => `${t.key}@${t.y}`).join(' ')} ${Number(
@@ -529,6 +551,7 @@ export function AgentMap({
       )}`
     : '';
   const [drawn, setDrawn] = useState('');
+  if (quiet && !drawn) setDrawn(shape);
   const swapping = !still && drawn !== shape;
   const lastEdges = useRef<Edge[]>([]);
   if (!swapping) lastEdges.current = layout?.edges ?? [];
@@ -718,7 +741,7 @@ export function AgentMap({
         ref={(element) => {
           if (left) return;
           if (element) {
-            if (!buttons.current.has(tile.key)) fadeTile(element);
+            if (!buttons.current.has(tile.key) && !quiet) fadeTile(element);
             buttons.current.set(tile.key, element);
           }
         }}
@@ -780,12 +803,7 @@ export function AgentMap({
       <div
         // A new one for each view, so that it fades in where it now belongs.
         key={`${centre}:${view.expanded}:${tile.key}`}
-        ref={(element) => {
-          if (element && !element.dataset.shown) {
-            element.dataset.shown = 'true';
-            fadeLabel(element);
-          }
-        }}
+        ref={arrive(fadeLabel)}
         onMouseMove={() => enter(tile.key)}
         onMouseLeave={leave}
         onClick={clickable(tile) ? () => act(tile, false) : undefined}
@@ -933,7 +951,7 @@ export function AgentMap({
                 <button
                   key="more-link"
                   type="button"
-                  ref={fadeLabel}
+                  ref={arrive(fadeLabel)}
                   className={cn('text-link absolute rounded text-sm font-medium', focusRing)}
                   style={{
                     left: layout.linkLeft,
