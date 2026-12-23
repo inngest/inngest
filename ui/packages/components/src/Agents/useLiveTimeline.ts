@@ -518,6 +518,13 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     go({ mode: 'all' });
   }
 
+  // A range as if dragged over, with a little of what is either side of it.
+  function zoomRange(band: AxisWindow) {
+    const pad = (band[1] - band[0]) * 0.08;
+    const window = zoomTo(total, (band[0] - pad) / (total || 1), (band[1] + pad) / (total || 1));
+    go(window ? { mode: 'range', window, band } : { mode: 'all' });
+  }
+
   function pan(delta: number) {
     const next = panView(view, total, shown, delta);
     if (next === view || next.mode !== 'range') return;
@@ -554,6 +561,7 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     els,
     zoomBlock,
     zoomRun,
+    zoomRange,
     reset,
     pan,
     back: () => travel(-1),

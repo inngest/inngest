@@ -17,6 +17,8 @@ export type Scope = {
   keys: Set<string>;
   // The one item it is about; a range has none.
   focus?: string;
+  // Where it is on the timeline's axis.
+  range: AxisWindow;
   // Rows that have to be open for the focus to be on screen.
   open: Set<string>;
 };
@@ -29,8 +31,8 @@ export function scopeOf(
 ): Scope | undefined {
   if (view.mode === 'item') {
     return view.item.type === 'run'
-      ? runScope(thread, view.item.id)
-      : blockScope(thread, plan, view.item.id);
+      ? runScope(thread, plan, view.item.id, now)
+      : blockScope(thread, plan, view.item.id, now);
   }
   // Once slid away from the dragged range, what is on screen is what counts.
   const { band } = view;
@@ -39,13 +41,18 @@ export function scopeOf(
   return rangeScope(thread, plan, inside ? band : view.window, now);
 }
 
-function blockScope(thread: Thread, plan: TimelinePlan, id: string): Scope | undefined {
+function blockScope(
+  thread: Thread,
+  plan: TimelinePlan,
+  id: string,
+  now: number
+): Scope | undefined {
   const block =
     plan.blocks.find((b) => b.id === id) ??
     // It was waiting to start when picked and has a bar of its own since.
     plan.blocks.find((b) => b.id === id.replace(/:queued$/, ''));
   if (!block) return undefined;
-  if (block.kind === 'agent') return runScope(thread, block.runId);
+  if (block.kind === 'agent') return runScope(thread, plan, block.runId, now);
   const call = thread.runs
     .filter((run) => run.id === block.runId)
     .flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls))
@@ -59,11 +66,17 @@ function blockScope(thread: Thread, plan: TimelinePlan, id: string): Scope | und
     label: retried ? `${call.name}, attempt ${attempt + 1}` : call.name,
     keys: new Set([call.key]),
     focus,
+    range: rangeOf(plan, [(retried && call.attempts[attempt]) || call], now),
     open: new Set(pathTo(thread, focus)?.open),
   };
 }
 
-function runScope(thread: Thread, runId: string): Scope | undefined {
+function runScope(
+  thread: Thread,
+  plan: TimelinePlan,
+  runId: string,
+  now: number
+): Scope | undefined {
   const run = thread.runs.find((r) => r.id === runId);
   if (!run) return undefined;
   const keys = new Set<string>();
@@ -89,6 +102,7 @@ function runScope(thread: Thread, runId: string): Scope | undefined {
     label: call ? run.agent : `${run.agent} ${shortId(run.id)}`,
     keys,
     focus,
+    range: rangeOf(plan, [run], now),
     open: new Set([...(pathTo(thread, focus)?.open ?? []), focus]),
   };
 }
@@ -137,8 +151,27 @@ function rangeScope(thread: Thread, plan: TimelinePlan, range: AxisWindow, now: 
     id: `range:${range[0]}:${range[1]}`,
     label: `${timeLabel(range[0])} to ${timeLabel(range[1])}`,
     keys,
+    range,
     open: new Set(),
   };
+}
+
+type Span = { status?: string; startedAt: number; endedAt: number };
+
+// The stretch of the axis that shows all of `items`, and `within` if given.
+export function rangeOf(
+  plan: TimelinePlan,
+  items: Span[],
+  now = Date.now(),
+  within?: AxisWindow
+): AxisWindow {
+  const place = placer(plan, now);
+  const starts = items.map((item) => place(item.startedAt));
+  const ends = items.map((item) => place(item.status === 'RUNNING' ? now : item.endedAt));
+  return [
+    Math.min(...starts, within?.[0] ?? Infinity),
+    Math.max(...ends, within?.[1] ?? -Infinity),
+  ];
 }
 
 // Where a moment falls on the timeline's axis, which leaves out the waits.

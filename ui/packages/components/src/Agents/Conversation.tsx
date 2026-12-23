@@ -29,23 +29,94 @@ import {
   turnsOf,
   visibleItems,
   visibleTurns,
+  withGaps,
   worstStatus,
+  type Gap,
   type Matching,
   type Selection,
 } from './threadShared';
-import type { ItemStatus, Thread, ThreadMessage, ThreadRun, ThreadToolCall } from './threadTypes';
+import type {
+  ItemStatus,
+  Thread,
+  ThreadMessage,
+  ThreadRun,
+  ThreadToolCall,
+  ThreadTurn,
+} from './threadTypes';
 
 export type Rows = Selection & {
   thread: Thread;
   matching: Matching;
   // What the timeline is zoomed to.
   scope?: Scope;
+  // What the filters alone leave in, whatever the zoom.
+  passing?: Matching;
+  // Widens the zoom to take in more of the thread.
+  onReach?: (items: Reachable[]) => void;
+  onClearFilters?: () => void;
   // Rows the reader has opened or closed; the rest follow their default.
   openRows: Record<string, boolean>;
   setOpenRow: (key: string, open: boolean) => void;
   getEventHref?: (eventId: string) => string;
   getThreadHref?: (threadKey: string) => string;
 };
+
+export type Reachable = ThreadRun | ThreadTurn | ThreadToolCall | ThreadMessage;
+
+// Says that something was left out here, and brings the nearest of it back.
+export function GapRow<T extends Reachable>({
+  gap: { where, hidden },
+  unit,
+  rows: { passing, onReach, onClearFilters },
+  together,
+  className,
+}: {
+  gap: Gap<T>;
+  unit: string;
+  rows: Pick<Rows, 'passing' | 'onReach' | 'onClearFilters'>;
+  // They ran side by side, so neither earlier nor later.
+  together?: boolean;
+  className?: string;
+}) {
+  // What the filters would hide anyway cannot be reached by zooming out.
+  const reachable = hidden.filter((item) => !passing || passing.has(item.key));
+  const zoomed = reachable.length > 0;
+  const count = zoomed ? reachable.length : hidden.length;
+  const things = `${unit}${count === 1 ? '' : 's'}`;
+  const nearest = where === 'after' ? reachable[0] : reachable[reachable.length - 1];
+  const label = !zoomed
+    ? `${count} ${things} hidden by filters`
+    : together
+    ? `${count} more in this turn`
+    : where === 'between'
+    ? `${count} ${things} in between`
+    : `${count} ${where === 'before' ? 'earlier' : 'later'} ${things}`;
+  return (
+    <button
+      type="button"
+      title={zoomed ? 'Zoom out to show the next one' : 'Clear filters'}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (!zoomed) onClearFilters?.();
+        else onReach?.(together || !nearest ? reachable : [nearest]);
+      }}
+      className={cn(
+        'text-muted hover:text-basis flex min-h-[32px] items-center gap-2 self-start rounded text-left text-xs',
+        focusRing,
+        className
+      )}
+    >
+      <AgentIcon
+        name="down"
+        className={cn(
+          'h-3 w-3',
+          (where === 'before' || together) && zoomed && !together && 'rotate-180'
+        )}
+      />
+      {label}
+    </button>
+  );
+}
 
 // The grey fill that bleeds 8px past a row, behind what it holds.
 const bleed =
@@ -320,7 +391,13 @@ function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: R
   const calls = turns.flatMap((turn) => turn.toolCalls);
   return (
     <div id={run.key} className={cn('[&+&]:border-t', hairline)}>
-      <Steps turnKey={run.key} calls={calls} depth={depth} rows={rows} />
+      <Steps
+        turnKey={run.key}
+        calls={calls}
+        all={turnsOf(run).flatMap((turn) => turn.toolCalls)}
+        depth={depth}
+        rows={rows}
+      />
       {turns.map((turn) =>
         turn.error || (calls.length === 0 && turn.text) ? (
           <div key={turn.key} id={turn.key} className="py-1.5 text-sm">
@@ -384,19 +461,43 @@ function GroupRow({
 function Steps({
   turnKey,
   calls,
+  all,
+  together,
   depth,
   rows,
 }: {
   turnKey: string;
   calls: ThreadToolCall[];
+  // The calls there are, for saying which are not shown.
+  all: ThreadToolCall[];
+  // All from one turn, which asks for its calls at once.
+  together?: boolean;
   depth: number;
   rows: Rows;
 }) {
   if (calls.length === 0) return null;
   const steps = stepsOf(calls);
+  const shown = new Set(calls.map((call) => call.key));
+  const gaps = withGaps(all, (call) => shown.has(call.key)).flatMap((entry) =>
+    'hidden' in entry ? [entry] : []
+  );
+  const gap = (where: Gap<ThreadToolCall>['where']) => {
+    const hidden = together
+      ? where === 'after'
+        ? gaps.flatMap((g) => g.hidden)
+        : []
+      : gaps.filter((g) => g.where === where).flatMap((g) => g.hidden);
+    return (
+      hidden.length > 0 && (
+        <GapRow gap={{ where, hidden }} unit="step" rows={rows} together={together} />
+      )
+    );
+  };
   return (
     // No rule above a row that follows a list of attempts, as designed.
     <div className="flex flex-col [&>[data-attempts]+*]:border-t-0">
+      {gap('before')}
+      {gap('between')}
       {steps.map((step, index) =>
         step.kind === 'call' ? (
           <ToolRow key={step.call.key} call={step.call} depth={depth} first={!index} rows={rows} />
@@ -411,6 +512,7 @@ function Steps({
           />
         )
       )}
+      {gap('after')}
     </div>
   );
 }
@@ -477,7 +579,9 @@ export function RunCard({
   onToggle: () => void;
 } & Rows) {
   const { selected, onSelect } = rows;
-  const items = visibleItems(run, rows.matching);
+  const items = visibleItems(run, rows.matching, !!rows.scope);
+  const shown = new Map<string, ThreadMessage | ThreadTurn>(items.map((item) => [item.key, item]));
+  const entries = withGaps(visibleItems(run, undefined), (item) => shown.has(item.key));
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
   const runError =
     run.error && inScope(rows, run) && !turnsOf(run).some((turn) => turn.error === run.error);
@@ -560,9 +664,21 @@ export function RunCard({
       </div>
       {!collapsed && (
         <div className="px-4 pt-4">
-          {items.map((item, index) => {
+          {entries.map((entry, index) => {
+            if ('hidden' in entry) {
+              return (
+                <GapRow
+                  key={`${entry.where}:${index}`}
+                  gap={entry}
+                  unit="turn"
+                  rows={rows}
+                  className={cn('mb-3 pl-2', entry.where === 'before' && '-mt-2')}
+                />
+              );
+            }
+            const item = shown.get(entry.item.key) ?? entry.item;
             // The rail runs on only while more is coming.
-            const last = index === items.length - 1 && !waiting;
+            const last = item === items[items.length - 1] && !waiting;
             const from = item.kind === 'message' ? sender(item).agent : undefined;
             return item.kind === 'message' ? (
               <Node
@@ -619,7 +735,14 @@ export function RunCard({
                   <p className="text-basis whitespace-pre-wrap break-words">{item.text}</p>
                 )}
                 {item.error && <ErrorText error={item.error} />}
-                <Steps turnKey={item.key} calls={item.toolCalls} depth={0} rows={rows} />
+                <Steps
+                  turnKey={item.key}
+                  calls={item.toolCalls}
+                  all={turnsOf(run).find((turn) => turn.key === item.key)?.toolCalls ?? []}
+                  together
+                  depth={0}
+                  rows={rows}
+                />
               </Node>
             );
           })}

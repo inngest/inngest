@@ -330,29 +330,54 @@ export function matchingKeys(
 export type Matching = Set<string> | undefined;
 
 // The turns of a run that pass the filters, each with only its matching calls.
-export function visibleTurns(run: ThreadRun, matching: Matching): ThreadTurn[] {
+export function visibleTurns(
+  run: ThreadRun,
+  matching: Matching,
+  // Whether a turn that is only there for its calls still says why it made them.
+  keepText = false
+): ThreadTurn[] {
   if (!matching) return turnsOf(run);
   return turnsOf(run).flatMap((turn) => {
     const toolCalls = turn.toolCalls.filter((call) => matching.has(call.key));
     const self = matching.has(turn.key);
     if (!self && toolCalls.length === 0) return [];
-    return [{ ...turn, text: self ? turn.text : '', toolCalls }];
+    return [{ ...turn, text: self || keepText ? turn.text : '', toolCalls }];
   });
 }
 
 // The messages and turns of a run that the filters leave in, in order.
 export function visibleItems(
   run: ThreadRun,
-  matching: Matching
+  matching: Matching,
+  keepText = false
 ): Array<ThreadMessage | ThreadTurn> {
   const messages = run.items.filter(
     (item): item is ThreadMessage =>
       item.kind === 'message' && (!matching || matching.has(item.key))
   );
-  return [...messages, ...visibleTurns(run, matching)].sort(
+  return [...messages, ...visibleTurns(run, matching, keepText)].sort(
     (a, b) =>
       (a.kind === 'message' ? a.at : a.startedAt) - (b.kind === 'message' ? b.at : b.startedAt)
   );
+}
+
+export type Gap<T> = { where: 'before' | 'between' | 'after'; hidden: T[] };
+
+// The list as shown, with a gap wherever something was left out.
+export function withGaps<T>(all: T[], isShown: (item: T) => boolean): Array<{ item: T } | Gap<T>> {
+  const out: Array<{ item: T } | Gap<T>> = [];
+  let hidden: T[] = [];
+  const flush = (where: Gap<T>['where']) => {
+    if (hidden.length > 0) out.push({ where, hidden });
+    hidden = [];
+  };
+  all.forEach((item) => {
+    if (!isShown(item)) return void hidden.push(item);
+    flush(out.length === 0 ? 'before' : 'between');
+    out.push({ item });
+  });
+  flush('after');
+  return out;
 }
 
 // One line of pretty-printed JSON, coloured with the editor theme's tokens.

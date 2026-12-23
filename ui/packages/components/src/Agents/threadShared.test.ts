@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { turnOutcome } from './threadShared';
+import { turnOutcome, withGaps } from './threadShared';
 import type { Thread, ThreadToolCall, ThreadTurn } from './threadTypes';
 
 const turn = (toolCalls: Partial<ThreadToolCall>[]) =>
@@ -21,5 +21,21 @@ describe('turnOutcome', () => {
       { status: 'FAILED', endedAt: 130, childRunIds: ['child'] },
     ] as Partial<ThreadToolCall>[];
     expect(turnOutcome(thread, turn(calls))).toEqual({ status: 'FAILED', ms: 900 });
+  });
+});
+
+describe('withGaps', () => {
+  const gaps = (shown: string) =>
+    withGaps([...'abcdef'], (item) => shown.includes(item)).map((entry) =>
+      'hidden' in entry ? `${entry.where}:${entry.hidden.join('')}` : entry.item
+    );
+
+  it('says what was left out, and where', () => {
+    expect(gaps('cd')).toEqual(['before:ab', 'c', 'd', 'after:ef']);
+    expect(gaps('af')).toEqual(['a', 'between:bcde', 'f']);
+  });
+
+  it('has none when all of it is shown', () => {
+    expect(gaps('abcdef')).toEqual([...'abcdef']);
   });
 });

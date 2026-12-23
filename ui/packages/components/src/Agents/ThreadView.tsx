@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
-import { EmptyMatches, RunCard } from './Conversation';
+import { EmptyMatches, GapRow, RunCard, type Reachable } from './Conversation';
 import { Details, findItem } from './DetailsPanel';
 import { Timeline } from './Timeline';
 import { runChain, type TimelineView } from './buildThread';
@@ -15,7 +15,7 @@ import {
   hairline,
   linkClass,
 } from './primitives';
-import { scopeOf } from './scope';
+import { rangeOf, scopeOf } from './scope';
 import {
   StatusLabel,
   errorSummary,
@@ -25,7 +25,9 @@ import {
   noFilters,
   pathTo,
   statusLabel,
+  turnOutcome,
   turnsOf,
+  withGaps,
   type Filters,
 } from './threadShared';
 import type { Thread } from './threadTypes';
@@ -103,9 +105,11 @@ export function ThreadView({
   useEffect(() => {
     const was = lastFocus.current;
     if (was === focus) return;
+    // Zoomed out from it a little, it is still the thing being looked at.
+    if (!focus && was && scope?.keys.has(was.replace(/:attempt:\d+$/, ''))) return;
     lastFocus.current = focus;
     setSelected((current) => focus ?? (current === was ? undefined : current));
-  }, [focus]);
+  }, [focus, scope]);
 
   useEffect(() => {
     if (!selected) return;
@@ -239,15 +243,24 @@ export function ThreadView({
     return new Set(keys ? all.filter((key) => keys.has(key)) : all);
   }, [thread, filters]);
   const shownRun = trail?.run.id ?? (view.mode === 'item' ? view.item.id : '');
+  // Zooms out until all of `items` is on screen too.
+  const reach = (items: Reachable[]) => {
+    if (!scope) return;
+    const spans = items.map((entry) => {
+      if (entry.kind === 'message') return { startedAt: entry.at, endedAt: entry.at };
+      if (entry.kind !== 'turn') return entry;
+      return { ...entry, endedAt: entry.startedAt + turnOutcome(thread, entry).ms };
+    });
+    controller.zoomRange(rangeOf(plan, spans, Date.now(), scope.range));
+  };
+  const gaps = { passing, onReach: reach, onClearFilters: () => setFilters(noFilters) };
   const showAll = () => {
     setFilters(noFilters);
     controller.reset();
   };
-  const topRuns = thread.runs.filter(
-    (run) =>
-      !run.parentRunId &&
-      (!filters.agent || run.agent === filters.agent) &&
-      (!matching || matching.has(run.key))
+  const rootRuns = thread.runs.filter((run) => !run.parentRunId);
+  const topRuns = rootRuns.filter(
+    (run) => (!filters.agent || run.agent === filters.agent) && (!matching || matching.has(run.key))
   );
   const calls = thread.runs.flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls));
   const isCollapsed = (id: string) => (scope ? zoomedRows[id] === false : collapsed.includes(id));
@@ -388,31 +401,47 @@ export function ThreadView({
             }
           >
             {topRuns.length === 0 && <EmptyMatches onClear={showAll} />}
-            {topRuns.map((run) => (
-              <RunCard
-                key={run.key}
-                run={run}
-                thread={thread}
-                matching={matching}
-                scope={scope}
-                collapsed={isCollapsed(run.id)}
-                onToggle={() =>
-                  scope
-                    ? setRow(run.id, isCollapsed(run.id))
-                    : setCollapsed((current) =>
-                        current.includes(run.id)
-                          ? current.filter((id) => id !== run.id)
-                          : [...current, run.id]
-                      )
+            {topRuns.length > 0 &&
+              withGaps(rootRuns, (run) => topRuns.includes(run)).map((entry, index) => {
+                if ('hidden' in entry) {
+                  return (
+                    <GapRow
+                      key={`${entry.where}:${index}`}
+                      gap={entry}
+                      unit="run"
+                      rows={gaps}
+                      className="ml-4"
+                    />
+                  );
                 }
-                selected={selected}
-                onSelect={onSelect}
-                openRows={scope ? zoomedRows : openRows}
-                setOpenRow={setRow}
-                getEventHref={getEventHref}
-                getThreadHref={getThreadHref}
-              />
-            ))}
+                const run = entry.item;
+                return (
+                  <RunCard
+                    key={run.key}
+                    run={run}
+                    thread={thread}
+                    matching={matching}
+                    scope={scope}
+                    {...gaps}
+                    collapsed={isCollapsed(run.id)}
+                    onToggle={() =>
+                      scope
+                        ? setRow(run.id, isCollapsed(run.id))
+                        : setCollapsed((current) =>
+                            current.includes(run.id)
+                              ? current.filter((id) => id !== run.id)
+                              : [...current, run.id]
+                          )
+                    }
+                    selected={selected}
+                    onSelect={onSelect}
+                    openRows={scope ? zoomedRows : openRows}
+                    setOpenRow={setRow}
+                    getEventHref={getEventHref}
+                    getThreadHref={getThreadHref}
+                  />
+                );
+              })}
           </Panel>
         </div>
       </div>
