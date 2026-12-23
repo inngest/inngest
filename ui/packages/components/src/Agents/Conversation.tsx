@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Link } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
 
@@ -406,9 +406,12 @@ function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: R
           </div>
         ) : null
       )}
-      {run.status === 'RUNNING' && inScope(rows, run) && !calls.some(isRunning) && (
+      <Closing
+        show={run.status === 'RUNNING' && inScope(rows, run) && !calls.some(isRunning)}
+        ease={run.status !== 'RUNNING'}
+      >
         <Working starting={run.queued} />
-      )}
+      </Closing>
     </div>
   );
 }
@@ -539,6 +542,44 @@ function Working({ starting }: { starting: boolean }) {
       {starting ? 'Starting...' : 'Running'}
     </div>
   );
+}
+
+// Keeps what is no longer wanted while it closes, so that the page does not
+// jump. Something taking its place does so at once, without `ease`.
+function Closing({
+  show,
+  ease,
+  children,
+}: {
+  show: boolean;
+  ease: boolean;
+  children: React.ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(show);
+  if (show && !open) setOpen(true);
+
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (show || !element) return;
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!ease || still || !element.animate) return setOpen(false);
+    const closing = element.animate(
+      [
+        { height: `${element.offsetHeight}px`, opacity: 1 },
+        { height: 0, opacity: 0 },
+      ],
+      { duration: 240, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'forwards' }
+    );
+    closing.onfinish = () => setOpen(false);
+    return () => closing.cancel();
+  }, [show, ease]);
+
+  return open ? (
+    <div ref={box} className="overflow-hidden">
+      {children}
+    </div>
+  ) : null;
 }
 
 // One entry on the run's rail: its tile, the line down to the next, and its body.
@@ -750,11 +791,11 @@ export function RunCard({
               </Node>
             );
           })}
-          {waiting && (
+          <Closing show={waiting} ease={run.status !== 'RUNNING'}>
             <div className="pb-4 pl-10">
               <Working starting={run.queued} />
             </div>
-          )}
+          </Closing>
           {runError && <ErrorText error={run.error!} className="pb-5 pl-10" />}
         </div>
       )}

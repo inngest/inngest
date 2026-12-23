@@ -244,9 +244,19 @@ export function ThreadView({
     pageHeight.current = page.current.offsetHeight;
   };
   const holdScroll = () => {
+    const column = scroller.current;
+    // A page getting shorter only ever cuts a reader off at its new end. Any
+    // other move is theirs, or the browser keeping what they read in place.
+    if (
+      column &&
+      (column.scrollTop > scrollTop.current ||
+        column.scrollTop < column.scrollHeight - column.clientHeight - 1)
+    ) {
+      scrollTop.current = column.scrollTop;
+    }
     const at = scrollTop.current;
     takeUpSlack();
-    if (scroller.current && scroller.current.scrollTop !== at) scroller.current.scrollTop = at;
+    if (column && column.scrollTop !== at) column.scrollTop = at;
   };
   useLayoutEffect(holdScroll);
   // The map's height eases into place after the page has been drawn.
@@ -488,7 +498,10 @@ export function ThreadView({
               <button
                 ref={toggleAllButton}
                 type="button"
-                className={cn('text-basis rounded font-medium', focusRing)}
+                className={cn(
+                  'text-basis shrink-0 whitespace-nowrap rounded font-medium',
+                  focusRing
+                )}
                 onClick={toggleAll}
               >
                 {allCollapsed ? 'Expand all runs' : 'Collapse all runs'}
