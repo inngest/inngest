@@ -79,6 +79,8 @@ type LabelPlace = {
   transform: string;
   maxWidth: number;
   align: 'items-start' | 'items-center' | 'items-end';
+  // What the counts have to fit in before they are stacked.
+  room?: number;
 };
 
 type Heading = { text: string; left: number; top: number; end: boolean };
@@ -175,6 +177,10 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
     }
   }
 
+  // Where the lines turn up and down, and the room between them.
+  const bend = 32 + (side - 50) * 0.4855;
+  const between = 2 * Math.floor(bend - 8);
+
   const after = (x: number, y: number): LabelPlace => ({
     left: x,
     top: y,
@@ -189,7 +195,8 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
           left: cx,
           top: cy + 40,
           transform: 'translateX(-50%)',
-          maxWidth: side * 2 - 64,
+          maxWidth: between,
+          room: between,
           align: 'items-center' as const,
         },
     helper: (y: number) =>
@@ -265,7 +272,6 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
     });
   }
 
-  const bend = 32 + (side - 50) * 0.4855;
   // Where a line meets a tile.
   const meets = (tile: Tile) =>
     tree || tile.x > cx ? tile.x - sizes[tile.role] / 2 : tile.x + sizes[tile.role] / 2;
@@ -404,21 +410,40 @@ function Stat({ label, value, bad }: { label: string; value: string; bad?: boole
 
 const separator = <span aria-hidden="true">{'\u00a0 | \u00a0'}</span>;
 
-function Metric({ tile, unit }: { tile: Tile; unit: string }) {
-  return (
-    <div className="text-muted max-w-full truncate text-xs leading-4">
+function Metric({ tile, unit, room }: { tile: Tile; unit: string; room?: number }) {
+  const parts = [
+    <span key="calls">
       {tile.calls.toLocaleString('en-US')} {singular(unit, tile.calls)}
-      {tile.failed > 0 && (
-        <>
-          {separator}
-          <span className="text-error">{tile.failed.toLocaleString('en-US')} failed</span>
-        </>
+    </span>,
+    tile.failed > 0 && (
+      <span key="failed" className="text-error">
+        {tile.failed.toLocaleString('en-US')} failed
+      </span>
+    ),
+    tile.running > 0 && <span key="running">{tile.running.toLocaleString('en-US')} running</span>,
+  ].filter((part): part is JSX.Element => Boolean(part));
+  const line = parts.map((part, i) => (
+    <Fragment key={part.key}>
+      {i > 0 && separator}
+      {part}
+    </Fragment>
+  ));
+  const measured = useRef<HTMLSpanElement>(null);
+  const [stacked, setStacked] = useState(false);
+  useLayoutEffect(() => {
+    setStacked(room !== undefined && (measured.current?.offsetWidth ?? 0) > room);
+  });
+  return (
+    <div className="text-muted relative max-w-full text-xs leading-4">
+      {room !== undefined && (
+        <span ref={measured} aria-hidden="true" className="invisible absolute w-max">
+          {line}
+        </span>
       )}
-      {tile.running > 0 && (
-        <>
-          {separator}
-          {tile.running.toLocaleString('en-US')} running
-        </>
+      {stacked ? (
+        <div className="flex flex-col items-center">{parts}</div>
+      ) : (
+        <div className="truncate">{line}</div>
       )}
     </div>
   );
@@ -733,7 +758,7 @@ export function AgentMap({
 
   const label = (tile: Tile) => {
     if (!layout || !width || tile.role === 'more' || !agent) return null;
-    const { align, ...style } = tile.label;
+    const { align, room, ...style } = tile.label;
     return (
       <div
         // A new one for each view, so that it fades in where it now belongs.
@@ -757,7 +782,7 @@ export function AgentMap({
         <span className="text-basis max-w-full truncate font-mono" title={tile.name}>
           {tile.name}
         </span>
-        <Metric tile={tile} unit={tile.role === 'centre' ? agent.unit : 'calls'} />
+        <Metric tile={tile} unit={tile.role === 'centre' ? agent.unit : 'calls'} room={room} />
       </div>
     );
   };
