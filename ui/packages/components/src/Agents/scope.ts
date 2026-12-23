@@ -1,6 +1,7 @@
 import {
   measureTimeline,
   timeLabel,
+  viewKey,
   type AxisWindow,
   type TimelinePlan,
   type TimelineView,
@@ -29,13 +30,17 @@ export function scopeOf(
   view: TimelineView,
   now = Date.now()
 ): Scope | undefined {
+  let scope: Omit<Scope, 'id'> | undefined;
   if (view.mode === 'item') {
-    return view.item.type === 'run'
-      ? runScope(thread, plan, view.item.id, now)
-      : blockScope(thread, plan, view.item.id, now);
+    scope =
+      view.item.type === 'run'
+        ? runScope(thread, plan, view.item.id, now)
+        : blockScope(thread, plan, view.item.id, now);
+  } else {
+    const range = rangeShown(view);
+    scope = range && rangeScope(thread, plan, range, now);
   }
-  const range = rangeShown(view);
-  return range && rangeScope(thread, plan, range, now);
+  return scope && { id: viewKey(view), ...scope };
 }
 
 // The stretch a view is about. Once slid away from the dragged range, what is on
@@ -52,7 +57,7 @@ function blockScope(
   plan: TimelinePlan,
   id: string,
   now: number
-): Scope | undefined {
+): Omit<Scope, 'id'> | undefined {
   const block =
     plan.blocks.find((b) => b.id === id) ??
     // It was waiting to start when picked and has a bar of its own since.
@@ -68,7 +73,6 @@ function blockScope(
   const retried = call.attempts.length > 1 && attempt < call.attempts.length;
   const focus = retried ? attemptKey(call, attempt) : call.key;
   return {
-    id: `block:${id}`,
     label: retried ? `${call.name}, attempt ${attempt + 1}` : call.name,
     keys: new Set([call.key]),
     focus,
@@ -82,7 +86,7 @@ function runScope(
   plan: TimelinePlan,
   runId: string,
   now: number
-): Scope | undefined {
+): Omit<Scope, 'id'> | undefined {
   const run = thread.runs.find((r) => r.id === runId);
   if (!run) return undefined;
   const keys = new Set<string>();
@@ -104,7 +108,6 @@ function runScope(
   if (call) keys.add(call.key);
   const focus = call?.key ?? run.key;
   return {
-    id: `run:${runId}`,
     label: call ? run.agent : `${run.agent} ${shortId(run.id)}`,
     keys,
     focus,
@@ -123,7 +126,12 @@ function startedBy(thread: Thread, run: ThreadRun): ThreadToolCall | undefined {
   );
 }
 
-function rangeScope(thread: Thread, plan: TimelinePlan, range: AxisWindow, now: number): Scope {
+function rangeScope(
+  thread: Thread,
+  plan: TimelinePlan,
+  range: AxisWindow,
+  now: number
+): Omit<Scope, 'id'> {
   const place = placer(plan, now);
   // Neighbours that only touch the edge of the range are not in it.
   const edge = (range[1] - range[0]) * 0.005;
@@ -154,7 +162,6 @@ function rangeScope(thread: Thread, plan: TimelinePlan, range: AxisWindow, now: 
     if (covers(end, end)) keys.add(run.key);
   }
   return {
-    id: `range:${range[0]}:${range[1]}`,
     label: `${timeLabel(range[0])} to ${timeLabel(range[1])}`,
     keys,
     range,

@@ -1013,7 +1013,8 @@ export type TimelineView =
   | { mode: 'all'; band?: AxisWindow }
   | { mode: 'item'; item: TimelineItem }
   // `item` is what was picked before sliding away: still named, no longer followed.
-  | { mode: 'range'; window: AxisWindow; band?: AxisWindow; item?: TimelineItem };
+  // `of` is the `viewKey` of the zoom it was slid from.
+  | { mode: 'range'; window: AxisWindow; band?: AxisWindow; item?: TimelineItem; of?: string };
 
 // The stretch of work a view shows now; none is the whole thread. `span` says
 // where an item currently starts and ends.
@@ -1039,7 +1040,15 @@ export function panView(
   const next = panBy(total, window, delta);
   if (Math.abs(next[0] - window[0]) < 1e-3 && Math.abs(next[1] - window[1]) < 1e-3) return view;
   const band = view.mode === 'range' ? view.band : undefined;
-  return { mode: 'range', window: next, band, item: view.mode === 'all' ? undefined : view.item };
+  const item = view.mode === 'all' ? undefined : view.item;
+  return { mode: 'range', window: next, band, item, of: viewKey(view) };
+}
+
+// Which zoom this is. Sliding it along does not make it another one.
+export function viewKey(view: TimelineView): string {
+  if (view.mode === 'item') return `${view.item.type}:${view.item.id}`;
+  if (view.mode === 'range' && view.of) return view.of;
+  return `range:${view.band?.join(':') ?? ''}`;
 }
 
 const sameSpan = (a?: AxisWindow, b?: AxisWindow) =>
