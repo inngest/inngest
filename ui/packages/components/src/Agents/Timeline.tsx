@@ -1,4 +1,4 @@
-import { Fragment, memo } from 'react';
+import { Fragment, memo, useLayoutEffect, useRef } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 import * as Portal from '@radix-ui/react-portal';
 
@@ -227,6 +227,15 @@ export function Timeline({
   const { els } = controller;
 
   const { view } = chrome;
+  const section = useRef<HTMLElement>(null);
+  const held = useRef<Element>();
+  // A button that has just been used up hands the keyboard to the breadcrumb.
+  // React sends no blur for what its own update disables, so `held` still has it.
+  useLayoutEffect(() => {
+    if (!held.current?.matches(':disabled')) return;
+    held.current = undefined;
+    section.current?.querySelector<HTMLElement>('nav button')?.focus({ preventScroll: true });
+  });
   const item = view.mode === 'all' ? undefined : view.item;
   const band = view.mode === 'item' ? undefined : rangeShown(view);
   const run = item?.type === 'run' ? thread.runs.find((r) => r.id === item.id) : undefined;
@@ -265,6 +274,9 @@ export function Timeline({
 
   return (
     <section
+      ref={section}
+      onFocus={(event) => (held.current = event.target)}
+      onBlur={() => (held.current = undefined)}
       aria-label="Timeline"
       className="bg-canvasSubtle rounded-xl px-1 pb-1"
       onKeyDown={(event) => {
