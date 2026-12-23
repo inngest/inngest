@@ -73,10 +73,47 @@ func TestApplyPurityQueueGroup(t *testing.T) {
 			"QueueGroup.ResetFromSnapshot",
 		},
 		Files: []string{
+			"part_group_control_codec.go",
+			"part_group_meta.go",
+			"part_state.go",
 			"queue_group.go",
 			"queue_group_control.go",
 			"queue_group_outbox.go",
 			"queue_group_snapshot.go",
+		},
+	})
+	if err != nil {
+		t.Fatalf("puritycheck: %v", err)
+	}
+	if len(findings) > 0 {
+		lines := make([]string, 0, len(findings))
+		for _, f := range findings {
+			lines = append(lines, f.String())
+		}
+		t.Errorf("%d sites let a node-local input reach replicated state:\n  %s", len(findings), strings.Join(lines, "\n  "))
+	}
+}
+
+// TestApplyPurityKVGroup checks that the replicated apply, rebuild, and
+// snapshot reset entry points of KVGroup (including shared partition-group
+// lifecycle/codec/metadata helpers) do not read the local clock, a local
+// counter, or a random source.
+func TestApplyPurityKVGroup(t *testing.T) {
+	findings, err := puritycheck.Run(puritycheck.Config{
+		Dir: ".",
+		Entries: []string{
+			"KVGroup.ApplyReplicated",
+			"KVGroup.ApplyReplicatedWithCommit",
+			"KVGroup.RebuildFromWAL",
+			"KVGroup.ResetFromSnapshot",
+		},
+		Files: []string{
+			"kv_group.go",
+			"kv_group_control.go",
+			"kv_group_snapshot.go",
+			"part_group_control_codec.go",
+			"part_group_meta.go",
+			"part_state.go",
 		},
 	})
 	if err != nil {

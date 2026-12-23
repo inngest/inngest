@@ -11,18 +11,21 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qgPartStage  Mutex[QueueGroupPartStage]
 		rtReclaim    Mutex[RuntimeReclaim]
 		rtApply      Mutex[RuntimeApply]
-		qgSnapImport RWMutex[QueueGroupSnapImport]
+		pgSnapImport RWMutex[PartGroupSnapImport]
 		qgPartGC     Mutex[QueueGroupPartGC]
 		kvQueue      Mutex[KVQueue]
 		qColdGate    Mutex[QueueColdGate]
 		qCommit      Mutex[QueueCommit]
-		qgStageOrder Mutex[QueueGroupStageOrder]
+		runSprig     Mutex[RunSprig]
+		pgStageOrder Mutex[PartGroupStageOrder]
 		rtStage      RWMutex[RuntimeStage]
-		qgCtrlApply  Mutex[QueueGroupControlApply]
-		qgOutbox     Mutex[QueueGroupOutbox]
-		qgMu         RWMutex[QueueGroupMu]
+		pgCtrlApply  Mutex[PartGroupControlApply]
+		pgOutbox     Mutex[PartGroupOutbox]
+		pgPartMig    Mutex[PartGroupPartMig]
+		pgApplyQ     Mutex[PartGroupApplyQ]
+		pgMu         RWMutex[PartGroupMu]
 		qgReadyPub   Mutex[QueueGroupReadyPublish]
-		qgPartMu     RWMutex[QueueGroupPartMu]
+		pgPartMu     RWMutex[PartGroupPartMu]
 		qTombLeaf    RWMutex[QueueTombLeaf]
 		qReadyBudget Mutex[QueueReadyBudget]
 		qReady       Mutex[QueueReady]
@@ -50,19 +53,23 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qgPartStage.Lock()
 	rtReclaim.Lock()
 	rtApply.Lock()
-	qgSnapImport.RLock()
+	pgSnapImport.RLock()
 	qgPartGC.Lock()
 	kvQueue.Lock()
 	qColdGate.Lock()
 	qCommit.Lock()
-	qgStageOrder.Lock()
-	// Band 2 sits inside both engines (below KVQueue and QueueCommit) and above QueueGroupControlApply.
+	runSprig.Lock()
+	pgStageOrder.Lock()
+	// Band 2 sits inside all engines (below KVQueue, QueueCommit, RunSprig, and
+	// PartGroupStageOrder) and above PartGroupControlApply.
 	rtStage.RLock()
-	qgCtrlApply.Lock()
-	qgOutbox.Lock()
-	qgMu.RLock()
+	pgCtrlApply.Lock()
+	pgOutbox.Lock()
+	pgPartMig.Lock()
+	pgApplyQ.Lock()
+	pgMu.RLock()
 	qgReadyPub.Lock()
-	qgPartMu.RLock()
+	pgPartMu.RLock()
 	qTombLeaf.RLock()
 	qReadyBudget.Lock()
 	qReady.Lock()
@@ -103,18 +110,21 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReady.Unlock()
 	qReadyBudget.Unlock()
 	qTombLeaf.RUnlock()
-	qgPartMu.RUnlock()
+	pgPartMu.RUnlock()
 	qgReadyPub.Unlock()
-	qgMu.RUnlock()
-	qgOutbox.Unlock()
-	qgCtrlApply.Unlock()
+	pgMu.RUnlock()
+	pgApplyQ.Unlock()
+	pgPartMig.Unlock()
+	pgOutbox.Unlock()
+	pgCtrlApply.Unlock()
 	rtStage.RUnlock()
-	qgStageOrder.Unlock()
+	pgStageOrder.Unlock()
+	runSprig.Unlock()
 	qCommit.Unlock()
 	qColdGate.Unlock()
 	kvQueue.Unlock()
 	qgPartGC.Unlock()
-	qgSnapImport.RUnlock()
+	pgSnapImport.RUnlock()
 	rtApply.Unlock()
 	rtReclaim.Unlock()
 	qgPartStage.Unlock()
@@ -187,12 +197,12 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		mustPanic(t, qReadyBudget.Lock, "lock order", "QueueReadyBudget", "QueueReady")
 	})
 
-	t.Run("QueueGroupReadyPublish_after_QueueGroupPartMu", func(t *testing.T) {
+	t.Run("QueueGroupReadyPublish_after_PartGroupPartMu", func(t *testing.T) {
 		var qgReadyPub Mutex[QueueGroupReadyPublish]
-		var qgPartMu RWMutex[QueueGroupPartMu]
-		qgPartMu.RLock()
-		defer qgPartMu.RUnlock()
-		mustPanic(t, qgReadyPub.Lock, "lock order", "QueueGroupReadyPublish", "QueueGroupPartMu")
+		var pgPartMu RWMutex[PartGroupPartMu]
+		pgPartMu.RLock()
+		defer pgPartMu.RUnlock()
+		mustPanic(t, qgReadyPub.Lock, "lock order", "QueueGroupReadyPublish", "PartGroupPartMu")
 	})
 
 	t.Run("QueueGroupReadyPublish_after_QueueReady", func(t *testing.T) {
@@ -299,20 +309,20 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		mustPanic(t, qgPartStage.Lock, "lock order", "QueueGroupPartStage", "RuntimeApply")
 	})
 
-	t.Run("QueueGroupOutbox_before_RuntimeStage", func(t *testing.T) {
+	t.Run("PartGroupOutbox_before_RuntimeStage", func(t *testing.T) {
 		var rtStage RWMutex[RuntimeStage]
-		var qgOutbox Mutex[QueueGroupOutbox]
-		qgOutbox.Lock()
-		defer qgOutbox.Unlock()
-		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "QueueGroupOutbox")
+		var pgOutbox Mutex[PartGroupOutbox]
+		pgOutbox.Lock()
+		defer pgOutbox.Unlock()
+		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "PartGroupOutbox")
 	})
 
-	t.Run("QueueGroupPartGC_before_QueueGroupSnapImport", func(t *testing.T) {
-		var qgSnapImport RWMutex[QueueGroupSnapImport]
+	t.Run("QueueGroupPartGC_before_PartGroupSnapImport", func(t *testing.T) {
+		var pgSnapImport RWMutex[PartGroupSnapImport]
 		var qgPartGC Mutex[QueueGroupPartGC]
 		qgPartGC.Lock()
 		defer qgPartGC.Unlock()
-		mustPanic(t, qgSnapImport.RLock, "lock order", "QueueGroupSnapImport", "QueueGroupPartGC")
+		mustPanic(t, pgSnapImport.RLock, "lock order", "PartGroupSnapImport", "QueueGroupPartGC")
 	})
 
 	t.Run("ColdStoreWrite_before_QueueGroupPartGC", func(t *testing.T) {
@@ -321,5 +331,105 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		csWrite.Lock()
 		defer csWrite.Unlock()
 		mustPanic(t, qgPartGC.Lock, "lock order", "QueueGroupPartGC", "ColdStoreWrite")
+	})
+}
+
+func TestPartGroupUnifiedRanksOrder(t *testing.T) {
+	// Verify valid chain for KVGroup, QueueGroup, and future RunGroup:
+	// RunSprig < PartGroupStageOrder < RuntimeStage < PartGroupControlApply <
+	// PartGroupOutbox < PartGroupPartMig < PartGroupApplyQ < PartGroupMu < PartGroupPartMu.
+	var (
+		runSprig     Mutex[RunSprig]
+		pgStageOrder Mutex[PartGroupStageOrder]
+		rtStage      RWMutex[RuntimeStage]
+		pgCtrlApply  Mutex[PartGroupControlApply]
+		pgOutbox     Mutex[PartGroupOutbox]
+		pgPartMig    Mutex[PartGroupPartMig]
+		pgApplyQ     Mutex[PartGroupApplyQ]
+		pgMu         RWMutex[PartGroupMu]
+		pgPartMu     RWMutex[PartGroupPartMu]
+	)
+	runSprig.Lock()
+	pgStageOrder.Lock()
+	rtStage.RLock()
+	pgCtrlApply.Lock()
+	pgOutbox.Lock()
+	pgPartMig.Lock()
+	pgApplyQ.Lock()
+	pgMu.RLock()
+	pgPartMu.RLock()
+
+	pgPartMu.RUnlock()
+	pgMu.RUnlock()
+	pgApplyQ.Unlock()
+	pgPartMig.Unlock()
+	pgOutbox.Unlock()
+	pgCtrlApply.Unlock()
+	rtStage.RUnlock()
+	pgStageOrder.Unlock()
+	runSprig.Unlock()
+
+	t.Run("PartGroupStageOrder_before_RunSprig", func(t *testing.T) {
+		var runSprig Mutex[RunSprig]
+		var pgStageOrder Mutex[PartGroupStageOrder]
+		pgStageOrder.Lock()
+		defer pgStageOrder.Unlock()
+		mustPanic(t, runSprig.Lock, "lock order", "RunSprig", "PartGroupStageOrder")
+	})
+
+	t.Run("RuntimeStage_before_PartGroupStageOrder", func(t *testing.T) {
+		var pgStageOrder Mutex[PartGroupStageOrder]
+		var rtStage RWMutex[RuntimeStage]
+		rtStage.Lock()
+		defer rtStage.Unlock()
+		mustPanic(t, pgStageOrder.Lock, "lock order", "PartGroupStageOrder", "RuntimeStage")
+	})
+
+	t.Run("PartGroupControlApply_before_RuntimeStage", func(t *testing.T) {
+		var rtStage RWMutex[RuntimeStage]
+		var pgCtrlApply Mutex[PartGroupControlApply]
+		pgCtrlApply.Lock()
+		defer pgCtrlApply.Unlock()
+		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "PartGroupControlApply")
+	})
+
+	t.Run("PartGroupPartMu_before_PartGroupMu", func(t *testing.T) {
+		var pgMu RWMutex[PartGroupMu]
+		var pgPartMu RWMutex[PartGroupPartMu]
+		pgPartMu.RLock()
+		defer pgPartMu.RUnlock()
+		mustPanic(t, pgMu.RLock, "lock order", "PartGroupMu", "PartGroupPartMu")
+	})
+
+	t.Run("PartGroupMu_before_PartGroupApplyQ", func(t *testing.T) {
+		var pgApplyQ Mutex[PartGroupApplyQ]
+		var pgMu RWMutex[PartGroupMu]
+		pgMu.RLock()
+		defer pgMu.RUnlock()
+		mustPanic(t, pgApplyQ.Lock, "lock order", "PartGroupApplyQ", "PartGroupMu")
+	})
+
+	t.Run("PartGroupApplyQ_before_PartGroupPartMig", func(t *testing.T) {
+		var pgPartMig Mutex[PartGroupPartMig]
+		var pgApplyQ Mutex[PartGroupApplyQ]
+		pgApplyQ.Lock()
+		defer pgApplyQ.Unlock()
+		mustPanic(t, pgPartMig.Lock, "lock order", "PartGroupPartMig", "PartGroupApplyQ")
+	})
+
+	t.Run("PartGroupPartMig_before_PartGroupOutbox", func(t *testing.T) {
+		var pgOutbox Mutex[PartGroupOutbox]
+		var pgPartMig Mutex[PartGroupPartMig]
+		pgPartMig.Lock()
+		defer pgPartMig.Unlock()
+		mustPanic(t, pgOutbox.Lock, "lock order", "PartGroupOutbox", "PartGroupPartMig")
+	})
+
+	t.Run("PartGroupOutbox_before_PartGroupControlApply", func(t *testing.T) {
+		var pgCtrlApply Mutex[PartGroupControlApply]
+		var pgOutbox Mutex[PartGroupOutbox]
+		pgOutbox.Lock()
+		defer pgOutbox.Unlock()
+		mustPanic(t, pgCtrlApply.Lock, "lock order", "PartGroupControlApply", "PartGroupOutbox")
 	})
 }

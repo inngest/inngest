@@ -452,7 +452,7 @@ func decodeKVWALRecordPayload(rec wal.Record) ([]byte, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		if isKVPartControlPayload(env.Payload) {
+		if isPartControlPayload(env.Payload) {
 			return nil, false, nil
 		}
 		return env.Payload, true, nil

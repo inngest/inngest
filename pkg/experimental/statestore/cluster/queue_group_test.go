@@ -3587,7 +3587,7 @@ func TestQueueGroupScrubColdSegmentsDetectsCorruptionAndNodeSharedResources(t *t
 }
 
 func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) {
-	p := &queueGroupPartition{partID: 701}
+	p := &queueGroupPartition{partLifecycleState: partLifecycleState{partID: 701}}
 	ptr := makeTestPtr(201, 1)
 	ikSurvive := stqueue.HashItemID([]byte("survive-lsn-5"))
 	ikTrunc := stqueue.HashItemID([]byte("trunc-lsn-9"))
@@ -3689,7 +3689,7 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 }
 
 func TestReviewTruncationAfterReusedLSN(t *testing.T) {
-	p := &queueGroupPartition{partID: 701}
+	p := &queueGroupPartition{partLifecycleState: partLifecycleState{partID: 701}}
 	ptr := makeTestPtr(201, 1)
 	key := stqueue.HashItemID([]byte("surviving"))
 	p.truncateStagedItemKeysAfter(10)

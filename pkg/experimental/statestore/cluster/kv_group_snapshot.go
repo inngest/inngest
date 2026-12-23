@@ -927,22 +927,7 @@ func (g *KVGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN ui
 }
 
 func (g *KVGroup) sortedPartitionsSnapshot() []*kvGroupPartition {
-	g.mu.RLock()
-	out := make([]*kvGroupPartition, 0, len(g.partitions))
-	for _, p := range g.partitions {
-		out = append(out, p)
-	}
-	g.mu.RUnlock()
-	slices.SortFunc(out, func(a, b *kvGroupPartition) int {
-		if a.partID < b.partID {
-			return -1
-		}
-		if a.partID > b.partID {
-			return 1
-		}
-		return 0
-	})
-	return out
+	return g.sortedSnapshot()
 }
 
 const (

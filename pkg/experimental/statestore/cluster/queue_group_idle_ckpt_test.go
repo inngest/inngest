@@ -251,8 +251,8 @@ func TestQueueGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 				ctx.freeze = func() {
 					// a follower applies this record without a checkpoint.
 					seq := qg.partition(a).currentLastSeq()
-					_, err := qg.stageAndCommitControlOp(t.Context(), a, 2, seq, qPartControlOp{
-						op:          qPartOpFreeze,
+					_, _, err := qg.stageAndCommitControlOp(t.Context(), a, 2, seq, partControlOp{
+						op:          partOpFreeze,
 						frozenEpoch: 2,
 						frozenAtSeq: seq,
 					})

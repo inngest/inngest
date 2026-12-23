@@ -170,11 +170,6 @@ type QueueGroupConfig struct {
 	OutboxRegistry       *outbox.DestRegistry
 }
 
-type qPartReadToken struct {
-	epoch    partition.OwnershipEpoch
-	stateGen uint64
-}
-
 type qGroupApplyKind uint8
 
 const (
@@ -188,7 +183,7 @@ type queueGroupApplyEntry struct {
 	partID           partition.PartitionID
 	kind             qGroupApplyKind
 	skip             bool
-	ctrl             qPartControlOp
+	ctrl             partControlOp
 	env              partition.MutationEnvelope
 	lastPartSeq      partition.PartitionSeq
 	payloadBytes     int32
@@ -209,7 +204,8 @@ type stagedItemKeyEntry struct {
 }
 
 type queueGroupPartition struct {
-	partID       partition.PartitionID
+	partLifecycleState
+
 	group        *QueueGroup
 	pebbleHandle *pebblepool.PartitionHandle
 	memHandle    *pebblepool.MemPartitionHandle
@@ -251,7 +247,7 @@ type queueGroupPartition struct {
 
 	// outboxMu guards outboxStaging and outboxStagedResetGen. Leaf lock; never
 	// held across WAL or Pebble I/O.
-	outboxMu             lockrank.Mutex[lockrank.QueueGroupOutbox]
+	outboxMu             lockrank.Mutex[lockrank.PartGroupOutbox]
 	outboxStaging        *outbox.StagingQueue
 	outboxStagedResetGen uint64
 
@@ -307,35 +303,9 @@ type queueGroupPartition struct {
 	partWakeMu sync.Mutex
 	partWakeCh chan struct{}
 
-	// mu guards partition lifecycle, fencing, epoch, watermarks, and migration state.
-	// Lock hierarchy: QueueGroupMu -> QueueGroupPartMu.
-	// Never held across WAL I/O, Pebble I/O, or queuev2 calls.
-	mu lockrank.RWMutex[lockrank.QueueGroupPartMu]
-
-	localEpoch       partition.OwnershipEpoch
-	epochControlLSN  uint64
-	active           bool
-	cpActivatedEpoch partition.OwnershipEpoch
-	reclaimFencing   bool
-	reclaimed        bool
-
-	freezeFencing    bool
-	freezeInProgress bool
-	frozen           bool
-	frozenEpoch      partition.OwnershipEpoch
-	frozenAtSeq      partition.PartitionSeq
-
-	snapInstalled    bool
-	snapEpoch        partition.OwnershipEpoch
-	snapSeq          partition.PartitionSeq
-	stagingTargetGen uint64
-	snapDigest       uint64
-	coldLogDigest    uint64
-	recovering       bool
-
-	// Watermarks guarded by mu.
+	// Queue-specific watermarks and recovery state guarded by p.mu (PartGroupPartMu).
+	recovering                bool
 	lastStagedPartSeq         partition.PartitionSeq
-	committedSeq              partition.PartitionSeq
 	appliedPartSeq            partition.PartitionSeq
 	qv2SeqFloor               partition.PartitionSeq
 	ckptGroupLSN              uint64
@@ -343,71 +313,14 @@ type queueGroupPartition struct {
 	lastAppliedGroupLSN       uint64
 	minUncheckpointedGroupLSN uint64
 
-	inFlightWrites int
-	writeDrainCh   chan struct{}
-
-	retired  atomic.Bool
-	stateGen atomic.Uint64
-
 	// Periodic runtime replica digest emission state (lock-free atomics for
 	// O(1) idle checks in runQueueGroupLeaderTick).
 	lastDigestEmitMS            atomic.Int64
 	lastEmittedDigestAppliedSeq atomic.Uint64
 }
 
-func (p *queueGroupPartition) beginWrite(reqEpoch partition.OwnershipEpoch) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.reclaimed || p.reclaimFencing {
-		return ErrPartReclaimed
-	}
-	if p.freezeFencing || p.frozen {
-		return ErrPartFrozen
-	}
-	if !p.active || !p.localEpoch.Valid() {
-		return ErrPartFutureEpoch
-	}
-	if err := mapPartEpochErr(partition.ValidateOwner(reqEpoch, p.localEpoch)); err != nil {
-		return err
-	}
-	if p.cpActivatedEpoch < p.localEpoch {
-		return ErrPartFutureEpoch
-	}
-	p.inFlightWrites++
-	return nil
-}
-
-func (p *queueGroupPartition) endWrite() {
-	p.mu.Lock()
-	p.inFlightWrites--
-	if p.inFlightWrites <= 0 {
-		p.inFlightWrites = 0
-		if p.writeDrainCh != nil {
-			close(p.writeDrainCh)
-			p.writeDrainCh = nil
-		}
-	}
-	p.mu.Unlock()
-}
-
-func (p *queueGroupPartition) waitInFlightWritesContext(ctx context.Context) error {
-	for {
-		p.mu.Lock()
-		if p.inFlightWrites <= 0 {
-			p.mu.Unlock()
-			return nil
-		}
-		if p.writeDrainCh == nil {
-			p.writeDrainCh = make(chan struct{})
-		}
-		ch := p.writeDrainCh
-		p.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return contextCauseOrErr(ctx)
-		}
-	}
+func (p *queueGroupPartition) lifecycleState() *partLifecycleState {
+	return &p.partLifecycleState
 }
 
 func (p *queueGroupPartition) lookupStagedItemKey(itemKey stqueue.ItemKey) (stagedItemKeyEntry, bool) {
@@ -814,29 +727,6 @@ func (p *queueGroupPartition) clearStagedItemKeys() {
 	p.stagedKeysMu.Unlock()
 }
 
-// CheckReadStillValid verifies that this partition was not frozen, reclaimed,
-// deactivated, or epoch-bumped while a linearizable read was executing.
-func (p *queueGroupPartition) CheckReadStillValid(tok qPartReadToken) error {
-	if p == nil {
-		return ErrPartNotFound
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.reclaimed || p.reclaimFencing {
-		return ErrPartReclaimed
-	}
-	if p.freezeFencing || p.frozen {
-		return ErrPartFrozen
-	}
-	if !p.active || !p.localEpoch.Valid() || p.cpActivatedEpoch < p.localEpoch {
-		return ErrPartFutureEpoch
-	}
-	if p.localEpoch != tok.epoch || p.stateGen.Load() != tok.stateGen {
-		return ErrPartStaleEpoch
-	}
-	return nil
-}
-
 func (p *queueGroupPartition) poolMeta() pebblepool.PartitionMeta {
 	if p.pebbleHandle != nil {
 		return p.pebbleHandle.Meta()
@@ -1056,40 +946,18 @@ type QueueGroup struct {
 	engAdapter *queueGroupEngine
 	staging    *queueGroupStaging
 
-	// snapImportMu serializes group catchup snapshot exports (RLock in
-	// PinSnapshotWithHandle) against live partition snapshot imports (Lock in
-	// InstallPartitionSnapshotChunk / StagePartitionSnapshotChunk) strictly
-	// above QueueColdGate/QueueCommit and RuntimeApplyState.
-	snapImportMu lockrank.RWMutex[lockrank.QueueGroupSnapImport]
+	partGroupMeta[*queueGroupPartition]
 
-	// mu guards partitions, reclaimedBelow, cpActivatedEpochs, cpKnownEpochs, and partOpLocks.
-	// Never held across QueueCommit, Pebble, coldlog, or WAL I/O.
-	mu                lockrank.RWMutex[lockrank.QueueGroupMu]
-	partitions        map[partition.PartitionID]*queueGroupPartition
+	// Queue-specific state guarded by g.mu (PartGroupMu).
 	priorityParts     atomic.Pointer[[]*queueengine.Partition]
-	reclaimedBelow    map[partition.PartitionID]partition.OwnershipEpoch
-	cpActivatedEpochs map[partition.PartitionID]partition.OwnershipEpoch
-	cpKnownEpochs     map[partition.PartitionID]partition.OwnershipEpoch
-	partOpLocks       map[partition.PartitionID]*sync.Mutex
 	knownColdLogParts map[partition.PartitionID]struct{}
 	openingParts      map[partition.PartitionID]int
 	removingPartDirs  map[partition.PartitionID]chan struct{}
 	coldFSByStore     map[*coldlog.Store]*coldReadCountingFS
 	reclaimDirSeq     atomic.Uint64
 
-	// stageOrderMu serializes primary rt.Stage + enqueueApplyEntry across
-	// sibling partitions so applyQueue stays in strict ascending GroupLSN order.
-	// Lock order: QueueGroupStageOrder -> RuntimeStage.
-	stageOrderMu lockrank.Mutex[lockrank.QueueGroupStageOrder]
-
-	// controlApplyMu serializes applyCommittedControlUpTo so concurrent
-	// AdvanceCommit (under RuntimeStage) and Apply (under RuntimeApply) callers
-	// execute in-memory control transitions in strict ascending GroupLSN order.
-	// Lock order: RuntimeApply / RuntimeStage -> QueueGroupControlApply -> QueueGroupApplyQ -> QueueGroupMu -> QueueGroupPartMu.
-	controlApplyMu lockrank.Mutex[lockrank.QueueGroupControlApply]
-
 	// applyQMu guards applyQueue, applyQueueBytes, pendingApplyByPart, and lastStagedLSN.
-	applyQMu           lockrank.Mutex[lockrank.QueueGroupApplyQ]
+	applyQMu           lockrank.Mutex[lockrank.PartGroupApplyQ]
 	applyQueue         []queueGroupApplyEntry
 	applyQueueBytes    int64
 	pendingApplyByPart map[partition.PartitionID]int
@@ -1116,7 +984,7 @@ type QueueGroup struct {
 	memSnapMu sync.Mutex
 
 	// Per-partition live migration session state.
-	partMigMu         lockrank.Mutex[lockrank.QueueGroupPartMig]
+	partMigMu         lockrank.Mutex[lockrank.PartGroupPartMig]
 	snapIDSalt        uint64
 	nextPartSnapID    uint64
 	partSnapReads     map[uint64]*qPartSnapReadSession
@@ -1133,6 +1001,7 @@ type QueueGroup struct {
 	beforeGroupSnapExportScanHook   atomic.Pointer[func()]
 	beforePartImportFinishHook      atomic.Pointer[func() error]
 	beforeDeferredColdLogRemoveHook atomic.Pointer[func(partID partition.PartitionID)]
+	beforeControlRollbackHook       atomic.Pointer[func()]
 
 	statsMu            sync.Mutex
 	lastApplyErr       error
@@ -1328,14 +1197,10 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		primaryCh:          primaryCh,
 		ptrToPart:          make(map[stqueue.PointerKey]partition.PartitionID),
 		nonceFlight:        make(map[queueengine.ClaimWorkNonceKey]chan struct{}),
-		partitions:         make(map[partition.PartitionID]*queueGroupPartition),
-		reclaimedBelow:     make(map[partition.PartitionID]partition.OwnershipEpoch),
-		cpActivatedEpochs:  make(map[partition.PartitionID]partition.OwnershipEpoch),
-		cpKnownEpochs:      make(map[partition.PartitionID]partition.OwnershipEpoch),
-		partOpLocks:        make(map[partition.PartitionID]*sync.Mutex),
+		partGroupMeta:      newPartGroupMeta[*queueGroupPartition](),
 		knownColdLogParts:  make(map[partition.PartitionID]struct{}),
 		pendingApplyByPart: make(map[partition.PartitionID]int),
-		snapIDSalt:         nextKVGroupSnapIDSalt(),
+		snapIDSalt:         nextPartSnapIDSalt(),
 		scrubInterval:      scrubInterval,
 		scrubBudgetBytes:   scrubBudget,
 	}
@@ -3180,137 +3045,23 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 // -----------------------------------------------------------------------------
 
 func (g *QueueGroup) partition(partID partition.PartitionID) *queueGroupPartition {
-	g.mu.RLock()
-	p := g.partitions[partID]
-	g.mu.RUnlock()
+	p, _ := g.get(partID)
 	return p
 }
 
 func (g *QueueGroup) sortedPartitionsSnapshot() []*queueGroupPartition {
-	g.mu.RLock()
-	out := make([]*queueGroupPartition, 0, len(g.partitions))
-	for _, p := range g.partitions {
-		out = append(out, p)
-	}
-	g.mu.RUnlock()
-	slices.SortFunc(out, func(a, b *queueGroupPartition) int {
-		if a.partID < b.partID {
-			return -1
-		}
-		if a.partID > b.partID {
-			return 1
-		}
-		return 0
-	})
-	return out
-}
-
-func (g *QueueGroup) migMuFor(partID partition.PartitionID) *sync.Mutex {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.partOpLocks == nil {
-		g.partOpLocks = make(map[partition.PartitionID]*sync.Mutex)
-	}
-	m := g.partOpLocks[partID]
-	if m == nil {
-		m = &sync.Mutex{}
-		g.partOpLocks[partID] = m
-	}
-	return m
-}
-
-func (g *QueueGroup) reclaimedBelowFor(partID partition.PartitionID) partition.OwnershipEpoch {
-	g.mu.RLock()
-	ep := g.reclaimedBelow[partID]
-	g.mu.RUnlock()
-	return ep
-}
-
-func (g *QueueGroup) recordReclaimedBelow(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
-	if !partID.Valid() || !epoch.Valid() {
-		return
-	}
-	g.mu.Lock()
-	if g.reclaimedBelow == nil {
-		g.reclaimedBelow = make(map[partition.PartitionID]partition.OwnershipEpoch)
-	}
-	if epoch > g.reclaimedBelow[partID] {
-		g.reclaimedBelow[partID] = epoch
-	}
-	g.mu.Unlock()
-}
-
-func (g *QueueGroup) cpActivatedEpochFor(partID partition.PartitionID) partition.OwnershipEpoch {
-	g.mu.RLock()
-	ep := g.cpActivatedEpochs[partID]
-	g.mu.RUnlock()
-	return ep
-}
-
-func (g *QueueGroup) recordCPActivatedEpoch(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
-	if !partID.Valid() || !epoch.Valid() {
-		return
-	}
-	g.mu.Lock()
-	if g.cpActivatedEpochs == nil {
-		g.cpActivatedEpochs = make(map[partition.PartitionID]partition.OwnershipEpoch)
-	}
-	if epoch > g.cpActivatedEpochs[partID] {
-		g.cpActivatedEpochs[partID] = epoch
-	}
-	g.mu.Unlock()
-}
-
-func (g *QueueGroup) clearCPActivatedEpoch(partID partition.PartitionID) {
-	g.mu.Lock()
-	delete(g.cpActivatedEpochs, partID)
-	g.mu.Unlock()
-}
-
-func (g *QueueGroup) cpKnownEpochFor(partID partition.PartitionID) partition.OwnershipEpoch {
-	g.mu.RLock()
-	ep := g.cpKnownEpochs[partID]
-	g.mu.RUnlock()
-	return ep
-}
-
-func (g *QueueGroup) recordCPKnownEpoch(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
-	if !partID.Valid() || !epoch.Valid() {
-		return
-	}
-	g.mu.Lock()
-	if g.cpKnownEpochs == nil {
-		g.cpKnownEpochs = make(map[partition.PartitionID]partition.OwnershipEpoch)
-	}
-	if epoch > g.cpKnownEpochs[partID] {
-		g.cpKnownEpochs[partID] = epoch
-	}
-	g.mu.Unlock()
+	return g.sortedSnapshot()
 }
 
 // MarkCPActivated records that the control plane has durably committed
 // OwnerActivated == true for (partID, epoch) on this group.
 func (g *QueueGroup) MarkCPActivated(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
-	if !partID.Valid() || !epoch.Valid() {
-		return
-	}
-	g.recordCPKnownEpoch(partID, epoch)
-	g.recordCPActivatedEpoch(partID, epoch)
-	if p := g.partition(partID); p != nil {
-		activatedNow := false
-		p.mu.Lock()
-		if !p.reclaimed && epoch > p.cpActivatedEpoch {
-			p.cpActivatedEpoch = epoch
-			p.stateGen.Add(1)
-			activatedNow = p.active && !p.frozen && !p.freezeFencing
-		}
-		p.mu.Unlock()
-		if activatedNow {
-			g.refreshPriorityParts()
-			p.signalWake()
-			if g.Role() == queueengine.RolePrimary && g.rt != nil && !g.rt.Fenced() {
-				g.syncPartitionReadyIntoHub(p)
-			}
+	p, ok, activatedNow := g.partGroupMeta.markCPActivated(partID, epoch, (*queueGroupPartition).lifecycleState)
+	if ok && activatedNow {
+		g.refreshPriorityParts()
+		p.signalWake()
+		if g.Role() == queueengine.RolePrimary && g.rt != nil && !g.rt.Fenced() {
+			g.syncPartitionReadyIntoHub(p)
 		}
 	}
 }
@@ -3352,31 +3103,12 @@ func (g *QueueGroup) partitionForAccessContext(
 			return nil, qPartReadToken{}, contextCauseOrErr(ctx)
 		}
 		part.mu.RLock()
-		if part.reclaimed || part.reclaimFencing {
-			part.mu.RUnlock()
-			return nil, qPartReadToken{}, ErrPartReclaimed
-		}
-		if part.freezeFencing || part.frozen {
-			part.mu.RUnlock()
-			return nil, qPartReadToken{}, ErrPartFrozen
-		}
-		if !part.active || !part.localEpoch.Valid() {
-			part.mu.RUnlock()
-			return nil, qPartReadToken{}, ErrPartFutureEpoch
-		}
-		if err := mapPartEpochErr(partition.ValidateOwner(reqEpoch, part.localEpoch)); err != nil {
+		tok, err := part.checkAccessLocked(reqEpoch)
+		if err != nil {
 			part.mu.RUnlock()
 			return nil, qPartReadToken{}, err
 		}
-		if part.cpActivatedEpoch < part.localEpoch {
-			part.mu.RUnlock()
-			return nil, qPartReadToken{}, ErrPartFutureEpoch
-		}
 		engineBehind := part.qv2 != nil && part.qv2.OwnershipEpoch() < part.localEpoch
-		tok := qPartReadToken{
-			epoch:    part.localEpoch,
-			stateGen: part.stateGen.Load(),
-		}
 		part.mu.RUnlock()
 		if engineBehind && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() && !g.rt.Wiping() {
 			if err := g.ensureEngineEpochReady(ctx, part); err != nil {
@@ -3396,163 +3128,35 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 		return nil
 	}
 	err := g.rt.WithEnginePinned(false, func(shard.Engine) error {
-		hasQueuePartitions := false
-		for _, row := range tbl.Partitions {
-			if row.Kind == ShardKindQueue {
-				hasQueuePartitions = true
-				if row.OwnershipEpoch.Valid() {
-					g.recordCPKnownEpoch(row.PartitionID, row.OwnershipEpoch)
-				}
-			}
-		}
-		if !hasQueuePartitions {
-			// Routing tables without explicit ShardKindQueue PartitionRows host one
-			// default logical partition per QueueGroup (using defaultQueuePartitionIDForGroup).
-			if sr, ok := tbl.Shard(g.groupID); ok && sr.Kind == ShardKindQueue {
-				defaultID := defaultQueuePartitionIDForGroup(g.groupID)
-				initEpoch := partition.OwnershipEpoch(1)
-				if g.reclaimedBelowFor(defaultID) > initEpoch {
-					return nil
-				}
-				g.recordCPKnownEpoch(defaultID, initEpoch)
-				g.recordCPActivatedEpoch(defaultID, initEpoch)
-				created, err := g.ensurePartition(context.Background(), defaultID, initEpoch, true, initEpoch)
-				if errors.Is(err, ErrPartReclaimed) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if created != nil {
-					created.mu.Lock()
-					wasActive := created.active && !created.frozen && !created.freezeFencing && created.cpActivatedEpoch >= created.localEpoch
-					if !created.reclaimed && initEpoch > created.cpActivatedEpoch {
-						created.cpActivatedEpoch = initEpoch
-						created.stateGen.Add(1)
-					}
-					if !created.reclaimed && !created.active && !created.frozen && initEpoch == created.localEpoch {
-						created.active = true
-						created.stateGen.Add(1)
-					}
-					nowActive := created.active && !created.frozen && !created.freezeFencing && created.cpActivatedEpoch >= created.localEpoch
-					created.mu.Unlock()
-					if nowActive != wasActive {
-						g.refreshPriorityParts()
-					}
-					if !wasActive && nowActive && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
-						g.syncPartitionReadyIntoHub(created)
-						created.signalWake()
-					}
-				}
-			}
-			return nil
-		}
-
-		rows := tbl.PartitionsForGroup(g.groupID)
-		ownedQ := make(map[partition.PartitionID]PartitionRow, len(rows))
-		for _, row := range rows {
-			if row.Kind != ShardKindQueue {
-				continue
-			}
-			if row.OwnershipEpoch < g.reclaimedBelowFor(row.PartitionID) {
-				continue
-			}
-			ownedQ[row.PartitionID] = row
-			if row.OwnerActivated {
-				g.recordCPActivatedEpoch(row.PartitionID, row.OwnershipEpoch)
-			}
-
-			existing := g.partition(row.PartitionID)
-			if existing == nil {
-				if row.OwnershipEpoch > 1 && g.Role() != queueengine.RolePrimary {
-					// each epoch after the first has control records in the group
-					// WAL.  an empty partition at the table epoch makes this
-					// follower skip those records as stale, and it then joins the
-					// in-sync set without the imported jobs.
-					continue
-				}
-				var cpEp partition.OwnershipEpoch
-				if row.OwnerActivated {
-					cpEp = row.OwnershipEpoch
-				}
-				created, err := g.ensurePartition(context.Background(), row.PartitionID, row.OwnershipEpoch, row.OwnerActivated, cpEp)
-				if errors.Is(err, ErrPartReclaimed) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				if row.OwnerActivated && created != nil && created.isActiveForReady() && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
+		return syncGroupPartitionsFromTable(&g.partGroupMeta, tbl, syncGroupTableHooks[*queueGroupPartition]{
+			groupID:            g.groupID,
+			kind:               ShardKindQueue,
+			defaultPartID:      defaultQueuePartitionIDForGroup,
+			stateOf:            (*queueGroupPartition).lifecycleState,
+			skipCreateEpochGT1: func() bool { return g.Role() != queueengine.RolePrimary },
+			ensurePartition: func(ctx context.Context, partID partition.PartitionID, epoch partition.OwnershipEpoch, defaultActive bool, defaultCPActivatedEpoch partition.OwnershipEpoch) (*queueGroupPartition, bool, error) {
+				p, err := g.ensurePartition(ctx, partID, epoch, defaultActive, defaultCPActivatedEpoch)
+				return p, p != nil, err
+			},
+			onCreated: func(created *queueGroupPartition, row PartitionRow) {
+				if row.OwnerActivated && created.isActiveForReady() && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
 					g.syncPartitionReadyIntoHub(created)
 					created.signalWake()
 				}
-				continue
-			}
-
-			existing.mu.Lock()
-			clearCachedCP := false
-			becameActive := false
-			deactivated := false
-			if !existing.reclaimed {
-				if row.OwnerActivated {
-					wasActive := existing.active && !existing.frozen && !existing.freezeFencing && existing.cpActivatedEpoch >= existing.localEpoch
-					if row.OwnershipEpoch > existing.cpActivatedEpoch {
-						existing.cpActivatedEpoch = row.OwnershipEpoch
-						existing.stateGen.Add(1)
-					}
-					if !existing.active && !existing.frozen && row.OwnershipEpoch == existing.localEpoch {
-						existing.active = true
-						existing.stateGen.Add(1)
-					}
-					nowActive := existing.active && !existing.frozen && !existing.freezeFencing && existing.cpActivatedEpoch >= existing.localEpoch
-					becameActive = !wasActive && nowActive
-				} else if row.OwnershipEpoch >= existing.localEpoch {
-					clearCachedCP = true
-					if existing.cpActivatedEpoch != 0 {
-						existing.cpActivatedEpoch = 0
-						existing.stateGen.Add(1)
-						deactivated = true
-					}
-				}
-			}
-			existing.mu.Unlock()
-			if clearCachedCP {
-				g.clearCPActivatedEpoch(row.PartitionID)
-			}
-			if deactivated || becameActive {
+			},
+			onBecameActive: func(p *queueGroupPartition) {
 				g.refreshPriorityParts()
-			}
-			if deactivated {
-				existing.clearClaimReplay()
-				g.evictPartitionFromReadyHub(existing.partID, existing)
-			} else if becameActive {
-				existing.signalWake()
+				p.signalWake()
 				if g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
-					g.syncPartitionReadyIntoHub(existing)
+					g.syncPartitionReadyIntoHub(p)
 				}
-			}
-		}
-
-		for _, p := range g.sortedPartitionsSnapshot() {
-			if _, isOwned := ownedQ[p.partID]; isOwned {
-				continue
-			}
-			g.clearCPActivatedEpoch(p.partID)
-			deactivated := false
-			p.mu.Lock()
-			if p.cpActivatedEpoch != 0 {
-				p.cpActivatedEpoch = 0
-				p.stateGen.Add(1)
-				deactivated = true
-			}
-			p.mu.Unlock()
-			if deactivated {
+			},
+			onDeactivated: func(p *queueGroupPartition) {
 				g.refreshPriorityParts()
 				p.clearClaimReplay()
 				g.evictPartitionFromReadyHub(p.partID, p)
-			}
-		}
-		return nil
+			},
+		})
 	})
 	if errors.Is(err, shard.ErrClosed) || errors.Is(err, shard.ErrFenced) || errors.Is(err, shard.ErrNeedsCatchup) {
 		return nil
@@ -3952,19 +3556,21 @@ func (g *QueueGroup) ensurePartition(
 	cpEp := max(defaultCPActivatedEpoch, savedCP)
 
 	part := &queueGroupPartition{
-		partID:              partID,
+		partLifecycleState: partLifecycleState{
+			partID:           partID,
+			localEpoch:       effEpoch,
+			active:           active,
+			cpActivatedEpoch: cpEp,
+			frozen:           frozen,
+			freezeFencing:    frozen,
+			frozenEpoch:      partition.OwnershipEpoch(meta.FrozenEpoch),
+			frozenAtSeq:      partition.PartitionSeq(meta.FrozenAtSeq),
+			committedSeq:     partition.PartitionSeq(meta.AppliedPartitionSeq),
+		},
 		group:               g,
 		pebbleHandle:        ph,
 		memHandle:           mh,
 		coldIndex:           coldIdx,
-		localEpoch:          effEpoch,
-		active:              active,
-		cpActivatedEpoch:    cpEp,
-		frozen:              frozen,
-		freezeFencing:       frozen,
-		frozenEpoch:         partition.OwnershipEpoch(meta.FrozenEpoch),
-		frozenAtSeq:         partition.PartitionSeq(meta.FrozenAtSeq),
-		committedSeq:        partition.PartitionSeq(meta.AppliedPartitionSeq),
 		appliedPartSeq:      partition.PartitionSeq(meta.AppliedPartitionSeq),
 		lastStagedPartSeq:   partition.PartitionSeq(meta.AppliedPartitionSeq),
 		lastAppliedGroupLSN: meta.AppliedGroupLSN,
@@ -4042,28 +3648,30 @@ func (g *QueueGroup) reopenPartitionAfterRollback(
 	}
 
 	part := &queueGroupPartition{
-		partID:                    partID,
+		partLifecycleState: partLifecycleState{
+			partID:           partID,
+			localEpoch:       saved.localEpoch,
+			epochControlLSN:  saved.epochControlLSN,
+			active:           saved.active,
+			cpActivatedEpoch: max(saved.cpActivatedEpoch, g.cpActivatedEpochFor(partID)),
+			frozen:           saved.frozen,
+			freezeFencing:    saved.freezeFencing,
+			frozenEpoch:      saved.frozenEpoch,
+			frozenAtSeq:      saved.frozenAtSeq,
+			snapInstalled:    saved.snapInstalled,
+			snapEpoch:        saved.snapEpoch,
+			snapSeq:          saved.snapSeq,
+			stagingTargetGen: saved.stagingTargetGen,
+			snapDigest:       saved.snapDigest,
+			coldLogDigest:    saved.coldLogDigest,
+			committedSeq:     saved.committedSeq,
+		},
 		group:                     g,
 		pebbleHandle:              ph,
 		memHandle:                 mh,
 		coldIndex:                 coldIdx,
-		localEpoch:                saved.localEpoch,
-		epochControlLSN:           saved.epochControlLSN,
-		active:                    saved.active,
-		cpActivatedEpoch:          max(saved.cpActivatedEpoch, g.cpActivatedEpochFor(partID)),
-		frozen:                    saved.frozen,
-		freezeFencing:             saved.freezeFencing,
-		frozenEpoch:               saved.frozenEpoch,
-		frozenAtSeq:               saved.frozenAtSeq,
-		snapInstalled:             saved.snapInstalled,
-		snapEpoch:                 saved.snapEpoch,
-		snapSeq:                   saved.snapSeq,
-		stagingTargetGen:          saved.stagingTargetGen,
-		snapDigest:                saved.snapDigest,
-		coldLogDigest:             saved.coldLogDigest,
 		recovering:                saved.recovering,
 		lastStagedPartSeq:         saved.lastStagedPartSeq,
-		committedSeq:              saved.committedSeq,
 		appliedPartSeq:            saved.appliedPartSeq,
 		lastAppliedGroupLSN:       saved.lastAppliedGroupLSN,
 		minUncheckpointedGroupLSN: saved.minUncheckpointedGroupLSN,
@@ -4123,21 +3731,23 @@ func (g *QueueGroup) reopenPartitionAfterImport(
 	}
 
 	part := &queueGroupPartition{
-		partID:            partID,
+		partLifecycleState: partLifecycleState{
+			partID:           partID,
+			localEpoch:       epoch,
+			active:           active,
+			cpActivatedEpoch: g.cpActivatedEpochFor(partID),
+			snapInstalled:    false,
+			snapEpoch:        epoch,
+			snapSeq:          snapSeq,
+			stagingTargetGen: stagingTargetGen,
+			snapDigest:       snapDigest,
+			coldLogDigest:    coldLogDigest,
+			committedSeq:     0,
+		},
 		group:             g,
 		pebbleHandle:      ph,
 		memHandle:         mh,
 		coldIndex:         coldIdx,
-		localEpoch:        epoch,
-		active:            active,
-		cpActivatedEpoch:  g.cpActivatedEpochFor(partID),
-		snapInstalled:     false,
-		snapEpoch:         epoch,
-		snapSeq:           snapSeq,
-		stagingTargetGen:  stagingTargetGen,
-		snapDigest:        snapDigest,
-		coldLogDigest:     coldLogDigest,
-		committedSeq:      0,
 		appliedPartSeq:    snapSeq,
 		lastStagedPartSeq: snapSeq,
 	}
@@ -4240,23 +3850,25 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 		}
 
 		part := &queueGroupPartition{
-			partID:              ent.PartitionID,
+			partLifecycleState: partLifecycleState{
+				partID:           ent.PartitionID,
+				localEpoch:       effEpoch,
+				active:           active,
+				cpActivatedEpoch: g.cpActivatedEpochFor(ent.PartitionID),
+				frozen:           frozen,
+				freezeFencing:    frozen,
+				frozenEpoch:      partition.OwnershipEpoch(ent.Meta.FrozenEpoch),
+				frozenAtSeq:      partition.PartitionSeq(ent.Meta.FrozenAtSeq),
+				snapInstalled:    snapInstalled,
+				snapEpoch:        snapEpoch,
+				snapSeq:          snapSeq,
+				stagingTargetGen: stagingTargetGen,
+				snapDigest:       snapDigest,
+			},
 			group:               g,
 			pebbleHandle:        ph,
 			memHandle:           mh,
 			coldIndex:           coldIdx,
-			localEpoch:          effEpoch,
-			active:              active,
-			cpActivatedEpoch:    g.cpActivatedEpochFor(ent.PartitionID),
-			frozen:              frozen,
-			freezeFencing:       frozen,
-			frozenEpoch:         partition.OwnershipEpoch(ent.Meta.FrozenEpoch),
-			frozenAtSeq:         partition.PartitionSeq(ent.Meta.FrozenAtSeq),
-			snapInstalled:       snapInstalled,
-			snapEpoch:           snapEpoch,
-			snapSeq:             snapSeq,
-			stagingTargetGen:    stagingTargetGen,
-			snapDigest:          snapDigest,
 			lastAppliedGroupLSN: ent.Meta.AppliedGroupLSN,
 		}
 		if err := g.buildPartitionEngines(ctx, ent.PartitionID, effEpoch, ph, mh, coldIdx, outboxRdr, part); err != nil {
@@ -4533,10 +4145,8 @@ func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
 }
 
 func (g *QueueGroup) resetGroupMemory() {
+	g.resetMaps()
 	g.mu.Lock()
-	clear(g.reclaimedBelow)
-	clear(g.cpActivatedEpochs)
-	clear(g.cpKnownEpochs)
 	clear(g.knownColdLogParts)
 	g.mu.Unlock()
 	func() {
@@ -7142,22 +6752,22 @@ func (s *queueGroupStaging) Admit(items []shard.AdmitItem) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if isQueuePartControlPayload(env.Payload) {
-				ctrl, err := decodeQueuePartControlPayload(env.Payload)
+			if isPartControlPayload(env.Payload) {
+				ctrl, err := decodePartControlPayload(env.Payload)
 				if err != nil {
 					return false, err
 				}
 				if g.isStaleControlRecord(env.PartitionID, ctrl) {
 					continue
 				}
-				if ctrl.op == qPartOpSnapInstall {
+				if ctrl.op == partOpSnapInstall {
 					if err := g.validateSnapInstallLocalData(env.PartitionID, ctrl); err != nil {
 						return false, err
 					}
 					if cur := getPrevSeq(env.PartitionID); ctrl.snapSeq > cur {
 						prevSeqByP[env.PartitionID] = ctrl.snapSeq
 					}
-				} else if ctrl.op == qPartOpActivate {
+				} else if ctrl.op == partOpActivate {
 					curSeq := getPrevSeq(env.PartitionID)
 					if ctrl.expectedSeq > 0 && curSeq < ctrl.expectedSeq {
 						return false, fmt.Errorf("%w: follower missing partition %d data for activate (have seq=%d, expected=%d)",
@@ -7226,11 +6836,11 @@ func (g *QueueGroup) partSeqAtLSN(p *queueGroupPartition, anchorLSN uint64) part
 		}
 		if ent.kind == qApplyKindControl {
 			switch ent.ctrl.op {
-			case qPartOpSnapInstall:
+			case partOpSnapInstall:
 				if ent.ctrl.snapSeq > seq {
 					seq = ent.ctrl.snapSeq
 				}
-			case qPartOpActivate:
+			case partOpActivate:
 				if ent.ctrl.expectedSeq > seq {
 					seq = ent.ctrl.expectedSeq
 				}
@@ -7249,8 +6859,8 @@ func (s *queueGroupStaging) Add(lsn uint64, payload []byte) error {
 	}
 	env.GroupLSN = partition.GroupLSN(lsn)
 
-	if isQueuePartControlPayload(env.Payload) {
-		ctrl, err := decodeQueuePartControlPayload(env.Payload)
+	if isPartControlPayload(env.Payload) {
+		ctrl, err := decodePartControlPayload(env.Payload)
 		if err != nil {
 			return err
 		}
@@ -7264,11 +6874,11 @@ func (s *queueGroupStaging) Add(lsn uint64, payload []byte) error {
 			return nil
 		}
 		switch ctrl.op {
-		case qPartOpInit:
+		case partOpInit:
 			if _, err := g.ensurePartition(context.Background(), env.PartitionID, ctrl.epoch, false, 0); err != nil {
 				return err
 			}
-		case qPartOpSnapInstall:
+		case partOpSnapInstall:
 			if err := g.validateSnapInstallLocalData(env.PartitionID, ctrl); err != nil {
 				return err
 			}
@@ -7288,11 +6898,11 @@ func (s *queueGroupStaging) Add(lsn uint64, payload []byte) error {
 				}
 				p.mu.Unlock()
 			}
-		case qPartOpFreeze:
+		case partOpFreeze:
 			if _, err := g.ensurePartition(context.Background(), env.PartitionID, ctrl.frozenEpoch, false, 0); err != nil {
 				return err
 			}
-		case qPartOpActivate:
+		case partOpActivate:
 			p := g.partition(env.PartitionID)
 			if ctrl.expectedSeq > 0 {
 				var have partition.PartitionSeq
@@ -8100,6 +7710,7 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 	kept := g.applyQueue[:0]
 	var keptBytes int64
 	var pendingFreeze map[partition.PartitionID]bool
+	var pendingReclaim map[partition.PartitionID]bool
 	clear(g.pendingApplyByPart)
 	for _, ent := range g.applyQueue {
 		if ent.lsn <= lsn {
@@ -8111,11 +7722,19 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 				}
 				g.pendingApplyByPart[ent.partID]++
 			}
-			if ent.kind == qApplyKindControl && !ent.skip && ent.ctrl.op == qPartOpFreeze {
-				if pendingFreeze == nil {
-					pendingFreeze = make(map[partition.PartitionID]bool)
+			if ent.kind == qApplyKindControl && !ent.skip {
+				switch ent.ctrl.op {
+				case partOpFreeze:
+					if pendingFreeze == nil {
+						pendingFreeze = make(map[partition.PartitionID]bool)
+					}
+					pendingFreeze[ent.partID] = true
+				case partOpReclaim:
+					if pendingReclaim == nil {
+						pendingReclaim = make(map[partition.PartitionID]bool)
+					}
+					pendingReclaim[ent.partID] = true
 				}
-				pendingFreeze[ent.partID] = true
 			}
 		}
 	}
@@ -8159,14 +7778,10 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 			p.committedSeq = seqAtLSN
 		}
 		p.qv2SeqFloor = qv2Floor
-		clearedFreeze := false
-		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed && !pendingFreeze[p.partID] {
-			p.freezeFencing = false
-			p.stateGen.Add(1)
-			clearedFreeze = true
-		}
 		p.mu.Unlock()
-		if clearedFreeze {
+		clearedFreeze := p.clearStuckFreezeFencing(pendingFreeze[p.partID])
+		clearedReclaim := p.clearStuckReclaimFencing(pendingReclaim[p.partID])
+		if clearedFreeze || clearedReclaim {
 			g.refreshPriorityParts()
 		}
 	}
@@ -8210,14 +7825,10 @@ func (s *queueGroupStaging) Reset(baseLSN uint64) {
 			p.committedSeq = p.lastStagedPartSeq
 		}
 		p.qv2SeqFloor = qv2Floor
-		clearedFreeze := false
-		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed {
-			p.freezeFencing = false
-			p.stateGen.Add(1)
-			clearedFreeze = true
-		}
 		p.mu.Unlock()
-		if clearedFreeze {
+		clearedFreeze := p.clearStuckFreezeFencing(false)
+		clearedReclaim := p.clearStuckReclaimFencing(false)
+		if clearedFreeze || clearedReclaim {
 			g.refreshPriorityParts()
 		}
 	}

@@ -714,7 +714,7 @@ func TestNodeQueueConcurrentFreezeStepDownTruncateMidPipeline(t *testing.T) {
 		part := qg.partition(partID)
 		drainCtx, drainCancel := context.WithTimeout(ctx, time.Second)
 		defer drainCancel()
-		require.NoError(t, part.waitInFlightWritesContext(drainCtx), "inFlightWrites must return to 0")
+		require.NoError(t, part.waitInFlightWrites(drainCtx), "inFlightWrites must return to 0")
 
 		_, err = qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 			Pointer: ptrs[0],
@@ -827,7 +827,7 @@ func TestNodeQueueConcurrentFreezeStepDownTruncateMidPipeline(t *testing.T) {
 		part := qg.partition(partID)
 		drainCtx, drainCancel := context.WithTimeout(ctx, time.Second)
 		defer drainCancel()
-		require.NoError(t, part.waitInFlightWritesContext(drainCtx), "inFlightWrites must return to 0 after step-down")
+		require.NoError(t, part.waitInFlightWrites(drainCtx), "inFlightWrites must return to 0 after step-down")
 
 		_, err = qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 			Pointer: ptrs[0],

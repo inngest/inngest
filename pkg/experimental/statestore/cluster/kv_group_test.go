@@ -1367,11 +1367,11 @@ func TestKVGroupP0_4_StagingAddAdvancesFloorAndTruncateRollsBack(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	actPayload, err := encodeKVPartControlEnvelope(partID, 2, 5, kvPartControlOp{
-		op:          kvPartOpActivate,
+	actPayload, err := encodePartControlEnvelope(partID, 2, 5, partControlOp{
+		op:          partOpActivate,
 		epoch:       2,
 		expectedSeq: 5,
-	})
+	}, false)
 	require.NoError(t, err)
 
 	k6 := makeDirKey(t, 21, kvstore.KindValue, "p04", "d", "k6")
@@ -2316,12 +2316,12 @@ func TestKVGroupPass2_P1C_SnapInstallPreWALAdmitAndEmptyOverStaleKeys(t *testing
 	t.Run("missing_snapshot_fails_before_wal_append", func(t *testing.T) {
 		fol, _, _ := openTestKVGroupPair(t, 127, true, false, clk)
 		const partID = partition.PartitionID(85)
-		payload, err := encodeKVPartControlEnvelope(partID, 2, 3, kvPartControlOp{
-			op:          kvPartOpSnapInstall,
+		payload, err := encodePartControlEnvelope(partID, 2, 3, partControlOp{
+			op:          partOpSnapInstall,
 			snapSeq:     3,
 			snapEpoch:   2,
 			incarnation: 1,
-		})
+		}, false)
 		require.NoError(t, err)
 
 		_, durBefore, stagedBefore, _ := fol.WALState()
@@ -2347,12 +2347,12 @@ func TestKVGroupPass2_P1C_SnapInstallPreWALAdmitAndEmptyOverStaleKeys(t *testing
 		_, err := fol.partition(partID).tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("stale"), TTL: time.Hour})
 		require.NoError(t, err)
 
-		payload, err := encodeKVPartControlEnvelope(partID, 2, 1, kvPartControlOp{
-			op:          kvPartOpSnapInstall,
+		payload, err := encodePartControlEnvelope(partID, 2, 1, partControlOp{
+			op:          partOpSnapInstall,
 			snapSeq:     0,
 			snapEpoch:   2,
 			incarnation: 2,
-		})
+		}, false)
 		require.NoError(t, err)
 
 		admitted, err := fol.staging.Admit([]shard.AdmitItem{{

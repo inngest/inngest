@@ -171,7 +171,7 @@ func (r *ckptGapRig) check() {
 
 // commitWithoutApply commits a control record while the apply loop is stopped.
 // the record is in the memory state of the partition but not in the engine.
-func (r *ckptGapRig) commitWithoutApply(epoch partition.OwnershipEpoch, op qPartControlOp, inMemory func(*queueGroupPartition) bool) (release func()) {
+func (r *ckptGapRig) commitWithoutApply(epoch partition.OwnershipEpoch, op partControlOp, inMemory func(*queueGroupPartition) bool) (release func()) {
 	r.t.Helper()
 	p := r.qg.partition(ckptGapA)
 	r.qg.rt.PauseAndDrainApply()
@@ -179,7 +179,7 @@ func (r *ckptGapRig) commitWithoutApply(epoch partition.OwnershipEpoch, op qPart
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = r.qg.stageAndCommitControlOp(ctx, ckptGapA, epoch, p.currentLastSeq(), op)
+		_, _, _ = r.qg.stageAndCommitControlOp(ctx, ckptGapA, epoch, p.currentLastSeq(), op)
 	}()
 	require.Eventually(r.t, func() bool {
 		p.mu.RLock()
@@ -238,8 +238,8 @@ func TestQueueGroupCheckpointWithUnsavedRecord(t *testing.T) {
 		{
 			name: "freeze is committed but not applied",
 			start: func(r *ckptGapRig) func() {
-				return r.commitWithoutApply(1, qPartControlOp{
-					op:          qPartOpFreeze,
+				return r.commitWithoutApply(1, partControlOp{
+					op:          partOpFreeze,
 					frozenEpoch: 1,
 					frozenAtSeq: r.qg.partition(ckptGapA).currentLastSeq(),
 				}, func(p *queueGroupPartition) bool { return p.frozen })
@@ -248,8 +248,8 @@ func TestQueueGroupCheckpointWithUnsavedRecord(t *testing.T) {
 		{
 			name: "reclaim is committed but not applied",
 			start: func(r *ckptGapRig) func() {
-				return r.commitWithoutApply(2, qPartControlOp{
-					op:                qPartOpReclaim,
+				return r.commitWithoutApply(2, partControlOp{
+					op:                partOpReclaim,
 					reclaimBelowEpoch: 2,
 				}, func(p *queueGroupPartition) bool { return p.reclaimed })
 			},

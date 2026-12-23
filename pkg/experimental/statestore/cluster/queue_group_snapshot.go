@@ -451,6 +451,17 @@ func (g *QueueGroup) detachPartSnapReadsForPartitionLocked(partID partition.Part
 	return detached
 }
 
+func (g *QueueGroup) detachPartSnapReadsBelowEpochLocked(partID partition.PartitionID, belowEpoch partition.OwnershipEpoch) []*qPartSnapReadSession {
+	var detached []*qPartSnapReadSession
+	for id, s := range g.partSnapReads {
+		if s.partID == partID && s.epoch < belowEpoch {
+			delete(g.partSnapReads, id)
+			detached = append(detached, s)
+		}
+	}
+	return detached
+}
+
 func (g *QueueGroup) evictExpiredPartSnapReadsLocked(now time.Duration) []*qPartSnapReadSession {
 	var evicted []*qPartSnapReadSession
 	for id, s := range g.partSnapReads {
@@ -1560,48 +1571,17 @@ func (g *QueueGroup) StagePartitionSnapshotChunkWithVerify(
 }
 
 func (g *QueueGroup) validateSnapInstallEligibility(req PartSnapInstallReq) (*queueGroupPartition, uint64, error) {
-	if req.ExpectedEpoch < g.reclaimedBelowFor(req.PartitionID) {
-		return nil, 0, ErrPartReclaimed
-	}
-	if req.ExpectedEpoch < g.cpKnownEpochFor(req.PartitionID) {
-		return nil, 0, ErrPartStaleEpoch
-	}
-	if g.cpActivatedEpochFor(req.PartitionID) >= req.ExpectedEpoch {
-		return nil, 0, ErrPartStaleEpoch
-	}
-	var existingGen uint64
-	existing := g.partition(req.PartitionID)
-	if existing != nil {
-		existing.mu.RLock()
-		localEpoch := existing.localEpoch
-		active := existing.active
-		frozen := existing.frozen
-		freezeFencing := existing.freezeFencing
-		reclaimed := existing.reclaimed
-		cpActivatedEpoch := existing.cpActivatedEpoch
-		committedSeq := existing.committedSeq
-		lastStaged := existing.lastStagedPartSeq
-		if !reclaimed {
-			existingGen = existing.stagingTargetGen
-		}
-		existing.mu.RUnlock()
-		if !reclaimed {
-			if localEpoch > req.ExpectedEpoch ||
-				active ||
-				frozen ||
-				freezeFencing ||
-				(localEpoch.Valid() && cpActivatedEpoch >= localEpoch) {
-				return nil, 0, ErrPartStaleEpoch
-			}
-			if localEpoch == req.ExpectedEpoch {
-				curSeq := max(committedSeq, lastStaged)
-				if req.SnapSeq < curSeq {
-					return nil, 0, ErrPartStaleEpoch
-				}
-			}
-		}
-	}
-	return existing, existingGen, nil
+	existing, _, existingGen, err := g.partGroupMeta.validateSnapInstallEligibility(
+		req,
+		(*queueGroupPartition).lifecycleState,
+		func(p *queueGroupPartition) partition.PartitionSeq {
+			p.mu.RLock()
+			seq := p.lastStagedPartSeq
+			p.mu.RUnlock()
+			return seq
+		},
+	)
+	return existing, existingGen, err
 }
 
 func (g *QueueGroup) hasPendingApplyForPartition(partID partition.PartitionID) bool {
@@ -1746,8 +1726,8 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 				}
 			}
 			effGen := max(curGen, max(req.TargetGen, preCompleted.targetGen))
-			if _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, qPartControlOp{
-				op:            qPartOpSnapInstall,
+			if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, partControlOp{
+				op:            partOpSnapInstall,
 				snapSeq:       req.SnapSeq,
 				snapEpoch:     req.ExpectedEpoch,
 				incarnation:   preCompleted.incarnation,
@@ -2570,8 +2550,8 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 		return PartSnapInstallResp{DurableSeq: 0, SnapInstalled: false}, nil
 	}
 
-	if _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, qPartControlOp{
-		op:            qPartOpSnapInstall,
+	if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, partControlOp{
+		op:            partOpSnapInstall,
 		snapSeq:       req.SnapSeq,
 		snapEpoch:     req.ExpectedEpoch,
 		incarnation:   stats.Incarnation,

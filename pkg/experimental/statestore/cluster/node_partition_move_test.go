@@ -1503,11 +1503,11 @@ func TestNodePartitionMoveP0_1_FollowerActivateMissingSeqFailsClosed(t *testing.
 	require.NoError(t, err)
 
 	// Deliver kvPartOpActivate expecting seq=20 when follower only has seq=1.
-	payload, err := encodeKVPartControlEnvelope(partID, 2, 20, kvPartControlOp{
-		op:          kvPartOpActivate,
+	payload, err := encodePartControlEnvelope(partID, 2, 20, partControlOp{
+		op:          partOpActivate,
 		epoch:       2,
 		expectedSeq: 20,
-	})
+	}, false)
 	require.NoError(t, err)
 
 	admitted, err := fol.staging.Admit([]shard.AdmitItem{{
@@ -1944,8 +1944,8 @@ func TestNodePartitionMoveP1_SameEpochResnapshotWALReplay(t *testing.T) {
 
 	// Simulate WAL replay of Snapshot 1's superseded kvPartOpSnapInstall record
 	// against the durable Pebble/MemDB state holding Snapshot 2.
-	supersededCtrl := kvPartControlOp{
-		op:          kvPartOpSnapInstall,
+	supersededCtrl := partControlOp{
+		op:          partOpSnapInstall,
 		snapSeq:     10,
 		snapEpoch:   1,
 		incarnation: 1,
@@ -1953,12 +1953,12 @@ func TestNodePartitionMoveP1_SameEpochResnapshotWALReplay(t *testing.T) {
 		snapDigest:  digest1,
 	}
 	require.True(t, g.isStaleControlRecord(partID, supersededCtrl),
-		"superseded same-epoch kvPartOpSnapInstall must be classified as stale during WAL replay")
+		"superseded same-epoch partOpSnapInstall must be classified as stale during WAL replay")
 
 	// A same-seq, same-gen record with a mismatched digest must NOT be classified
 	// as stale and must still fail closed with shard.ErrNeedsCatchup.
-	corruptCtrl := kvPartControlOp{
-		op:          kvPartOpSnapInstall,
+	corruptCtrl := partControlOp{
+		op:          partOpSnapInstall,
 		snapSeq:     20,
 		snapEpoch:   1,
 		incarnation: 2,

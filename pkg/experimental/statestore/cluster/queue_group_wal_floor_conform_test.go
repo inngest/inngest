@@ -86,13 +86,13 @@ func TestQueueGroupCheckpointOverlappingReclaimApply(t *testing.T) {
 	pAFS := pA.partFS
 	reclaimDone := make(chan error, 1)
 	go func() {
-		_, err := r.qg.stageAndCommitControlOp(
+		_, _, err := r.qg.stageAndCommitControlOp(
 			context.Background(),
 			ckptGapA,
 			2,
 			pA.currentLastSeq(),
-			qPartControlOp{
-				op:                qPartOpReclaim,
+			partControlOp{
+				op:                partOpReclaim,
 				reclaimBelowEpoch: 2,
 			},
 		)
@@ -951,8 +951,8 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		freezeDone := make(chan struct{})
 		go func() {
 			defer close(freezeDone)
-			_, _ = r.qg.stageAndCommitControlOp(freezeCtx, ckptGapB, 1, p2.currentLastSeq(), qPartControlOp{
-				op:          qPartOpFreeze,
+			_, _, _ = r.qg.stageAndCommitControlOp(freezeCtx, ckptGapB, 1, p2.currentLastSeq(), partControlOp{
+				op:          partOpFreeze,
 				frozenEpoch: 1,
 				frozenAtSeq: p2.currentLastSeq(),
 			})
@@ -998,8 +998,8 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		reclaimDone := make(chan struct{})
 		go func() {
 			defer close(reclaimDone)
-			_, _ = r.qg.stageAndCommitControlOp(reclaimCtx, ckptGapB, 2, p2.currentLastSeq(), qPartControlOp{
-				op:                qPartOpReclaim,
+			_, _, _ = r.qg.stageAndCommitControlOp(reclaimCtx, ckptGapB, 2, p2.currentLastSeq(), partControlOp{
+				op:                partOpReclaim,
 				reclaimBelowEpoch: 2,
 			})
 		}()

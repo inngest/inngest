@@ -405,26 +405,245 @@ Executed in narrow, independently reviewed seams with zero v1/v2 backcompat burd
   - [ ] Correlate queue [replication failures](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/peer_errors.csv) with local apply lag, pending bytes, hold times and client latency on a common clock.  Queue batches reporting `overlay_full` increased from 298 to 4,957.  Fixed cold gate and commit hold maxima reached 517 and 220 ms.  Estimated queue peer wait p99 was 47.74 ms.  Neither run reduced in-sync membership.  Keep RF3 and reassess after removing follower reads.  Overlapping peer waits cannot establish the benefit of a quorum change.
   - [x] Delete legacy multi-tier physical-movement machinery (`cold_shallow_fifo.go`, `cold_relocation.go`, `follower_prefetch.go`, `inTransitCold`, `0x10`/`0x11`/`0x12` physical migrations), legacy `QueueShard` / `QueueV2` toggle, and legacy v1-vs-v2 comparison harnesses, and rename remaining Queue v2 files/symbols/metrics to canonical names while **keeping the standalone Queue performance benchmarks** (hot memory, `CancelGroup` scaling, repeated cold claims at batch sizes 1/8/32/128, concurrent heavy-pointer consumers, and 10%/50%/90% cancelled cold scans) as permanent regression gates.
 
-### Phase 6 — `Run` Engine Integration (`record/`)
+### Phase 6 — `Run` Engine Integration (`record/`) & `cluster/` Package Split
 
-Integrate Run with the shared storage and partition lifecycle after Phase 5.4.
+Integrate Run (and colocated Idem) with the shared storage and partition
+lifecycle after Phase 5.4, while factoring out duplicated multi-partition
+scaffolding and breaking up the monolithic `cluster/` package (~390k LOC total:
+~118k prod + ~272k test) using **Option B (two-step hybrid split)**: extract
+shared partition-group seams (`6.0a`–`6.0d`), peel the bottom leaf packages
+(`6.0e`: `cluster/wire`, `cluster/topology`, `cluster/partgroup`) so `RunGroup`
+lives cleanly in `cluster/rungroup` from Day 1 (`6.1`–`6.3`), and finish moving
+the remaining packages out of root `cluster/` once `RunShard` + `IdemShard` are
+retired (`6.4`).
+
 Use existing single-pointer claims for the Run and Exec benchmarks so a change
 in dispatch cannot mask a regression in Run, Idem or outbox delivery.
 
-- [ ] **6.0 Extract shared partition-group lifecycle/move/control base (`cluster/part_group*.go`)**:
-  - Factor out the duplicated multi-partition group scaffolding from Spot-proven `KVGroup` (~10k LOC) and `QueueGroup` (~15k LOC) *before* writing `RunGroup`: 7-step `PartitionMove` fencing (`StateStaging`/`StateFrozen`/`StateActive`/`ReclaimedBelowEpoch`, `reclaimFencing`, `OwnerActivated`), `applyQueue` + `DeferEngineApply` recovery/stale-control guards, `partSnapReads`/`partSnapInstalls` session lifecycle & TTL eviction, `StagingResetter`, and `controlApplyMu` transitions.
-  - Keep as a pure refactor seam verified against the full `KVGroup` + `QueueGroup` test & conformance suites so `RunGroup` builds on one shared implementation instead of duplicating control-op edge cases a third time.
-- [ ] **6.1 Align `record/engine` onto shared visibility contract, `coldlog/`, and `PartitionSeq`**:
-  - Retire `VisibilityPrimaryPreCommit` in favor of shared committed-overlay visibility (preserving `RunIndex` 32 B/entry, hot slabs, deltas, `RunIndexBudget`, and `>= 70.5k runs/s` Pure Run baseline).
-  - **Preserve parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2 guard)**: Keep `SaveStep` deltas commutative/append-only in the committed overlay—serializing only against `CreateRun`/`DeleteRun` and **never** blocking behind prior uncommitted `SaveStep`s on the same `RunID`—so we avoid re-introducing `waitSlotCommitted` stalls (`+12% to +27%` regression on contended runs).
-  - Adopt `coldlog/` physical primitives while keeping Run-specific placement, delta consolidation, and liveness policies.
-  - *`coldlog/` Phase 6 footnotes*: (1) `coldlog` currently targets 4 MiB segments (`Queue` caps payloads at 3 MiB); if Runs requires single blobs `> 4 MiB`, either chunk above `coldlog` or add an oversized single-record segment mode (~50 LOC) to `coldlog`. (2) Per-partition `coldlog.Store` instances currently share node-wide `sys.IOPool` and `ReadBufferPool` but keep per-store `fdCache` budgets; if dense nodes exceed `256+` partitions/node, lift `fdCache` to a shared node-wide FD cap.
-  - Establish the run's stable queue routing identity at creation.  Preserve it through recovery and outbox delivery.  Persist any information that cannot be reconstructed from existing durable fields.
+**Phase 6 Engineering & Seam Guardrails (apply to every sub-seam below):**
+- **Composition over inheritance**: Extract small, value-typed, lock-ranked
+  helper structs embedded in `KVGroup`, `QueueGroup`, and `RunGroup` — never a
+  heavy virtual-callback `BaseGroup` megaclass that hides lock ordering or
+  re-entrancy.
+- **Explicitly kept group-specific (NOT force-unified)**: Hot data `applyUpTo`
+  loops (`KVGroup`'s `ApplyGroupBatch` vs. `QueueGroup`'s parallel multi-part
+  worker window vs. `RunGroup`'s commutative `SaveStep` committed-overlay),
+  engine-specific payload validation & overlay cost accounting, checkpoint &
+  WAL reclaim floors, live-move snapshot section framing & `coldlog/` directory
+  swaps, `ReadyHub` / `RunIndex` / `Idem` / TTL background loops, and
+  `QueueGroup`'s `walCoord` `bypassDiskFull` hook (preserving
+  `wal_lifecycle_guard_test.go`).
+- **Zero silent drift or phantom guards**: Wire `KVGroup` → verify →
+  `QueueGroup` → verify on each seam. Keep wire/on-disk formats byte-compatible,
+  add every new `part_group*.go` file to `TestApplyPurityKVGroup` and
+  `TestApplyPurityQueueGroup` (zero `clock.Now`/`MonoNow`/`rand` in apply
+  paths), never call `*wal.NodeWALCoordinator` from shared `part_group*.go`
+  files (`TestWALLifecycleGuard`), and gate every seam with `-race`,
+  `-tags=lockrank`, `-tags=invariants`, `REQUIRE_EVERYSTATE=1` (zero
+  `-stutter`), high-signal stateful fuzzers, and an independent read-only
+  adversarial review before commit.
+
+- [ ] **6.0 Extract shared partition-group base (`cluster/part_group*.go`) & peel bottom leaf packages**:
+  - Factor out ~2,650 LOC of duplicated multi-partition control/lifecycle
+    machinery from Spot-proven `KVGroup` (~7.8k LOC) and `QueueGroup` (~20.7k
+    LOC) *before* writing `RunGroup` (avoiding a third ~2,650 LOC copy-paste
+    and closing 11 latent `KVGroup` ↔ `QueueGroup` parity bugs found in the
+    pre-6.0 audit):
+    - [x] **6.0a — Unified lock ranks, control codec, lifecycle/fence state & group meta** (~550–1,200 LOC deduplicated):
+      - `internal/lockrank/ranks.go`: Consolidate `PartGroupSnapImport`,
+        `PartGroupStageOrder` (strictly **below `RunSprig` and above
+        `RuntimeStage`** so `KVGroup`, `QueueGroup`, and `RunGroup` parallel
+        `SaveStep` all share one rank without inversions),
+        `PartGroupControlApply`, `PartGroupOutbox`, `PartGroupPartMig`,
+        `PartGroupApplyQ`, `PartGroupMu`, `PartGroupPartMu` — upgrading
+        `KVGroup`'s 4 previously unranked locks (`partMigMu`, `applyQMu`, `mu`,
+        `p.mu`) under `-tags=lockrank`.
+      - `cluster/part_group_control_codec.go`: Unified `0xF0` control-op codec
+        (`partOpInit..partOpReclaim`, byte-compatible 26/34/42B KV + 50B
+        Queue/Run `ColdLogDigest`), `encodePartControlEnvelope`,
+        `partSnapDigestState`, `partSnapChunkMeta`, `nextPartSnapIDSalt`.
+      - `cluster/part_state.go`: `partLifecycleState` (`beginWrite`/`endWrite`/
+        `waitInFlightWrites`, `checkAccess`/`CheckReadStillValid`,
+        `beginFreeze`/`recheckAfterFreezeDrain`/`rollbackFreeze`,
+        `beginReclaim`/`rollbackReclaim`, `validateUnfreeze`,
+        `validateActivate`, `status`, `applyControlToMemory`,
+        `clearStuckFreezeFencing`/`clearStuckReclaimFencing` with epoch-bounded
+        `freezeFenceLatched`/`reclaimFenceLatched` live-retry safety), plus
+        single-source pure `isPartControlStale` and
+        `validatePartSnapInstallLocalData`.
+      - `cluster/part_group_meta.go`: Generic `partGroupMeta[P]` +
+        `syncGroupPartitionsFromTable[P]` (per-kind `hasKindPartitions`).
+      - **Audit bugs closed**: `KVGroup` same-epoch `Unfreeze`/`Activate`/
+        `Init`/`SnapInstall` replay downgrade, `KVGroup` `OpInit` in-memory
+        resurrection, `KVGroup` missing `Unfreeze` `isFrozen` / `Reclaim`
+        `reclaimFencing`+write-drain / `FetchPartitionTail` epoch filter /
+        mixed-kind `SyncPartitionsFromTable` fallback, `QueueGroup`
+        already-reclaimed `ReclaimPartition` short-circuit, `RunGroup`
+        `stageOrderMu` rank trap, and live `ErrMutationOutcomeUnknown` retry
+        fence-clearing & Truncate/Reset TOCTOU.
+      - **Verification**: Always-on 24-seed `TestPartLifecycleStateMachineFuzzer`
+        (env knobs `PART_LIFECYCLE_FUZZ_{SEEDS,STEPS,TRACE}`, negative control,
+        liveness converse), real-cluster `TestSeam60aRegression_*`,
+        `TestPartGroupUnifiedRanksOrder`, `TestApplyPurity{KV,Queue}Group`,
+        `TestWALLifecycleGuard`, `-race`/`lockrank`/`invariants`,
+        `REQUIRE_EVERYSTATE=1`.
+    - [ ] **6.0b — Shared partition snapshot session manager & common snapshot I/O** (~750 LOC deduplicated):
+      - `cluster/part_group_snap_sessions.go`: Generic
+        `partSnapSessionTable[R, B]` (under `PartGroupPartMig`) + embedded
+        `partSnapInstallBase` + `partSnapCompletedMeta` (`NextSnapIDLocked`,
+        `CloseRead`, `CloseReadsForReq` handling `CloseOnly` uniformly,
+        `CloseAllReads`, `DetachReadsBelowEpoch`, `ClearInstallsBelowEpoch`,
+        `ClearInstallsBelowGen` preserving `targetGen >= gen`, `!b.InUse()`
+        guards everywhere, `HasExpired`/`EvictExpired`, `CloseAll`, canonical
+        strict `CheckChunkIndex`).
+      - `cluster/part_group_snap_common.go`: Shared `partInstallMarkerHelper`
+        and atomic `memGroupSnap` persistence guarded by `memSnapMu` + zero-CRC
+        rejection on non-empty `FinalizeSnapshotFile`.
+      - Wire `CloseOnly` into `KVGroup.ReadPartitionSnapshotChunk` (deleting
+        the `(*KVGroup)` type-switch hack in `cluster/node_partition_move.go`),
+        `CloseAllReads` into `KVGroup.Fence`/`SetFenced`/`UnfenceFollower`/
+        `UnfreezePartition`, and `EvictExpiredMigrationSessions` into
+        `KVGroup.ReclaimWALContext` + periodic sweep tick.
+      - **Audit bugs closed**: `QueueGroup` `inUse` abort race in
+        `clearPartSnapInstallsForPartitionLocked` & `advanceStagingGen`
+        over-clear, `KVGroup` `inUse` abort race in `closeAllMigrationSessions`,
+        `QueueGroup` epoch-unscoped read detach, `KVGroup` leaked Pebble read
+        snapshots on fence/unfreeze/TTL, `KVGroup` missing `memSnapMu` &
+        zero-CRC check.
+      - **Verification**: Concurrency `-race` stress & regression tests for
+        `inUse` buffer survival under `advanceStagingGen`/`CloseAll`, `KVGroup`
+        `CloseOnly` + fence/unfreeze/TTL drain-to-zero, `TestSnapshotCrashMatrix`,
+        `TestSnapshotTransferAdversarial`, `TestQueueGroupSnapshotHardening`.
+    - [ ] **6.0c — Shared `applyQueue`, `stageWithApplyHook` & `StagingResetter`** (~650 LOC deduplicated):
+      - `cluster/part_group_staging.go`: Generic `partApplyQueue[E]` (under
+        `PartGroupApplyQ`, slot-zeroing on pop + backing-array compaction, O(1)
+        non-skip `PendingForPartition`), `stageWithApplyHook` (`StageWithLSNHook`
+        + `stagingInFlightLSN` + `WaitingOnStage`), `StagingResetter.Reset`
+        (resetting `persistedCommitLSN`, `committedLSN`, `applyQueue`, and
+        calling `clearStuck*Fencing`), `applyNotifyCh` / `waitApplied`,
+        `persistCommitCoalesced`, `FlushPendingUpToContext`,
+        `FlushPendingReplicatedContext`.
+      - Wire `KVGroup` onto `stageWithApplyHook` + `WaitingOnStage` +
+        `StagingResetter` (keeping `KVGroup`'s `applyMultiPartitionSpan` and
+        `QueueGroup`'s `applyParallelQueueWindow`/`applyEnqueueTail` engine-local).
+      - **Audit bugs closed**: `KVGroup` un-enqueued LSN advance window
+        (`Stage` -> `enqueueApplyEntry`), missing `KVGroup` `shard.StagingResetter`,
+        un-reset `persistedCommitLSN` in `resetGroupMemory()` on both groups,
+        `KVGroup` un-zeroed `applyQueue` pops, and O(N) `hasPendingApplyForPartition`.
+      - **Verification**: `-race`/`lockrank`/`invariants` on
+        `TestKVGroupContract`, `TestQueueGroupApplyUpToWaitingOnStage`,
+        `TestQueueGroupWalFloor`, `TestApplyPurity{KV,Queue}Group`,
+        `TestShardRuntimeTraceConform`, `TestShardEverystateConform`
+        (`REQUIRE_EVERYSTATE=1`, zero `-stutter`), plus post-drain memory
+        compaction assertions.
+    - [ ] **6.0d — Shared `partGroupRuntime` adapter, error classifier & `Replica` cleanup** (~700 LOC deduplicated):
+      - `cluster/part_group_runtime.go`: Embedded `partGroupRuntime` hosting
+        `openPartGroupRuntime` (standardizing `AllowZeroInitialTerm: true` and
+        `DeferEngineApply` visibility mapping), `deferredApplyShard` methods,
+        `shard.Runtime` forwarders (`ApplyReplicated*`, `StageReplicated`,
+        `Truncate*`, `RebuildFromWAL`, `Fence`, `Unfence*`, `SetTerm`,
+        `ReclaimWAL*`), shared `classifyPartGroupError` (fixing `ErrPartSeqGap`/
+        `partition.Err*` -> `ClassCallerValidation`), `poolKeptSummary`, and
+        `hideAllPoolPartitions`.
+      - `cluster/replica.go`: Replace hardcoded `*QueueGroup` `HasPendingApply()`
+        check (`replica.go:3080`) with `pendingApplyChecker` interface so
+        `KVGroup` and future `RunGroup` get identical promotion-drain coverage;
+        replace `Store.(type)` kind switch with `shardKindProvider` interface.
+      - **Verification**: `TestWALLifecycleGuard`, `TestImportGuard`,
+        `TestShardKindsKeepDataUntilInstall`, `TestQueueKeepData`,
+        `TestShardEverystateConform`, `cluster/shardconform/...`,
+        `TestRestartSafety`, `TestAcceptanceTinyLimits`.
+  - [ ] **6.0e — Peel bottom leaf packages (`cluster/wire`, `cluster/topology`, `cluster/partgroup`)**:
+    - Extract the 3 acyclic bottom leaves from root `cluster/` in order, keeping
+      thin Go type aliases (`type X = wire.X`, `type Table = topology.Table`,
+      etc.) in root `cluster/` so existing tests, `cmd/statestore`, `clusterfx`,
+      `adapters/*`, and `clients/*` require zero churn:
+      1. **`cluster/wire`** (~12–15k prod LOC): Wire message structs, op/error
+         codes, and binary codecs (`messages.go`, `queue_messages.go`,
+         `client_codec.go`, `queue_codec.go`, partition-move & catchup frames) —
+         zero cluster dependencies.
+      2. **`cluster/topology`** (~3.2k prod LOC): `Table`, `ShardKind`,
+         `ShardPlacement`, `PartitionAssignment`, `Route*`, AZ/zone balancing
+         (`table.go`, `replica_balance.go`) — imports only `partition/` +
+         `cluster/wire`.
+      3. **`cluster/partgroup`** (~3–4k prod LOC): All 6.0a–6.0d extracted
+         primitives (`part_group_control_codec.go`, `part_state.go`,
+         `part_group_meta.go`, `part_group_snap_*.go`, `part_group_staging.go`,
+         `part_group_runtime.go`) — imports only `shard/`, `partition/`,
+         `pebblepool/`, `wal/`, `cluster/wire`, `cluster/topology`.
+    - **Payoff**: Enforces compiler boundaries between shared group plumbing
+      and engine implementations, and lets `RunGroup` (Phase 6.1–6.3) live
+      directly in its own isolated **`cluster/rungroup`** package from Day 1
+      with fast, parallel `go test ./cluster/rungroup/...` cycles.
+
+- [ ] **6.1 Align `record/engine` onto shared visibility contract, `coldlog/`, and `PartitionSeq` (and build `cluster/rungroup`)**:
+  - **6.1a — `coldlog/` Run-readiness primitives**: Add oversized single-record
+    segment mode (~50 LOC) if Run payloads exceed 4 MiB, lift per-store
+    `fdCache` to a shared node-wide FD cap for dense `256+`-partition nodes, and
+    wire a Run-specific `UserFooter` (reusing `coldlog` v2 Meta Index + opaque
+    `UserFooter` landed in `statestore/v0.0.4`).
+  - **6.1b — `record/engine` committed-overlay & `PartitionSeq` alignment**:
+    - Retire `VisibilityPrimaryPreCommit` in favor of shared committed-overlay
+      visibility (preserving `RunIndex` 32 B/entry, hot slabs, deltas,
+      `RunIndexBudget`, and `>= 70.5k runs/s` Pure Run baseline).
+    - **Preserve parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2
+      guard)**: Keep `SaveStep` deltas commutative/append-only in the committed
+      overlay—serializing only against `CreateRun`/`DeleteRun` and **never**
+      blocking behind prior uncommitted `SaveStep`s on the same `RunID`—so we
+      avoid re-introducing `waitSlotCommitted` stalls (`+12% to +27%` regression
+      on contended runs).
+    - Adopt `coldlog/` physical primitives while keeping Run-specific placement,
+      delta consolidation, and liveness policies.
+    - Establish the run's stable queue routing identity at creation; preserve it
+      through recovery, checkpointing, live partition moves, and outbox delivery.
+  - **6.1c — `cluster/rungroup` multi-partition group**: Build `RunGroup`
+    directly in `cluster/rungroup` on top of `cluster/partgroup` (`partGroupMeta`,
+    `partLifecycleState`, `partSnapSessionTable` with `coldlog.MovePin` +
+    `ColdLogDigest` 50B `SnapInstall`, `partApplyQueue`, `partGroupRuntime`,
+    `PartGroupStageOrder` below `RunSprig`), wired into `Node`,
+    `node_partition_move.go`, and `cluster/shardconform`, with RF3 failover,
+    `DeferEngineApply`, `G1 -> G2 -> G1` bounce-back, and stateful crash-fuzzer
+    coverage.
 - [ ] **6.2 Wire `CreateRun + Enqueue` via Phase 3.2 reliable durable outbox**:
-  - Implement `PendingEnqueue`, `AbortPendingRun(runID, outboxID)`, implicit commit on first run mutation, and primary waiter dedup (`TRANSACTIONS.md`) with durable destination outcome retention.
-- [ ] **6.3 Cut over Idem ownership to Run partitions**
-  - Wire the Phase 3.1 helpers into the live Run client and engine.  Verify one atomic `Claim + CreateRun` WAL record for generated IDs and the outbox path for external IDs.  Test `LookupKey` without a Run ID, independent tombstone expiry, deletion, restart, failover and migration before retiring dedicated Idem.
-  - Run the integrated RF3 colocation gate in the Phase 6 matrix.  Retain the separate stall measurements so the cutover cannot hide periodic flush regressions.
+  - Implement `PendingEnqueue`, `AbortPendingRun(runID, outboxID)`, implicit
+    commit on first run mutation, and primary waiter dedup (`TRANSACTIONS.md`)
+    with durable destination outcome retention (reusing `PartGroupOutbox` rank
+    and `outbox.StagingQueue` inside `cluster/rungroup`).
+  - Cover across all 4 layers: TLA+ (`OutboxOutcome.tla` split steps + negative
+    `*_Bug*.cfg`), Go runtime fencing, `everystate conform` (zero `-stutter`),
+    and fault-injection tests (crashes at every boundary, `ErrMutationOutcomeUnknown`,
+    post-retirement duplicates, live moves of source or destination mid-outbox).
+- [ ] **6.3 Cut over Idem ownership to Run partitions**:
+  - Wire Phase 3.1 helpers into the live Run client and `cluster/rungroup`
+    (`Claim + CreateRun` atomic in one `RecPartitionBatch` envelope for
+    generated IDs; durable outbox path for external IDs; `LookupKey` without a
+    Run ID; independent tombstone TTL expiry, deletion, restart, failover, and
+    live partition migration moving Run+Idem+Outbox atomically).
+  - Retire dedicated `ShardKindIdem` and delete legacy `RunShard` + `IdemShard`
+    (~6.6k LOC in `cluster/`).
+  - Run the integrated RF3 colocation gate in the Phase 6 matrix, retaining
+    separate stall measurements so the cutover cannot hide periodic flush
+    regressions.
+- [ ] **6.4 Complete monolithic `cluster/` package split**:
+  - Now that `RunShard` + `IdemShard` are deleted and all three partition groups
+    (`KVGroup`, `QueueGroup`, `RunGroup`) prove the `cluster/partgroup`
+    contract, split the remaining packages out of root `cluster/` in acyclic DAG
+    order (keeping optional root transition aliases so external callers remain
+    unaffected):
+    - **`cluster/queuegroup`** (~21k prod LOC + ~60k test LOC)
+    - **`cluster/kvgroup`** (~8k prod LOC + ~30k test LOC; legacy `KVShard` stays
+      until Phase 7.3)
+    - **`cluster/replication`** (~16k prod LOC: `Replica`, `Replicator`,
+      `Catchup`, `SnapshotStore` — compiler-enforced engine-agnostic)
+    - **`cluster/controller`** (~6.7k prod LOC: `Controller`, partition-move
+      orchestrator, rebalance/failover)
+    - **`cluster/client`** (~10k prod LOC: `Client`, queue/kv/run clients,
+      routing refresh, batching/fanout)
+    - **`cluster/` (thin root assembly)** (~18k prod LOC: `Node`, `node_*.go`,
+      `Embedded`, `memlimit*`, `metrics`/`debug`)
+  - **Payoff**: Eliminates the 390k-LOC single-package compile/link/test
+    bottleneck before Phase 7 & 8, unlocking full package-level `go test -p 14`
+    parallelism across Queue, KV, Run, Replication, Controller, and Client.
 
 ### Phase 7 — Routing, Resource Isolation and Recovery
 
