@@ -75,6 +75,7 @@ func TestApplyPurityQueueGroup(t *testing.T) {
 		Files: []string{
 			"part_group_control_codec.go",
 			"part_group_meta.go",
+			"part_group_runtime.go",
 			"part_group_snap_common.go",
 			"part_group_snap_sessions.go",
 			"part_group_staging.go",
@@ -116,6 +117,7 @@ func TestApplyPurityKVGroup(t *testing.T) {
 			"kv_group_snapshot.go",
 			"part_group_control_codec.go",
 			"part_group_meta.go",
+			"part_group_runtime.go",
 			"part_group_snap_common.go",
 			"part_group_snap_sessions.go",
 			"part_group_staging.go",

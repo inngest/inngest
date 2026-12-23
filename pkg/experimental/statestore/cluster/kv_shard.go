@@ -377,6 +377,9 @@ func (s *KVShard) Watermarks() shard.Watermarks { return s.rt.Watermarks() }
 // ShardID returns this shard's identifier.
 func (s *KVShard) ShardID() uint32 { return s.shardID }
 
+// ShardKind returns ShardKindKV.
+func (s *KVShard) ShardKind() ShardKind { return ShardKindKV }
+
 // Table returns the active kvengine.Table backed by this shard's engine and WAL.
 func (s *KVShard) Table() *kvengine.Table { return s.engAdapter.tbl.Load() }
 

@@ -536,16 +536,17 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
         `TestShardRuntimeTraceConform`, `TestShardEverystateConform`
         (`REQUIRE_EVERYSTATE=1`, zero `-stutter`), plus post-drain memory
         compaction assertions.
-    - [ ] **6.0d — Shared `partGroupRuntime` adapter, error classifier & `Replica` cleanup** (~700 LOC deduplicated):
+    - [x] **6.0d — Shared `partGroupRuntime` adapter, error classifier & `Replica` cleanup** (~700 LOC deduplicated):
       - `cluster/part_group_runtime.go`: Embedded `partGroupRuntime` hosting
         `openPartGroupRuntime` (standardizing `AllowZeroInitialTerm: true` and
         `DeferEngineApply` visibility mapping), `deferredApplyShard` methods,
         `shard.Runtime` forwarders (`ApplyReplicated*`, `StageReplicated`,
         `Truncate*`, `RebuildFromWAL`, `Fence`, `Unfence*`, `SetTerm`,
         `ReclaimWAL*`), shared `classifyPartGroupError` (fixing `ErrPartSeqGap`/
-        `partition.Err*` -> `ClassCallerValidation`), `poolKeptSummary`, and
+        `partition.Err*` -> `ClassCallerValidation` while preserving strict
+        fatal-storage precedence), `poolKeptSummary`, and
         `hideAllPoolPartitions`.
-      - `cluster/replica.go`: Replace hardcoded `*QueueGroup` `HasPendingApply()`
+      - `cluster/replica.go` & `cluster/follower.go`: Replace hardcoded `*QueueGroup` `HasPendingApply()`
         check (`replica.go:3080`) with `pendingApplyChecker` interface so
         `KVGroup` and future `RunGroup` get identical promotion-drain coverage;
         replace `Store.(type)` kind switch with `shardKindProvider` interface.
@@ -553,24 +554,28 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
         `TestShardKindsKeepDataUntilInstall`, `TestQueueKeepData`,
         `TestShardEverystateConform`, `cluster/shardconform/...`,
         `TestRestartSafety`, `TestAcceptanceTinyLimits`.
-  - [ ] **6.0e — Peel bottom leaf packages (`cluster/wire`, `cluster/topology`, `cluster/partgroup`)**:
-    - Extract the 3 acyclic bottom leaves from root `cluster/` in order, keeping
-      thin Go type aliases (`type X = wire.X`, `type Table = topology.Table`,
-      etc.) in root `cluster/` so existing tests, `cmd/statestore`, `clusterfx`,
-      `adapters/*`, and `clients/*` require zero churn:
-      1. **`cluster/wire`** (~12–15k prod LOC): Wire message structs, op/error
-         codes, and binary codecs (`messages.go`, `queue_messages.go`,
-         `client_codec.go`, `queue_codec.go`, partition-move & catchup frames) —
-         zero cluster dependencies.
-      2. **`cluster/topology`** (~3.2k prod LOC): `Table`, `ShardKind`,
-         `ShardPlacement`, `PartitionAssignment`, `Route*`, AZ/zone balancing
-         (`table.go`, `replica_balance.go`) — imports only `partition/` +
-         `cluster/wire`.
-      3. **`cluster/partgroup`** (~3–4k prod LOC): All 6.0a–6.0d extracted
-         primitives (`part_group_control_codec.go`, `part_state.go`,
-         `part_group_meta.go`, `part_group_snap_*.go`, `part_group_staging.go`,
-         `part_group_runtime.go`) — imports only `shard/`, `partition/`,
-         `pebblepool/`, `wal/`, `cluster/wire`, `cluster/topology`.
+  - [ ] **6.0e — Peel bottom leaf packages (`cluster/topology`, `cluster/wire`, `cluster/partgroup`)**:
+    - Extract the 3 acyclic bottom leaves from root `cluster/` in true DAG
+      order, keeping thin Go type aliases (`type Table = topology.Table`,
+      `type X = wire.X`, etc.) in root `cluster/` so existing tests,
+      `cmd/statestore`, `clusterfx`, `adapters/*`, and `clients/*` require zero
+      churn:
+      1. **`cluster/topology`** (~3.5k prod LOC): `Table`, `ShardKind`,
+         `ShardPlacement`, `PartitionAssignment`, `Route*`, slot hashing & pure
+         topology errors (`table.go`, `slots.go`, `errors.go`) — pure bottom
+         leaf with zero `cluster/*` dependencies.
+      2. **`cluster/wire`** (~12–15k prod LOC): Wire message structs, op/error
+         codes, report messages, and binary codecs (`messages.go`, `codec.go`,
+         `client_codec.go`, `attribution.go`, `kv_{messages,codec}.go`,
+         `queue_{messages,codec}.go`, `partition_{messages,codec}.go`,
+         `report_messages.go`) — imports only `cluster/topology` + `cluster/tcp`.
+      3. **`cluster/partgroup`** (~3.7k prod LOC): All 6.0a–6.0d extracted
+         primitives (`control_codec.go`, `state.go`, `meta.go`,
+         `snap_sessions.go`, `snap_common.go`, `staging.go`, `runtime.go`) —
+         imports only `shard/`, `partition/`, `pebblepool/`, `wal/`,
+         `cluster/topology`, `cluster/wire` (plus updated `wal_lifecycle_guard_test.go`,
+         dedicated `cluster/partgroup/apply_purity_test.go`, `Makefile`
+         `statestore-lockrank`, and `cluster/shardconform` coverage).
     - **Payoff**: Enforces compiler boundaries between shared group plumbing
       and engine implementations, and lets `RunGroup` (Phase 6.1–6.3) live
       directly in its own isolated **`cluster/rungroup`** package from Day 1

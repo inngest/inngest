@@ -602,6 +602,9 @@ func (s *IdemStore) ShardID() uint32 {
 	return s.shardID
 }
 
+// ShardKind returns ShardKindIdem.
+func (s *IdemStore) ShardKind() ShardKind { return ShardKindIdem }
+
 type localSyncReplicationHook interface {
 	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
 }

@@ -177,7 +177,7 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"cluster.ErrPartFutureEpoch":        ClassTransient,
 	"cluster.ErrPartNotFound":           ClassCallerValidation,
 	"cluster.ErrPartReclaimed":          ClassCallerValidation,
-	"cluster.ErrPartSeqGap":             ClassFatalStorage,
+	"cluster.ErrPartSeqGap":             ClassCallerValidation,
 	"cluster.ErrPartStaleEpoch":         ClassCallerValidation,
 	"cluster.ErrPartTargetDead":         ClassTransient,
 	"cluster.ErrPartitionMoved":         ClassCallerValidation,

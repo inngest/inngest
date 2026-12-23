@@ -17,18 +17,27 @@ func init() {
 	shard.RegisterErrorClassifier(ClassifyError)
 }
 
+// IsStorageCorruptionError reports whether err is a KV-specific storage
+// corruption or decode error (excluding shared partition envelope errors).
+func IsStorageCorruptionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrBadPayload) ||
+		errors.Is(err, errOverlayState) ||
+		isKVPebbleDecodeError(err)
+}
+
 // ClassifyError maps KV store and engine errors to their shard.ErrorClass.
 func ClassifyError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
-	if errors.Is(err, ErrBadPayload) ||
-		errors.Is(err, errOverlayState) ||
+	if IsStorageCorruptionError(err) ||
 		errors.Is(err, partition.ErrInvalidEnvelope) ||
 		errors.Is(err, partition.ErrWrongPartition) ||
 		errors.Is(err, partition.ErrNonContiguousSeq) ||
-		errors.Is(err, partition.ErrPartitionSeqOverflow) ||
-		isKVPebbleDecodeError(err) {
+		errors.Is(err, partition.ErrPartitionSeqOverflow) {
 		return shard.ClassFatalStorage, true
 	}
 	if errors.Is(err, ErrClosed) {

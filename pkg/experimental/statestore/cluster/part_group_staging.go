@@ -839,6 +839,7 @@ func (n *partApplyNotify) flushPendingReplicatedContext(
 	ctx context.Context,
 	rt *shard.Runtime,
 	flushFn func() error,
+	hasLastApplyErr func() bool,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -857,7 +858,7 @@ func (n *partApplyNotify) flushPendingReplicatedContext(
 	}
 
 	target := rt.CommittedLSN()
-	if target == 0 {
+	if target == 0 && (hasLastApplyErr == nil || !hasLastApplyErr()) {
 		return nil
 	}
 	for {
@@ -874,7 +875,7 @@ func (n *partApplyNotify) flushPendingReplicatedContext(
 			return ErrNeedCatchup
 		}
 		needTarget := min(target, rt.CommittedLSN())
-		if needTarget == 0 || rt.AppliedLSN() >= needTarget {
+		if (needTarget == 0 || rt.AppliedLSN() >= needTarget) && (hasLastApplyErr == nil || !hasLastApplyErr()) {
 			return nil
 		}
 
@@ -898,7 +899,7 @@ func (n *partApplyNotify) flushPendingReplicatedContext(
 				return ErrNeedCatchup
 			}
 			needTarget = min(target, rt.CommittedLSN())
-			if needTarget == 0 || rt.AppliedLSN() >= needTarget {
+			if (needTarget == 0 || rt.AppliedLSN() >= needTarget) && (hasLastApplyErr == nil || !hasLastApplyErr()) {
 				return nil
 			}
 			timer := time.NewTimer(time.Millisecond)

@@ -4073,22 +4073,11 @@ func (g *QueueGroup) FinalizeSnapshotFile(family SnapshotFileFamily, name string
 	return fmt.Errorf("cluster: queuegroup snapshot has no family %d", family)
 }
 
+// ResetFromSnapshot imports the staged catchup snapshot and resets the group.
+// Explicit 1-line delegate preserves the AST FuncDecl entry point for
+// TestApplyPurityQueueGroup.
 func (g *QueueGroup) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
-	err := g.rt.ResetFromSnapshot(context.Background(), term, snapLSN, prefixHash)
-	if err != nil {
-		return mapQueueGroupErr(err)
-	}
-	g.statsMu.Lock()
-	g.lastApplyErr = nil
-	g.statsMu.Unlock()
-	return nil
-}
-
-func (g *QueueGroup) AbortSnapshotInstall() {
-	if !g.rt.Installing() {
-		return
-	}
-	_ = g.rt.AbortSnapshotInstall()
+	return g.partGroupRuntime.ResetFromSnapshot(term, snapLSN, prefixHash)
 }
 
 func (g *QueueGroup) stageEmptySnapshotForReset() error {

@@ -19,13 +19,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
-	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/outbox"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -955,10 +953,10 @@ type QueueGroup struct {
 
 	unflushedControlLSN atomic.Uint64
 
-	rt         *shard.Runtime
 	engAdapter *queueGroupEngine
 	staging    *queueGroupStaging
 
+	partGroupRuntime
 	partGroupMeta[*queueGroupPartition]
 
 	// Queue-specific state guarded by g.mu (PartGroupMu).
@@ -971,7 +969,6 @@ type QueueGroup struct {
 
 	applyQ partApplyQueue[queueGroupApplyEntry, *queueGroupApplyEntry]
 	partGroupStageCoord
-	partApplyNotify
 
 	// Group-level catchup snapshot state.
 	snap qGroupSnapState
@@ -979,25 +976,12 @@ type QueueGroup struct {
 	// Per-partition live migration session state.
 	partMig partSnapSessionTable[*qPartSnapReadSession, *qPartSnapInstallBuffer]
 
-	hookMu                          sync.Mutex
-	repHook                         engine.ReplicationHook
-	readCommitWaiter                engine.ReadCommitWaiter
-	beforeApplyHook                 atomic.Pointer[func()]
-	afterApplyHook                  atomic.Pointer[func()]
 	beforeGroupSnapPhase0PartHook   atomic.Pointer[func(partID partition.PartitionID)]
 	beforeGroupSnapExportScanHook   atomic.Pointer[func()]
 	beforePartImportFinishHook      atomic.Pointer[func() error]
 	beforeDeferredColdLogRemoveHook atomic.Pointer[func(partID partition.PartitionID)]
 	beforeControlRollbackHook       atomic.Pointer[func()]
 
-	statsMu            sync.Mutex
-	lastApplyErr       error
-	applyErrors        atomic.Uint64
-	flushErrors        atomic.Uint64
-	lastApplyMsg       atomic.Pointer[string]
-	lastFlushMsg       atomic.Pointer[string]
-	applyErrWarn       storemetrics.WarnLimiter
-	flushErrWarn       storemetrics.WarnLimiter
 	coldReadsTotal     atomic.Uint64
 	coldReadBytesTotal atomic.Uint64
 	claimReads         coldlog.ReadCounter
@@ -1222,70 +1206,80 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 	g.staging = &queueGroupStaging{group: g}
 	g.engAdapter = &queueGroupEngine{group: g}
 
-	var pressureFn func()
-	var pressureThreshold int64
-	if cfg.DeferEngineApply && cfg.OnOverlayPressure != nil {
-		pressureFn = cfg.OnOverlayPressure
-		pressureThreshold = pressureBytes
-	}
-
-	localCommit := shard.LocalCommitPersist
-	applyMode := shard.ApplyModeManual
-	visMode := shard.VisibilityApplied
-	if cfg.DeferEngineApply {
-		visMode = shard.VisibilityCommitOverlay
-		localCommit = shard.LocalCommitDeferred
-		if w != nil {
-			applyMode = shard.ApplyModeExternalPersist
-		} else {
-			applyMode = shard.ApplyModeBackground
-		}
-	}
-
-	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
-		ShardID:                   cfg.GroupID,
-		RecordType:                wal.RecPartitionBatch,
-		VisibilityMode:            visMode,
-		ApplyNeedsPersistedCommit: true,
-		ApplyMode:                 applyMode,
-		Engine:                    g.engAdapter,
-		WAL:                       w,
-		WALCoord:                  cfg.WALCoord,
-		Clock:                     clk,
-		Logger:                    cfg.Logger,
-		DirtySet:                  cfg.DirtySet,
-		StartFenced:               cfg.StartFenced,
-		AllowZeroInitialTerm:      true,
-		CommitTracking:            cfg.CommitTracking,
-		LocalCommitPolicy:         localCommit,
-		OnStagingPressure:         pressureFn,
-		StagingPressureBytes:      pressureThreshold,
-		ReplayDrainBytes:          max(overlayLimit/2, 1),
-		NodeID:                    cfg.NodeID,
-		OnRuntimeCreated: func(r *shard.Runtime) {
-			r.SetBackgroundApplyProbes(
-				func() {
-					if hookPtr := g.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-						(*hookPtr)()
+	if err := openPartGroupRuntime(&g.partGroupRuntime, context.Background(), partGroupRuntimeOpenConfig{
+		GroupID:                       cfg.GroupID,
+		Kind:                          ShardKindQueue,
+		LogLabel:                      "queuegroup",
+		NodeID:                        cfg.NodeID,
+		Engine:                        g.engAdapter,
+		WAL:                           w,
+		WALCoord:                      cfg.WALCoord,
+		Clock:                         clk,
+		Logger:                        cfg.Logger,
+		DirtySet:                      cfg.DirtySet,
+		StartFenced:                   cfg.StartFenced,
+		CommitTracking:                cfg.CommitTracking,
+		DeferEngineApply:              cfg.DeferEngineApply,
+		AlwaysCommitOverlayVisibility: false,
+		OverlayLimitBytes:             overlayLimit,
+		OverlayPressureBytes:          pressureBytes,
+		OnOverlayPressure:             cfg.OnOverlayPressure,
+		ReclaimTimeout:                defaultQueueGroupReclaimTimeout,
+		Hooks: partGroupRuntimeHooks{
+			mapErr: mapQueueGroupErr,
+			onFence: func() {
+				g.SetRole(queueengine.RoleFollower)
+				g.closeAllPartSnapReads()
+				if g.readyHub != nil {
+					g.readyHub.WakeAll()
+				}
+				if g.cfg.OnLifecycleChange != nil {
+					g.cfg.OnLifecycleChange()
+				}
+			},
+			onSetFenced: func(requestedFenced, nowFenced bool) {
+				if requestedFenced {
+					g.SetRole(queueengine.RoleFollower)
+					g.closeAllPartSnapReads()
+				} else if !nowFenced {
+					g.SetRole(queueengine.RolePrimary)
+					if g.Role() == queueengine.RolePrimary {
+						_ = g.SyncReadyHub(context.Background())
 					}
-				},
-				func() {
-					if hookPtr := g.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-						(*hookPtr)()
-					}
-				},
-			)
+				}
+				if g.cfg.OnLifecycleChange != nil {
+					g.cfg.OnLifecycleChange()
+				}
+			},
+			onUnfencePrimary: func(newTerm uint64) {
+				g.setPartitionShardTerm(newTerm)
+				g.SetRole(queueengine.RolePrimary)
+				if g.Role() == queueengine.RolePrimary {
+					_ = g.SyncReadyHub(context.Background())
+				}
+				if g.cfg.OnLifecycleChange != nil {
+					g.cfg.OnLifecycleChange()
+				}
+			},
+			onBeforeUnfenceFollower: func(uint64) {
+				g.SetRole(queueengine.RoleFollower)
+				g.closeAllPartSnapReads()
+			},
+			onAfterUnfenceFollower: func(uint64) {
+				if g.cfg.OnLifecycleChange != nil {
+					g.cfg.OnLifecycleChange()
+				}
+			},
+			onSetTerm: func(term uint64) {
+				g.setPartitionShardTerm(term)
+			},
+			onReclaimPreflight: func() {
+				g.EvictExpiredMigrationSessions()
+			},
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		_ = g.engAdapter.Close()
 		return nil, err
-	}
-	g.rt = rt
-	if w == nil {
-		rt.SetTerm(0)
-	} else if st, ok := w.ShardState(cfg.GroupID); !ok || st.LastTerm == 0 {
-		rt.SetTerm(0)
 	}
 	if g.readyHub != nil {
 		g.readyHub.SetPriorityResolvers(g.resolvePriorityLockFree, g.resolveScopePriorityLockFree)
@@ -1357,21 +1351,6 @@ func (g *QueueGroup) resolveScopePriorityLockFree(level uint8, scope stqueue.Sco
 }
 
 func (g *QueueGroup) log() *slog.Logger { return defaultLogger(g.logger) }
-
-// Runtime returns the underlying shard.Runtime.
-func (g *QueueGroup) Runtime() *shard.Runtime { return g.rt }
-
-// Watermarks reports the group's replication and WAL watermarks.
-func (g *QueueGroup) Watermarks() shard.Watermarks { return g.rt.Watermarks() }
-
-// ShardID returns the physical replication group ID.
-func (g *QueueGroup) ShardID() uint32 { return g.groupID }
-
-// GroupID returns the physical replication group ID.
-func (g *QueueGroup) GroupID() uint32 { return g.groupID }
-
-// EngineAppliedLSN returns the highest GroupLSN applied to pebblepool/queueengine.
-func (g *QueueGroup) EngineAppliedLSN() uint64 { return g.appliedGroupLSN.Load() }
 
 // HasInstallMarker reports whether an incomplete install marker is present.
 func (g *QueueGroup) HasInstallMarker() (bool, error) { return g.hasInstallMarker() }
@@ -1577,7 +1556,7 @@ func (g *QueueGroup) PersistedCommitLSN() uint64 {
 	if g == nil {
 		return 0
 	}
-	return g.persistedCommitLSN.Load()
+	return g.partGroupRuntime.PersistedCommitLSN()
 }
 
 // LastCheckpointLSN returns the highest GroupLSN durably covered by checkpoints
@@ -2988,7 +2967,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		g.recordFlushStats(err)
 		return 0, err
 	}
-	g.flushErrWarn.Succeed()
+	g.recordFlushSuccess()
 
 	for _, r := range recs {
 		if !r.hasCkpt || r.p.retired.Load() {
@@ -4033,64 +4012,14 @@ func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	g.mu.RUnlock()
 	g.closeAllPartitions()
 
-	if g.pebbleDB != nil {
-		entries, err := g.pebbleDB.ListPartitions(g.groupID)
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			partIDs[ent.PartitionID] = struct{}{}
-			h, err := g.pebbleDB.OpenPartition(g.groupID, ent.PartitionID)
-			if errors.Is(err, pebblepool.ErrPartitionNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			hideErr := h.HideAndScheduleReclaim(ctx)
-			_ = h.Close()
-			if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
-				return hideErr
-			}
-		}
-		if err := g.pebbleDB.ClearGroupTombstones(ctx, g.groupID); err != nil {
-			return err
-		}
-		if err := g.pebbleDB.SetGroupAppliedLSN(g.groupID, 0); err != nil {
-			return err
-		}
-		if err := g.pebbleDB.FlushContext(ctx); err != nil {
-			return err
-		}
-	} else if g.memDB != nil {
-		entries, err := g.memDB.ListPartitions(g.groupID)
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			partIDs[ent.PartitionID] = struct{}{}
-			h, err := g.memDB.OpenPartition(g.groupID, ent.PartitionID)
-			if errors.Is(err, pebblepool.ErrPartitionNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			hideErr := h.HideAndScheduleReclaim(ctx)
-			_ = h.Close()
-			if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
-				return hideErr
-			}
-		}
-		if err := g.memDB.ClearGroupTombstones(ctx, g.groupID); err != nil {
-			return err
-		}
-		if err := g.memDB.SetGroupAppliedLSN(g.groupID, 0); err != nil {
-			return err
-		}
-		if err := g.memDB.FlushContext(ctx); err != nil {
-			return err
-		}
+	hiddenIDs, err := hideAllPoolPartitions(ctx, g.pebbleDB, g.memDB, g.groupID)
+	if err != nil {
+		return err
+	}
+	for _, pid := range hiddenIDs {
+		partIDs[pid] = struct{}{}
+	}
+	if g.pebbleDB == nil && g.memDB != nil {
 		if err := g.removeMemGroupSnap(); err != nil {
 			return err
 		}
@@ -4164,19 +4093,6 @@ func (g *QueueGroup) flushDBContext(ctx context.Context) (uint64, error) {
 		return lsn, nil
 	}
 	return 0, engine.ErrEngineClosed
-}
-
-func (g *QueueGroup) nonTransientApplyErr() error {
-	g.statsMu.Lock()
-	err := g.lastApplyErr
-	g.statsMu.Unlock()
-	if err == nil {
-		return nil
-	}
-	if shard.Classify(err) == shard.ClassTransient {
-		return nil
-	}
-	return err
 }
 
 // stageWithApplyHook stages payload into shard.Runtime while keeping
@@ -5497,398 +5413,21 @@ func (g *QueueGroup) GetItemPayload(ctx context.Context, partID partition.Partit
 }
 
 // -----------------------------------------------------------------------------
-// shardStore / followerStore / deferredApplyShard / Lifecycle methods
+// QueueGroup purity-checked entry forwarders, term propagation, and Close
 // -----------------------------------------------------------------------------
 
-func (g *QueueGroup) SetReplicationHook(hook engine.ReplicationHook) {
-	g.hookMu.Lock()
-	g.repHook = hook
-	g.hookMu.Unlock()
-	if hook == nil {
-		g.rt.SetReplicationHook(nil)
-		return
-	}
-	if lsh, ok := hook.(localSyncReplicationHook); ok {
-		g.rt.SetReplicationHook(&kvLocalSyncHookAdapter{base: hook, inner: lsh})
-		return
-	}
-	g.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
-}
-
-func (g *QueueGroup) SetTail(tail *Tail) {
-	if tail == nil {
-		g.rt.SetTail(nil)
-		return
-	}
-	g.rt.SetTail(kvTailAdapter{tail: tail})
-}
-
-func (g *QueueGroup) EnableCommitTracking(enabled bool) {
-	g.rt.SetCommitTracking(enabled)
-}
-
-func (g *QueueGroup) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
-	g.hookMu.Lock()
-	g.readCommitWaiter = fn
-	g.hookMu.Unlock()
-	if fn == nil {
-		g.rt.SetReadCommitWaiter(nil)
-		return
-	}
-	g.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{inner: fn})
-}
-
-func (g *QueueGroup) CommittedLSN() uint64 {
-	if g.rt == nil {
-		return 0
-	}
-	return g.rt.CommittedLSN()
-}
-
-func (g *QueueGroup) AppliedLSN() uint64 {
-	if g.rt == nil {
-		return g.appliedGroupLSN.Load()
-	}
-	return g.rt.AppliedLSN()
-}
-
-func (g *QueueGroup) SetCommittedLSN(lsn uint64) {
-	if g.rt.Closed() || lsn == 0 {
-		return
-	}
-	if lsn <= g.rt.CommittedLSN() {
-		if g.rt.AppliedLSN() < lsn {
-			g.rt.SetCommittedLSN(lsn)
-			if !g.deferEngineApply {
-				_ = g.PersistAndApplyCommitted()
-			}
-		}
-		return
-	}
-	g.rt.SetCommittedLSN(lsn)
-	if !g.deferEngineApply {
-		_ = g.PersistAndApplyCommitted()
-	}
-}
-
-func (g *QueueGroup) LastApplyError() error {
-	g.statsMu.Lock()
-	err := g.lastApplyErr
-	g.statsMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return g.rt.UnhealthyError()
-}
-
-func (g *QueueGroup) UnhealthyError() error {
-	return g.rt.UnhealthyError()
-}
-
-func (g *QueueGroup) HasPendingReclaim() bool { return g.rt.HasPendingReclaim() }
-
-func (g *QueueGroup) HasPendingApply() bool {
-	if g.rt.Closed() || g.rt.Installing() || g.rt.NeedsCatchup() {
-		return false
-	}
-	if g.rt.UnhealthyError() != nil {
-		return false
-	}
-	g.statsMu.Lock()
-	lastErr := g.lastApplyErr
-	g.statsMu.Unlock()
-	if lastErr != nil {
-		return true
-	}
-	target := g.rt.CommittedLSN()
-	if g.wal != nil {
-		if persisted := g.wal.PersistedCommittedLSN(g.groupID); persisted < target {
-			target = persisted
-		}
-	}
-	return g.appliedGroupLSN.Load() < target
-}
-
-func (g *QueueGroup) NotifyPersistedCommit() {
-	if !g.deferEngineApply {
-		return
-	}
-	g.rt.NotifyPersistedCommit()
-}
-
-func (g *QueueGroup) HasUnpersistedCommit() bool { return g.rt.HasUnpersistedCommit() }
-
-func (g *QueueGroup) SyncDurableCommitToWAL() { g.rt.SyncDurableCommitToWAL() }
-
-func (g *QueueGroup) NeedsCommitPersistToUnblock(walCommitted, walPersisted uint64) bool {
-	return walCommitted > walPersisted && !g.HasPendingApply()
-}
-
-func (g *QueueGroup) NeedsPersistedNotify(_ uint64) bool { return g.HasPendingApply() }
-
-func (g *QueueGroup) TracesCommitPersist() bool { return false }
-
-func (g *QueueGroup) OnCommitPersisted(_ uint64) {
-	if g.HasPendingApply() {
-		g.NotifyPersistedCommit()
-	}
-}
-
-func (g *QueueGroup) ApplyPersisted(persistedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	gen := g.rt.ResetGen()
-	if hookPtr := g.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-		(*hookPtr)()
-	}
-	err := g.applyPersistedWithGen(persistedLSN, gen)
-	if hookPtr := g.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-		(*hookPtr)()
-	}
-	return mapQueueGroupErr(err)
-}
-
-func (g *QueueGroup) applyPersistedWithGen(persistedLSN, gen uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if persistedLSN == 0 {
-		return nil
-	}
-	for {
-		progressed, needRetry, err := g.rt.StepApplyUpToWithGen(context.Background(), persistedLSN, gen)
-		if err != nil {
-			return err
-		}
-		if needRetry || !progressed || g.rt.ResetGen() != gen {
-			return nil
-		}
-		target := min(persistedLSN, g.rt.CommittedLSN())
-		if g.wal != nil {
-			if p := g.wal.PersistedCommittedLSN(g.groupID); p < target {
-				target = p
-			}
-		}
-		if g.rt.AppliedLSN() >= target {
-			return nil
-		}
-	}
-}
-
-func (g *QueueGroup) PersistAndApplyCommitted() error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	target := g.rt.CommittedLSN()
-	if target == 0 {
-		return nil
-	}
-	if g.wal != nil && g.rt.DurableLSN() < target {
-		if err := g.rt.FlushWAL(); err != nil {
-			return mapQueueGroupErr(err)
-		}
-	}
-	return mapQueueGroupErr(g.rt.PersistCommitAndApply(context.Background(), target))
-}
-
-func (g *QueueGroup) ApplyWALRecords(recs []wal.Record) error {
-	return mapQueueGroupErr(g.rt.ApplyLocalWALRecords(recs))
-}
-
+// Explicit 1-line delegates preserve AST FuncDecl entry points for
+// TestApplyPurityQueueGroup while sharing partGroupRuntime logic.
 func (g *QueueGroup) ApplyReplicated(recs []wal.Record) error {
-	if len(recs) == 0 {
-		return nil
-	}
-	return g.ApplyReplicatedWithCommit(recs, math.MaxUint64)
+	return g.partGroupRuntime.ApplyReplicated(recs)
 }
 
 func (g *QueueGroup) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if len(recs) > 0 {
-		if err := g.rt.AppendReplicated(recs); err != nil {
-			return mapQueueGroupErr(err)
-		}
-	}
-	if leaderCommittedLSN > 0 {
-		g.rt.AdvanceCommit(leaderCommittedLSN)
-		if !g.deferEngineApply {
-			if err := g.PersistAndApplyCommitted(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (g *QueueGroup) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
-	if g.rt.Closed() {
-		return shard.ReplicatedStage{}, engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return shard.ReplicatedStage{}, err
-	}
-	st, err := g.rt.StageReplicated(recs)
-	if err != nil {
-		return shard.ReplicatedStage{}, mapQueueGroupErr(err)
-	}
-	return st, nil
-}
-
-func (g *QueueGroup) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
-	return mapQueueGroupErr(g.rt.WaitReplicatedDurable(stage))
-}
-
-func (g *QueueGroup) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if err := g.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
-		return mapQueueGroupErr(err)
-	}
-	if leaderCommittedLSN > 0 && !g.deferEngineApply {
-		if err := g.PersistAndApplyCommitted(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (g *QueueGroup) FlushPendingReplicated() error {
-	return g.PersistAndApplyCommitted()
-}
-
-// FlushPendingUpToContext persists and applies committed records strictly up to
-// min(targetLSN, CommittedLSN()) rather than chasing a moving CommittedLSN().
-func (g *QueueGroup) FlushPendingUpToContext(ctx context.Context, targetLSN uint64) error {
-	return g.partApplyNotify.flushPendingUpToContext(ctx, g.rt, g.wal != nil, g.deferEngineApply, targetLSN, g.nonTransientApplyErr, mapQueueGroupErr)
-}
-
-func (g *QueueGroup) FlushPendingReplicatedContext(ctx context.Context) error {
-	return g.partApplyNotify.flushPendingReplicatedContext(ctx, g.rt, g.FlushPendingReplicated)
-}
-
-func (g *QueueGroup) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
-	if err := g.rt.Truncate(anchorTerm, anchorLSN, anchorHash); err != nil {
-		return mapTruncateErr(err)
-	}
-	return nil
-}
-
-func (g *QueueGroup) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if !g.rt.Fenced() {
-		return ErrNotFenced
-	}
-	if err := g.rt.Truncate(targetTerm, targetLSN, targetHash); err != nil {
-		return mapTruncateErr(err)
-	}
-	return nil
-}
-
-func (g *QueueGroup) AppendShardTruncate(targetTerm, targetLSN, targetHash uint64) error {
-	return g.TruncateWAL(targetTerm, targetLSN, targetHash)
-}
-
-func (g *QueueGroup) AppendShardReset(term, lsn, prefixHash uint64) error {
-	return mapQueueGroupErr(g.rt.AppendShardReset(term, lsn, prefixHash))
+	return g.partGroupRuntime.ApplyReplicatedWithCommit(recs, leaderCommittedLSN)
 }
 
 func (g *QueueGroup) RebuildFromWAL(maxLSN uint64) error {
-	err := g.rt.RollbackOverlayOrCatchup(maxLSN)
-	if err != nil {
-		if errors.Is(err, shard.ErrNeedsCatchup) {
-			return fmt.Errorf("%w: %w", ErrNeedCatchup, err)
-		}
-		return mapQueueGroupErr(err)
-	}
-	return nil
-}
-
-func (g *QueueGroup) Fence() (term, lastLSN, prefixHash uint64, err error) {
-	term, lastLSN, prefixHash, err = g.rt.Fence()
-	g.SetRole(queueengine.RoleFollower)
-	g.closeAllPartSnapReads()
-	if g.readyHub != nil {
-		g.readyHub.WakeAll()
-	}
-	if g.cfg.OnLifecycleChange != nil {
-		g.cfg.OnLifecycleChange()
-	}
-	return term, lastLSN, prefixHash, mapQueueGroupErr(err)
-}
-
-func (g *QueueGroup) SetFenced(fenced bool) {
-	g.rt.SetFenced(fenced)
-	if fenced {
-		g.SetRole(queueengine.RoleFollower)
-		g.closeAllPartSnapReads()
-	} else {
-		g.SetRole(queueengine.RolePrimary)
-		if g.Role() == queueengine.RolePrimary {
-			_ = g.SyncReadyHub(context.Background())
-		}
-	}
-	if g.cfg.OnLifecycleChange != nil {
-		g.cfg.OnLifecycleChange()
-	}
-}
-
-func (g *QueueGroup) Unfence(newTerm uint64) {
-	if err := g.rt.Unfence(newTerm); err == nil {
-		g.setPartitionShardTerm(newTerm)
-		g.SetRole(queueengine.RolePrimary)
-		if g.Role() == queueengine.RolePrimary {
-			_ = g.SyncReadyHub(context.Background())
-		}
-		if g.cfg.OnLifecycleChange != nil {
-			g.cfg.OnLifecycleChange()
-		}
-	}
-}
-
-func (g *QueueGroup) UnfenceFollower(newTerm uint64) {
-	g.SetRole(queueengine.RoleFollower)
-	g.closeAllPartSnapReads()
-	_ = g.rt.UnfenceFollower(newTerm)
-	if g.cfg.OnLifecycleChange != nil {
-		g.cfg.OnLifecycleChange()
-	}
-}
-
-func (g *QueueGroup) IsFenced() bool {
-	if g.rt == nil {
-		return true
-	}
-	return g.rt.Fenced()
-}
-
-func (g *QueueGroup) FlushWAL() error { return mapQueueGroupErr(g.rt.FlushWAL()) }
-
-func (g *QueueGroup) AppendTermBarrier(term uint64) (uint64, error) {
-	lsn, err := g.rt.AppendTermBarrier(term)
-	return lsn, mapQueueGroupErr(err)
-}
-
-func (g *QueueGroup) SetTerm(term uint64) {
-	g.rt.SetTerm(term)
-	g.setPartitionShardTerm(term)
+	return g.partGroupRuntime.RebuildFromWAL(maxLSN)
 }
 
 func (g *QueueGroup) setPartitionShardTerm(term uint64) {
@@ -5903,50 +5442,6 @@ func (g *QueueGroup) setPartitionShardTerm(term uint64) {
 		}
 	}
 	g.roleMu.Unlock()
-}
-func (g *QueueGroup) Term() uint64 { return g.rt.Term() }
-
-func (g *QueueGroup) DurableLSN() uint64 {
-	if g.wal == nil {
-		return g.rt.DurableLSN()
-	}
-	if g.wal.PerShardLSN() {
-		return g.wal.ShardDurableLSN(g.groupID)
-	}
-	return g.wal.DurableLSN()
-}
-
-func (g *QueueGroup) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
-	return g.rt.WALState()
-}
-
-func (g *QueueGroup) NeedsCatchup() bool {
-	if g.rt == nil {
-		return false
-	}
-	return g.rt.NeedsCatchup()
-}
-
-func (g *QueueGroup) EscalateStuckFenced() (bool, error) {
-	escalated, err := g.rt.EscalateStuckFenced()
-	return escalated, mapQueueGroupErr(err)
-}
-
-func (g *QueueGroup) ReclaimWAL() error {
-	ctx, cancel := withClockTimeout(context.Background(), g.clock, defaultQueueGroupReclaimTimeout)
-	defer cancel()
-	return g.ReclaimWALContext(ctx)
-}
-
-func (g *QueueGroup) ReclaimWALContext(ctx context.Context) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	g.EvictExpiredMigrationSessions()
-	if g.wal == nil || g.walCoord == nil {
-		return nil
-	}
-	return mapQueueGroupErr(g.rt.ReclaimWAL(ctx))
 }
 
 func (g *QueueGroup) Close() error {
@@ -5975,26 +5470,6 @@ func (g *QueueGroup) Close() error {
 		}
 	}
 	return err
-}
-
-func (g *QueueGroup) recordFlushStats(err error) {
-	if err == nil ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, engine.ErrEngineClosed) {
-		return
-	}
-	g.flushErrors.Add(1)
-	msg := err.Error()
-	g.lastFlushMsg.Store(&msg)
-	if shouldLog, consecutive, suppressed := g.flushErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-		g.log().Warn("cluster: queuegroup flush failed",
-			"group_id", g.groupID,
-			"err", err,
-			"consecutive", consecutive,
-			"suppressed", suppressed,
-		)
-	}
 }
 
 // -----------------------------------------------------------------------------
@@ -6117,25 +5592,7 @@ func (e *queueGroupEngine) KeepLocal() error {
 // without opening partitions or mutating files on disk.
 func (e *queueGroupEngine) KeptSummary() (uint64, map[string]uint64) {
 	g := e.group
-	var (
-		ckpt    uint64
-		entries []pebblepool.PartitionEntry
-	)
-	if g.pebbleDB != nil {
-		if gm, ok, err := g.pebbleDB.ReadGroupMeta(g.groupID); err == nil && ok {
-			ckpt = gm.AppliedGroupLSN
-		}
-		entries, _ = g.pebbleDB.ListPartitions(g.groupID)
-	} else if g.memDB != nil {
-		if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok {
-			ckpt = gm.AppliedGroupLSN
-		}
-		entries, _ = g.memDB.ListPartitions(g.groupID)
-	}
-	lsns := make(map[string]uint64, len(entries))
-	for _, ent := range entries {
-		lsns[strconv.FormatUint(uint64(ent.PartitionID), 10)] = ent.Meta.AppliedGroupLSN
-	}
+	ckpt, lsns := poolKeptSummary(g.pebbleDB, g.memDB, g.groupID)
 	for _, p := range g.sortedPartitionsSnapshot() {
 		p.mu.RLock()
 		k := strconv.FormatUint(uint64(p.partID), 10)
@@ -6162,55 +5619,31 @@ func (e *queueGroupEngine) AbortSnapshotInstall() error {
 }
 
 func (e *queueGroupEngine) BackgroundError() error {
-	if e.group.pebbleDB != nil {
-		return e.group.pebbleDB.BackgroundError()
-	}
-	return nil
+	return poolBackgroundError(e.group.pebbleDB)
 }
 
 func (e *queueGroupEngine) ClassifyError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
-	if pebble.IsCorruptionError(err) ||
-		errors.Is(err, pebble.ErrCorruption) ||
-		errors.Is(err, pebble.ErrReadOnly) ||
-		errors.Is(err, pebblepool.ErrCorruptMeta) ||
-		errors.Is(err, coldlog.ErrCorruptSegment) ||
+	qc, qOK := queueengine.ClassifyError(err)
+	partClass, partOK := classifyPartGroupError(err)
+	if errors.Is(err, coldlog.ErrCorruptSegment) ||
 		errors.Is(err, coldlog.ErrColdHalted) ||
-		errors.Is(err, queueengine.ErrCorruptCheckpoint) ||
-		errors.Is(err, queueengine.ErrCorruptOp) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, engine.ErrInstallMarkerIndeterminate) ||
-		errors.Is(err, ErrIncompatibleFormat) {
+		(qOK && qc == shard.ClassFatalStorage) ||
+		(partOK && partClass == shard.ClassFatalStorage) {
 		return shard.ClassFatalStorage, true
 	}
-	if errors.Is(err, engine.ErrEngineClosed) ||
-		errors.Is(err, pebble.ErrClosed) ||
-		errors.Is(err, pebblepool.ErrClosed) ||
-		errors.Is(err, coldlog.ErrClosed) ||
-		errors.Is(err, stqueue.ErrClosed) ||
-		errors.Is(err, engine.ErrFenced) ||
-		errors.Is(err, engine.ErrMutationOutcomeUnknown) ||
-		errors.Is(err, engine.ErrNeedCatchup) ||
-		errors.Is(err, ErrNeedCatchup) ||
+	if errors.Is(err, coldlog.ErrClosed) ||
 		errors.Is(err, coldlog.ErrNeedsCatchup) ||
-		errors.Is(err, ErrNotPrimary) ||
-		errors.Is(err, queueengine.ErrNotPrimary) ||
-		errors.Is(err, ErrCatchupAborted) {
+		(qOK && qc == shard.ClassRuntimeControl) ||
+		(partOK && partClass == shard.ClassRuntimeControl) {
 		return shard.ClassRuntimeControl, true
 	}
-	if errors.Is(err, ErrNotFenced) ||
-		errors.Is(err, ErrInvalidMessage) ||
-		errors.Is(err, engine.ErrSuffixAlreadyApplied) ||
-		errors.Is(err, ErrPartFrozen) ||
-		errors.Is(err, ErrPartStaleEpoch) ||
-		errors.Is(err, ErrPartFutureEpoch) ||
-		errors.Is(err, ErrPartNotFound) ||
-		errors.Is(err, ErrPartReclaimed) {
+	if partOK && partClass == shard.ClassCallerValidation {
 		return shard.ClassCallerValidation, true
 	}
-	return shard.ClassNone, false
+	return qc, qOK
 }
 
 func (e *queueGroupEngine) Close() error {
@@ -6589,33 +6022,7 @@ func (s *queueGroupStaging) AdvanceCommit(lsn uint64) {
 func (s *queueGroupStaging) Apply(upTo uint64) shard.ApplyResult {
 	g := s.group
 	waitingOnStage, err := g.applyUpToTracked(upTo)
-	if err == nil {
-		g.statsMu.Lock()
-		g.lastApplyErr = nil
-		g.statsMu.Unlock()
-		g.applyErrWarn.Succeed()
-	} else {
-		if !errors.Is(err, engine.ErrEngineClosed) &&
-			!errors.Is(err, context.Canceled) &&
-			!errors.Is(err, context.DeadlineExceeded) {
-			g.statsMu.Lock()
-			g.lastApplyErr = err
-			g.statsMu.Unlock()
-			g.applyErrors.Add(1)
-			msg := err.Error()
-			g.lastApplyMsg.Store(&msg)
-			if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-				g.log().Warn("cluster: queuegroup apply persisted failed",
-					"group_id", g.groupID,
-					"target_lsn", upTo,
-					"err", err,
-					"consecutive", consecutive,
-					"suppressed", suppressed,
-				)
-			}
-		}
-		g.notifyApplied()
-	}
+	g.recordApplyStats(upTo, err)
 	return shard.ApplyResult{
 		AppliedThrough: g.appliedGroupLSN.Load(),
 		WaitingOnStage: waitingOnStage,

@@ -9,15 +9,11 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strconv"
-	"sync"
 	"sync/atomic"
 
-	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
-	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
@@ -200,15 +196,14 @@ type KVGroup struct {
 	applyBatchBytes      int
 	deferEngineApply     bool
 
-	rt         *shard.Runtime
 	engAdapter *kvGroupEngine
 	staging    *kvGroupStaging
 
+	partGroupRuntime
 	partGroupMeta[*kvGroupPartition]
 
 	applyQ partApplyQueue[kvGroupApplyEntry, *kvGroupApplyEntry]
 	partGroupStageCoord
-	partApplyNotify
 
 	maxOverlayBytes atomic.Int64
 	nextSweepPartID atomic.Uint64
@@ -219,23 +214,9 @@ type KVGroup struct {
 	// Per-partition live migration session state.
 	partMig partSnapSessionTable[*partSnapReadSession, *partSnapInstallBuffer]
 
-	// Hook accessors preserved for existing white-box tests.
-	hookMu             sync.Mutex
-	repHook            engine.ReplicationHook
-	readCommitWaiter   engine.ReadCommitWaiter
-	beforeApplyHook           atomic.Pointer[func()]
-	afterApplyHook            atomic.Pointer[func()]
+	// White-box test hooks specific to KVGroup.
 	afterTailStageHook        atomic.Pointer[func(int)]
 	beforeControlRollbackHook atomic.Pointer[func()]
-
-	statsMu      sync.Mutex
-	lastApplyErr error
-	applyErrors  atomic.Uint64
-	flushErrors  atomic.Uint64
-	lastApplyMsg atomic.Pointer[string]
-	lastFlushMsg atomic.Pointer[string]
-	applyErrWarn storemetrics.WarnLimiter
-	flushErrWarn storemetrics.WarnLimiter
 }
 
 var (
@@ -327,94 +308,70 @@ func OpenKVGroup(cfg KVGroupConfig) (*KVGroup, error) {
 	g.staging = &kvGroupStaging{group: g}
 	g.engAdapter = &kvGroupEngine{group: g}
 
-	var pressureFn func()
-	var pressureThreshold int64
-	if cfg.DeferEngineApply && cfg.OnOverlayPressure != nil {
-		pressureFn = cfg.OnOverlayPressure
-		pressureThreshold = pressureBytes
-	}
-
 	var rtTraceSink shard.TraceSink
+	var onCommitPersisted func(uint64)
 	if cfg.TraceSink != nil {
 		rtTraceSink = g.bridgeRuntimeTrace
-	}
-
-	localCommit := shard.LocalCommitPersist
-	applyMode := shard.ApplyModeManual
-	if cfg.DeferEngineApply {
-		localCommit = shard.LocalCommitDeferred
-		if w != nil {
-			applyMode = shard.ApplyModeExternalPersist
-		} else {
-			applyMode = shard.ApplyModeBackground
+		onCommitPersisted = func(persistedLSN uint64) {
+			if persistedLSN > 0 {
+				g.emitKVTrace("KV.PersistCommit", []any{persistedLSN}, map[string]any{"lsn": persistedLSN})
+			}
 		}
 	}
 
-	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
-		ShardID:                   cfg.GroupID,
-		RecordType:                wal.RecPartitionBatch,
-		VisibilityMode:            shard.VisibilityCommitOverlay,
-		ApplyNeedsPersistedCommit: true,
-		ApplyMode:                 applyMode,
-		Engine:                    g.engAdapter,
-		WAL:                       w,
-		WALCoord:                  cfg.WALCoord,
-		Clock:                     clk,
-		Logger:                    cfg.Logger,
-		DirtySet:                  cfg.DirtySet,
-		StartFenced:               cfg.StartFenced,
-		CommitTracking:            cfg.CommitTracking,
-		LocalCommitPolicy:         localCommit,
-		OnStagingPressure:         pressureFn,
-		StagingPressureBytes:      pressureThreshold,
-		ReplayDrainBytes:          max(overlayLimit/2, 1),
-		NodeID:                    cfg.NodeID,
-		TraceSink:                 rtTraceSink,
-		OnRuntimeCreated: func(r *shard.Runtime) {
-			r.SetBackgroundApplyProbes(
-				func() {
-					if hookPtr := g.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-						(*hookPtr)()
-					}
-				},
-				func() {
-					if hookPtr := g.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-						(*hookPtr)()
-					}
-				},
-			)
+	if err := openPartGroupRuntime(&g.partGroupRuntime, context.Background(), partGroupRuntimeOpenConfig{
+		GroupID:                       cfg.GroupID,
+		Kind:                          ShardKindKV,
+		LogLabel:                      "kvgroup",
+		NodeID:                        cfg.NodeID,
+		Engine:                        g.engAdapter,
+		WAL:                           w,
+		WALCoord:                      cfg.WALCoord,
+		Clock:                         clk,
+		Logger:                        cfg.Logger,
+		DirtySet:                      cfg.DirtySet,
+		StartFenced:                   cfg.StartFenced,
+		CommitTracking:                cfg.CommitTracking,
+		DeferEngineApply:              cfg.DeferEngineApply,
+		AlwaysCommitOverlayVisibility: true,
+		OverlayLimitBytes:             overlayLimit,
+		OverlayPressureBytes:          pressureBytes,
+		OnOverlayPressure:             cfg.OnOverlayPressure,
+		ReclaimTimeout:                defaultKVReclaimFlushTimeout,
+		TraceSink:                     rtTraceSink,
+		Hooks: partGroupRuntimeHooks{
+			mapErr: mapKVShardErr,
+			onFence: func() {
+				g.partMig.CloseAllReads()
+			},
+			onSetFenced: func(requestedFenced, nowFenced bool) {
+				if requestedFenced {
+					g.partMig.CloseAllReads()
+					g.emitKVTrace("KV.Fence", nil, nil)
+				} else if !nowFenced {
+					g.emitKVTrace("KV.Unfence", nil, nil)
+				}
+			},
+			onAfterUnfenceFollower: func(uint64) {
+				g.partMig.CloseAllReads()
+			},
+			onRebuild: func(maxLSN uint64) {
+				g.emitKVTrace("KV.TruncateOverlay", []any{maxLSN}, map[string]any{"target_lsn": maxLSN})
+			},
+			onReclaimPreflight: func() {
+				g.EvictExpiredMigrationSessions()
+			},
+			onCommitPersisted: onCommitPersisted,
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		_ = g.engAdapter.Close()
 		return nil, err
-	}
-	g.rt = rt
-	if w == nil {
-		rt.SetTerm(0)
-	} else if st, ok := w.ShardState(cfg.GroupID); !ok || st.LastTerm == 0 {
-		rt.SetTerm(0)
 	}
 	g.emitKVTrace("KV.Open", nil, nil)
 	return g, nil
 }
 
 func (g *KVGroup) log() *slog.Logger { return defaultLogger(g.logger) }
-
-// Runtime returns the underlying shard.Runtime.
-func (g *KVGroup) Runtime() *shard.Runtime { return g.rt }
-
-// Watermarks reports the group's replication/WAL watermarks.
-func (g *KVGroup) Watermarks() shard.Watermarks { return g.rt.Watermarks() }
-
-// ShardID returns the physical replication group ID.
-func (g *KVGroup) ShardID() uint32 { return g.groupID }
-
-// GroupID returns the physical replication group ID.
-func (g *KVGroup) GroupID() uint32 { return g.groupID }
-
-// EngineAppliedLSN returns the highest GroupLSN applied to pebblepool.
-func (g *KVGroup) EngineAppliedLSN() uint64 { return g.appliedGroupLSN.Load() }
 
 // HasInstallMarker reports whether an incomplete install marker is present.
 func (g *KVGroup) HasInstallMarker() (bool, error) { return g.hasInstallMarker() }
@@ -1185,62 +1142,10 @@ func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	g.closeAllMigrationSessions()
 	g.closeAllPartitions()
 
-	if g.pebbleDB != nil {
-		entries, err := g.pebbleDB.ListPartitions(g.groupID)
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			h, err := g.pebbleDB.OpenPartition(g.groupID, ent.PartitionID)
-			if errors.Is(err, pebblepool.ErrPartitionNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			hideErr := h.HideAndScheduleReclaim(ctx)
-			_ = h.Close()
-			if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
-				return hideErr
-			}
-		}
-		if err := g.pebbleDB.ClearGroupTombstones(ctx, g.groupID); err != nil {
-			return err
-		}
-		if err := g.pebbleDB.SetGroupAppliedLSN(g.groupID, 0); err != nil {
-			return err
-		}
-		if err := g.pebbleDB.FlushContext(ctx); err != nil {
-			return err
-		}
-	} else if g.memDB != nil {
-		entries, err := g.memDB.ListPartitions(g.groupID)
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			h, err := g.memDB.OpenPartition(g.groupID, ent.PartitionID)
-			if errors.Is(err, pebblepool.ErrPartitionNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			hideErr := h.HideAndScheduleReclaim(ctx)
-			_ = h.Close()
-			if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
-				return hideErr
-			}
-		}
-		if err := g.memDB.ClearGroupTombstones(ctx, g.groupID); err != nil {
-			return err
-		}
-		if err := g.memDB.SetGroupAppliedLSN(g.groupID, 0); err != nil {
-			return err
-		}
-		if err := g.memDB.FlushContext(ctx); err != nil {
-			return err
-		}
+	if _, err := hideAllPoolPartitions(ctx, g.pebbleDB, g.memDB, g.groupID); err != nil {
+		return err
+	}
+	if g.pebbleDB == nil && g.memDB != nil {
 		if err := g.removeMemGroupSnap(); err != nil {
 			return err
 		}
@@ -1599,107 +1504,8 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 }
 
 // -----------------------------------------------------------------------------
-// shardStore / followerStore / deferredApplyShard / Lifecycle methods
+// KVGroup health stats, purity-checked entry forwarders, and Close
 // -----------------------------------------------------------------------------
-
-func (g *KVGroup) SetReplicationHook(hook engine.ReplicationHook) {
-	g.hookMu.Lock()
-	g.repHook = hook
-	g.hookMu.Unlock()
-	if hook == nil {
-		g.rt.SetReplicationHook(nil)
-		return
-	}
-	if lsh, ok := hook.(localSyncReplicationHook); ok {
-		g.rt.SetReplicationHook(&kvLocalSyncHookAdapter{base: hook, inner: lsh})
-		return
-	}
-	g.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
-}
-
-func (g *KVGroup) getReplicationHook() engine.ReplicationHook {
-	g.hookMu.Lock()
-	h := g.repHook
-	g.hookMu.Unlock()
-	return h
-}
-
-func (g *KVGroup) SetTail(tail *Tail) {
-	if tail == nil {
-		g.rt.SetTail(nil)
-		return
-	}
-	g.rt.SetTail(kvTailAdapter{tail: tail})
-}
-
-func (g *KVGroup) EnableCommitTracking(enabled bool) {
-	g.rt.SetCommitTracking(enabled)
-}
-
-func (g *KVGroup) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
-	g.hookMu.Lock()
-	g.readCommitWaiter = fn
-	g.hookMu.Unlock()
-	if fn == nil {
-		g.rt.SetReadCommitWaiter(nil)
-		return
-	}
-	g.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{inner: fn})
-}
-
-func (g *KVGroup) getReadCommitWaiter() engine.ReadCommitWaiter {
-	g.hookMu.Lock()
-	w := g.readCommitWaiter
-	g.hookMu.Unlock()
-	return w
-}
-
-func (g *KVGroup) CommittedLSN() uint64 {
-	if g.rt == nil {
-		return 0
-	}
-	return g.rt.CommittedLSN()
-}
-
-func (g *KVGroup) AppliedLSN() uint64 {
-	if g.rt == nil {
-		return g.appliedGroupLSN.Load()
-	}
-	return g.rt.AppliedLSN()
-}
-
-func (g *KVGroup) SetCommittedLSN(lsn uint64) {
-	if g.rt.Closed() || lsn == 0 {
-		return
-	}
-	if lsn <= g.rt.CommittedLSN() {
-		if g.rt.AppliedLSN() < lsn {
-			g.rt.SetCommittedLSN(lsn)
-			if !g.deferEngineApply {
-				_ = g.PersistAndApplyCommitted()
-			}
-		}
-		return
-	}
-	g.rt.SetCommittedLSN(lsn)
-	if !g.deferEngineApply {
-		_ = g.PersistAndApplyCommitted()
-	}
-}
-
-func (g *KVGroup) LastApplyError() error {
-	g.statsMu.Lock()
-	err := g.lastApplyErr
-	g.statsMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return g.rt.UnhealthyError()
-}
-
-func (g *KVGroup) UnhealthyError() error {
-	return g.rt.UnhealthyError()
-}
 
 func pebblePoolHealthStats(ps pebblepool.HealthStats) kvpebble.PebbleHealthStats {
 	return kvpebble.PebbleHealthStats{
@@ -1717,15 +1523,12 @@ func pebblePoolHealthStats(ps pebblepool.HealthStats) kvpebble.PebbleHealthStats
 }
 
 func (g *KVGroup) HealthStats() KVHealthStats {
+	es := g.errorStats()
 	out := KVHealthStats{
-		ApplyErrors: g.applyErrors.Load(),
-		FlushErrors: g.flushErrors.Load(),
-	}
-	if msg := g.lastApplyMsg.Load(); msg != nil {
-		out.LastApplyErr = *msg
-	}
-	if msg := g.lastFlushMsg.Load(); msg != nil {
-		out.LastFlushErr = *msg
+		ApplyErrors:  es.ApplyErrors,
+		FlushErrors:  es.FlushErrors,
+		LastApplyErr: es.LastApplyErr,
+		LastFlushErr: es.LastFlushErr,
 	}
 	if g.healthStatsFn != nil {
 		out.Pebble = g.healthStatsFn()
@@ -1774,345 +1577,22 @@ func (g *KVGroup) HasSweepableData() bool {
 	return false
 }
 
-func (g *KVGroup) HasPendingReclaim() bool {
-	return g.rt.HasPendingReclaim()
-}
-
-func (g *KVGroup) HasPendingApply() bool {
-	if g.rt.Closed() || g.rt.Installing() || g.rt.NeedsCatchup() {
-		return false
-	}
-	if g.rt.UnhealthyError() != nil {
-		return false
-	}
-	g.statsMu.Lock()
-	lastErr := g.lastApplyErr
-	g.statsMu.Unlock()
-	if lastErr != nil {
-		return true
-	}
-	target := g.rt.CommittedLSN()
-	if g.wal != nil {
-		if persisted := g.wal.PersistedCommittedLSN(g.groupID); persisted < target {
-			target = persisted
-		}
-	}
-	return g.appliedGroupLSN.Load() < target
-}
-
-func (g *KVGroup) NotifyPersistedCommit() {
-	if !g.deferEngineApply {
-		return
-	}
-	g.rt.NotifyPersistedCommit()
-}
-
-func (g *KVGroup) HasUnpersistedCommit() bool { return g.rt.HasUnpersistedCommit() }
-
-func (g *KVGroup) SyncDurableCommitToWAL() { g.rt.SyncDurableCommitToWAL() }
-
-func (g *KVGroup) NeedsCommitPersistToUnblock(walCommitted, walPersisted uint64) bool {
-	return walCommitted > walPersisted && !g.HasPendingApply()
-}
-
-func (g *KVGroup) NeedsPersistedNotify(_ uint64) bool { return g.HasPendingApply() }
-
-func (g *KVGroup) TracesCommitPersist() bool { return g.traceSink != nil }
-
-func (g *KVGroup) OnCommitPersisted(persistedLSN uint64) {
-	if persistedLSN > 0 && g.traceSink != nil {
-		g.emitKVTrace("KV.PersistCommit", []any{persistedLSN}, map[string]any{"lsn": persistedLSN})
-	}
-	if g.HasPendingApply() {
-		g.NotifyPersistedCommit()
-	}
-}
-
-func (g *KVGroup) ApplyPersisted(persistedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	gen := g.rt.ResetGen()
-	if hookPtr := g.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-		(*hookPtr)()
-	}
-	err := g.applyPersistedWithGen(persistedLSN, gen)
-	if hookPtr := g.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-		(*hookPtr)()
-	}
-	return mapKVShardErr(err)
-}
-
-func (g *KVGroup) applyPersistedWithGen(persistedLSN, gen uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if persistedLSN == 0 {
-		return nil
-	}
-	for {
-		progressed, needRetry, err := g.rt.StepApplyUpToWithGen(context.Background(), persistedLSN, gen)
-		if err != nil {
-			return err
-		}
-		if needRetry || !progressed || g.rt.ResetGen() != gen {
-			return nil
-		}
-		target := min(persistedLSN, g.rt.CommittedLSN())
-		if g.wal != nil {
-			if p := g.wal.PersistedCommittedLSN(g.groupID); p < target {
-				target = p
-			}
-		}
-		if g.rt.AppliedLSN() >= target {
-			return nil
-		}
-	}
-}
-
-func (g *KVGroup) PersistAndApplyCommitted() error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	target := g.rt.CommittedLSN()
-	if target == 0 {
-		return nil
-	}
-	if g.wal != nil && g.rt.DurableLSN() < target {
-		if err := g.rt.FlushWAL(); err != nil {
-			return mapKVShardErr(err)
-		}
-	}
-	return mapKVShardErr(g.rt.PersistCommitAndApply(context.Background(), target))
-}
-
-func (g *KVGroup) ApplyWALRecords(recs []wal.Record) error {
-	return mapKVShardErr(g.rt.ApplyLocalWALRecords(recs))
-}
-
+// Explicit 1-line delegates preserve AST FuncDecl entry points for
+// TestApplyPurityKVGroup while sharing partGroupRuntime logic.
 func (g *KVGroup) ApplyReplicated(recs []wal.Record) error {
-	if len(recs) == 0 {
-		return nil
-	}
-	return g.ApplyReplicatedWithCommit(recs, math.MaxUint64)
+	return g.partGroupRuntime.ApplyReplicated(recs)
 }
 
 func (g *KVGroup) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if len(recs) > 0 {
-		if err := g.rt.AppendReplicated(recs); err != nil {
-			return mapKVShardErr(err)
-		}
-	}
-	if leaderCommittedLSN > 0 {
-		g.rt.AdvanceCommit(leaderCommittedLSN)
-		if !g.deferEngineApply {
-			if err := g.PersistAndApplyCommitted(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (g *KVGroup) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
-	if g.rt.Closed() {
-		return shard.ReplicatedStage{}, engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return shard.ReplicatedStage{}, err
-	}
-	st, err := g.rt.StageReplicated(recs)
-	if err != nil {
-		return shard.ReplicatedStage{}, mapKVShardErr(err)
-	}
-	return st, nil
-}
-
-func (g *KVGroup) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
-	return mapKVShardErr(g.rt.WaitReplicatedDurable(stage))
-}
-
-func (g *KVGroup) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if err := g.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
-		return mapKVShardErr(err)
-	}
-	if leaderCommittedLSN > 0 && !g.deferEngineApply {
-		if err := g.PersistAndApplyCommitted(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (g *KVGroup) FlushPendingReplicated() error {
-	return g.PersistAndApplyCommitted()
-}
-
-func (g *KVGroup) FlushPendingReplicatedContext(ctx context.Context) error {
-	return g.flushPendingReplicatedContext(ctx, g.rt, g.FlushPendingReplicated)
-}
-
-func (g *KVGroup) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
-	if err := g.rt.Truncate(anchorTerm, anchorLSN, anchorHash); err != nil {
-		return mapTruncateErr(err)
-	}
-	return nil
-}
-
-func (g *KVGroup) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if !g.rt.Fenced() {
-		return ErrNotFenced
-	}
-	if err := g.rt.Truncate(targetTerm, targetLSN, targetHash); err != nil {
-		return mapTruncateErr(err)
-	}
-	return nil
-}
-
-func (g *KVGroup) AppendShardTruncate(targetTerm, targetLSN, targetHash uint64) error {
-	return g.TruncateWAL(targetTerm, targetLSN, targetHash)
-}
-
-func (g *KVGroup) AppendShardReset(term, lsn, prefixHash uint64) error {
-	return mapKVShardErr(g.rt.AppendShardReset(term, lsn, prefixHash))
+	return g.partGroupRuntime.ApplyReplicatedWithCommit(recs, leaderCommittedLSN)
 }
 
 func (g *KVGroup) RebuildFromWAL(maxLSN uint64) error {
-	err := g.rt.RollbackOverlayOrCatchup(maxLSN)
-	if err != nil {
-		if errors.Is(err, shard.ErrNeedsCatchup) {
-			return fmt.Errorf("%w: %w", ErrNeedCatchup, err)
-		}
-		return mapKVShardErr(err)
-	}
-	g.emitKVTrace("KV.TruncateOverlay", []any{maxLSN}, map[string]any{"target_lsn": maxLSN})
-	return nil
-}
-
-func (g *KVGroup) Fence() (term, lastLSN, prefixHash uint64, err error) {
-	term, lastLSN, prefixHash, err = g.rt.Fence()
-	g.partMig.CloseAllReads()
-	return term, lastLSN, prefixHash, mapKVShardErr(err)
-}
-
-func (g *KVGroup) SetFenced(fenced bool) {
-	g.rt.SetFenced(fenced)
-	if fenced {
-		g.partMig.CloseAllReads()
-		g.emitKVTrace("KV.Fence", nil, nil)
-	} else if !g.rt.Fenced() {
-		g.emitKVTrace("KV.Unfence", nil, nil)
-	}
-}
-
-func (g *KVGroup) Unfence(newTerm uint64) { _ = g.rt.Unfence(newTerm) }
-func (g *KVGroup) UnfenceFollower(newTerm uint64) {
-	_ = g.rt.UnfenceFollower(newTerm)
-	g.partMig.CloseAllReads()
-}
-func (g *KVGroup) IsFenced() bool {
-	if g.rt == nil {
-		return true
-	}
-	return g.rt.Fenced()
-}
-
-func (g *KVGroup) FlushWAL() error { return mapKVShardErr(g.rt.FlushWAL()) }
-
-func (g *KVGroup) AppendTermBarrier(term uint64) (uint64, error) {
-	lsn, err := g.rt.AppendTermBarrier(term)
-	return lsn, mapKVShardErr(err)
-}
-
-func (g *KVGroup) SetTerm(term uint64) { g.rt.SetTerm(term) }
-func (g *KVGroup) Term() uint64        { return g.rt.Term() }
-
-func (g *KVGroup) DurableLSN() uint64 {
-	if g.wal == nil {
-		return g.rt.DurableLSN()
-	}
-	if g.wal.PerShardLSN() {
-		return g.wal.ShardDurableLSN(g.groupID)
-	}
-	return g.wal.DurableLSN()
-}
-
-func (g *KVGroup) WALState() (term, durableLSN, stagedLSN, prefixHash uint64) {
-	return g.rt.WALState()
-}
-
-func (g *KVGroup) NeedsCatchup() bool {
-	if g.rt == nil {
-		return false
-	}
-	return g.rt.NeedsCatchup()
-}
-
-func (g *KVGroup) EscalateStuckFenced() (bool, error) {
-	escalated, err := g.rt.EscalateStuckFenced()
-	return escalated, mapKVShardErr(err)
-}
-
-func (g *KVGroup) ReclaimWAL() error {
-	ctx, cancel := withClockTimeout(context.Background(), g.clock, defaultKVReclaimFlushTimeout)
-	defer cancel()
-	return g.ReclaimWALContext(ctx)
-}
-
-func (g *KVGroup) ReclaimWALContext(ctx context.Context) error {
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	g.EvictExpiredMigrationSessions()
-	if g.wal == nil || g.walCoord == nil {
-		return nil
-	}
-	return mapKVShardErr(g.rt.ReclaimWAL(ctx))
+	return g.partGroupRuntime.RebuildFromWAL(maxLSN)
 }
 
 func (g *KVGroup) Close() error {
 	return g.rt.Close()
-}
-
-func (g *KVGroup) recordFlushStats(err error) {
-	if err == nil ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, engine.ErrEngineClosed) {
-		return
-	}
-	g.flushErrors.Add(1)
-	msg := err.Error()
-	g.lastFlushMsg.Store(&msg)
-	if shouldLog, consecutive, suppressed := g.flushErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-		g.log().Warn("cluster: kvgroup flush failed",
-			"group_id", g.groupID,
-			"err", err,
-			"consecutive", consecutive,
-			"suppressed", suppressed,
-		)
-	}
 }
 
 // -----------------------------------------------------------------------------
@@ -2381,7 +1861,7 @@ func (e *kvGroupEngine) Checkpoint(ctx context.Context, _ uint64, _ func(uint64)
 		e.group.recordFlushStats(err)
 		return shard.CheckpointResult{Err: err}
 	}
-	e.group.flushErrWarn.Succeed()
+	e.group.recordFlushSuccess()
 	return shard.CheckpointResult{CoveredLSN: flushedLSN}
 }
 
@@ -2527,27 +2007,7 @@ func (e *kvGroupEngine) KeepLocal() error {
 // KeptSummary reads group and partition checkpoint LSNs strictly read-only
 // without opening partitions or mutating files on disk.
 func (e *kvGroupEngine) KeptSummary() (uint64, map[string]uint64) {
-	g := e.group
-	var (
-		ckpt    uint64
-		entries []pebblepool.PartitionEntry
-	)
-	if g.pebbleDB != nil {
-		if gm, ok, err := g.pebbleDB.ReadGroupMeta(g.groupID); err == nil && ok {
-			ckpt = gm.AppliedGroupLSN
-		}
-		entries, _ = g.pebbleDB.ListPartitions(g.groupID)
-	} else if g.memDB != nil {
-		if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok {
-			ckpt = gm.AppliedGroupLSN
-		}
-		entries, _ = g.memDB.ListPartitions(g.groupID)
-	}
-	lsns := make(map[string]uint64, len(entries))
-	for _, ent := range entries {
-		lsns[strconv.FormatUint(uint64(ent.PartitionID), 10)] = ent.Meta.AppliedGroupLSN
-	}
-	return ckpt, lsns
+	return poolKeptSummary(e.group.pebbleDB, e.group.memDB, e.group.groupID)
 }
 
 func (e *kvGroupEngine) OnInstallRollback() {
@@ -2565,50 +2025,23 @@ func (e *kvGroupEngine) AbortSnapshotInstall() error {
 }
 
 func (e *kvGroupEngine) BackgroundError() error {
-	if e.group.pebbleDB != nil {
-		return e.group.pebbleDB.BackgroundError()
-	}
-	return nil
+	return poolBackgroundError(e.group.pebbleDB)
 }
 
 func (e *kvGroupEngine) ClassifyError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
-	if c, ok := kvengine.ClassifyError(err); ok {
-		return c, true
-	}
-	if pebble.IsCorruptionError(err) ||
-		errors.Is(err, pebble.ErrCorruption) ||
-		errors.Is(err, pebble.ErrReadOnly) ||
-		errors.Is(err, pebblepool.ErrCorruptMeta) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, engine.ErrInstallMarkerIndeterminate) ||
-		errors.Is(err, ErrIncompatibleFormat) {
+	if kvengine.IsStorageCorruptionError(err) {
 		return shard.ClassFatalStorage, true
 	}
-	if errors.Is(err, engine.ErrEngineClosed) ||
-		errors.Is(err, pebble.ErrClosed) ||
-		errors.Is(err, pebblepool.ErrClosed) ||
-		errors.Is(err, engine.ErrFenced) ||
-		errors.Is(err, engine.ErrMutationOutcomeUnknown) ||
-		errors.Is(err, engine.ErrNeedCatchup) ||
-		errors.Is(err, ErrNeedCatchup) ||
-		errors.Is(err, ErrNotPrimary) ||
-		errors.Is(err, ErrCatchupAborted) {
-		return shard.ClassRuntimeControl, true
+	if c, ok := classifyPartGroupError(err); ok {
+		if c == shard.ClassCallerValidation && errors.Is(err, kvengine.ErrClosed) {
+			return shard.ClassRuntimeControl, true
+		}
+		return c, true
 	}
-	if errors.Is(err, ErrNotFenced) ||
-		errors.Is(err, ErrInvalidMessage) ||
-		errors.Is(err, engine.ErrSuffixAlreadyApplied) ||
-		errors.Is(err, ErrPartFrozen) ||
-		errors.Is(err, ErrPartStaleEpoch) ||
-		errors.Is(err, ErrPartFutureEpoch) ||
-		errors.Is(err, ErrPartNotFound) ||
-		errors.Is(err, ErrPartReclaimed) {
-		return shard.ClassCallerValidation, true
-	}
-	return shard.ClassNone, false
+	return kvengine.ClassifyError(err)
 }
 
 func (e *kvGroupEngine) Close() error {
@@ -2946,33 +2379,7 @@ func (s *kvGroupStaging) Apply(upTo uint64) shard.ApplyResult {
 	}
 	waitingOnStage, err := g.applyUpToTracked(clampedUpTo)
 	waitingOnStage = waitingOnStage || (clamped && g.appliedGroupLSN.Load() < upTo)
-	if err == nil {
-		g.statsMu.Lock()
-		g.lastApplyErr = nil
-		g.statsMu.Unlock()
-		g.applyErrWarn.Succeed()
-	} else {
-		if !errors.Is(err, engine.ErrEngineClosed) &&
-			!errors.Is(err, context.Canceled) &&
-			!errors.Is(err, context.DeadlineExceeded) {
-			g.statsMu.Lock()
-			g.lastApplyErr = err
-			g.statsMu.Unlock()
-			g.applyErrors.Add(1)
-			msg := err.Error()
-			g.lastApplyMsg.Store(&msg)
-			if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-				g.log().Warn("cluster: kvgroup apply persisted failed",
-					"group_id", g.groupID,
-					"target_lsn", upTo,
-					"err", err,
-					"consecutive", consecutive,
-					"suppressed", suppressed,
-				)
-			}
-		}
-		g.notifyApplied()
-	}
+	g.recordApplyStats(upTo, err)
 	return shard.ApplyResult{
 		AppliedThrough: g.appliedGroupLSN.Load(),
 		WaitingOnStage: waitingOnStage,

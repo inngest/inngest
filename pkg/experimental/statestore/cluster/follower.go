@@ -474,11 +474,10 @@ func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower
 		clock = sys.NewRealClock()
 	}
 	kind := ShardKindRun
-	switch store.(type) {
-	case *IdemStore:
-		kind = ShardKindIdem
-	case *KVShard, *KVGroup:
-		kind = ShardKindKV
+	if kp, ok := store.(shardKindProvider); ok {
+		if k := kp.ShardKind(); k != 0 {
+			kind = k
+		}
 	}
 	stagedStore, _ := store.(stagedFollowerStore)
 	f := &Follower{

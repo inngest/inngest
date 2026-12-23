@@ -429,23 +429,10 @@ func (g *KVGroup) FinalizeSnapshotFile(family SnapshotFileFamily, name string, e
 // ResetFromSnapshot imports all partitions from the staged group catchup
 // snapshot into pebblepool, persists [0x00][groupID] = snapLSN, flushes,
 // resets the WAL anchor, and removes the install marker.
+// Explicit 1-line delegate preserves the AST FuncDecl entry point for
+// TestApplyPurityKVGroup.
 func (g *KVGroup) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
-	err := g.rt.ResetFromSnapshot(context.Background(), term, snapLSN, prefixHash)
-	if err != nil {
-		return mapKVShardErr(err)
-	}
-	g.statsMu.Lock()
-	g.lastApplyErr = nil
-	g.statsMu.Unlock()
-	return nil
-}
-
-// AbortSnapshotInstall cleans up an aborted group snapshot install.
-func (g *KVGroup) AbortSnapshotInstall() {
-	if !g.rt.Installing() {
-		return
-	}
-	_ = g.rt.AbortSnapshotInstall()
+	return g.partGroupRuntime.ResetFromSnapshot(term, snapLSN, prefixHash)
 }
 
 func (g *KVGroup) stageEmptySnapshotForReset() error {

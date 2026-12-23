@@ -116,6 +116,19 @@ type shardStore interface {
 	RebuildFromWAL(maxLSN uint64) error
 }
 
+// pendingApplyChecker is optionally implemented by deferred-apply stores so
+// promotion drain checks pending engine apply work (including latched apply
+// errors at AppliedLSN == CommittedLSN) without switching on concrete types.
+type pendingApplyChecker interface {
+	HasPendingApply() bool
+}
+
+// shardKindProvider is optionally implemented by shard stores so ReplicaConfig
+// and Follower infer ShardKind without hardcoded concrete store type switches.
+type shardKindProvider interface {
+	ShardKind() ShardKind
+}
+
 // DeferredReclaimer routes Engine's Delete/Migrate slab-reclaim callbacks
 // (passed to engine.WithReclaimHookWithLSN) through the currently active
 // Replicator so freed off-heap chunks are not recycled until committedLSN >=
@@ -260,11 +273,8 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 		case c.IdemStore != nil:
 			c.Kind = ShardKindIdem
 		case c.Store != nil:
-			switch c.Store.(type) {
-			case *KVShard, *KVGroup:
-				c.Kind = ShardKindKV
-			case *QueueGroup:
-				c.Kind = ShardKindQueue
+			if kp, ok := c.Store.(shardKindProvider); ok {
+				c.Kind = kp.ShardKind()
 			}
 		}
 	}
@@ -3078,7 +3088,7 @@ func (r *Replica) completePromotion(
 	// unfencing.
 	needPostCommitDrain := advancedCommit || r.store.AppliedLSN() < r.store.CommittedLSN()
 	if !needPostCommitDrain {
-		if qg, ok := r.store.(*QueueGroup); ok && qg.HasPendingApply() {
+		if checker, ok := r.store.(pendingApplyChecker); ok && checker.HasPendingApply() {
 			needPostCommitDrain = true
 		}
 	}

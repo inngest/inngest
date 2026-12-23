@@ -889,7 +889,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 					// Exercise flushPendingReplicatedContext concurrently.
 					_ = h.flushPendingReplicatedContext(ctx, rt, func() error {
 						return rt.PersistCommitAndApply(ctx, rt.CommittedLSN())
-					})
+					}, nil)
 				}
 			}
 		}()
