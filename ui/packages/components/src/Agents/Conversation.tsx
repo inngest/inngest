@@ -101,16 +101,16 @@ export function GapRow<T extends Reachable>({
         else onReach?.(together || !nearest ? reachable : [nearest]);
       }}
       className={cn(
-        'text-muted hover:text-basis flex min-h-[32px] items-center gap-2 self-start rounded text-left text-xs',
+        'text-muted hover:text-basis flex min-h-[32px] items-center gap-1.5 self-start rounded text-left text-xs',
         focusRing,
         className
       )}
     >
+      {label}
       <AgentIcon
         name="down"
         className={cn('h-3 w-3', where === 'before' && zoomed && !together && 'rotate-180')}
       />
-      {label}
     </button>
   );
 }
@@ -486,7 +486,14 @@ function Steps({
       : gaps.filter((g) => g.where === where).flatMap((g) => g.hidden);
     return (
       hidden.length > 0 && (
-        <GapRow gap={{ where, hidden }} unit="step" rows={rows} together={together} />
+        <GapRow
+          gap={{ where, hidden }}
+          unit="step"
+          rows={rows}
+          together={together}
+          // In line with the names of the steps.
+          className="ml-[54px]"
+        />
       )
     );
   };
@@ -669,7 +676,7 @@ export function RunCard({
                   gap={entry}
                   unit="turn"
                   rows={rows}
-                  className={cn('mb-3 pl-2', entry.where === 'before' && '-mt-2')}
+                  className={cn('mb-3 ml-10', entry.where === 'before' && '-mt-2')}
                 />
               );
             }

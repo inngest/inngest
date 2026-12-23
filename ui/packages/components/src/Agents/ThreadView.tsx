@@ -418,7 +418,7 @@ export function ThreadView({
                       gap={entry}
                       unit="run"
                       rows={gaps}
-                      className="ml-[19px]"
+                      className="ml-4"
                     />
                   );
                 }

@@ -158,6 +158,33 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     if (text !== undefined) write(el, text);
   }
 
+  // Where the axis's labels and the chips over them are, in pixels.
+  let tickSpans: AxisWindow[] = [];
+  const chipSpans: Array<AxisWindow | undefined> = [undefined, undefined, undefined];
+  const chipWidth = (text: string) => text.length * charWidth + 12;
+
+  // Chips are centred on `x`, and stay whole and inside the chart.
+  function showChip(i: 0 | 1 | 2, x?: number, text = '') {
+    if (x === undefined) {
+      chipSpans[i] = undefined;
+      return show(els.chips[i]);
+    }
+    const half = chipWidth(text) / 2;
+    const at = Math.max(half, Math.min(width - half, x));
+    chipSpans[i] = [at - half, at + half];
+    show(els.chips[i], at, text);
+  }
+
+  // A label that a chip would cover, or half cover, gives way to it.
+  function uncover() {
+    if (!els.ticks) return;
+    tickSpans.forEach(([left, right], i) => {
+      const el = els.ticks?.children[i] as HTMLElement | undefined;
+      const covered = chipSpans.some((chip) => chip && left < chip[1] + 4 && right > chip[0] - 4);
+      if (el) el.style.visibility = covered ? 'hidden' : 'visible';
+    });
+  }
+
   // How finely the pointer and the ends of the axis need telling apart.
   function resolution() {
     const [a, b] = placesOf(total, shown);
@@ -176,7 +203,6 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
       from = screenX(view.band[0] / (total || 1));
       to = screenX(view.band[1] / (total || 1));
     }
-    const [, start, end] = els.chips;
     const [edgeA, edgeB] = els.edges;
     const off = from === undefined || to === undefined || to <= 0 || from >= width;
     if (els.band) {
@@ -194,8 +220,21 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     const b = inside(to);
     show(edgeA, a);
     show(edgeB, b === undefined ? undefined : Math.min(b, width - 1));
-    show(start, a, a === undefined ? undefined : timeUnder(a));
-    show(end, b, b === undefined ? undefined : timeUnder(b));
+    const startText = a === undefined ? '' : timeUnder(a);
+    const endText = b === undefined ? '' : timeUnder(b);
+    // Two ends close together have their chips side by side.
+    const apart = (chipWidth(startText) + chipWidth(endText)) / 2 + 2;
+    const short = a !== undefined && b !== undefined ? Math.max(apart - (b - a), 0) / 2 : 0;
+    let startAt = a === undefined ? undefined : a - short;
+    let endAt = b === undefined ? undefined : b + short;
+    if (startAt !== undefined && endAt !== undefined) {
+      startAt = Math.max(startAt, chipWidth(startText) / 2);
+      endAt = Math.min(Math.max(endAt, startAt + apart), width - chipWidth(endText) / 2);
+      startAt = Math.min(startAt, endAt - apart);
+    }
+    showChip(1, startAt, startText);
+    showChip(2, endAt, endText);
+    uncover();
   }
 
   function drawAxis() {
@@ -218,6 +257,10 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
         el.style.right = tick.x === undefined ? '0' : 'auto';
       });
     }
+    tickSpans = labels.map(({ label, x }) => {
+      const wide = label.length * charWidth;
+      return x === undefined ? [width - wide, width] : [x, x + wide];
+    });
     if (els.grid) {
       const lines = empty ? [] : [0, ...marks.map((m) => m.x), width - 1];
       sync(els.grid, lines.length, gridClass, (el, i) => {
@@ -459,7 +502,8 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     if (!pointer) return;
     const x = chartX(pointer.x);
     show(els.cursor, x);
-    show(els.chips[0], x, timeUnder(x));
+    showChip(0, x, timeUnder(x));
+    uncover();
     const under = blockUnder(document.elementFromPoint(pointer.x, pointer.y));
     if (under !== hovered) {
       hovered?.removeAttribute('data-hov');
@@ -473,7 +517,8 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
     hovered = null;
     pointer = undefined;
     show(els.cursor);
-    show(els.chips[0]);
+    showChip(0);
+    uncover();
     if (els.tip) els.tip.style.display = 'none';
   }
 
