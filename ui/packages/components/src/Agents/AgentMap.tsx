@@ -583,13 +583,17 @@ export function AgentMap({
   const popTile = layout?.tiles.find((tile) => tile.key === popped.current);
 
   const buttons = useRef(new Map<string, HTMLButtonElement>());
-  // Set by the keyboard when what had focus is about to go.
-  const focusNext = useRef<string>();
+  // Set on a click, as what was clicked may move or go. Ringed only for the keyboard.
+  const focusNext = useRef<{ key: string; ring: boolean }>();
+  const focusTile = (key: string, ring: boolean) => {
+    focusNext.current = { key, ring };
+  };
   useLayoutEffect(() => {
-    const button = focusNext.current && buttons.current.get(focusNext.current);
+    const next = focusNext.current;
+    const button = next && buttons.current.get(next.key);
     if (!button) return;
     focusNext.current = undefined;
-    button.focus({ preventScroll: true });
+    button.focus({ preventScroll: true, focusVisible: next.ring } as FocusOptions);
   });
 
   const stepInto = (down: string[]) => {
@@ -602,18 +606,21 @@ export function AgentMap({
     stay();
     setHover(undefined);
     popped.current = undefined;
-    if (keyboard && agent) {
+    if (agent) {
       const tools = [...agent.tools].sort((a, b) => b.calls - a.calls);
-      focusNext.current = expanded ? `tool:${tools[cap]?.name}` : 'more';
+      focusTile(expanded ? `tool:${tools[cap]?.name}` : 'more', keyboard);
     }
     setView((current) => ({ ...current, expanded }));
   };
   const act = (tile: Tile, keyboard: boolean) => {
     if (tile.role === 'more') unfold(true, keyboard);
-    else if (tile.role === 'tool') onPickTool?.(tile.tool as MapTool);
-    else if (tile.role === 'helper' && tile.node && data?.agents[tile.node]) {
+    else if (tile.role === 'tool' && onPickTool) {
+      focusTile(tile.key, keyboard);
+      onPickTool(tile.tool as MapTool);
+    } else if (tile.role === 'helper' && tile.node && data?.agents[tile.node]) {
       // Back up to it when it is already on the way down.
       const at = path.indexOf(tile.node);
+      focusTile(agentKey(tile.node), keyboard);
       stepInto(at >= 0 ? path.slice(1, at + 1) : [...path.slice(1), tile.node]);
     }
   };
@@ -714,8 +721,8 @@ export function AgentMap({
                 className={footer}
                 onClick={(event) => {
                   action.run();
-                  // What it was about has just moved.
-                  if (event.detail === 0) buttons.current.get(tile.key)?.focus();
+                  // The popover goes, and what it was about may have moved.
+                  focusTile(tile.key, event.detail === 0);
                   stay();
                   setHover(undefined);
                 }}
@@ -809,6 +816,8 @@ export function AgentMap({
         onMouseMove={() => enter(tile.key)}
         onMouseLeave={leave}
         onClick={clickable(tile) ? () => act(tile, false) : undefined}
+        // Or the press takes focus from the tile before the click gives it back.
+        onMouseDown={(event) => clickable(tile) && event.preventDefault()}
         className={cn(
           'absolute flex w-max flex-col gap-0.5 whitespace-nowrap text-sm',
           align,
@@ -847,9 +856,9 @@ export function AgentMap({
                   ),
                   go:
                     i < path.length - 1
-                      ? () => {
+                      ? (event) => {
                           // At the root the breadcrumb goes, and focus with it.
-                          if (i === 0) focusNext.current = agentKey(node);
+                          if (i === 0) focusTile(agentKey(node), event.detail === 0);
                           stepInto(path.slice(1, i + 1));
                         }
                       : undefined,

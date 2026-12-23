@@ -290,6 +290,13 @@ export function matchingKeys(
   const keys = new Set<string>();
   const byId = new Map(thread.runs.map((run) => [run.id, run]));
   const done = new Map<string, boolean>();
+  // A picked agent's answers are messages, which a tool's name otherwise hides.
+  const answering = new Set(
+    thread.runs
+      .flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls))
+      .filter((call) => call.agentAddress && callName(call) === filters.tool)
+      .map((call) => call.agentAddress)
+  );
 
   const visit = (run: ThreadRun, filters: Filters): boolean => {
     const visited = `${run.id} ${filters.tool}`;
@@ -302,7 +309,7 @@ export function matchingKeys(
     for (const item of run.items) {
       if (item.kind === 'message') {
         if (
-          !filters.tool &&
+          (!filters.tool || answering.has(item.from)) &&
           !filters.status &&
           matches(item.text, filters.search) &&
           inScope(item.key)
