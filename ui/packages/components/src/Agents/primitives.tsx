@@ -349,7 +349,7 @@ export function FilterSearch({
       aria-label={placeholder}
       placeholder={placeholder}
       className={cn(
-        'border-muted bg-canvasBase text-basis placeholder:text-muted h-6 w-60 max-w-60 grow basis-40 rounded border px-1.5 py-0 text-xs focus:border-[rgb(var(--color-border-muted))] focus:ring-0',
+        'border-muted bg-canvasBase text-basis placeholder:text-muted h-6 w-60 min-w-0 max-w-60 grow basis-24 rounded border px-1.5 py-0 text-xs focus:border-[rgb(var(--color-border-muted))] focus:ring-0',
         focusRing
       )}
     />
