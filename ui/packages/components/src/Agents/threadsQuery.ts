@@ -214,6 +214,14 @@ function conditions(filters: ThreadFilters, withStatus: boolean, now: number): s
 const havingSql = (having: string[]) =>
   having.length > 0 ? `\nHAVING ${having.join(' AND ')}` : '';
 
+// Lists shorten long IDs with "…", so what is copied off a row has to match too.
+function contains(column: string, needle: string) {
+  const parts = needle.split('…').filter(Boolean);
+  return (parts.length > 0 ? parts : [needle])
+    .map((part) => `positionCaseInsensitive(${column}, ${quote(part)}) > 0`)
+    .join(' AND ');
+}
+
 // One row per top-level thread: the runs of a thread and of every agent it
 // started share the `agent_session` session. The thread-object functions,
 // whose slugs end in `-thread`, are left out.
@@ -229,7 +237,7 @@ function grouped(
   const having = conditions(filters, withStatus, now);
   if (filters.agent) having.push(`lead_agent = ${quote(filters.agent)}`);
   const needle = filters.search.trim();
-  if (needle) having.push(`positionCaseInsensitive(thread, ${quote(needle)}) > 0`);
+  if (needle) having.push(contains('thread', needle));
   if (filters.tool) having.push(`thread IN (${threadsCalling(scope, filters.tool)})`);
 
   return `
@@ -256,11 +264,7 @@ function groupedAsked(
   const having = conditions(filters, withStatus, now);
   const needle = filters.search.trim();
   if (needle) {
-    having.push(
-      `(positionCaseInsensitive(thread, ${quote(
-        needle
-      )}) > 0 OR positionCaseInsensitive(parent_thread, ${quote(needle)}) > 0)`
-    );
+    having.push(`(${contains('thread', needle)} OR ${contains('parent_thread', needle)})`);
   }
   if (filters.tool) having.push(`thread IN (${threadsCalling(scope, filters.tool, true)})`);
 
