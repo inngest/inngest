@@ -17,7 +17,7 @@ import {
   percent,
   type FilterOption,
 } from './primitives';
-import { shortThreadKey } from './threadShared';
+import { shortId, shortThreadKey } from './threadShared';
 import {
   defaultThreadFilters,
   defaultTime,
@@ -35,6 +35,13 @@ function agentName({ app, leadAgent }: ThreadSummary): string {
   return leadAgent.startsWith(`${app}-`) ? leadAgent.slice(app.length + 1) : leadAgent;
 }
 
+// `<agent>:<run that asked>.<count>:<who asked>`: the page already says the agent,
+// and the next column who asked, so the rest is what tells two apart.
+export function askedKey(key: string): string {
+  const [, run, count] = /:([0-9A-Z]{26})\.(\d+)/.exec(key) ?? [];
+  return run ? `${shortId(run)}.${count}` : shortThreadKey(key);
+}
+
 const columns: ListColumn<Thread>[] = [
   {
     id: 'status',
@@ -48,7 +55,7 @@ const columns: ListColumn<Thread>[] = [
     cell: (row) => (
       <span className="block" title={row.thread}>
         <span className="block truncate font-mono">
-          {row.askedBy ? shortThreadKey(row.thread) : row.thread}
+          {row.askedBy ? askedKey(row.thread) : row.thread}
         </span>
         {row.parentThread && (
           <span className="text-muted block truncate text-xs">
@@ -216,6 +223,14 @@ export function ThreadsTable({
     return () => clearTimeout(timer);
   }, [search, filters, onFiltersChange]);
 
+  // Most agents only ever start one way, so it is offered once another agent has.
+  const [seenAsked, setSeenAsked] = useState(false);
+  const asked = threads.some((thread) => thread.askedBy);
+  useEffect(() => {
+    if (asked) setSeenAsked(true);
+  }, [asked]);
+  const withStartedBy = showStartedBy && (asked || seenAsked || Boolean(filters.startedBy));
+
   const set = (patch: Partial<ThreadFilters>) => onFiltersChange({ ...filters, ...patch });
   const clear = () => {
     setSearch('');
@@ -238,7 +253,7 @@ export function ThreadsTable({
   const hasCost = known ? costed : seenCost;
   if (known) seenCost = hasCost;
   const shownColumns = columns
-    .flatMap((c) => (showStartedBy && c.id === 'thread' ? [c, startedByColumn] : [c]))
+    .flatMap((c) => (withStartedBy && c.id === 'thread' ? [c, startedByColumn] : [c]))
     .filter((c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent'));
   const hidden = totals ? totals.matching - threads.length : 0;
 
@@ -289,7 +304,7 @@ export function ThreadsTable({
           options={statusOptions}
           onChange={(status) => set({ status })}
         />
-        {showStartedBy && (
+        {withStartedBy && (
           <FilterSelect
             label="Started by"
             value={filters.startedBy ?? ''}

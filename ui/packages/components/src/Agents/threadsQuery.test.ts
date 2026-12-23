@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { askedKey } from './ThreadsTable';
 import {
   cloudThreadsScope,
   defaultThreadFilters,
@@ -128,5 +129,14 @@ describe('threads another agent started', () => {
     const [nested, top] = toThreadSummaries(rows, []);
     expect(nested).toMatchObject({ askedBy: 'app/lead', parentThread: 'conv_1' });
     expect(top?.askedBy).toBeUndefined();
+  });
+});
+
+describe('askedKey', () => {
+  it('keeps what tells two asked-for threads apart', () => {
+    expect(askedKey('app/support:01MAHYV0Y5GF0S9W92K01JK9Y1.2.9ffc46a0f27f104a.app%2Flead')).toBe(
+      '01MAHYV0…K9Y1.2'
+    );
+    expect(askedKey('my-own-key')).toBe('my-own-key');
   });
 });
