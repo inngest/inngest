@@ -392,6 +392,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     });
     drawAxis();
     drawRange();
+    if (!press) point();
     drawTip();
     if (els.chart) {
       els.chart.dataset.total = String(Math.round(total));
@@ -411,6 +412,21 @@ function createController(onChrome: (chrome: Chrome) => void) {
     head = { ...head, at: Math.max(head.at, Date.now() - head.delay) };
     last = performance.now();
     frame = requestAnimationFrame(step);
+  }
+
+  // The line, its time and the block under the pointer, wherever they are now:
+  // live work moves beneath a pointer that is standing still.
+  function point() {
+    if (!pointer) return;
+    const x = chartX(pointer.x);
+    show(els.cursor, x);
+    show(els.chips[0], x, timeUnder(x));
+    const under = blockUnder(document.elementFromPoint(pointer.x, pointer.y));
+    if (under !== hovered) {
+      hovered?.removeAttribute('data-hov');
+      under?.setAttribute('data-hov', '');
+      hovered = under;
+    }
   }
 
   function hideHover() {
@@ -516,14 +532,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
       }
       if (event.pointerType === 'touch') return;
       pointer = { x: event.clientX, y: event.clientY };
-      show(els.cursor, x);
-      show(els.chips[0], x, timeUnder(x));
-      const under = blockUnder(document.elementFromPoint(event.clientX, event.clientY));
-      if (under !== hovered) {
-        hovered?.removeAttribute('data-hov');
-        under?.setAttribute('data-hov', '');
-        hovered = under;
-      }
+      point();
       drawTip();
     },
     up(event: React.PointerEvent) {
@@ -548,6 +557,10 @@ function createController(onChrome: (chrome: Chrome) => void) {
       press = undefined;
       hideHover();
       kick();
+    },
+    // The page moved under the pointer, so what it pointed at is unknown.
+    scroll() {
+      if (pointer && !press) hideHover();
     },
     leave() {
       if (!press) hideHover();
@@ -770,10 +783,12 @@ export function useLiveTimeline(thread: Thread) {
       controller.reset();
     };
     window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', controller.scroll, true);
     return () => {
       observer.disconnect();
       chart.removeEventListener('wheel', controller.wheel);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', controller.scroll, true);
       controller.stop();
     };
   }, [controller]);

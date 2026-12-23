@@ -4,6 +4,7 @@ import * as Portal from '@radix-ui/react-portal';
 
 import { AgentIcon } from './AgentIcon';
 import { timeLabel, type CrumbTrail, type PlannedBlock } from './buildThread';
+import { focusRing } from './primitives';
 import type { Selection } from './threadShared';
 import type { ItemStatus, Thread } from './threadTypes';
 import { useLiveTimeline, zoomMs } from './useLiveTimeline';
@@ -100,7 +101,8 @@ const Block = memo(
         data-block={block.id}
         style={{ top: block.depth * lane, height: blockHeight }}
         className={cn(
-          'agents-block absolute cursor-zoom-in overflow-hidden whitespace-nowrap rounded-[5px] p-0 text-left font-mono text-xs leading-[26px]',
+          focusRing,
+          'agents-block absolute cursor-zoom-in overflow-hidden whitespace-nowrap rounded-[5px] p-0 text-left font-mono text-xs leading-[26px] focus-visible:-outline-offset-2',
           selected && 'z-[1]',
           blockClass({ ...block, tone }, selected)
         )}
@@ -137,8 +139,10 @@ const motion = `
 const chip =
   'bg-contrast text-onContrast pointer-events-none absolute -top-px z-[3] hidden -translate-x-1/2 whitespace-nowrap rounded px-1.5 py-px leading-[18px]';
 
-const navButton =
-  'enabled:hover:bg-[rgb(var(--color-border-subtle))] grid h-6 w-6 place-items-center rounded-md disabled:cursor-default disabled:opacity-30';
+const navButton = cn(
+  focusRing,
+  'enabled:hover:bg-[rgb(var(--color-border-subtle))] grid h-6 w-6 place-items-center rounded-md disabled:cursor-default disabled:opacity-30'
+);
 
 const dot: Record<ItemStatus, string> = {
   COMPLETED: 'bg-[#5fb98b] dark:bg-[#3f9a6d]',
@@ -162,7 +166,11 @@ function Path({ crumbs }: { crumbs: Crumb[] }) {
             <AgentIcon name="right" className="h-3 w-3 text-[rgb(var(--color-border-muted))]" />
           )}
           {crumb.go ? (
-            <button type="button" onClick={crumb.go} className={cn(item, 'hover:text-basis')}>
+            <button
+              type="button"
+              onClick={crumb.go}
+              className={cn(item, focusRing, 'hover:text-basis')}
+            >
               {crumb.content}
             </button>
           ) : (
@@ -286,7 +294,10 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
             type="button"
             disabled={view.mode === 'all' && !band}
             onClick={controller.reset}
-            className="border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40"
+            className={cn(
+              focusRing,
+              'border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40'
+            )}
           >
             View full thread
           </button>
@@ -315,7 +326,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
           ref={(el) => {
             els.chart = el;
           }}
-          className="agents-rows relative cursor-crosshair touch-pan-y select-none overflow-hidden"
+          className="agents-rows relative cursor-crosshair touch-pan-y select-none overflow-clip"
           style={{ height: rows }}
           onPointerDown={controller.down}
           onPointerMove={controller.move}
@@ -389,7 +400,10 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
             aria-valuemax={100}
             aria-valuenow={0}
             tabIndex={0}
-            className="absolute top-0 h-1.5 cursor-grab rounded-[3px] bg-[rgb(var(--color-border-muted))] hover:bg-[rgb(var(--color-border-contrast))] data-[drag]:bg-[rgb(var(--color-border-contrast))]"
+            className={cn(
+              focusRing,
+              'absolute top-0 h-1.5 cursor-grab rounded-[3px] bg-[rgb(var(--color-border-muted))] hover:bg-[rgb(var(--color-border-contrast))] data-[drag]:bg-[rgb(var(--color-border-contrast))]'
+            )}
             onPointerDown={controller.thumbDown}
             onPointerMove={controller.thumbMove}
             onPointerUp={controller.thumbUp}
