@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn } from './ListTable';
+import { useSearchDraft } from './ThreadsTable';
 import { NoAgents } from './ZeroStates';
 import type { AgentSummary } from './agentTypes';
 import {
@@ -17,7 +18,6 @@ import {
   linkClass,
   percent,
 } from './primitives';
-import { historyKey } from './threadShared';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
 
 function errorRate(a: AgentSummary): number {
@@ -29,8 +29,12 @@ type Agent = AgentSummary & { costUsd?: number };
 // Whether the environment records cost, so loading holds the right number of cards.
 let seenCost = true;
 
-// The search and tool filter per history entry, so Back returns to them.
-const narrowing = new Map<string, { search: string; tool: string }>();
+export type AgentFilters = {
+  // The window the counts cover; every agent is listed whatever it is.
+  time: string;
+  search: string;
+  tool: string;
+};
 
 const columns: ListColumn<Agent>[] = [
   {
@@ -119,9 +123,8 @@ type Props = {
   threadTotals?: ThreadTotals;
   // Opens the threads list on the failed threads of the same window.
   onViewFailed: () => void;
-  // The window the counts cover; every agent is listed whatever it is.
-  time: string;
-  onTimeChange: (time: string) => void;
+  filters: AgentFilters;
+  onFiltersChange: (filters: AgentFilters) => void;
   getAgentHref: (agent: AgentSummary) => string;
   onOpen: (agent: AgentSummary) => void;
 };
@@ -132,18 +135,14 @@ export function AgentsTable({
   loadError,
   threadTotals,
   onViewFailed,
-  time,
-  onTimeChange,
+  filters,
+  onFiltersChange,
   getAgentHref,
   onOpen,
 }: Props) {
-  const [entry] = useState(() => historyKey('agents'));
-  const [saved] = useState(() => (entry ? narrowing.get(entry) : undefined));
-  const [search, setSearch] = useState(saved?.search ?? '');
-  const [tool, setTool] = useState(saved?.tool ?? '');
-  useEffect(() => {
-    if (entry) narrowing.set(entry, { search, tool });
-  }, [entry, search, tool]);
+  const [search, setSearch] = useSearchDraft(filters, onFiltersChange);
+  const { time, tool } = filters;
+  const set = (patch: Partial<AgentFilters>) => onFiltersChange({ ...filters, ...patch });
 
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -170,8 +169,7 @@ export function AgentsTable({
 
   const clear = () => {
     setSearch('');
-    setTool('');
-    if (time !== defaultTime) onTimeChange(defaultTime);
+    onFiltersChange({ time: defaultTime, search: '', tool: '' });
   };
 
   return (
@@ -205,9 +203,14 @@ export function AgentsTable({
           value={time}
           defaultValue={defaultTime}
           options={timeOptions}
-          onChange={onTimeChange}
+          onChange={(time) => set({ time })}
         />
-        <FilterSelect label="Tool" value={tool} options={toolOptions} onChange={setTool} />
+        <FilterSelect
+          label="Tool"
+          value={tool}
+          options={toolOptions}
+          onChange={(tool) => set({ tool })}
+        />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
       {loadError ?? (

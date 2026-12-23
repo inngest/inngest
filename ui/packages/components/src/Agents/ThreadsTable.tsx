@@ -162,9 +162,9 @@ export const statusOptions = [
 let seenCost = true;
 
 // The search box answers at once; the query follows when typing pauses.
-export function useSearchDraft(
-  filters: ThreadFilters,
-  onFiltersChange: (filters: ThreadFilters) => void
+export function useSearchDraft<F extends { search: string }>(
+  filters: F,
+  onFiltersChange: (filters: F) => void
 ) {
   const [search, setSearch] = useState(filters.search);
   useEffect(() => {
