@@ -212,7 +212,7 @@ export function AgentConfiguration({
           )}
           <span className="flex-1" />
           {agent.app && appHref && (
-            <AppLink href={appHref} className={cn(buttonClass(), 'min-w-0 max-w-[45%]')}>
+            <AppLink href={appHref} className={cn(buttonClass(), 'max-w-[45%] shrink-0')}>
               <span className="truncate" title={agent.app}>
                 App: {agent.app}
               </span>
