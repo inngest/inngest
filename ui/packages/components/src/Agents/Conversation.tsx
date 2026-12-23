@@ -75,7 +75,7 @@ function Chevron({ open, label, onClick }: { open: boolean; label: string; onCli
       <AgentIcon
         name="right"
         className={cn(
-          'h-3 w-3 transition-transform duration-150 motion-reduce:transition-none',
+          'h-3 w-3 transition-transform duration-150 ease-[ease] motion-reduce:transition-none',
           open && 'rotate-90'
         )}
       />
