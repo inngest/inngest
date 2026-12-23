@@ -69,6 +69,7 @@ export const threadColumns: ListColumn<Thread>[] = [
   {
     id: 'agent',
     header: 'Lead agent',
+    dropOrder: 5,
     width: 140,
     cell: (row) => (
       <span className="block truncate font-mono" title={agentName(row)}>
@@ -79,6 +80,7 @@ export const threadColumns: ListColumn<Thread>[] = [
   {
     id: 'runs',
     header: 'Runs',
+    dropOrder: 4,
     align: 'right',
     width: 60,
     sortable: true,
