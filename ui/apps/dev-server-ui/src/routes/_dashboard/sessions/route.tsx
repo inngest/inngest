@@ -1,17 +1,17 @@
 import { createFileRoute, Outlet } from '@tanstack/react-router';
 
-import { SessionsGuard } from '@/components/InsightsGuard';
+import { DuckDBGuard } from '@/components/DuckDBGuard';
 
 // Guards every /sessions route (keys, a key's sessions, a session's runs):
-// they all query resolvers that need --duckdb or --clickhouse.
+// they all query resolvers that need --duckdb.
 export const Route = createFileRoute('/_dashboard/sessions')({
   component: SessionsLayout,
 });
 
 function SessionsLayout() {
   return (
-    <SessionsGuard>
+    <DuckDBGuard>
       <Outlet />
-    </SessionsGuard>
+    </DuckDBGuard>
   );
 }

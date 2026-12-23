@@ -13,7 +13,6 @@ import (
 	"github.com/inngest/inngest/pkg/api"
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
 	"github.com/inngest/inngest/pkg/api/v2/apiv2endpoint"
-	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/consts"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"google.golang.org/grpc"
@@ -53,10 +52,6 @@ type Service struct {
 	// QueryInsights errors clearly rather than resolving empty, matching
 	// that resolver's own precedent.
 	duckDB *sql.DB
-	// clickHouse is the dual-write ClickHouse driver handle backing
-	// QueryInsights and Sessions when --clickhouse is enabled -- nil unless
-	// ClickHouse dual-write started successfully.
-	clickHouse *chdriver.Handle
 }
 
 // ServiceOptions contains configuration for the V2 service
@@ -86,9 +81,6 @@ type ServiceOptions struct {
 	// DuckDB is the dual-write DuckDB connection backing QueryInsights --
 	// see Service.duckDB.
 	DuckDB *sql.DB
-	// ClickHouse is the dual-write ClickHouse driver handle backing
-	// QueryInsights and Sessions -- see Service.clickHouse.
-	ClickHouse *chdriver.Handle
 }
 
 func NewService(opts ServiceOptions) *Service {
@@ -125,7 +117,6 @@ func NewService(opts ServiceOptions) *Service {
 		rateLimiter:      rateLimiter,
 		base:             apiv2base.NewBase(),
 		duckDB:           opts.DuckDB,
-		clickHouse:       opts.ClickHouse,
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	apiv1 "github.com/inngest/inngest/pkg/api/apiv1"
 	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/tracing"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
@@ -24,34 +23,31 @@ type ScoresEnabledFlag func(ctx context.Context, accountID uuid.UUID) bool
 type MissingScoreMetadataLoader func(ctx context.Context, id statev2.ID) (*statev2.Metadata, error)
 
 type StateScoreProviderOptions struct {
-	State                  statev2.RunService
-	TracerProvider         tracing.TracerProvider
-	SyncLifecycleListeners []execution.SyncLifecycleListener
-	Auth                   ScoreAuthResolver
-	Enabled                ScoresEnabledFlag
-	MissingStateLoader     MissingScoreMetadataLoader
+	State              statev2.RunService
+	TracerProvider     tracing.TracerProvider
+	Auth               ScoreAuthResolver
+	Enabled            ScoresEnabledFlag
+	MissingStateLoader MissingScoreMetadataLoader
 }
 
 // NewStateScoreProvider returns a ScoreProvider that records scores as
 // inngest.score.<name> metadata
 func NewStateScoreProvider(opts StateScoreProviderOptions) ScoreProvider {
 	return &stateScoreProvider{
-		state:                  opts.State,
-		tracerProvider:         opts.TracerProvider,
-		syncLifecycleListeners: opts.SyncLifecycleListeners,
-		auth:                   opts.Auth,
-		enabled:                opts.Enabled,
-		missingStateLoader:     opts.MissingStateLoader,
+		state:              opts.State,
+		tracerProvider:     opts.TracerProvider,
+		auth:               opts.Auth,
+		enabled:            opts.Enabled,
+		missingStateLoader: opts.MissingStateLoader,
 	}
 }
 
 type stateScoreProvider struct {
-	state                  statev2.RunService
-	tracerProvider         tracing.TracerProvider
-	syncLifecycleListeners []execution.SyncLifecycleListener
-	auth                   ScoreAuthResolver
-	enabled                ScoresEnabledFlag
-	missingStateLoader     MissingScoreMetadataLoader
+	state              statev2.RunService
+	tracerProvider     tracing.TracerProvider
+	auth               ScoreAuthResolver
+	enabled            ScoresEnabledFlag
+	missingStateLoader MissingScoreMetadataLoader
 }
 
 func (p *stateScoreProvider) CreateScores(ctx context.Context, params CreateScoresParams) error {
@@ -73,9 +69,8 @@ func (p *stateScoreProvider) CreateScores(ctx context.Context, params CreateScor
 			return errors.New("score metadata is required")
 		}
 		err = apiv1.AddRunMetadata(ctx, apiv1.AddRunMetadataOpts{
-			State:                  p.metadataState(),
-			TracerProvider:         p.tracerProvider,
-			SyncLifecycleListeners: p.syncLifecycleListeners,
+			State:          p.metadataState(),
+			TracerProvider: p.tracerProvider,
 		}, scoreAuth{accountID: accountID, envID: envID}, params.RunID, &apiv1.AddRunMetadataRequest{
 			Target: apiv1.RunMetadataTarget{
 				StepID: score.StepID,
@@ -148,33 +143,16 @@ func (s scoreAuth) WorkspaceID() uuid.UUID {
 // score, applying the same rules as SDK score submission. Each score gets its
 // own inngest.score.<name> kind so writing it doesn't replace other scores.
 func ScoreMetadataUpdate(name string, value any) (metadata.Update, error) {
-	return ScoreMetadataUpdateWithExperiment(name, value, "")
-}
-
-// ScoreMetadataUpdateWithExperiment builds and validates the metadata update
-// for a named score, optionally persisting an explicit experiment association
-// for run-scoped experiment scores so unrelated run scores never contaminate
-// experiment metrics.
-func ScoreMetadataUpdateWithExperiment(name string, value any, experimentName string) (metadata.Update, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return metadata.Update{}, err
-	}
-
-	values := metadata.Values{"value": raw}
-	if experimentName != "" {
-		expRaw, err := json.Marshal(experimentName)
-		if err != nil {
-			return metadata.Update{}, err
-		}
-		values["experiment"] = expRaw
 	}
 
 	update := metadata.Update{
 		RawUpdate: metadata.RawUpdate{
 			Kind:   metadata.ScoreKind(name),
 			Op:     enums.MetadataOpcodeSet,
-			Values: values,
+			Values: metadata.Values{"value": raw},
 		},
 	}
 	if err := update.ValidateAllowed(); err != nil {

@@ -70,8 +70,6 @@ func (c *connectionCounter) Wait() {
 	c.waiter.Wait()
 }
 
-var gatewayServerShutdownTimeout = 5 * time.Second
-
 type ConnectEntitlementRetriever interface {
 	AppsPerConnection(ctx context.Context, accountId uuid.UUID) (int, error)
 }
@@ -466,41 +464,28 @@ func (c *connectGatewaySvc) Run(ctx context.Context) error {
 }
 
 func (c *connectGatewaySvc) serve(ctx context.Context, httpListener, grpcListener net.Listener) error {
-	runCtx, cancelRun := context.WithCancel(ctx)
-	c.runCtx = runCtx
+	c.runCtx = ctx
 	server := &http.Server{Handler: c.gatewayRoutes}
 	c.logger.Info("starting connect gateway grpc server", "addr", grpcListener.Addr().String())
 
-	shutdownDone := make(chan struct{})
-
 	go func() {
-		defer close(shutdownDone)
-		<-runCtx.Done()
+		<-ctx.Done()
 
 		c.logger.Info("shutting down gateway")
 
 		err := c.DrainGateway()
 		if err != nil {
 			c.logger.Error(fmt.Sprintf("could not start draining gateway: %v", err))
-			c.isDraining.Store(true)
-			c.drainListener.Notify()
 		}
 
 		c.logger.Info("waiting for connections to drain")
 		c.connectionCount.Wait()
 
 		c.logger.Info("shutting down gateway api")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), gatewayServerShutdownTimeout)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			c.logger.Warn("graceful gateway api shutdown timed out, forcing close", "error", err)
-			_ = server.Close()
-		}
+		_ = server.Shutdown(context.Background())
 
 		c.logger.Info("shutting down gateway grpc server")
-		grpcTimer := time.AfterFunc(gatewayServerShutdownTimeout, c.grpcServer.Stop)
 		c.grpcServer.GracefulStop()
-		grpcTimer.Stop()
 	}()
 
 	eg := errgroup.Group{}
@@ -512,39 +497,30 @@ func (c *connectGatewaySvc) serve(ctx context.Context, httpListener, grpcListene
 			return nil
 		}
 
-		cancelRun()
 		return err
 	})
 
 	eg.Go(func() error {
-		err := c.grpcServer.Serve(grpcListener)
-		cancelRun()
-		return err
+		return c.grpcServer.Serve(grpcListener)
 	})
 
 	if !c.isDraining.Load() {
 		err := c.updateGatewayState(state.GatewayStatusActive, "gateway server started")
 		if err != nil {
-			cancelRun()
-			<-shutdownDone
-			_ = eg.Wait()
 			return fmt.Errorf("could not update gateway state: %w", err)
 		}
 	}
 
 	// Periodically report current status
-	go c.heartbeat(runCtx)
+	go c.heartbeat(ctx)
 
 	// Periodically report metrics
-	go c.instrument(runCtx)
+	go c.instrument(ctx)
 
 	// Periodically garbage collect old connections
-	go c.gc(runCtx)
+	go c.gc(ctx)
 
-	err := eg.Wait()
-	cancelRun()
-	<-shutdownDone
-	return err
+	return eg.Wait()
 }
 
 func (c *connectGatewaySvc) updateGatewayState(status state.GatewayStatus, reason string) error {

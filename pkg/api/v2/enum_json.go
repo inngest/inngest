@@ -60,6 +60,15 @@ func (m responseEnumMarshaler) Marshal(v any) ([]byte, error) {
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true
 		return marshaler.Marshal(v)
+	case *apiv2.ListComputeLogsResponse:
+		// shorten only kind and stream: a line's body is user text
+		marshaler := *m.JSONPb
+		marshaler.EmitDefaultValues = true
+		data, err := marshaler.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return shortenComputeLogEnums(data)
 	case *apiv2.GetObjectStateResponse:
 		// object state is user data, so its strings are left as written
 		return m.JSONPb.Marshal(v)
@@ -190,4 +199,32 @@ func shortenResponseEnumString(value string) string {
 		}
 	}
 	return value
+}
+
+func shortenComputeLogEnums(data []byte) ([]byte, error) {
+	var body map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
+		return nil, err
+	}
+	lines, _ := body["data"].([]any)
+	for _, line := range lines {
+		if line, ok := line.(map[string]any); ok {
+			if kind, ok := line["kind"].(string); ok {
+				line["kind"] = strings.TrimPrefix(kind, "COMPUTE_LOG_KIND_")
+			}
+			if stream, ok := line["stream"].(string); ok {
+				line["stream"] = strings.TrimPrefix(stream, "COMPUTE_LOG_STREAM_")
+			}
+		}
+	}
+
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(body); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }

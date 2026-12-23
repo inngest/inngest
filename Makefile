@@ -106,11 +106,6 @@ build: ## Build release binaries
 gql: ## Generate GraphQL code
 	go run github.com/99designs/gqlgen --verbose --config ./pkg/coreapi/gqlgen.yml
 
-.PHONY: insights-schema
-insights-schema: ## Regenerate Dev Server UI Insights schema JSONs for ClickHouse and DuckDB
-	go run ./cmd/gen-insights-schema -backend=clickhouse -o ui/apps/dev-server-ui/src/components/Insights/insightsSchema.generated.json
-	go run ./cmd/gen-insights-schema -backend=duckdb -o ui/apps/dev-server-ui/src/components/Insights/insightsSchema.duckdb.generated.json
-
 .PHONY: tygo
 tygo: ## Generate TypeScript types from Go structs
 	go run github.com/gzuidhof/tygo@latest generate

@@ -87,7 +87,7 @@ export function EventsTable({
   // Whether the CEL search button is enabled. Defaults to `cloud` (the
   // shared-context flag) when omitted, so cloud callers keep their
   // existing behavior; self-hosted callers pass this explicitly (e.g. once
-  // ClickHouse or DuckDB reads make CEL event search available).
+  // duckdb mode makes CEL event search available).
   celSearchEnabled?: boolean;
 }) {
   const { pathCreator } = usePathCreator();

@@ -24,8 +24,9 @@ func (cli *Client) PluginPush(ctx context.Context, name string, options PluginPu
 	if err != nil {
 		return PluginPushResult{}, err
 	}
-	headers := http.Header{registry.AuthHeader: {options.RegistryAuth}}
-	resp, err := cli.post(ctx, "/plugins/"+name+"/push", nil, headers, nil)
+	resp, err := cli.post(ctx, "/plugins/"+name+"/push", nil, nil, http.Header{
+		registry.AuthHeader: {options.RegistryAuth},
+	})
 	if err != nil {
 		return PluginPushResult{}, err
 	}

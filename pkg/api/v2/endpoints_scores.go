@@ -122,9 +122,13 @@ func scoreInputFromFields(name string, rawValue *structpb.Value, stepID *string,
 		return ScoreInput{}, fmt.Errorf("Experiment scores must be run-scoped")
 	}
 
+	scoreUpdate, err := ScoreMetadataUpdate(name, value)
+	if err != nil {
+		return ScoreInput{}, fmt.Errorf("Score name or value is invalid; names must be at most %d UTF-8 bytes, must not contain control characters or single quotes, and values must be a finite number or boolean", metadata.MaxScoreNameByteLength)
+	}
+
 	updates := make([]metadata.Update, 0, 2)
 	var experimentInput *ScoreExperimentInput
-	var experimentName string
 	if experiment != nil {
 		if strings.TrimSpace(experiment.Id) == "" {
 			return ScoreInput{}, fmt.Errorf("Experiment ID is required when experiment is provided")
@@ -142,17 +146,11 @@ func scoreInputFromFields(name string, rawValue *structpb.Value, stepID *string,
 			ExperimentName: experiment.Id,
 			Variant:        experiment.Variant,
 		}
-		experimentName = experimentInput.ExperimentName
 		experimentUpdate, err := ScoreExperimentMetadataUpdate(*experimentInput)
 		if err != nil {
 			return ScoreInput{}, fmt.Errorf("Experiment metadata is invalid")
 		}
 		updates = append(updates, experimentUpdate)
-	}
-
-	scoreUpdate, err := ScoreMetadataUpdateWithExperiment(name, value, experimentName)
-	if err != nil {
-		return ScoreInput{}, fmt.Errorf("Score name or value is invalid; names must be at most %d UTF-8 bytes, must not contain control characters or single quotes, and values must be a finite number or boolean", metadata.MaxScoreNameByteLength)
 	}
 	updates = append(updates, scoreUpdate)
 

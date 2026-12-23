@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { fetchClerkAuth, jwtAuth } from '@/lib/auth';
 import { sanitizeRedirectUrl } from '@/lib/deepLinkUtils';
 import {
@@ -13,6 +14,7 @@ import { useNavigationV2 } from '@/components/Layout/useNavigationV2';
 import { navCollapsed } from '@/lib/nav';
 import { getProfileDisplay } from '@/queries/server/profile';
 import NotFound from '@/components/Error/NotFound';
+import { clearSignupLinkAttribution } from '@/utils/signupAttribution';
 
 export const Route = createFileRoute('/_authed')({
   component: Authed,
@@ -56,6 +58,9 @@ export const Route = createFileRoute('/_authed')({
 
 function Authed() {
   const { navCollapsed, profile } = Route.useLoaderData();
+  // The sign-up link's ref and UTMs are on the Clerk user by now; drop the tab's
+  // copy so another sign-up in this tab isn't credited to the same link.
+  useEffect(clearSignupLinkAttribution, []);
   const Layout = useNavigationV2() ? LayoutV2 : LayoutV1;
   const activeEnv = useMatch({
     from: '/_authed/env/$envSlug',

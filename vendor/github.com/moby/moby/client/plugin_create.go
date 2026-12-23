@@ -25,7 +25,7 @@ func (cli *Client) PluginCreate(ctx context.Context, createContext io.Reader, cr
 	query := url.Values{}
 	query.Set("name", createOptions.RepoName)
 
-	resp, err := cli.postRaw(ctx, "/plugins/create", query, headers, createContext)
+	resp, err := cli.postRaw(ctx, "/plugins/create", query, createContext, headers)
 	defer ensureReaderClosed(resp)
 	return PluginCreateResult{}, err
 }

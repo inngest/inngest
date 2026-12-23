@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"path"
-	"slices"
+	"sort"
 	"strings"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -35,6 +35,13 @@ func (cli *Client) ContainerCreate(ctx context.Context, options ContainerCreateO
 		return ContainerCreateResult{}, cerrdefs.ErrInvalidArgument.WithMessage("config.Image or Image is required")
 	}
 
+	var response container.CreateResponse
+
+	if options.HostConfig != nil {
+		options.HostConfig.CapAdd = normalizeCapabilities(options.HostConfig.CapAdd)
+		options.HostConfig.CapDrop = normalizeCapabilities(options.HostConfig.CapDrop)
+	}
+
 	query := url.Values{}
 	if options.Platform != nil {
 		if p := formatPlatform(*options.Platform); p != "unknown" {
@@ -46,17 +53,18 @@ func (cli *Client) ContainerCreate(ctx context.Context, options ContainerCreateO
 		query.Set("name", options.Name)
 	}
 
-	resp, err := cli.post(ctx, "/containers/create", query, nil, container.CreateRequest{
+	body := container.CreateRequest{
 		Config:           cfg,
-		HostConfig:       normalizeHostConfig(options.HostConfig),
+		HostConfig:       options.HostConfig,
 		NetworkingConfig: options.NetworkingConfig,
-	})
+	}
+
+	resp, err := cli.post(ctx, "/containers/create", query, body, nil)
 	defer ensureReaderClosed(resp)
 	if err != nil {
 		return ContainerCreateResult{}, err
 	}
 
-	var response container.CreateResponse
 	err = json.NewDecoder(resp.Body).Decode(&response)
 	return ContainerCreateResult{ID: response.ID, Warnings: response.Warnings}, err
 }
@@ -78,17 +86,6 @@ func formatPlatform(platform ocispec.Platform) string {
 // allCapabilities is a magic value for "all capabilities"
 const allCapabilities = "ALL"
 
-// normalizeCap normalizes a capability to its canonical format by upper-casing
-// and adding a "CAP_" prefix (if not yet present). It also accepts the "ALL"
-// magic-value.
-func normalizeCap(c string) string {
-	c = strings.ToUpper(c)
-	if c != allCapabilities && !strings.HasPrefix(c, "CAP_") {
-		c = "CAP_" + c
-	}
-	return c
-}
-
 // normalizeCapabilities normalizes capabilities to their canonical form,
 // removes duplicates, and sorts the results.
 //
@@ -97,22 +94,32 @@ func normalizeCap(c string) string {
 //
 // [caps.NormalizeLegacyCapabilities]: https://github.com/moby/moby/blob/v28.3.2/oci/caps/utils.go#L56
 func normalizeCapabilities(caps []string) []string {
-	normalized := slices.Clone(caps)
-	for i, c := range normalized {
-		normalized[i] = normalizeCap(c)
+	var normalized []string
+
+	unique := make(map[string]struct{})
+	for _, c := range caps {
+		c = normalizeCap(c)
+		if _, ok := unique[c]; ok {
+			continue
+		}
+		unique[c] = struct{}{}
+		normalized = append(normalized, c)
 	}
-	slices.Sort(normalized)
-	return slices.Compact(normalized)
+
+	sort.Strings(normalized)
+	return normalized
 }
 
-// normalizeHostConfig returns a shallow copy of hostConfig with capabilities normalized.
-func normalizeHostConfig(hostConfig *container.HostConfig) *container.HostConfig {
-	if hostConfig == nil {
-		return nil
+// normalizeCap normalizes a capability to its canonical format by upper-casing
+// and adding a "CAP_" prefix (if not yet present). It also accepts the "ALL"
+// magic-value.
+func normalizeCap(capability string) string {
+	capability = strings.ToUpper(capability)
+	if capability == allCapabilities {
+		return capability
 	}
-
-	normalized := *hostConfig
-	normalized.CapAdd = normalizeCapabilities(hostConfig.CapAdd)
-	normalized.CapDrop = normalizeCapabilities(hostConfig.CapDrop)
-	return &normalized
+	if !strings.HasPrefix(capability, "CAP_") {
+		capability = "CAP_" + capability
+	}
+	return capability
 }

@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution"
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/tracing"
 	"github.com/inngest/inngest/pkg/tracing/meta"
@@ -396,13 +395,6 @@ func TestScoreMetadataUpdate(t *testing.T) {
 
 	_, err = ScoreMetadataUpdate(strings.Repeat("a", metadata.MaxScoreNameByteLength+1), 1.0)
 	require.Error(t, err)
-
-	expUpdate, err := ScoreMetadataUpdateWithExperiment("accuracy", 0.85, "model-routing")
-	require.NoError(t, err)
-	require.Equal(t, metadata.Values{
-		"value":      json.RawMessage(`0.85`),
-		"experiment": json.RawMessage(`"model-routing"`),
-	}, expUpdate.RawUpdate.Values)
 }
 
 func TestScoreExperimentMetadataUpdate(t *testing.T) {
@@ -695,55 +687,4 @@ func TestStateScoreProviderWritesPerNameScoreKinds(t *testing.T) {
 		enums.MetadataOpcodeSet,
 		enums.MetadataOpcodeSet,
 	}, tp.ops)
-}
-
-type recordingScoreMetadataListener struct {
-	execution.NoopSyncLifecycleListener
-	kinds []metadata.Kind
-}
-
-func (l *recordingScoreMetadataListener) OnMetadataEntry(_ context.Context, entry execution.MetadataEntry) {
-	l.kinds = append(l.kinds, entry.Kind)
-}
-
-func TestStateScoreProviderNotifiesSyncLifecycleListeners(t *testing.T) {
-	runID := ulid.MustParse("01KVBJWM98JHAJPC9K5EXVAQTQ")
-	accountID := uuid.New()
-	envID := uuid.New()
-	listener := &recordingScoreMetadataListener{}
-
-	provider := NewStateScoreProvider(StateScoreProviderOptions{
-		State: &fakeScoreIncrementingRunService{
-			metadata: statev2.Metadata{
-				ID: statev2.ID{
-					RunID:  runID,
-					Tenant: statev2.Tenant{AccountID: accountID, EnvID: envID},
-				},
-			},
-		},
-		TracerProvider:         tracing.NewNoopTracerProvider(),
-		SyncLifecycleListeners: []execution.SyncLifecycleListener{listener},
-		Auth: func(ctx context.Context) (uuid.UUID, uuid.UUID, error) {
-			return accountID, envID, nil
-		},
-	})
-
-	err := provider.CreateScores(context.Background(), CreateScoresParams{
-		RunID: runID,
-		Scores: []ScoreInput{
-			testScoreInput(t, ScoreInput{Name: "accuracy", Value: 0.95}),
-			testScoreInput(t, ScoreInput{
-				Name:       "passed",
-				Value:      true,
-				Experiment: &ScoreExperimentInput{ExperimentName: "model-routing", Variant: "baseline"},
-			}),
-		},
-	})
-
-	require.NoError(t, err)
-	require.Equal(t, []metadata.Kind{
-		"inngest.score.accuracy",
-		metadata.KindInngestExperiment,
-		"inngest.score.passed",
-	}, listener.kinds)
 }
