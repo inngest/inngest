@@ -76,17 +76,19 @@ function Line({ line }: { line: string }) {
 // the tab and fold start over.
 export function CodeArea({
   tabs,
-  wrap,
+  wrap: chosen,
   onWrap,
 }: {
   tabs: CodeTab[];
-  wrap: boolean;
+  wrap?: boolean;
   onWrap: (wrap: boolean) => void;
 }) {
   const [tab, setTab] = useState(tabs[0]?.id);
   const [fold, setFold] = useState(false);
   const current = tabs.find((t) => t.id === tab) ?? tabs[0];
   if (!current) return null;
+  // An error is prose more often than code, and has to be read in 320px.
+  const wrap = chosen ?? current.id === 'Error';
 
   const data = asData(current.value);
   const foldable = isContainer(data) && Object.keys(data).length > 0;

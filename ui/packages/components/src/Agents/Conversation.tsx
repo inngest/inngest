@@ -19,6 +19,8 @@ import {
   attemptKey,
   groupKey,
   runWorkMs,
+  sender,
+  shortId,
   statusLabel,
   stepsOf,
   summary,
@@ -150,7 +152,9 @@ function Row({
         <span className="text-subtle min-w-0 flex-1 truncate">{text}</span>
       </button>
       {link}
-      <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">{duration(ms)}</span>
+      <span className="text-muted w-14 shrink-0 text-right font-mono text-xs leading-5">
+        {duration(ms)}
+      </span>
       <span className="w-4 shrink-0">
         {onToggle && (
           <Chevron open={!!open} label={open ? 'Collapse' : 'Expand'} onClick={onToggle} />
@@ -164,8 +168,9 @@ function Nest({ failed, children }: { failed: boolean; children: React.ReactNode
   return (
     <div
       className={cn(
-        'mb-1.5 ml-[11px] border-l-[1.5px] pl-4',
-        failed ? 'border-[#e5574d] dark:border-[#cb2a1d]' : hairline
+        'mb-1.5 ml-[11px] border-l-[1.5px] border-t pl-4',
+        hairline,
+        failed && 'border-l-[#e5574d] dark:border-l-[#cb2a1d]'
       )}
     >
       {children}
@@ -175,7 +180,7 @@ function Nest({ failed, children }: { failed: boolean; children: React.ReactNode
 
 function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; rows: Rows }) {
   return (
-    <div>
+    <div data-attempts>
       {call.attempts.map((attempt, index) => {
         const key = attemptKey(call, index);
         return (
@@ -202,7 +207,7 @@ function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; 
                 {attempt.error ?? statusLabel[attempt.status]}
               </span>
             </button>
-            <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">
+            <span className="text-muted w-14 shrink-0 text-right font-mono text-xs leading-5">
               {duration(attempt.endedAt - attempt.startedAt)}
             </span>
             <span className="w-4 shrink-0" />
@@ -364,33 +369,23 @@ function Steps({
 }) {
   if (calls.length === 0) return null;
   const steps = stepsOf(calls);
-  // No rule above a row that follows a list of attempts, as designed.
-  const afterAttempts = (index: number) => {
-    const before = steps[index - 1];
-    return (
-      before?.kind === 'call' &&
-      before.call.attempts.length > 1 &&
-      (rows.openRows[before.call.key] ??
-        (before.call.status === 'FAILED' || rows.matching !== undefined))
-    );
-  };
   return (
-    <div className="flex flex-col">
-      {steps.map((step, index) => {
-        const first = index === 0 || afterAttempts(index);
-        return step.kind === 'call' ? (
-          <ToolRow key={step.call.key} call={step.call} depth={depth} first={first} rows={rows} />
+    // No rule above a row that follows a list of attempts, as designed.
+    <div className="flex flex-col [&>[data-attempts]+*]:border-t-0">
+      {steps.map((step, index) =>
+        step.kind === 'call' ? (
+          <ToolRow key={step.call.key} call={step.call} depth={depth} first={!index} rows={rows} />
         ) : (
           <GroupRow
             key={groupKey(turnKey)}
             id={groupKey(turnKey)}
             calls={step.calls}
             depth={depth}
-            first={first}
+            first={!index}
             rows={rows}
           />
-        );
-      })}
+        )
+      )}
     </div>
   );
 }
@@ -446,19 +441,6 @@ function Node({
   );
 }
 
-// The thread's entry for an event carries the event's ID.
-function eventId(message: ThreadMessage): string | undefined {
-  const id = (message.raw as { id?: unknown } | null)?.id;
-  return typeof id === 'string' && /^[0-9A-Z]{26}$/.test(id) ? id : undefined;
-}
-
-// Only a message another agent sent carries a sender address.
-function senderAgent(message: ThreadMessage): string | undefined {
-  const raw = message.raw as { data?: { from?: { address?: unknown } } } | null;
-  const address = raw?.data?.from?.address;
-  return typeof address === 'string' ? address.split('/').pop() : undefined;
-}
-
 export function RunCard({
   run,
   collapsed,
@@ -474,7 +456,7 @@ export function RunCard({
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
   const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
   const trailing = run.status === 'RUNNING' || runError;
-  const trigger = first && eventId(first);
+  const trigger = first && sender(first);
 
   return (
     <PanelCard>
@@ -499,26 +481,32 @@ export function RunCard({
             className={cn('flex min-w-0 items-center gap-2.5 rounded text-left', focusRing)}
           >
             <StatusLabel status={run.status} />
-            <span className="text-basis truncate font-mono text-sm">{run.id}</span>
+            <span title={run.id} className="text-basis truncate font-mono text-sm">
+              {shortId(run.id)}
+            </span>
           </button>
         </div>
         <div className="ml-auto flex min-w-0 flex-wrap justify-end gap-x-8 gap-y-2">
           {first && (
-            <Meta label="Triggered by" className="w-[220px]">
-              {trigger && rows.getEventHref ? (
+            <Meta label="Triggered by" className="w-[120px]">
+              {trigger?.agent ? (
+                <span className="font-mono" title={first.from}>
+                  {trigger.agent}
+                </span>
+              ) : trigger?.eventId && rows.getEventHref ? (
                 <a
-                  href={rows.getEventHref(trigger)}
+                  href={rows.getEventHref(trigger.eventId)}
                   target="_blank"
                   rel="noreferrer"
-                  title={`${first.from} ${trigger}`}
+                  title={`${first.from} ${trigger.eventId}`}
                   onClick={(event) => event.stopPropagation()}
                   className={cn('hover:text-link font-mono hover:underline', focusRing)}
                 >
-                  {trigger}
+                  {shortId(trigger.eventId)}
                 </a>
               ) : (
                 <span className="font-mono" title={first.from}>
-                  {trigger ?? first.from}
+                  {shortId(trigger?.eventId ?? first.from)}
                 </span>
               )}
             </Meta>
@@ -544,7 +532,7 @@ export function RunCard({
         <div className="px-4 pt-4">
           {items.map((item, index) => {
             const last = index === items.length - 1 && !trailing;
-            const from = item.kind === 'message' ? senderAgent(item) : undefined;
+            const from = item.kind === 'message' ? sender(item).agent : undefined;
             return item.kind === 'message' ? (
               <Node
                 key={item.key}
@@ -556,7 +544,9 @@ export function RunCard({
                   <span className={cn('text-basis', from ? 'font-mono' : 'font-medium')}>
                     {from ?? 'User'}
                   </span>
-                  {!from && <span className="text-muted truncate text-xs">{item.from}</span>}
+                  {!from && (
+                    <span className="text-muted truncate font-mono text-xs">{item.from}</span>
+                  )}
                 </div>
                 <button
                   type="button"

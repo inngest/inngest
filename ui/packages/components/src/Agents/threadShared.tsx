@@ -79,6 +79,21 @@ export function shortThreadKey(key: string): string {
   return key.length > 56 ? `${key.slice(0, 34)}…${key.slice(-14)}` : key;
 }
 
+// ULIDs made close together share a start, so both ends are kept.
+export const shortId = (id: string) =>
+  id.length === 26 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+
+// What a message came from: the event it was, or the agent that sent it.
+export function sender(message: ThreadMessage): { eventId?: string; agent?: string } {
+  const raw = message.raw as { id?: unknown; data?: { from?: { address?: unknown } } } | null;
+  const address = raw?.data?.from?.address;
+  const id = raw?.id;
+  return {
+    eventId: typeof id === 'string' && /^[0-9A-Z]{26}$/.test(id) ? id : undefined,
+    agent: typeof address === 'string' ? address.split('/').pop() : undefined,
+  };
+}
+
 // The keys the details panel resolves; `index` is the attempt's place in the list.
 export const attemptKey = (call: ThreadToolCall, index: number) => `${call.key}:attempt:${index}`;
 

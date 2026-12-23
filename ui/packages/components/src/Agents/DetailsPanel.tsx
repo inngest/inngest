@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 import { Link } from '@tanstack/react-router';
+import { toast } from 'sonner';
 
 import { AgentIcon } from './AgentIcon';
 import { CodeArea, type CodeTab } from './DetailsCode';
 import { messageText } from './buildThread';
 import { duration, focusRing, hairline, linkClass } from './primitives';
-import { StatusLabel, ago, runWorkMs, splitError, turnsOf } from './threadShared';
+import { StatusLabel, ago, runWorkMs, sender, shortId, splitError, turnsOf } from './threadShared';
 import type { Thread, ThreadItem, ThreadRun, ThreadToolCall, ThreadTurn } from './threadTypes';
 
 // A retry of a tool call, or a turn's parallel calls taken together. Both are
@@ -162,22 +163,24 @@ function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
   );
 }
 
-// What woke the run: the event's ID where its message has one, else who sent it.
+// What woke the run: the agent or event its message came from.
 function Trigger({ run, getEventHref }: { run: ThreadRun } & Pick<Hrefs, 'getEventHref'>) {
   const message = run.items.find((i) => i.kind === 'message');
   if (message?.kind !== 'message') return null;
-  const id = record(message.raw).id;
+  const { agent, eventId } = sender(message);
   return (
     <Pair label="Triggered by" mono>
-      {typeof id === 'string' && /^[0-9A-Z]{26}$/.test(id) ? (
+      {agent ? (
+        <span title={message.from}>{agent}</span>
+      ) : eventId ? (
         <a
-          href={getEventHref(id)}
+          href={getEventHref(eventId)}
           target="_blank"
           rel="noreferrer"
-          title={id}
+          title={eventId}
           className={fieldLink}
         >
-          {id}
+          {shortId(eventId)}
         </a>
       ) : (
         message.from
@@ -186,11 +189,33 @@ function Trigger({ run, getEventHref }: { run: ThreadRun } & Pick<Hrefs, 'getEve
   );
 }
 
+// An ID in full, copied by a click.
+function CopyId({ id }: { id: string }) {
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      toast.success('Copied');
+    } catch {
+      toast.error('Failed to copy');
+    }
+  };
+  return (
+    <button
+      type="button"
+      title="Copy"
+      onClick={copy}
+      className={cn('hover:text-link break-all rounded text-left', focusRing)}
+    >
+      {id}
+    </button>
+  );
+}
+
 function RunDetailsView({ run, getRunHref, getEventHref }: { run: ThreadRun } & Hrefs) {
   return (
     <>
       <Pair label="Run ID" mono>
-        {run.id}
+        <CopyId id={run.id} />
       </Pair>
       <Two>
         <Pair label="Status">
@@ -239,7 +264,7 @@ function RunLink({ runId, getRunHref }: { runId: string } & Pick<Hrefs, 'getRunH
       title={runId}
       className={fieldLink}
     >
-      {runId}
+      {shortId(runId)}
     </a>
   );
 }
@@ -569,7 +594,8 @@ export function Details({
   getThreadHref?: (threadKey: string) => string;
   onClose?: () => void;
 }) {
-  const [wrap, setWrap] = useState(false);
+  // Unset until the reader picks, so each tab has its own default.
+  const [wrap, setWrap] = useState<boolean>();
   const hrefs = { getRunHref, getAgentHref, getEventHref, getThreadHref };
   const tabs = item ? codeTabs(item) : [];
   return (
