@@ -129,10 +129,11 @@ func (s *Service) QueryInsights(ctx context.Context, req *apiv2.QueryInsightsReq
 
 // ListInsightsTables backs GET /v2/insights/tables, describing the same six
 // logical tables QueryInsights validates against. Unlike QueryInsights,
-// this never touches s.duckDB -- insights.AllTableSchemas() is this
-// package's own static registry, the same source of truth DESCRIBE/SHOW
-// TABLES short-circuit from -- so this works even without --duckdb dual-
-// write enabled.
+// this never touches the database -- AllTableSchemas() is a static registry,
+// the same source of truth DESCRIBE/SHOW TABLES short-circuit from -- so this
+// works even without dual-write enabled. Returns the ClickHouse schema when
+// ClickHouse is configured, and preserves the DuckDB schema as the default
+// when neither backend is configured for backwards compatibility.
 func (s *Service) ListInsightsTables(ctx context.Context, req *apiv2.ListInsightsTablesRequest) (*apiv2.ListInsightsTablesResponse, error) {
 	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_ListInsightsTables_FullMethodName); result.Limited {
 		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
