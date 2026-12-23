@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -1373,9 +1374,15 @@ func (w wrapper) GetAppByID(ctx context.Context, id uuid.UUID) (*cqrs.App, error
 
 func (w wrapper) GetAppByURL(ctx context.Context, envID uuid.UUID, url string) (*cqrs.App, error) {
 	// Normalize the URL before inserting into the DB.
-	url = util.NormalizeAppURL(url, forceHTTPS)
+	normalized := util.NormalizeAppURL(url, forceHTTPS)
 
-	app, err := w.q.GetAppByURL(ctx, url)
+	app, err := w.q.GetAppByURL(ctx, normalized)
+	legacy := util.LegacyNormalizeAppURL(url, forceHTTPS)
+	if errors.Is(err, sql.ErrNoRows) && legacy != normalized {
+		// An app saved before port-less 127.0.0.1 and 0.0.0.0 were mapped to
+		// localhost keeps its old URL.
+		app, err = w.q.GetAppByURL(ctx, legacy)
+	}
 	if err != nil {
 		return nil, err
 	}
