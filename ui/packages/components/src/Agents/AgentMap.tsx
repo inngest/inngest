@@ -79,8 +79,6 @@ type LabelPlace = {
   transform: string;
   maxWidth: number;
   align: 'items-start' | 'items-center' | 'items-end';
-  // What the counts have to fit in before they are stacked.
-  room?: number;
 };
 
 type Heading = { text: string; left: number; top: number; end: boolean };
@@ -196,7 +194,6 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
           top: cy + 40,
           transform: 'translateX(-50%)',
           maxWidth: between,
-          room: between,
           align: 'items-center' as const,
         },
     helper: (y: number) =>
@@ -410,7 +407,17 @@ function Stat({ label, value, bad }: { label: string; value: string; bad?: boole
 
 const separator = <span aria-hidden="true">{'\u00a0 | \u00a0'}</span>;
 
-function Metric({ tile, unit, room }: { tile: Tile; unit: string; room?: number }) {
+function Metric({
+  tile,
+  unit,
+  room,
+  align,
+}: {
+  tile: Tile;
+  unit: string;
+  room: number;
+  align: LabelPlace['align'];
+}) {
   const parts = [
     <span key="calls">
       {tile.calls.toLocaleString('en-US')} {singular(unit, tile.calls)}
@@ -422,28 +429,37 @@ function Metric({ tile, unit, room }: { tile: Tile; unit: string; room?: number 
     ),
     tile.running > 0 && <span key="running">{tile.running.toLocaleString('en-US')} running</span>,
   ].filter((part): part is JSX.Element => Boolean(part));
-  const line = parts.map((part, i) => (
-    <Fragment key={part.key}>
-      {i > 0 && separator}
-      {part}
-    </Fragment>
-  ));
+  const joined = (list: JSX.Element[]) =>
+    list.map((part, i) => (
+      <Fragment key={part.key}>
+        {i > 0 && separator}
+        {part}
+      </Fragment>
+    ));
   const measured = useRef<HTMLSpanElement>(null);
-  const [stacked, setStacked] = useState(false);
+  const [long, setLong] = useState(false);
   useLayoutEffect(() => {
-    setStacked(room !== undefined && (measured.current?.offsetWidth ?? 0) > room);
+    setLong((measured.current?.offsetWidth ?? 0) > room);
   });
+  // The agent's own has room below it for a line each.
+  const column = long && align === 'items-center';
+  // Beside a tile, what is running goes under the rest, outside the label's
+  // box, so that the name does not move as it comes and goes.
+  const under = long && !column && tile.running > 0 ? parts[parts.length - 1] : undefined;
   return (
     <div className="text-muted relative max-w-full text-xs leading-4">
-      {room !== undefined && (
-        <span ref={measured} aria-hidden="true" className="invisible absolute w-max">
-          {line}
-        </span>
-      )}
-      {stacked ? (
+      <span ref={measured} aria-hidden="true" className="invisible absolute w-max">
+        {joined(parts)}
+      </span>
+      {column ? (
         <div className="flex flex-col items-center">{parts}</div>
       ) : (
-        <div className="truncate">{line}</div>
+        <div className="truncate">{joined(under ? parts.slice(0, -1) : parts)}</div>
+      )}
+      {under && (
+        <div className={cn('absolute top-full', align === 'items-end' ? 'right-0' : 'left-0')}>
+          {under}
+        </div>
       )}
     </div>
   );
@@ -758,7 +774,7 @@ export function AgentMap({
 
   const label = (tile: Tile) => {
     if (!layout || !width || tile.role === 'more' || !agent) return null;
-    const { align, room, ...style } = tile.label;
+    const { align, ...style } = tile.label;
     return (
       <div
         // A new one for each view, so that it fades in where it now belongs.
@@ -782,7 +798,12 @@ export function AgentMap({
         <span className="text-basis max-w-full truncate font-mono" title={tile.name}>
           {tile.name}
         </span>
-        <Metric tile={tile} unit={tile.role === 'centre' ? agent.unit : 'calls'} room={room} />
+        <Metric
+          tile={tile}
+          unit={tile.role === 'centre' ? agent.unit : 'calls'}
+          room={style.maxWidth}
+          align={align}
+        />
       </div>
     );
   };
@@ -826,11 +847,17 @@ export function AgentMap({
       >
         <div ref={measure} className="flex w-full justify-center">
           {!layout ? (
-            <div className="text-muted flex items-center text-sm" style={{ height: top + 200 }}>
+            // Keyed apart from the map, which would otherwise ease from this height.
+            <div
+              key="empty"
+              className="text-muted flex items-center text-sm"
+              style={{ height: top + 200 }}
+            >
               {data ? null : 'Nothing in view'}
             </div>
           ) : (
             <div
+              key="map"
               className="relative shrink-0"
               style={{
                 width,
