@@ -1,4 +1,4 @@
-package cluster
+package wire
 
 import (
 	"sync/atomic"
@@ -15,37 +15,38 @@ import (
 // one item for forward progress.
 const MaxQueueBulkResponseBytes = 32 << 20
 
-// queueBulkResponseMaxBytesOverride allows tests to lower the bulk truncation
+// QueueBulkResponseMaxBytesOverride allows tests to lower the bulk truncation
 // ceiling deterministically without race conditions. Zero uses
 // MaxQueueBulkResponseBytes.
-var queueBulkResponseMaxBytesOverride atomic.Int64
+var QueueBulkResponseMaxBytesOverride atomic.Int64
 
-func queueBulkResponseMaxBytes() int {
-	if v := queueBulkResponseMaxBytesOverride.Load(); v > 0 {
+// QueueBulkResponseMaxBytes returns the effective bulk response size limit.
+func QueueBulkResponseMaxBytes() int {
+	if v := QueueBulkResponseMaxBytesOverride.Load(); v > 0 {
 		return int(v)
 	}
 	return MaxQueueBulkResponseBytes
 }
 
-// queueClaimRespMaxHeaderBytes is the size of a ClaimWorkNode response without
+// QueueClaimRespMaxHeaderBytes is the size of a ClaimWorkNode response without
 // items.  the other claim responses have smaller headers.
-const queueClaimRespMaxHeaderBytes = 2 + 4 + 8 + 4 + queuePointerKeyWireSize + 8 + 8 + 2 + 4
+const QueueClaimRespMaxHeaderBytes = 2 + 4 + 8 + 4 + QueuePointerKeyWireSize + 8 + 8 + 2 + 4
 
-// boundClaimResponse limits a claim to the items that fit in one bulk response.
+// BoundClaimResponse limits a claim to the items that fit in one bulk response.
 // without the limit, a pointer with many large jobs builds a response that
 // cannot be sent, and no job on that pointer is delivered.
-func boundClaimResponse(req *queueengine.ClaimBatchReq) {
-	budget := int64(max(1, queueBulkResponseMaxBytes()-queueClaimRespMaxHeaderBytes))
+func BoundClaimResponse(req *queueengine.ClaimBatchReq) {
+	budget := int64(max(1, QueueBulkResponseMaxBytes()-QueueClaimRespMaxHeaderBytes))
 	if req.MaxBytes <= 0 || req.MaxBytes > budget {
 		req.MaxBytes = budget
 	}
-	req.ItemOverheadBytes = int64(queueClaimedItemMinWireSize + len(req.ClientID))
+	req.ItemOverheadBytes = int64(QueueClaimedItemMinWireSize + len(req.ClientID))
 }
 
-// claimResponseTooLarge reports whether a claim response must not be sent.  a
+// ClaimResponseTooLarge reports whether a claim response must not be sent.  a
 // response with one item may use the full frame, because it cannot be split.
-func claimResponseTooLarge(encodedBytes, items int) bool {
-	return encodedBytes > queueBulkResponseMaxBytes() && (items > 1 || encodedBytes > tcp.MaxBulkFrameBytes)
+func ClaimResponseTooLarge(encodedBytes, items int) bool {
+	return encodedBytes > QueueBulkResponseMaxBytes() && (items > 1 || encodedBytes > tcp.MaxBulkFrameBytes)
 }
 
 // wire message payloads for Queue shard client RPCs (128..163).

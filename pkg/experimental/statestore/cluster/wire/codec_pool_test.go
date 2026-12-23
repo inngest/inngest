@@ -1,4 +1,4 @@
-package cluster
+package wire
 
 import (
 	"testing"
@@ -25,7 +25,7 @@ func TestBinBufPoolTiers(t *testing.T) {
 			if got := binBufClass(tc.hint); got != tc.wantCls {
 				t.Fatalf("binBufClass(%d) = %d, want %d", tc.hint, got, tc.wantCls)
 			}
-			bp := acquireBinBuf(tc.hint)
+			bp := AcquireBinBuf(tc.hint)
 			if bp == nil || cap(*bp) < tc.hint {
 				t.Fatalf("acquireBinBuf(%d) returned cap=%d", tc.hint, cap(*bp))
 			}
@@ -33,14 +33,14 @@ func TestBinBufPoolTiers(t *testing.T) {
 				t.Fatalf("acquireBinBuf(%d) returned len=%d, want 0", tc.hint, len(*bp))
 			}
 			*bp = append(*bp, 1, 2, 3)
-			releaseBinBuf(bp)
+			ReleaseBinBuf(bp)
 
 			// Re-acquiring must always return len == 0 and cap >= hint.
-			bp2 := acquireBinBuf(tc.hint)
+			bp2 := AcquireBinBuf(tc.hint)
 			if len(*bp2) != 0 || cap(*bp2) < tc.hint {
 				t.Fatalf("re-acquireBinBuf(%d) len=%d cap=%d", tc.hint, len(*bp2), cap(*bp2))
 			}
-			releaseBinBuf(bp2)
+			ReleaseBinBuf(bp2)
 		})
 	}
 }
@@ -58,7 +58,7 @@ func TestBinBufPoolNoTierPoisoning(t *testing.T) {
 
 	// Acquire a 256B buffer (tier 0), grow it to 1500B (between tier 0 and tier 1),
 	// release it, and verify tier 1 (4 KiB) is NOT poisoned with a <4 KiB buffer.
-	bp := acquireBinBuf(256)
+	bp := AcquireBinBuf(256)
 	if cap(*bp) < binBufMaxCaps[0] {
 		t.Fatalf("tier 0 cap=%d < %d", cap(*bp), binBufMaxCaps[0])
 	}
@@ -68,11 +68,11 @@ func TestBinBufPoolNoTierPoisoning(t *testing.T) {
 		// Force an intermediate capacity strictly between 512 and 4096.
 		*bp = make([]byte, 1500, 1536)
 	}
-	releaseBinBuf(bp)
+	ReleaseBinBuf(bp)
 
-	bpTier1 := acquireBinBuf(3500)
+	bpTier1 := AcquireBinBuf(3500)
 	if cap(*bpTier1) < binBufMaxCaps[1] {
 		t.Fatalf("tier 1 poisoned: acquireBinBuf(3500) returned cap=%d, want >= %d", cap(*bpTier1), binBufMaxCaps[1])
 	}
-	releaseBinBuf(bpTier1)
+	ReleaseBinBuf(bpTier1)
 }

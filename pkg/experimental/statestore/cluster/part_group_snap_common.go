@@ -200,22 +200,22 @@ type kvGroupSnapManifest struct {
 
 func encodeKVGroupManifest(m kvGroupSnapManifest) []byte {
 	w := newBinWriter(32 + len(m.Parts)*112 + len(m.Tombstones)*16)
-	w.buf = append(w.buf, kvGroupSnapMagic...)
-	w.putUint8(kvGroupSnapVersion)
-	w.putUint64(m.SnapLSN)
-	w.putUint32(uint32(len(m.Parts)))
+	w.Buf = append(w.Buf, kvGroupSnapMagic...)
+	w.PutUint8(kvGroupSnapVersion)
+	w.PutUint64(m.SnapLSN)
+	w.PutUint32(uint32(len(m.Parts)))
 	for _, p := range m.Parts {
-		w.putUint64(uint64(p.PartID))
-		w.putUint8(uint8(p.Meta.State))
-		w.putUint64(p.Meta.Incarnation)
-		w.putUint64(p.Meta.AppliedGroupLSN)
-		w.putUint64(p.Meta.AppliedPartitionSeq)
-		w.putUint64(p.Meta.OwnershipEpoch)
-		w.putUint64(p.Meta.FrozenAtSeq)
-		w.putUint64(p.Meta.FrozenEpoch)
-		w.putUint64(p.Meta.ReclaimedBelowEpoch)
-		w.putUint64(p.Meta.StagingTargetGen)
-		w.putUint64(p.Meta.SnapDigest)
+		w.PutUint64(uint64(p.PartID))
+		w.PutUint8(uint8(p.Meta.State))
+		w.PutUint64(p.Meta.Incarnation)
+		w.PutUint64(p.Meta.AppliedGroupLSN)
+		w.PutUint64(p.Meta.AppliedPartitionSeq)
+		w.PutUint64(p.Meta.OwnershipEpoch)
+		w.PutUint64(p.Meta.FrozenAtSeq)
+		w.PutUint64(p.Meta.FrozenEpoch)
+		w.PutUint64(p.Meta.ReclaimedBelowEpoch)
+		w.PutUint64(p.Meta.StagingTargetGen)
+		w.PutUint64(p.Meta.SnapDigest)
 		var flags uint8
 		if p.Active {
 			flags |= kvGroupSnapFlagActive
@@ -223,17 +223,17 @@ func encodeKVGroupManifest(m kvGroupSnapManifest) []byte {
 		if p.SnapInstalled {
 			flags |= kvGroupSnapFlagSnapInstalled
 		}
-		w.putUint8(flags)
-		w.putUint64(uint64(p.SnapEpoch))
-		w.putUint64(uint64(p.SnapSeq))
-		w.putString(p.FileName)
+		w.PutUint8(flags)
+		w.PutUint64(uint64(p.SnapEpoch))
+		w.PutUint64(uint64(p.SnapSeq))
+		w.PutString(p.FileName)
 	}
-	w.putUint32(uint32(len(m.Tombstones)))
+	w.PutUint32(uint32(len(m.Tombstones)))
 	for _, ts := range m.Tombstones {
-		w.putUint64(uint64(ts.PartID))
-		w.putUint64(uint64(ts.ReclaimedBelowEpoch))
+		w.PutUint64(uint64(ts.PartID))
+		w.PutUint64(uint64(ts.ReclaimedBelowEpoch))
 	}
-	return w.buf
+	return w.Buf
 }
 
 func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
@@ -245,21 +245,21 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 		return m, fmt.Errorf("%w: invalid kvgroup snapshot manifest magic", ErrInvalidMessage)
 	}
 	r := newBinReader(raw[4:])
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return m, err
 	}
 	if ver != kvGroupSnapVersionV1 && ver != kvGroupSnapVersion {
 		return m, fmt.Errorf("%w: unsupported kvgroup snapshot version %d", ErrIncompatibleFormat, ver)
 	}
-	if m.SnapLSN, err = r.getUint64(); err != nil {
+	if m.SnapLSN, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return m, err
 	}
-	if uint64(n) > uint64(r.remaining()/64+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/64+1) || n > math.MaxInt32 {
 		return m, fmt.Errorf("%w: implausible kvgroup snapshot partition count %d", ErrInvalidMessage, n)
 	}
 	if n > 0 {
@@ -267,7 +267,7 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 	}
 	for i := range n {
 		var rec kvGroupSnapPartRecord
-		pid, err := r.getUint64()
+		pid, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
@@ -275,7 +275,7 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 		if !rec.PartID.Valid() {
 			return m, fmt.Errorf("%w: invalid partition ID in snapshot manifest", ErrInvalidMessage)
 		}
-		st, err := r.getUint8()
+		st, err := r.GetUint8()
 		if err != nil {
 			return m, err
 		}
@@ -284,52 +284,52 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 		if !rec.Meta.State.Valid() || rec.Meta.State == pebblepool.StateDeleted {
 			return m, fmt.Errorf("%w: invalid partition state %d in snapshot manifest", ErrInvalidMessage, st)
 		}
-		if rec.Meta.Incarnation, err = r.getUint64(); err != nil {
+		if rec.Meta.Incarnation, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.AppliedGroupLSN, err = r.getUint64(); err != nil {
+		if rec.Meta.AppliedGroupLSN, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.AppliedPartitionSeq, err = r.getUint64(); err != nil {
+		if rec.Meta.AppliedPartitionSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.OwnershipEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.OwnershipEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.FrozenAtSeq, err = r.getUint64(); err != nil {
+		if rec.Meta.FrozenAtSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.FrozenEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.FrozenEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.ReclaimedBelowEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.ReclaimedBelowEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
 		if ver >= kvGroupSnapVersion {
-			if rec.Meta.StagingTargetGen, err = r.getUint64(); err != nil {
+			if rec.Meta.StagingTargetGen, err = r.GetUint64(); err != nil {
 				return m, err
 			}
-			if rec.Meta.SnapDigest, err = r.getUint64(); err != nil {
+			if rec.Meta.SnapDigest, err = r.GetUint64(); err != nil {
 				return m, err
 			}
 		}
-		flags, err := r.getUint8()
+		flags, err := r.GetUint8()
 		if err != nil {
 			return m, err
 		}
 		rec.Active = (flags & kvGroupSnapFlagActive) != 0
 		rec.SnapInstalled = (flags & kvGroupSnapFlagSnapInstalled) != 0
-		se, err := r.getUint64()
+		se, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
 		rec.SnapEpoch = partition.OwnershipEpoch(se)
-		ss, err := r.getUint64()
+		ss, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
 		rec.SnapSeq = partition.PartitionSeq(ss)
-		if rec.FileName, err = r.getString(); err != nil {
+		if rec.FileName, err = r.GetString(); err != nil {
 			return m, err
 		}
 		if !pebblesnap.ValidFilename(rec.FileName) {
@@ -337,23 +337,23 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 		}
 		m.Parts[i] = rec
 	}
-	if r.remaining() > 0 {
-		nt, err := r.getUint32()
+	if r.Remaining() > 0 {
+		nt, err := r.GetUint32()
 		if err != nil {
 			return m, err
 		}
-		if uint64(nt) > uint64(r.remaining()/16+1) || nt > math.MaxInt32 {
+		if uint64(nt) > uint64(r.Remaining()/16+1) || nt > math.MaxInt32 {
 			return m, fmt.Errorf("%w: implausible kvgroup snapshot tombstone count %d", ErrInvalidMessage, nt)
 		}
 		if nt > 0 {
 			m.Tombstones = make([]kvGroupSnapTombstone, nt)
 		}
 		for i := range nt {
-			pid, err := r.getUint64()
+			pid, err := r.GetUint64()
 			if err != nil {
 				return m, err
 			}
-			rb, err := r.getUint64()
+			rb, err := r.GetUint64()
 			if err != nil {
 				return m, err
 			}
@@ -363,7 +363,7 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 			}
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return m, err
 	}
 	return m, nil
@@ -426,17 +426,17 @@ func encodeKVGroupMemSnap(manifest kvGroupSnapManifest, blobs map[string][]byte)
 		size += 8 + 4 + len(blobs[pr.FileName])
 	}
 	w := newBinWriter(size)
-	w.putUint32(kvGroupMemSnapMagic)
-	w.putUint32(kvGroupMemSnapVersion)
-	w.putBytes(manBytes)
-	w.putUint32(uint32(len(manifest.Parts)))
+	w.PutUint32(kvGroupMemSnapMagic)
+	w.PutUint32(kvGroupMemSnapVersion)
+	w.PutBytes(manBytes)
+	w.PutUint32(uint32(len(manifest.Parts)))
 	for _, pr := range manifest.Parts {
-		w.putUint64(uint64(pr.PartID))
-		w.putBytes(blobs[pr.FileName])
+		w.PutUint64(uint64(pr.PartID))
+		w.PutBytes(blobs[pr.FileName])
 	}
-	crc := crc32.Checksum(w.buf, kvGroupMemSnapCRCTable)
-	w.putUint32(crc)
-	return w.buf
+	crc := crc32.Checksum(w.Buf, kvGroupMemSnapCRCTable)
+	w.PutUint32(crc)
+	return w.Buf
 }
 
 func decodeKVGroupMemSnap(data []byte) (kvGroupSnapManifest, map[string][]byte, error) {
@@ -449,21 +449,21 @@ func decodeKVGroupMemSnap(data []byte) (kvGroupSnapManifest, map[string][]byte, 
 		return kvGroupSnapManifest{}, nil, fmt.Errorf("%w: kvgroup memsnap crc mismatch", ErrInvalidMessage)
 	}
 	r := newBinReader(body)
-	magic, err := r.getUint32()
+	magic, err := r.GetUint32()
 	if err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
 	if magic != kvGroupMemSnapMagic {
 		return kvGroupSnapManifest{}, nil, fmt.Errorf("%w: bad kvgroup memsnap magic", ErrInvalidMessage)
 	}
-	ver, err := r.getUint32()
+	ver, err := r.GetUint32()
 	if err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
 	if ver != kvGroupMemSnapVersion {
 		return kvGroupSnapManifest{}, nil, fmt.Errorf("%w: unsupported kvgroup memsnap version %d", ErrInvalidMessage, ver)
 	}
-	manBytes, err := r.getBytes()
+	manBytes, err := r.GetBytes()
 	if err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
@@ -471,7 +471,7 @@ func decodeKVGroupMemSnap(data []byte) (kvGroupSnapManifest, map[string][]byte, 
 	if err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
-	count, err := r.getUint32()
+	count, err := r.GetUint32()
 	if err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
@@ -480,20 +480,20 @@ func decodeKVGroupMemSnap(data []byte) (kvGroupSnapManifest, map[string][]byte, 
 	}
 	blobs := make(map[string][]byte, len(man.Parts))
 	for i := range man.Parts {
-		pid, err := r.getUint64()
+		pid, err := r.GetUint64()
 		if err != nil {
 			return kvGroupSnapManifest{}, nil, err
 		}
 		if partition.PartitionID(pid) != man.Parts[i].PartID {
 			return kvGroupSnapManifest{}, nil, fmt.Errorf("%w: kvgroup memsnap part id mismatch", ErrInvalidMessage)
 		}
-		blob, err := r.getBytes()
+		blob, err := r.GetBytes()
 		if err != nil {
 			return kvGroupSnapManifest{}, nil, err
 		}
 		blobs[man.Parts[i].FileName] = blob
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return kvGroupSnapManifest{}, nil, err
 	}
 	return man, blobs, nil

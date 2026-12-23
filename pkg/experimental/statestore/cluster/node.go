@@ -5422,7 +5422,7 @@ func runOutcome(h ClientHeader, id ulid.ULID, writePayload []byte) clientRPCOutc
 		hasRunID:    true,
 	}
 	if writePayload != nil {
-		out.writeBytes = int64(len(writePayload) - h.Attribution.wireSize())
+		out.writeBytes = int64(len(writePayload) - h.Attribution.WireSize())
 	}
 	return out
 }
@@ -5809,7 +5809,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 		out := clientRPCOutcome{
 			attribution: req.Header.Attribution,
 			shardKind:   ShardKindIdem,
-			writeBytes:  int64(len(payload) - req.Header.Attribution.wireSize()),
+			writeBytes:  int64(len(payload) - req.Header.Attribution.WireSize()),
 			tenant:      req.AccountID,
 			namespace:   "idem",
 			key:         req.IdemKey,

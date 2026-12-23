@@ -198,10 +198,6 @@ type bgErrorEngine interface {
 	BackgroundError() error
 }
 
-// ErrNotFenced is returned when a truncate operation is called on a shard
-// whose primary writes are not fenced.
-var ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate")
-
 // KVShard keeps committed writes visible in the overlay while the backing
 // store waits for the WAL to sync.
 type KVShard struct {

@@ -643,32 +643,32 @@ type fuzzSrcStageCmd struct {
 
 func encodeFuzzSrcStageCmd(c fuzzSrcStageCmd) []byte {
 	w := newBinWriter(16 + len(c.AnchorKey) + len(c.Payload))
-	w.putUint64(uint64(c.DestPartID))
-	w.putUint16(uint16(c.Kind))
-	w.putBytes(c.AnchorKey)
-	w.putBytes(c.Payload)
-	return w.buf
+	w.PutUint64(uint64(c.DestPartID))
+	w.PutUint16(uint16(c.Kind))
+	w.PutBytes(c.AnchorKey)
+	w.PutBytes(c.Payload)
+	return w.Buf
 }
 
 func decodeFuzzSrcStageCmd(raw []byte) (fuzzSrcStageCmd, error) {
 	r := newBinReader(raw)
-	dp, err := r.getUint64()
+	dp, err := r.GetUint64()
 	if err != nil {
 		return fuzzSrcStageCmd{}, err
 	}
-	kind, err := r.getUint16()
+	kind, err := r.GetUint16()
 	if err != nil {
 		return fuzzSrcStageCmd{}, err
 	}
-	ak, err := r.getBytes()
+	ak, err := r.GetBytes()
 	if err != nil {
 		return fuzzSrcStageCmd{}, err
 	}
-	pl, err := r.getBytes()
+	pl, err := r.GetBytes()
 	if err != nil {
 		return fuzzSrcStageCmd{}, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return fuzzSrcStageCmd{}, err
 	}
 	return fuzzSrcStageCmd{
@@ -692,32 +692,32 @@ func encodeFuzzSrcResolveCmd(c fuzzSrcResolveCmd) ([]byte, error) {
 		return nil, err
 	}
 	w := newBinWriter(24 + len(c.AnchorKey) + len(encOut))
-	w.putUint64(uint64(c.DestPartID))
-	w.putUint64(uint64(c.OpID))
-	w.putBytes(c.AnchorKey)
-	w.putBytes(encOut)
-	return w.buf, nil
+	w.PutUint64(uint64(c.DestPartID))
+	w.PutUint64(uint64(c.OpID))
+	w.PutBytes(c.AnchorKey)
+	w.PutBytes(encOut)
+	return w.Buf, nil
 }
 
 func decodeFuzzSrcResolveCmd(raw []byte) (fuzzSrcResolveCmd, error) {
 	r := newBinReader(raw)
-	dp, err := r.getUint64()
+	dp, err := r.GetUint64()
 	if err != nil {
 		return fuzzSrcResolveCmd{}, err
 	}
-	opID, err := r.getUint64()
+	opID, err := r.GetUint64()
 	if err != nil {
 		return fuzzSrcResolveCmd{}, err
 	}
-	ak, err := r.getBytes()
+	ak, err := r.GetBytes()
 	if err != nil {
 		return fuzzSrcResolveCmd{}, err
 	}
-	encOut, err := r.getBytes()
+	encOut, err := r.GetBytes()
 	if err != nil {
 		return fuzzSrcResolveCmd{}, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return fuzzSrcResolveCmd{}, err
 	}
 	outcome, err := outbox.DecodeOutcome(encOut)

@@ -704,6 +704,7 @@ func bad(c *wal.NodeWALCoordinator) { c.RegisterShard(1) }
 		queueOK := writeTempGo("queue/ok.go", "package queue\n")
 		recordOK := writeTempGo("record/ok.go", "package record\n")
 		topologyOK := writeTempGo("cluster/topology/ok.go", "package topology\n")
+		wireOK := writeTempGo("cluster/wire/ok.go", "package wire\n")
 		allowlisted := writeTempGo("cluster/node.go", "package cluster\n")
 		nodeKV := writeTempGo("cluster/node_kv.go", "package cluster\n")
 		extraKV := writeTempGo("cluster/kv_extra.go", "package cluster\n")
@@ -719,7 +720,7 @@ func bad(c *wal.NodeWALCoordinator) { c.RegisterShard(1) }
 			got[filepath.Clean(f)] = true
 		}
 
-		for _, mustInclude := range []string{kvOK, queueOK, recordOK, topologyOK, nodeKV, extraKV, extraQueue} {
+		for _, mustInclude := range []string{kvOK, queueOK, recordOK, topologyOK, wireOK, nodeKV, extraKV, extraQueue} {
 			if !got[mustInclude] {
 				t.Fatalf("expected %s to be automatically guarded, got %v", mustInclude, files)
 			}
@@ -795,6 +796,9 @@ func collectWALLifecycleGuardFiles(root string) ([]string, error) {
 		return nil, err
 	}
 	if err := walkSubtree("cluster/topology", nil); err != nil {
+		return nil, err
+	}
+	if err := walkSubtree("cluster/wire", nil); err != nil {
 		return nil, err
 	}
 

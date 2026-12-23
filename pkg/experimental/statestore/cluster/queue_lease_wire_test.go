@@ -368,7 +368,7 @@ func TestQueueLeaseLogicalTokenCodecRoundTrip(t *testing.T) {
 	binary.BigEndian.PutUint32(raw[4:8], uint32(replLogical.OwnershipEpoch))
 	binary.BigEndian.PutUint64(raw[8:16], replLogical.Token)
 	r := newBinReader(raw)
-	dec, err := r.getLogicalLeaseToken()
+	dec, err := r.GetLogicalLeaseToken()
 	require.NoError(t, err)
 	require.Equal(t, replLogical, dec)
 }

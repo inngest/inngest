@@ -13,7 +13,6 @@ import (
 
 const (
 	defaultCatchupDeltaChunkBytes     = 4 << 20
-	maxCatchupDeltaChunkBytes         = 16 << 20
 	defaultMaxCatchupStreamDeltaBytes = 512 << 20
 	// a sparse shard can need gigabytes of shared WAL reads for one
 	// reply.  send the records already found after this much work.

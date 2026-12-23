@@ -59,6 +59,7 @@ var engineErrorPackages = []string{
 	"queue/engine",
 	"cluster",
 	"cluster/topology",
+	"cluster/wire",
 }
 
 // classifiedEngineErrors maps "<relative-pkg>.<ErrName>" to its error class.
@@ -194,6 +195,28 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"cluster/topology.ErrPartitionNotFound":  ClassCallerValidation,
 	"cluster/topology.ErrShardNotFound":      ClassCallerValidation,
 	"cluster/topology.ErrStaleCandidateTerm": ClassCallerValidation,
+
+	// cluster/wire
+	"cluster/wire.ErrCatchupStalled":         ClassTransient,
+	"cluster/wire.ErrCircuitBreakerOpen":     ClassTransient,
+	"cluster/wire.ErrIdemOverlayFull":        ClassTransient,
+	"cluster/wire.ErrIdemTombstone":          ClassCallerValidation,
+	"cluster/wire.ErrInvalidMessage":         ClassCallerValidation,
+	"cluster/wire.ErrKVBulkReadLimit":        ClassTransient,
+	"cluster/wire.ErrNotFenced":              ClassCallerValidation,
+	"cluster/wire.ErrPartFrozen":             ClassTransient,
+	"cluster/wire.ErrPartFutureEpoch":        ClassTransient,
+	"cluster/wire.ErrPartNotFound":           ClassCallerValidation,
+	"cluster/wire.ErrPartReclaimed":          ClassCallerValidation,
+	"cluster/wire.ErrPartSeqGap":             ClassCallerValidation,
+	"cluster/wire.ErrPartStaleEpoch":         ClassCallerValidation,
+	"cluster/wire.ErrPartTargetDead":         ClassTransient,
+	"cluster/wire.ErrPartitionMoved":         ClassCallerValidation,
+	"cluster/wire.ErrPeerUnavailable":        ClassTransient,
+	"cluster/wire.ErrSnapshotEngineMismatch": ClassCallerValidation,
+	"cluster/wire.ErrSnapshotUnsupported":    ClassCallerValidation,
+	"cluster/wire.ErrTransferInProgress":     ClassTransient,
+	"cluster/wire.ErrWrongShard":             ClassCallerValidation,
 }
 
 // controlFlowSentinels lists the sentinels that are in no error class.  each
@@ -241,6 +264,10 @@ var controlFlowSentinels = map[string]string{
 	"cluster.ErrCatchupAborted":                 "the catchup session was stopped",
 	"cluster/topology.ErrNotPrimary":            "the call goes to the shard primary",
 	"cluster/topology.ErrTermStale":             "the sender is a deposed primary and steps down",
+	"cluster/wire.ErrCatchupAborted":            "the catchup session was stopped",
+	"cluster/wire.ErrNeedCatchup":               "the follower starts a full catchup",
+	"cluster/wire.ErrNotLeader":                 "the call goes to the coordinator leader",
+	"cluster/wire.ErrReplicaClosed":             "the replica is closed",
 }
 
 // ErrorTypeClass documents how an exported concrete error type implementing
@@ -281,21 +308,21 @@ var classifiedEngineErrorTypes = map[string]ErrorTypeClass{
 		WrapsInner: true,
 		Note:       "marks pre-stage OnEnvelope aborts while unwrapping inner Err",
 	},
-	"cluster.NotLeaderError": {
+	"cluster/wire.NotLeaderError": {
 		WrapsInner: true,
-		Note:       "Unwrap() returns cluster.ErrNotLeader, a control-flow sentinel",
+		Note:       "Unwrap() returns cluster/wire.ErrNotLeader, a control-flow sentinel",
 	},
-	"cluster.NotPrimaryError": {
+	"cluster/wire.NotPrimaryError": {
 		WrapsInner: true,
-		Note:       "Unwrap() returns cluster.ErrNotPrimary, a control-flow sentinel",
+		Note:       "Unwrap() returns cluster/topology.ErrNotPrimary, a control-flow sentinel",
 	},
-	"cluster.WrongShardError": {
+	"cluster/wire.WrongShardError": {
 		Class: ClassCallerValidation,
-		Note:  "Unwrap() returns cluster.ErrWrongShard",
+		Note:  "Unwrap() returns cluster/wire.ErrWrongShard",
 	},
-	"cluster.PartitionMovedError": {
+	"cluster/wire.PartitionMovedError": {
 		Class: ClassCallerValidation,
-		Note:  "Unwrap() returns cluster.ErrPartitionMoved",
+		Note:  "Unwrap() returns cluster/wire.ErrPartitionMoved",
 	},
 }
 

@@ -84,29 +84,29 @@ type qPartSnapManifest struct {
 
 func encodeQPartSnapManifest(m qPartSnapManifest) []byte {
 	w := newBinWriter(64 + len(m.Segments)*46)
-	w.buf = append(w.buf, qPartSnapManifestMagic...)
-	w.putUint8(qPartSnapManifestVer)
-	w.putUint64(uint64(m.PartitionID))
-	w.putUint64(uint64(m.Epoch))
-	w.putUint64(uint64(m.SnapSeq))
-	w.putUint64(m.TargetGen)
-	w.putUint64(m.CheckpointLen)
-	w.putUint32(m.CheckpointCRC32C)
-	w.putUint64(m.PebbleEntryCount)
-	w.putUint64(m.PebbleExportLen)
-	w.putUint32(uint32(len(m.Segments)))
+	w.Buf = append(w.Buf, qPartSnapManifestMagic...)
+	w.PutUint8(qPartSnapManifestVer)
+	w.PutUint64(uint64(m.PartitionID))
+	w.PutUint64(uint64(m.Epoch))
+	w.PutUint64(uint64(m.SnapSeq))
+	w.PutUint64(m.TargetGen)
+	w.PutUint64(m.CheckpointLen)
+	w.PutUint32(m.CheckpointCRC32C)
+	w.PutUint64(m.PebbleEntryCount)
+	w.PutUint64(m.PebbleExportLen)
+	w.PutUint32(uint32(len(m.Segments)))
 	for _, s := range m.Segments {
-		w.putUint64(s.SegmentID)
-		w.putUint64(s.FileSize)
-		w.putUint32(s.FullFileCRC32C)
-		w.putUint16(s.StreamKind)
-		w.putUint64(s.MinWALSeq)
-		w.putUint64(s.MaxWALSeq)
-		w.putUint64(s.RecordCount)
+		w.PutUint64(s.SegmentID)
+		w.PutUint64(s.FileSize)
+		w.PutUint32(s.FullFileCRC32C)
+		w.PutUint16(s.StreamKind)
+		w.PutUint64(s.MinWALSeq)
+		w.PutUint64(s.MaxWALSeq)
+		w.PutUint64(s.RecordCount)
 	}
-	crc := crc32.Checksum(w.buf, kvSnapCRC32Table)
-	w.putUint32(crc)
-	return w.buf
+	crc := crc32.Checksum(w.Buf, kvSnapCRC32Table)
+	w.PutUint32(crc)
+	return w.Buf
 }
 
 func decodeQPartSnapManifest(raw []byte) (qPartSnapManifest, error) {
@@ -123,48 +123,48 @@ func decodeQPartSnapManifest(raw []byte) (qPartSnapManifest, error) {
 		return m, fmt.Errorf("%w: bad queue partition snapshot manifest magic", ErrInvalidMessage)
 	}
 	r := newBinReader(body[4:])
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return m, err
 	}
 	if ver != qPartSnapManifestVer {
 		return m, fmt.Errorf("%w: unsupported queue partition snapshot manifest version %d", ErrInvalidMessage, ver)
 	}
-	pid, err := r.getUint64()
+	pid, err := r.GetUint64()
 	if err != nil {
 		return m, err
 	}
 	m.PartitionID = partition.PartitionID(pid)
-	ep, err := r.getUint64()
+	ep, err := r.GetUint64()
 	if err != nil {
 		return m, err
 	}
 	m.Epoch = partition.OwnershipEpoch(ep)
-	ss, err := r.getUint64()
+	ss, err := r.GetUint64()
 	if err != nil {
 		return m, err
 	}
 	m.SnapSeq = partition.PartitionSeq(ss)
-	if m.TargetGen, err = r.getUint64(); err != nil {
+	if m.TargetGen, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	if m.CheckpointLen, err = r.getUint64(); err != nil {
+	if m.CheckpointLen, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	if m.CheckpointCRC32C, err = r.getUint32(); err != nil {
+	if m.CheckpointCRC32C, err = r.GetUint32(); err != nil {
 		return m, err
 	}
-	if m.PebbleEntryCount, err = r.getUint64(); err != nil {
+	if m.PebbleEntryCount, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	if m.PebbleExportLen, err = r.getUint64(); err != nil {
+	if m.PebbleExportLen, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	nSegs, err := r.getUint32()
+	nSegs, err := r.GetUint32()
 	if err != nil {
 		return m, err
 	}
-	if uint64(nSegs) > uint64(r.remaining()/46+1) || nSegs > math.MaxInt32 {
+	if uint64(nSegs) > uint64(r.Remaining()/46+1) || nSegs > math.MaxInt32 {
 		return m, fmt.Errorf("%w: implausible segment count %d", ErrInvalidMessage, nSegs)
 	}
 	if nSegs > 0 {
@@ -172,30 +172,30 @@ func decodeQPartSnapManifest(raw []byte) (qPartSnapManifest, error) {
 	}
 	for i := range nSegs {
 		var s qPartSnapSegMeta
-		if s.SegmentID, err = r.getUint64(); err != nil {
+		if s.SegmentID, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if s.FileSize, err = r.getUint64(); err != nil {
+		if s.FileSize, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if s.FullFileCRC32C, err = r.getUint32(); err != nil {
+		if s.FullFileCRC32C, err = r.GetUint32(); err != nil {
 			return m, err
 		}
-		if s.StreamKind, err = r.getUint16(); err != nil {
+		if s.StreamKind, err = r.GetUint16(); err != nil {
 			return m, err
 		}
-		if s.MinWALSeq, err = r.getUint64(); err != nil {
+		if s.MinWALSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if s.MaxWALSeq, err = r.getUint64(); err != nil {
+		if s.MaxWALSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if s.RecordCount, err = r.getUint64(); err != nil {
+		if s.RecordCount, err = r.GetUint64(); err != nil {
 			return m, err
 		}
 		m.Segments[i] = s
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return m, err
 	}
 	return m, nil
@@ -2556,22 +2556,22 @@ type qGroupSnapManifest struct {
 
 func encodeQGroupManifest(m qGroupSnapManifest) []byte {
 	w := newBinWriter(32 + len(m.Parts)*160 + len(m.Tombstones)*16)
-	w.buf = append(w.buf, qGroupSnapMagic...)
-	w.putUint8(qGroupSnapVersion)
-	w.putUint64(m.SnapLSN)
-	w.putUint32(uint32(len(m.Parts)))
+	w.Buf = append(w.Buf, qGroupSnapMagic...)
+	w.PutUint8(qGroupSnapVersion)
+	w.PutUint64(m.SnapLSN)
+	w.PutUint32(uint32(len(m.Parts)))
 	for _, p := range m.Parts {
-		w.putUint64(uint64(p.PartID))
-		w.putUint8(uint8(p.Meta.State))
-		w.putUint64(p.Meta.Incarnation)
-		w.putUint64(p.Meta.AppliedGroupLSN)
-		w.putUint64(p.Meta.AppliedPartitionSeq)
-		w.putUint64(p.Meta.OwnershipEpoch)
-		w.putUint64(p.Meta.FrozenAtSeq)
-		w.putUint64(p.Meta.FrozenEpoch)
-		w.putUint64(p.Meta.ReclaimedBelowEpoch)
-		w.putUint64(p.Meta.StagingTargetGen)
-		w.putUint64(p.Meta.SnapDigest)
+		w.PutUint64(uint64(p.PartID))
+		w.PutUint8(uint8(p.Meta.State))
+		w.PutUint64(p.Meta.Incarnation)
+		w.PutUint64(p.Meta.AppliedGroupLSN)
+		w.PutUint64(p.Meta.AppliedPartitionSeq)
+		w.PutUint64(p.Meta.OwnershipEpoch)
+		w.PutUint64(p.Meta.FrozenAtSeq)
+		w.PutUint64(p.Meta.FrozenEpoch)
+		w.PutUint64(p.Meta.ReclaimedBelowEpoch)
+		w.PutUint64(p.Meta.StagingTargetGen)
+		w.PutUint64(p.Meta.SnapDigest)
 		var flags uint8
 		if p.Active {
 			flags |= kvGroupSnapFlagActive
@@ -2579,25 +2579,25 @@ func encodeQGroupManifest(m qGroupSnapManifest) []byte {
 		if p.SnapInstalled {
 			flags |= kvGroupSnapFlagSnapInstalled
 		}
-		w.putUint8(flags)
-		w.putUint64(uint64(p.SnapEpoch))
-		w.putUint64(uint64(p.SnapSeq))
-		w.putString(p.KVFileName)
-		w.putString(p.CkptFileName)
-		w.putUint32(uint32(len(p.ColdFiles)))
+		w.PutUint8(flags)
+		w.PutUint64(uint64(p.SnapEpoch))
+		w.PutUint64(uint64(p.SnapSeq))
+		w.PutString(p.KVFileName)
+		w.PutString(p.CkptFileName)
+		w.PutUint32(uint32(len(p.ColdFiles)))
 		for _, cf := range p.ColdFiles {
-			w.putUint64(cf.SegID)
-			w.putUint64(cf.FileSize)
-			w.putUint32(cf.Checksum)
-			w.putString(cf.FileName)
+			w.PutUint64(cf.SegID)
+			w.PutUint64(cf.FileSize)
+			w.PutUint32(cf.Checksum)
+			w.PutString(cf.FileName)
 		}
 	}
-	w.putUint32(uint32(len(m.Tombstones)))
+	w.PutUint32(uint32(len(m.Tombstones)))
 	for _, ts := range m.Tombstones {
-		w.putUint64(uint64(ts.PartID))
-		w.putUint64(uint64(ts.ReclaimedBelowEpoch))
+		w.PutUint64(uint64(ts.PartID))
+		w.PutUint64(uint64(ts.ReclaimedBelowEpoch))
 	}
-	return w.buf
+	return w.Buf
 }
 
 func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
@@ -2609,21 +2609,21 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		return m, fmt.Errorf("%w: invalid queuegroup snapshot manifest magic", ErrInvalidMessage)
 	}
 	r := newBinReader(raw[4:])
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return m, err
 	}
 	if ver != qGroupSnapVersion {
 		return m, fmt.Errorf("%w: unsupported queuegroup snapshot version %d", ErrIncompatibleFormat, ver)
 	}
-	if m.SnapLSN, err = r.getUint64(); err != nil {
+	if m.SnapLSN, err = r.GetUint64(); err != nil {
 		return m, err
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return m, err
 	}
-	if uint64(n) > uint64(r.remaining()/64+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/64+1) || n > math.MaxInt32 {
 		return m, fmt.Errorf("%w: implausible queuegroup snapshot partition count %d", ErrInvalidMessage, n)
 	}
 	if n > 0 {
@@ -2631,7 +2631,7 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 	}
 	for i := range n {
 		var rec qGroupSnapPartRecord
-		pid, err := r.getUint64()
+		pid, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
@@ -2639,7 +2639,7 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		if !rec.PartID.Valid() {
 			return m, fmt.Errorf("%w: invalid partition ID in snapshot manifest", ErrInvalidMessage)
 		}
-		st, err := r.getUint8()
+		st, err := r.GetUint8()
 		if err != nil {
 			return m, err
 		}
@@ -2648,59 +2648,59 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		if !rec.Meta.State.Valid() || rec.Meta.State == pebblepool.StateDeleted {
 			return m, fmt.Errorf("%w: invalid partition state %d in snapshot manifest", ErrInvalidMessage, st)
 		}
-		if rec.Meta.Incarnation, err = r.getUint64(); err != nil {
+		if rec.Meta.Incarnation, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.AppliedGroupLSN, err = r.getUint64(); err != nil {
+		if rec.Meta.AppliedGroupLSN, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.AppliedPartitionSeq, err = r.getUint64(); err != nil {
+		if rec.Meta.AppliedPartitionSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.OwnershipEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.OwnershipEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.FrozenAtSeq, err = r.getUint64(); err != nil {
+		if rec.Meta.FrozenAtSeq, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.FrozenEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.FrozenEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.ReclaimedBelowEpoch, err = r.getUint64(); err != nil {
+		if rec.Meta.ReclaimedBelowEpoch, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.StagingTargetGen, err = r.getUint64(); err != nil {
+		if rec.Meta.StagingTargetGen, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		if rec.Meta.SnapDigest, err = r.getUint64(); err != nil {
+		if rec.Meta.SnapDigest, err = r.GetUint64(); err != nil {
 			return m, err
 		}
-		flags, err := r.getUint8()
+		flags, err := r.GetUint8()
 		if err != nil {
 			return m, err
 		}
 		rec.Active = (flags & kvGroupSnapFlagActive) != 0
 		rec.SnapInstalled = (flags & kvGroupSnapFlagSnapInstalled) != 0
-		se, err := r.getUint64()
+		se, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
 		rec.SnapEpoch = partition.OwnershipEpoch(se)
-		ss, err := r.getUint64()
+		ss, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
 		rec.SnapSeq = partition.PartitionSeq(ss)
-		if rec.KVFileName, err = r.getString(); err != nil {
+		if rec.KVFileName, err = r.GetString(); err != nil {
 			return m, err
 		}
-		if rec.CkptFileName, err = r.getString(); err != nil {
+		if rec.CkptFileName, err = r.GetString(); err != nil {
 			return m, err
 		}
 		if !pebblesnap.ValidFilename(rec.KVFileName) || !pebblesnap.ValidFilename(rec.CkptFileName) {
 			return m, fmt.Errorf("%w: invalid snapshot filenames", ErrInvalidMessage)
 		}
-		ncf, err := r.getUint32()
+		ncf, err := r.GetUint32()
 		if err != nil {
 			return m, err
 		}
@@ -2709,16 +2709,16 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		}
 		for j := range ncf {
 			var cf qGroupSnapColdFile
-			if cf.SegID, err = r.getUint64(); err != nil {
+			if cf.SegID, err = r.GetUint64(); err != nil {
 				return m, err
 			}
-			if cf.FileSize, err = r.getUint64(); err != nil {
+			if cf.FileSize, err = r.GetUint64(); err != nil {
 				return m, err
 			}
-			if cf.Checksum, err = r.getUint32(); err != nil {
+			if cf.Checksum, err = r.GetUint32(); err != nil {
 				return m, err
 			}
-			if cf.FileName, err = r.getString(); err != nil {
+			if cf.FileName, err = r.GetString(); err != nil {
 				return m, err
 			}
 			if !pebblesnap.ValidFilename(cf.FileName) {
@@ -2728,7 +2728,7 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		}
 		m.Parts[i] = rec
 	}
-	nt, err := r.getUint32()
+	nt, err := r.GetUint32()
 	if err != nil {
 		return m, err
 	}
@@ -2736,11 +2736,11 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 		m.Tombstones = make([]kvGroupSnapTombstone, nt)
 	}
 	for i := range nt {
-		pid, err := r.getUint64()
+		pid, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
-		rb, err := r.getUint64()
+		rb, err := r.GetUint64()
 		if err != nil {
 			return m, err
 		}
@@ -2749,7 +2749,7 @@ func decodeQGroupManifest(raw []byte) (qGroupSnapManifest, error) {
 			ReclaimedBelowEpoch: partition.OwnershipEpoch(rb),
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return m, err
 	}
 	return m, nil

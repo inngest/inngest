@@ -1,9 +1,10 @@
-package cluster
+package wire
 
 import (
 	"errors"
 	"fmt"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -182,9 +183,29 @@ const (
 	// when copying cold blocks and aux spill segments during catchup.
 	DefaultCatchupChunkBytes = 1 << 20
 
+	// MaxCatchupDeltaChunkBytes caps the maximum encoded WAL delta chunk size
+	// (16 MiB) exchanged during catchup delta streaming.
+	MaxCatchupDeltaChunkBytes = 16 << 20
+
+	// ReplRecordHeaderBytes is the fixed per-record wire header size (33 bytes)
+	// in a replicated WAL batch (Type(1) + ShardID(4) + Term(8) + LSN(8) +
+	// PrefixHash(8) + PayloadLen(4)).
+	ReplRecordHeaderBytes = 33
+
 	// MaxEnqueueBatchItems bounds the number of items in a single
 	// MsgQueueEnqueueBatch request, matching stqueue.MaxLeaseBatchItems.
 	MaxEnqueueBatchItems = 512
+)
+
+// IdemClaimStatus reports the outcome of a Claim or Lookup against an
+// IdemStore.
+type IdemClaimStatus uint8
+
+const (
+	IdemClaimNotFound  IdemClaimStatus = 0
+	IdemClaimCreated   IdemClaimStatus = 1
+	IdemClaimExists    IdemClaimStatus = 2
+	IdemClaimTombstone IdemClaimStatus = 3
 )
 
 var (
@@ -215,6 +236,11 @@ var (
 	// ErrIdemTombstone is returned when an idempotency key has been tombstoned
 	// and its original expiration window has not elapsed.
 	ErrIdemTombstone = errors.New("cluster: idempotency key tombstoned")
+	// ErrIdemOverlayFull is returned by foreground Claim calls when a
+	// Pebble-backed IdemStore's in-memory write overlay reaches its hard item
+	// cap (e.g. while Pebble flushing is stalled) so Go heap growth remains
+	// strictly bounded.
+	ErrIdemOverlayFull = errors.New("cluster: idem overlay full")
 	// ErrTransferInProgress is returned when a primary transfer is requested
 	// for a shard that already has an active planned leadership transfer.
 	ErrTransferInProgress = errors.New("cluster: primary transfer already in progress")
@@ -243,7 +269,7 @@ func (e *NotPrimaryError) Error() string {
 }
 
 func (e *NotPrimaryError) Unwrap() error {
-	return ErrNotPrimary
+	return topology.ErrNotPrimary
 }
 
 // WrongShardError indicates that a request targeted a shard not responsible for
@@ -635,25 +661,25 @@ type AdminMovePartitionResp struct {
 
 // EncodeAdminMovePartitionReq encodes AdminMovePartitionReq.
 func EncodeAdminMovePartitionReq(req AdminMovePartitionReq) []byte {
-	w := newBinWriter(12)
-	w.putUint64(uint64(req.PartitionID))
-	w.putUint32(req.TargetGroupID)
-	return w.buf
+	w := NewBinWriter(12)
+	w.PutUint64(uint64(req.PartitionID))
+	w.PutUint32(req.TargetGroupID)
+	return w.Buf
 }
 
 // DecodeAdminMovePartitionReq decodes AdminMovePartitionReq.
 func DecodeAdminMovePartitionReq(b []byte) (AdminMovePartitionReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminMovePartitionReq
-	partID, err := r.getUint64()
+	partID, err := r.GetUint64()
 	if err != nil {
 		return req, err
 	}
 	req.PartitionID = partition.PartitionID(partID)
-	if req.TargetGroupID, err = r.getUint32(); err != nil {
+	if req.TargetGroupID, err = r.GetUint32(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -661,20 +687,20 @@ func DecodeAdminMovePartitionReq(b []byte) (AdminMovePartitionReq, error) {
 
 // EncodeAdminMovePartitionResp encodes AdminMovePartitionResp.
 func EncodeAdminMovePartitionResp(resp AdminMovePartitionResp) []byte {
-	w := newBinWriter(32)
-	w.putWireError(resp.Err)
-	return w.buf
+	w := NewBinWriter(32)
+	w.PutWireError(resp.Err)
+	return w.Buf
 }
 
 // DecodeAdminMovePartitionResp decodes AdminMovePartitionResp.
 func DecodeAdminMovePartitionResp(b []byte) (AdminMovePartitionResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp AdminMovePartitionResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil

@@ -1,9 +1,10 @@
-package cluster
+package wire
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"math"
 	"testing"
 
@@ -42,7 +43,7 @@ func TestPartitionErrorWrappingAndWireRoundTrip(t *testing.T) {
 	require.ErrorIs(t, ErrPartStaleEpoch, partition.ErrOwnershipEpochMismatch)
 	require.ErrorIs(t, ErrPartFutureEpoch, partition.ErrFutureOwnershipEpoch)
 	require.ErrorIs(t, ErrPartFutureEpoch, partition.ErrOwnershipEpochMismatch)
-	require.ErrorIs(t, ErrPartNotFound, ErrPartitionNotFound)
+	require.ErrorIs(t, ErrPartNotFound, topology.ErrPartitionNotFound)
 	require.ErrorIs(t, ErrPartSeqGap, partition.ErrNonContiguousSeq)
 
 	cases := []struct {
@@ -84,7 +85,7 @@ func TestPartitionErrorWrappingAndWireRoundTrip(t *testing.T) {
 			name:     "not_found",
 			in:       fmt.Errorf("group 2: %w", ErrPartNotFound),
 			wantCode: PartErrNotFound,
-			wantIs:   []error{ErrPartNotFound, ErrPartitionNotFound},
+			wantIs:   []error{ErrPartNotFound, topology.ErrPartitionNotFound},
 		},
 		{
 			name:     "seq_gap",
@@ -108,7 +109,7 @@ func TestPartitionErrorWrappingAndWireRoundTrip(t *testing.T) {
 			name:     "wire_not_primary",
 			in:       &NotPrimaryError{ShardID: 9, PrimaryNode: "n2", PrimaryAddr: "10.0.0.2:9000", Epoch: 4, Term: 7, Reason: "stepped down"},
 			wantCode: PartErrWire,
-			wantIs:   []error{ErrNotPrimary},
+			wantIs:   []error{topology.ErrNotPrimary},
 		},
 		{
 			name:     "wire_wal_halted",

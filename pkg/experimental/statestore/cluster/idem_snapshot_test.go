@@ -368,23 +368,23 @@ func TestIdemSnapshotBytesAreSorted(t *testing.T) {
 	blob, err := s.Snapshot()
 	require.NoError(t, err)
 	r := newBinReader(blob)
-	_, err = r.getUint32()
+	_, err = r.GetUint32()
 	require.NoError(t, err)
-	_, err = r.getUint8()
+	_, err = r.GetUint8()
 	require.NoError(t, err)
-	count, err := r.getUint32()
+	count, err := r.GetUint32()
 	require.NoError(t, err)
 	require.Equal(t, uint32(40), count)
 	var wireKeys []string
 	for range count {
-		_, err := r.getString()
+		_, err := r.GetString()
 		require.NoError(t, err)
-		key, err := r.getString()
+		key, err := r.GetString()
 		require.NoError(t, err)
-		r.off += 16
-		_, err = r.getInt64()
+		r.Off += 16
+		_, err = r.GetInt64()
 		require.NoError(t, err)
-		_, err = r.getBool()
+		_, err = r.GetBool()
 		require.NoError(t, err)
 		wireKeys = append(wireKeys, key)
 	}
@@ -944,19 +944,19 @@ func TestIdemStoreSnapshotUpToConcurrentReclaimAndActualSnapLSN(t *testing.T) {
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, snapLSN, uint64(3))
 				r := newBinReader(data)
-				_, err = r.getUint32()
+				_, err = r.GetUint32()
 				require.NoError(t, err)
-				_, err = r.getUint8()
+				_, err = r.GetUint8()
 				require.NoError(t, err)
-				cnt, err := r.getUint32()
+				cnt, err := r.GetUint32()
 				require.NoError(t, err)
 				foundStable := false
 				for range cnt {
-					_, err := r.getString()
+					_, err := r.GetString()
 					require.NoError(t, err)
-					k, err := r.getString()
+					k, err := r.GetString()
 					require.NoError(t, err)
-					r.off += 16 + 8 + 1
+					r.Off += 16 + 8 + 1
 					if k == "k-stable" {
 						foundStable = true
 					}

@@ -644,23 +644,23 @@ func TestBinCodecExtensionHelpers(t *testing.T) {
 	t.Run("length_prefixed_extension_roundtrip_and_skip", func(t *testing.T) {
 		// Newer writer emits base field + ext1 (with v1 and v2 subfields) + ext2.
 		w := newBinWriter(64)
-		w.putUint32(42)
-		w.putExtension(func(ew *binWriter) {
-			ew.putString("v1-ext")
-			ew.putUint64(9001) // v2 subfield unknown to intermediate reader
+		w.PutUint32(42)
+		w.PutExtension(func(ew *binWriter) {
+			ew.PutString("v1-ext")
+			ew.PutUint64(9001) // v2 subfield unknown to intermediate reader
 		})
-		w.putExtension(func(ew *binWriter) {
-			ew.putBool(true)
+		w.PutExtension(func(ew *binWriter) {
+			ew.PutBool(true)
 		})
 
 		// 1) Oldest reader reads only base field and skips both extensions via checkDone.
 		before := CodecTrailingBytesIgnored()
-		rOld := newBinReader(w.buf)
-		base, err := rOld.getUint32()
+		rOld := newBinReader(w.Buf)
+		base, err := rOld.GetUint32()
 		if err != nil || base != 42 {
 			t.Fatalf("oldest reader base=(%d, %v), want (42, nil)", base, err)
 		}
-		if err := rOld.checkDone(); err != nil {
+		if err := rOld.CheckDone(); err != nil {
 			t.Fatalf("oldest reader checkDone: %v", err)
 		}
 		if after := CodecTrailingBytesIgnored(); after <= before {
@@ -669,44 +669,44 @@ func TestBinCodecExtensionHelpers(t *testing.T) {
 
 		// 2) Intermediate reader reads ext1's v1 string, ignores ext1's v2 uint64
 		// inside the bounded sub-reader, and still cleanly reads ext2.
-		rMid := newBinReader(w.buf)
-		if _, err := rMid.getUint32(); err != nil {
+		rMid := newBinReader(w.Buf)
+		if _, err := rMid.GetUint32(); err != nil {
 			t.Fatalf("mid reader base: %v", err)
 		}
-		ext1, ok, err := rMid.readExtension()
+		ext1, ok, err := rMid.ReadExtension()
 		if err != nil || !ok {
 			t.Fatalf("mid reader ext1: ok=%v err=%v", ok, err)
 		}
-		s, err := ext1.getString()
+		s, err := ext1.GetString()
 		if err != nil || s != "v1-ext" {
 			t.Fatalf("mid reader ext1 string=(%q, %v)", s, err)
 		}
-		if err := ext1.checkDone(); err != nil {
+		if err := ext1.CheckDone(); err != nil {
 			t.Fatalf("mid reader ext1 checkDone: %v", err)
 		}
-		ext2, ok, err := rMid.readExtension()
+		ext2, ok, err := rMid.ReadExtension()
 		if err != nil || !ok {
 			t.Fatalf("mid reader ext2: ok=%v err=%v", ok, err)
 		}
-		flag, err := ext2.getBool()
+		flag, err := ext2.GetBool()
 		if err != nil || !flag {
 			t.Fatalf("mid reader ext2 flag=(%v, %v)", flag, err)
 		}
-		if err := ext2.checkExact(); err != nil {
+		if err := ext2.CheckExact(); err != nil {
 			t.Fatalf("mid reader ext2 checkExact: %v", err)
 		}
-		if err := rMid.checkExact(); err != nil {
+		if err := rMid.CheckExact(); err != nil {
 			t.Fatalf("mid reader checkExact: %v", err)
 		}
 
 		// 3) Newer reader receiving an older message (no extension bytes) sees ok=false.
 		wOld := newBinWriter(4)
-		wOld.putUint32(7)
-		rNew := newBinReader(wOld.buf)
-		if _, err := rNew.getUint32(); err != nil {
+		wOld.PutUint32(7)
+		rNew := newBinReader(wOld.Buf)
+		if _, err := rNew.GetUint32(); err != nil {
 			t.Fatalf("new reader base: %v", err)
 		}
-		_, ok, err = rNew.readExtension()
+		_, ok, err = rNew.ReadExtension()
 		if err != nil || ok {
 			t.Fatalf("expected (ok=false, err=nil) on older message, got ok=%v err=%v", ok, err)
 		}
@@ -714,27 +714,27 @@ func TestBinCodecExtensionHelpers(t *testing.T) {
 
 	t.Run("length_prefixed_extension_truncation", func(t *testing.T) {
 		w := newBinWriter(32)
-		w.putExtension(func(ew *binWriter) {
-			ew.putString("hello")
+		w.PutExtension(func(ew *binWriter) {
+			ew.PutString("hello")
 		})
-		for cut := 1; cut < len(w.buf); cut++ {
-			r := newBinReader(w.buf[:cut])
-			if _, _, err := r.readExtension(); !errors.Is(err, ErrInvalidMessage) {
-				t.Fatalf("truncated extension at %d/%d: got err=%v, want ErrInvalidMessage", cut, len(w.buf), err)
+		for cut := 1; cut < len(w.Buf); cut++ {
+			r := newBinReader(w.Buf[:cut])
+			if _, _, err := r.ReadExtension(); !errors.Is(err, ErrInvalidMessage) {
+				t.Fatalf("truncated extension at %d/%d: got err=%v, want ErrInvalidMessage", cut, len(w.Buf), err)
 			}
 		}
 	})
 
 	t.Run("tlv_ext_fields_roundtrip_unknown_skip_and_truncation", func(t *testing.T) {
 		w := newBinWriter(64)
-		w.putExtField(1, []byte("alpha"))
-		w.putExtField(2, nil)
-		w.putExtField(99, []byte{0x01, 0x02, 0x03}) // unknown future tag
+		w.PutExtField(1, []byte("alpha"))
+		w.PutExtField(2, nil)
+		w.PutExtField(99, []byte{0x01, 0x02, 0x03}) // unknown future tag
 
 		var gotTag1 []byte
 		var sawTag2 bool
-		r := newBinReader(w.buf)
-		err := r.readExtFields(func(tag uint8, val []byte) error {
+		r := newBinReader(w.Buf)
+		err := r.ReadExtFields(func(tag uint8, val []byte) error {
 			switch tag {
 			case 1:
 				gotTag1 = bytes.Clone(val)
@@ -753,23 +753,23 @@ func TestBinCodecExtensionHelpers(t *testing.T) {
 		}
 
 		// nil callback validates and skips all TLV fields cleanly.
-		rSkip := newBinReader(w.buf)
-		if err := rSkip.readExtFields(nil); err != nil {
+		rSkip := newBinReader(w.Buf)
+		if err := rSkip.ReadExtFields(nil); err != nil {
 			t.Fatalf("readExtFields(nil): %v", err)
 		}
-		if err := rSkip.checkExact(); err != nil {
+		if err := rSkip.CheckExact(); err != nil {
 			t.Fatalf("readExtFields(nil) did not consume all bytes: %v", err)
 		}
 
 		// Truncated TLV payload must fail with ErrInvalidMessage.
-		for cut := 1; cut < len(w.buf); cut++ {
+		for cut := 1; cut < len(w.Buf); cut++ {
 			// Skip exact boundaries between complete TLV entries.
 			if cut == 1+4+5 || cut == 1+4+5+1+4 {
 				continue
 			}
-			rt := newBinReader(w.buf[:cut])
-			if err := rt.readExtFields(nil); !errors.Is(err, ErrInvalidMessage) {
-				t.Fatalf("truncated TLV at %d/%d: got err=%v, want ErrInvalidMessage", cut, len(w.buf), err)
+			rt := newBinReader(w.Buf[:cut])
+			if err := rt.ReadExtFields(nil); !errors.Is(err, ErrInvalidMessage) {
+				t.Fatalf("truncated TLV at %d/%d: got err=%v, want ErrInvalidMessage", cut, len(w.Buf), err)
 			}
 		}
 	})
@@ -778,22 +778,22 @@ func TestBinCodecExtensionHelpers(t *testing.T) {
 func TestCheckExactAndSnapshotDecodersRejectTrailingBytes(t *testing.T) {
 	t.Run("binReader_checkExact", func(t *testing.T) {
 		w := newBinWriter(8)
-		w.putUint32(123)
+		w.PutUint32(123)
 
-		rExact := newBinReader(w.buf)
-		if _, err := rExact.getUint32(); err != nil {
+		rExact := newBinReader(w.Buf)
+		if _, err := rExact.GetUint32(); err != nil {
 			t.Fatalf("getUint32: %v", err)
 		}
-		if err := rExact.checkExact(); err != nil {
+		if err := rExact.CheckExact(); err != nil {
 			t.Fatalf("checkExact on exact buffer: %v", err)
 		}
 
 		before := CodecTrailingBytesIgnored()
-		rTrail := newBinReader(append(append([]byte(nil), w.buf...), 0xFF))
-		if _, err := rTrail.getUint32(); err != nil {
+		rTrail := newBinReader(append(append([]byte(nil), w.Buf...), 0xFF))
+		if _, err := rTrail.GetUint32(); err != nil {
 			t.Fatalf("getUint32: %v", err)
 		}
-		if err := rTrail.checkExact(); !errors.Is(err, ErrInvalidMessage) {
+		if err := rTrail.CheckExact(); !errors.Is(err, ErrInvalidMessage) {
 			t.Fatalf("checkExact on trailing byte: got err=%v, want ErrInvalidMessage", err)
 		}
 		if after := CodecTrailingBytesIgnored(); after != before {
@@ -855,19 +855,19 @@ func TestCheckExactAndSnapshotDecodersRejectTrailingBytes(t *testing.T) {
 		var runID ulid.ULID
 		runID[0] = 0x77
 		w := newBinWriter(64)
-		w.putUint32(idemSnapMagic)
-		w.putUint8(idemSnapVersion)
-		w.putUint32(1)
-		w.putString("acct")
-		w.putString("k1")
-		w.buf = append(w.buf, runID[:]...)
-		w.putInt64(99999)
-		w.putBool(false)
+		w.PutUint32(idemSnapMagic)
+		w.PutUint8(idemSnapVersion)
+		w.PutUint32(1)
+		w.PutString("acct")
+		w.PutString("k1")
+		w.Buf = append(w.Buf, runID[:]...)
+		w.PutInt64(99999)
+		w.PutBool(false)
 
-		if _, err := decodeIdemWireSnapshot(w.buf); err != nil {
+		if _, err := decodeIdemWireSnapshot(w.Buf); err != nil {
 			t.Fatalf("valid decodeIdemWireSnapshot failed: %v", err)
 		}
-		withTrailing := append(append([]byte(nil), w.buf...), 0xAB)
+		withTrailing := append(append([]byte(nil), w.Buf...), 0xAB)
 		if _, err := decodeIdemWireSnapshot(withTrailing); !errors.Is(err, ErrInvalidMessage) {
 			t.Fatalf("decodeIdemWireSnapshot with trailing byte: got err=%v, want ErrInvalidMessage", err)
 		}

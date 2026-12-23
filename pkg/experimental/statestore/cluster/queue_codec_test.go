@@ -953,13 +953,13 @@ func TestQueueCodecWireErrors(t *testing.T) {
 				t.Fatalf("EncodeWireError(%s) code = %d, want %d", tc.name, we.Code, tc.code)
 			}
 			w := newBinWriter(wireErrHint(we))
-			w.putWireError(we)
-			r := newBinReader(w.buf)
-			decWE, err := r.getWireError()
+			w.PutWireError(we)
+			r := newBinReader(w.Buf)
+			decWE, err := r.GetWireError()
 			if err != nil {
 				t.Fatalf("getWireError: %v", err)
 			}
-			if err := r.checkDone(); err != nil {
+			if err := r.CheckDone(); err != nil {
 				t.Fatalf("checkDone: %v", err)
 			}
 			decErr := DecodeWireError(decWE)

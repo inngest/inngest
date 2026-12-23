@@ -1,9 +1,10 @@
-package cluster
+package wire
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
@@ -344,25 +345,25 @@ func EncodeWireError(err error) WireError {
 	case errors.Is(err, engine.ErrColdNotConfigured):
 		return WireError{Code: WireErrColdNotConfigured, Msg: err.Error()}
 
-	case errors.Is(err, ErrNotPrimary):
+	case errors.Is(err, topology.ErrNotPrimary):
 		return WireError{Code: WireErrNotPrimary, Msg: err.Error()}
 	case errors.Is(err, ErrWrongShard):
 		return WireError{Code: WireErrWrongShard, Msg: err.Error()}
-	case errors.Is(err, ErrClockSkewTooHigh):
+	case errors.Is(err, topology.ErrClockSkewTooHigh):
 		return WireError{Code: WireErrClockSkewTooHigh, Msg: err.Error()}
 	case errors.Is(err, ErrNotLeader):
 		return WireError{Code: WireErrNotLeader, Msg: err.Error()}
-	case errors.Is(err, ErrEpochMismatch):
+	case errors.Is(err, topology.ErrEpochMismatch):
 		return WireError{Code: WireErrEpochMismatch, Msg: err.Error()}
-	case errors.Is(err, ErrInvalidCommand):
+	case errors.Is(err, topology.ErrInvalidCommand):
 		return WireError{Code: WireErrInvalidCommand, Msg: err.Error()}
-	case errors.Is(err, ErrShardNotFound):
+	case errors.Is(err, topology.ErrShardNotFound):
 		return WireError{Code: WireErrShardNotFound, Msg: err.Error()}
-	case errors.Is(err, ErrNodeNotFound):
+	case errors.Is(err, topology.ErrNodeNotFound):
 		return WireError{Code: WireErrNodeNotFound, Msg: err.Error()}
-	case errors.Is(err, ErrAlreadyExists):
+	case errors.Is(err, topology.ErrAlreadyExists):
 		return WireError{Code: WireErrAlreadyExists, Msg: err.Error()}
-	case errors.Is(err, ErrStaleCandidateTerm):
+	case errors.Is(err, topology.ErrStaleCandidateTerm):
 		return WireError{Code: WireErrStaleCandidateTerm, Msg: err.Error()}
 	case errors.Is(err, ErrCircuitBreakerOpen):
 		return WireError{Code: WireErrCircuitBreakerOpen, Msg: err.Error()}
@@ -374,7 +375,7 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrInvalidMessage, Msg: err.Error()}
 	case errors.Is(err, ErrPeerUnavailable):
 		return WireError{Code: WireErrPeerUnavailable, Msg: err.Error()}
-	case errors.Is(err, ErrTermStale):
+	case errors.Is(err, topology.ErrTermStale):
 		return WireError{Code: WireErrTermStale, Msg: err.Error()}
 	case errors.Is(err, ErrNeedCatchup):
 		return WireError{Code: WireErrNeedCatchup, Msg: err.Error()}
@@ -425,7 +426,7 @@ func DecodeWireError(we WireError) error {
 				return &npe
 			}
 		}
-		return wrapSentinel(ErrNotPrimary, we.Msg)
+		return wrapSentinel(topology.ErrNotPrimary, we.Msg)
 	case WireErrWrongShard:
 		if len(we.Data) > 0 {
 			if wse, err := DecodeWrongShardError(we.Data); err == nil {
@@ -518,19 +519,19 @@ func DecodeWireError(we WireError) error {
 		return wrapSentinel(engine.ErrColdNotConfigured, we.Msg)
 
 	case WireErrClockSkewTooHigh:
-		return wrapSentinel(ErrClockSkewTooHigh, we.Msg)
+		return wrapSentinel(topology.ErrClockSkewTooHigh, we.Msg)
 	case WireErrEpochMismatch:
-		return wrapSentinel(ErrEpochMismatch, we.Msg)
+		return wrapSentinel(topology.ErrEpochMismatch, we.Msg)
 	case WireErrInvalidCommand:
-		return wrapSentinel(ErrInvalidCommand, we.Msg)
+		return wrapSentinel(topology.ErrInvalidCommand, we.Msg)
 	case WireErrShardNotFound:
-		return wrapSentinel(ErrShardNotFound, we.Msg)
+		return wrapSentinel(topology.ErrShardNotFound, we.Msg)
 	case WireErrNodeNotFound:
-		return wrapSentinel(ErrNodeNotFound, we.Msg)
+		return wrapSentinel(topology.ErrNodeNotFound, we.Msg)
 	case WireErrAlreadyExists:
-		return wrapSentinel(ErrAlreadyExists, we.Msg)
+		return wrapSentinel(topology.ErrAlreadyExists, we.Msg)
 	case WireErrStaleCandidateTerm:
-		return wrapSentinel(ErrStaleCandidateTerm, we.Msg)
+		return wrapSentinel(topology.ErrStaleCandidateTerm, we.Msg)
 	case WireErrCircuitBreakerOpen:
 		return wrapSentinel(ErrCircuitBreakerOpen, we.Msg)
 	case WireErrReplicaClosed:
@@ -542,7 +543,7 @@ func DecodeWireError(we WireError) error {
 	case WireErrPeerUnavailable:
 		return wrapSentinel(ErrPeerUnavailable, we.Msg)
 	case WireErrTermStale:
-		return wrapSentinel(ErrTermStale, we.Msg)
+		return wrapSentinel(topology.ErrTermStale, we.Msg)
 	case WireErrNeedCatchup:
 		return wrapSentinel(ErrNeedCatchup, we.Msg)
 	case WireErrCatchupStalled:
@@ -613,41 +614,41 @@ func wrapSentinel(sentinel error, msg string) error {
 
 // --- Low-level binary helpers for wire error, IDs, strings, maps ---
 
-func (w *binWriter) putUint16(v uint16) {
-	w.buf = append(w.buf, byte(v), byte(v>>8))
+func (w *BinWriter) PutUint16(v uint16) {
+	w.Buf = append(w.Buf, byte(v), byte(v>>8))
 }
 
-func (r *binReader) getUint16() (uint16, error) {
-	if r.remaining() < 2 {
+func (r *BinReader) GetUint16() (uint16, error) {
+	if r.Remaining() < 2 {
 		return 0, fmt.Errorf("%w: truncated uint16", ErrInvalidMessage)
 	}
-	v := uint16(r.b[r.off]) | uint16(r.b[r.off+1])<<8
-	r.off += 2
+	v := uint16(r.B[r.Off]) | uint16(r.B[r.Off+1])<<8
+	r.Off += 2
 	return v, nil
 }
 
-func (w *binWriter) putWireError(we WireError) {
-	w.putUint16(uint16(we.Code))
+func (w *BinWriter) PutWireError(we WireError) {
+	w.PutUint16(uint16(we.Code))
 	if we.Code == WireErrNone {
 		return
 	}
-	w.putString(we.Msg)
-	w.putBytes(we.Data)
+	w.PutString(we.Msg)
+	w.PutBytes(we.Data)
 }
 
-func (r *binReader) getWireError() (WireError, error) {
-	code, err := r.getUint16()
+func (r *BinReader) GetWireError() (WireError, error) {
+	code, err := r.GetUint16()
 	if err != nil {
 		return WireError{}, err
 	}
 	if WireErrorCode(code) == WireErrNone {
 		return WireError{Code: WireErrNone}, nil
 	}
-	msg, err := r.getString()
+	msg, err := r.GetString()
 	if err != nil {
 		return WireError{}, err
 	}
-	data, err := r.getBytes()
+	data, err := r.GetBytes()
 	if err != nil {
 		return WireError{}, err
 	}
@@ -658,50 +659,50 @@ func (r *binReader) getWireError() (WireError, error) {
 	}, nil
 }
 
-func (w *binWriter) putULID(id ulid.ULID) {
-	w.buf = append(w.buf, id[:]...)
+func (w *BinWriter) putULID(id ulid.ULID) {
+	w.Buf = append(w.Buf, id[:]...)
 }
 
-func (r *binReader) getULID() (ulid.ULID, error) {
-	if r.remaining() < 16 {
+func (r *BinReader) getULID() (ulid.ULID, error) {
+	if r.Remaining() < 16 {
 		return ulid.ULID{}, fmt.Errorf("%w: truncated ULID", ErrInvalidMessage)
 	}
 	var id ulid.ULID
-	copy(id[:], r.b[r.off:r.off+16])
-	r.off += 16
+	copy(id[:], r.B[r.Off:r.Off+16])
+	r.Off += 16
 	return id, nil
 }
 
-func (w *binWriter) putStringSlice(ss []string) {
+func (w *BinWriter) putStringSlice(ss []string) {
 	if ss == nil {
-		w.putBool(false)
+		w.PutBool(false)
 		return
 	}
-	w.putBool(true)
-	w.putUint32(uint32(len(ss)))
+	w.PutBool(true)
+	w.PutUint32(uint32(len(ss)))
 	for _, s := range ss {
-		w.putString(s)
+		w.PutString(s)
 	}
 }
 
-func (r *binReader) getStringSlice() ([]string, error) {
-	present, err := r.getBool()
+func (r *BinReader) getStringSlice() ([]string, error) {
+	present, err := r.GetBool()
 	if err != nil {
 		return nil, err
 	}
 	if !present {
 		return nil, nil
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
-	if uint64(n) > uint64(r.remaining()/4+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/4+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible string slice len %d", ErrInvalidMessage, n)
 	}
 	out := make([]string, n)
 	for i := range n {
-		s, err := r.getString()
+		s, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
@@ -710,36 +711,36 @@ func (r *binReader) getStringSlice() ([]string, error) {
 	return out, nil
 }
 
-func (w *binWriter) putByteSlices(slices [][]byte) {
+func (w *BinWriter) putByteSlices(slices [][]byte) {
 	if slices == nil {
-		w.putBool(false)
+		w.PutBool(false)
 		return
 	}
-	w.putBool(true)
-	w.putUint32(uint32(len(slices)))
+	w.PutBool(true)
+	w.PutUint32(uint32(len(slices)))
 	for _, m := range slices {
-		w.putBytes(m)
+		w.PutBytes(m)
 	}
 }
 
-func (r *binReader) getByteSlices() ([][]byte, error) {
-	present, err := r.getBool()
+func (r *BinReader) getByteSlices() ([][]byte, error) {
+	present, err := r.GetBool()
 	if err != nil {
 		return nil, err
 	}
 	if !present {
 		return nil, nil
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
-	if uint64(n) > uint64(r.remaining()/4+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/4+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible byte slice count %d", ErrInvalidMessage, n)
 	}
 	out := make([][]byte, n)
 	for i := range n {
-		b, err := r.getBytes()
+		b, err := r.GetBytes()
 		if err != nil {
 			return nil, err
 		}
@@ -748,41 +749,41 @@ func (r *binReader) getByteSlices() ([][]byte, error) {
 	return out, nil
 }
 
-func (w *binWriter) putByteMap(m map[string][]byte) {
+func (w *BinWriter) putByteMap(m map[string][]byte) {
 	if m == nil {
-		w.putBool(false)
+		w.PutBool(false)
 		return
 	}
-	w.putBool(true)
-	w.putUint32(uint32(len(m)))
+	w.PutBool(true)
+	w.PutUint32(uint32(len(m)))
 	for k, v := range m {
-		w.putString(k)
-		w.putBytes(v)
+		w.PutString(k)
+		w.PutBytes(v)
 	}
 }
 
-func (r *binReader) getByteMap() (map[string][]byte, error) {
-	present, err := r.getBool()
+func (r *BinReader) getByteMap() (map[string][]byte, error) {
+	present, err := r.GetBool()
 	if err != nil {
 		return nil, err
 	}
 	if !present {
 		return nil, nil
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
-	if uint64(n) > uint64(r.remaining()/8+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/8+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible map len %d", ErrInvalidMessage, n)
 	}
 	out := make(map[string][]byte, n)
 	for range n {
-		k, err := r.getString()
+		k, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
-		v, err := r.getBytes()
+		v, err := r.GetBytes()
 		if err != nil {
 			return nil, err
 		}
@@ -791,37 +792,37 @@ func (r *binReader) getByteMap() (map[string][]byte, error) {
 	return out, nil
 }
 
-func (w *binWriter) putKeyedBlobs(blobs []record.KeyedBlob) {
-	w.putUint32(uint32(len(blobs)))
+func (w *BinWriter) putKeyedBlobs(blobs []record.KeyedBlob) {
+	w.PutUint32(uint32(len(blobs)))
 	for _, b := range blobs {
-		w.putString(b.ID)
-		w.putBytes(b.Data)
-		w.putString(b.Tag)
+		w.PutString(b.ID)
+		w.PutBytes(b.Data)
+		w.PutString(b.Tag)
 	}
 }
 
-func (r *binReader) getKeyedBlobs() ([]record.KeyedBlob, error) {
-	n, err := r.getUint32()
+func (r *BinReader) getKeyedBlobs() ([]record.KeyedBlob, error) {
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	if uint64(n) > uint64(r.remaining()/12+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/12+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible keyed blob count %d", ErrInvalidMessage, n)
 	}
 	out := make([]record.KeyedBlob, n)
 	for i := range n {
-		id, err := r.getString()
+		id, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
-		data, err := r.getBytes()
+		data, err := r.GetBytes()
 		if err != nil {
 			return nil, err
 		}
-		tag, err := r.getString()
+		tag, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
@@ -830,56 +831,56 @@ func (r *binReader) getKeyedBlobs() ([]record.KeyedBlob, error) {
 	return out, nil
 }
 
-func (w *binWriter) putRecordMeta(rm record.RecordMeta) {
+func (w *BinWriter) putRecordMeta(rm record.RecordMeta) {
 	w.putULID(rm.ID)
-	w.putBytes(rm.Body)
-	w.putInt64(rm.MetaSize)
-	w.putInt64(rm.AuxVersion)
-	w.putUint8(rm.UserFlags)
-	w.putBool(rm.StartedAtSet)
+	w.PutBytes(rm.Body)
+	w.PutInt64(rm.MetaSize)
+	w.PutInt64(rm.AuxVersion)
+	w.PutUint8(rm.UserFlags)
+	w.PutBool(rm.StartedAtSet)
 	if rm.StartedAtSet {
-		w.putInt64(rm.StartedAtMS)
+		w.PutInt64(rm.StartedAtMS)
 	}
-	w.putInt32(int32(rm.EventSize))
-	w.putInt32(int32(rm.StateSize))
-	w.putInt32(int32(rm.StepCount))
+	w.PutInt32(int32(rm.EventSize))
+	w.PutInt32(int32(rm.StateSize))
+	w.PutInt32(int32(rm.StepCount))
 }
 
-func (r *binReader) getRecordMeta() (record.RecordMeta, error) {
+func (r *BinReader) getRecordMeta() (record.RecordMeta, error) {
 	var rm record.RecordMeta
 	var err error
 	if rm.ID, err = r.getULID(); err != nil {
 		return rm, err
 	}
-	if rm.Body, err = r.getBytes(); err != nil {
+	if rm.Body, err = r.GetBytes(); err != nil {
 		return rm, err
 	}
-	if rm.MetaSize, err = r.getInt64(); err != nil {
+	if rm.MetaSize, err = r.GetInt64(); err != nil {
 		return rm, err
 	}
-	if rm.AuxVersion, err = r.getInt64(); err != nil {
+	if rm.AuxVersion, err = r.GetInt64(); err != nil {
 		return rm, err
 	}
-	if rm.UserFlags, err = r.getUint8(); err != nil {
+	if rm.UserFlags, err = r.GetUint8(); err != nil {
 		return rm, err
 	}
-	if rm.StartedAtSet, err = r.getBool(); err != nil {
+	if rm.StartedAtSet, err = r.GetBool(); err != nil {
 		return rm, err
 	}
 	if rm.StartedAtSet {
-		if rm.StartedAtMS, err = r.getInt64(); err != nil {
+		if rm.StartedAtMS, err = r.GetInt64(); err != nil {
 			return rm, err
 		}
 	}
-	evSz, err := r.getInt32()
+	evSz, err := r.GetInt32()
 	if err != nil {
 		return rm, err
 	}
-	stSz, err := r.getInt32()
+	stSz, err := r.GetInt32()
 	if err != nil {
 		return rm, err
 	}
-	sc, err := r.getInt32()
+	sc, err := r.GetInt32()
 	if err != nil {
 		return rm, err
 	}
@@ -889,7 +890,7 @@ func (r *binReader) getRecordMeta() (record.RecordMeta, error) {
 	return rm, nil
 }
 
-func (w *binWriter) putMetaPatch(p record.MetaPatch) {
+func (w *BinWriter) putMetaPatch(p record.MetaPatch) {
 	var flags uint8
 	if p.ReplaceBody {
 		flags |= 1 << 0
@@ -900,47 +901,47 @@ func (w *binWriter) putMetaPatch(p record.MetaPatch) {
 	if p.StartedAtMS != nil {
 		flags |= 1 << 2
 	}
-	w.putUint8(flags)
-	w.putUint8(p.UserFlagsMask)
-	w.putUint8(p.UserFlagsVal)
+	w.PutUint8(flags)
+	w.PutUint8(p.UserFlagsMask)
+	w.PutUint8(p.UserFlagsVal)
 	if p.ReplaceBody {
-		w.putBytes(p.Body)
+		w.PutBytes(p.Body)
 	}
 	if p.AuxVersion != nil {
-		w.putInt64(*p.AuxVersion)
+		w.PutInt64(*p.AuxVersion)
 	}
 	if p.StartedAtMS != nil {
-		w.putInt64(*p.StartedAtMS)
+		w.PutInt64(*p.StartedAtMS)
 	}
 }
 
-func (r *binReader) getMetaPatch() (record.MetaPatch, error) {
+func (r *BinReader) getMetaPatch() (record.MetaPatch, error) {
 	var p record.MetaPatch
-	flags, err := r.getUint8()
+	flags, err := r.GetUint8()
 	if err != nil {
 		return p, err
 	}
-	if p.UserFlagsMask, err = r.getUint8(); err != nil {
+	if p.UserFlagsMask, err = r.GetUint8(); err != nil {
 		return p, err
 	}
-	if p.UserFlagsVal, err = r.getUint8(); err != nil {
+	if p.UserFlagsVal, err = r.GetUint8(); err != nil {
 		return p, err
 	}
 	if flags&(1<<0) != 0 {
 		p.ReplaceBody = true
-		if p.Body, err = r.getBytes(); err != nil {
+		if p.Body, err = r.GetBytes(); err != nil {
 			return p, err
 		}
 	}
 	if flags&(1<<1) != 0 {
-		v, err := r.getInt64()
+		v, err := r.GetInt64()
 		if err != nil {
 			return p, err
 		}
 		p.AuxVersion = &v
 	}
 	if flags&(1<<2) != 0 {
-		v, err := r.getInt64()
+		v, err := r.GetInt64()
 		if err != nil {
 			return p, err
 		}
@@ -949,11 +950,11 @@ func (r *binReader) getMetaPatch() (record.MetaPatch, error) {
 	return p, nil
 }
 
-func (w *binWriter) putRecordSections(mask record.SectionMask, sec record.RecordSections) {
-	w.putUint32(uint32(mask))
-	w.putUint64(sec.RunLSN)
+func (w *BinWriter) putRecordSections(mask record.SectionMask, sec record.RecordSections) {
+	w.PutUint32(uint32(mask))
+	w.PutUint64(sec.RunLSN)
 	hasTomb := sec.TombstoneID != (ulid.ULID{})
-	w.putBool(hasTomb)
+	w.PutBool(hasTomb)
 	if hasTomb {
 		w.putULID(sec.TombstoneID)
 	}
@@ -986,17 +987,17 @@ func (w *binWriter) putRecordSections(mask record.SectionMask, sec record.Record
 	}
 }
 
-func (r *binReader) getRecordSections() (record.RecordSections, error) {
+func (r *BinReader) getRecordSections() (record.RecordSections, error) {
 	var sec record.RecordSections
-	m, err := r.getUint32()
+	m, err := r.GetUint32()
 	if err != nil {
 		return sec, err
 	}
 	mask := record.SectionMask(m)
-	if sec.RunLSN, err = r.getUint64(); err != nil {
+	if sec.RunLSN, err = r.GetUint64(); err != nil {
 		return sec, err
 	}
-	hasTomb, err := r.getBool()
+	hasTomb, err := r.GetBool()
 	if err != nil {
 		return sec, err
 	}
@@ -1053,51 +1054,51 @@ func (r *binReader) getRecordSections() (record.RecordSections, error) {
 	return sec, nil
 }
 
-func (w *binWriter) putSubRecord(sr record.SubRecord) {
-	w.putString(sr.Key)
-	w.putString(sr.Label)
-	w.putUint8(sr.Status)
-	w.putBytes(sr.Meta)
-	w.putBytes(sr.Payload)
+func (w *BinWriter) putSubRecord(sr record.SubRecord) {
+	w.PutString(sr.Key)
+	w.PutString(sr.Label)
+	w.PutUint8(sr.Status)
+	w.PutBytes(sr.Meta)
+	w.PutBytes(sr.Payload)
 }
 
-func (r *binReader) getSubRecord() (record.SubRecord, error) {
+func (r *BinReader) getSubRecord() (record.SubRecord, error) {
 	var sr record.SubRecord
 	var err error
-	if sr.Key, err = r.getString(); err != nil {
+	if sr.Key, err = r.GetString(); err != nil {
 		return sr, err
 	}
-	if sr.Label, err = r.getString(); err != nil {
+	if sr.Label, err = r.GetString(); err != nil {
 		return sr, err
 	}
-	if sr.Status, err = r.getUint8(); err != nil {
+	if sr.Status, err = r.GetUint8(); err != nil {
 		return sr, err
 	}
-	if sr.Meta, err = r.getBytes(); err != nil {
+	if sr.Meta, err = r.GetBytes(); err != nil {
 		return sr, err
 	}
-	if sr.Payload, err = r.getBytes(); err != nil {
+	if sr.Payload, err = r.GetBytes(); err != nil {
 		return sr, err
 	}
 	return sr, nil
 }
 
-func (w *binWriter) putSubRecordSlice(recs []record.SubRecord) {
-	w.putUint32(uint32(len(recs)))
+func (w *BinWriter) putSubRecordSlice(recs []record.SubRecord) {
+	w.PutUint32(uint32(len(recs)))
 	for _, sr := range recs {
 		w.putSubRecord(sr)
 	}
 }
 
-func (r *binReader) getSubRecordSlice() ([]record.SubRecord, error) {
-	n, err := r.getUint32()
+func (r *BinReader) getSubRecordSlice() ([]record.SubRecord, error) {
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	if uint64(n) > uint64(r.remaining()/17+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/17+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible sub-record slice len %d", ErrInvalidMessage, n)
 	}
 	out := make([]record.SubRecord, n)
@@ -1111,44 +1112,44 @@ func (r *binReader) getSubRecordSlice() ([]record.SubRecord, error) {
 	return out, nil
 }
 
-func (w *binWriter) putSubRecordMetaSlice(recs []record.SubRecordMeta) {
-	w.putUint32(uint32(len(recs)))
+func (w *BinWriter) putSubRecordMetaSlice(recs []record.SubRecordMeta) {
+	w.PutUint32(uint32(len(recs)))
 	for _, v := range recs {
-		w.putString(v.Key)
-		w.putString(v.Label)
-		w.putUint8(v.Status)
-		w.putBool(v.HasMeta)
-		w.putBytes(v.Meta)
+		w.PutString(v.Key)
+		w.PutString(v.Label)
+		w.PutUint8(v.Status)
+		w.PutBool(v.HasMeta)
+		w.PutBytes(v.Meta)
 	}
 }
 
-func (r *binReader) getSubRecordMetaSlice() ([]record.SubRecordMeta, error) {
-	n, err := r.getUint32()
+func (r *BinReader) getSubRecordMetaSlice() ([]record.SubRecordMeta, error) {
+	n, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	if uint64(n) > uint64(r.remaining()/14+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/14+1) || n > math.MaxInt32 {
 		return nil, fmt.Errorf("%w: implausible sub-record meta slice len %d", ErrInvalidMessage, n)
 	}
 	out := make([]record.SubRecordMeta, n)
 	for i := range n {
 		var sm record.SubRecordMeta
-		if sm.Key, err = r.getString(); err != nil {
+		if sm.Key, err = r.GetString(); err != nil {
 			return nil, err
 		}
-		if sm.Label, err = r.getString(); err != nil {
+		if sm.Label, err = r.GetString(); err != nil {
 			return nil, err
 		}
-		if sm.Status, err = r.getUint8(); err != nil {
+		if sm.Status, err = r.GetUint8(); err != nil {
 			return nil, err
 		}
-		if sm.HasMeta, err = r.getBool(); err != nil {
+		if sm.HasMeta, err = r.GetBool(); err != nil {
 			return nil, err
 		}
-		if sm.Meta, err = r.getBytes(); err != nil {
+		if sm.Meta, err = r.GetBytes(); err != nil {
 			return nil, err
 		}
 		out[i] = sm
@@ -1156,10 +1157,10 @@ func (r *binReader) getSubRecordMetaSlice() ([]record.SubRecordMeta, error) {
 	return out, nil
 }
 
-func (w *binWriter) putMailboxWait(mw record.MailboxWait) {
-	w.putString(mw.Mailbox)
-	w.putString(mw.WaitID)
-	w.putString(mw.SeenItemID)
+func (w *BinWriter) putMailboxWait(mw record.MailboxWait) {
+	w.PutString(mw.Mailbox)
+	w.PutString(mw.WaitID)
+	w.PutString(mw.SeenItemID)
 	var flags uint8
 	if mw.RequirePending {
 		flags |= 1 << 0
@@ -1176,26 +1177,26 @@ func (w *binWriter) putMailboxWait(mw record.MailboxWait) {
 			flags |= 1 << 4
 		}
 	}
-	w.putUint8(flags)
+	w.PutUint8(flags)
 	if mw.Batch != nil && mw.Batch.Max != nil {
-		w.putInt64(int64(*mw.Batch.Max))
+		w.PutInt64(int64(*mw.Batch.Max))
 	}
-	w.putBytes(mw.Meta)
+	w.PutBytes(mw.Meta)
 }
 
-func (r *binReader) getMailboxWait() (record.MailboxWait, error) {
+func (r *BinReader) getMailboxWait() (record.MailboxWait, error) {
 	var mw record.MailboxWait
 	var err error
-	if mw.Mailbox, err = r.getString(); err != nil {
+	if mw.Mailbox, err = r.GetString(); err != nil {
 		return mw, err
 	}
-	if mw.WaitID, err = r.getString(); err != nil {
+	if mw.WaitID, err = r.GetString(); err != nil {
 		return mw, err
 	}
-	if mw.SeenItemID, err = r.getString(); err != nil {
+	if mw.SeenItemID, err = r.GetString(); err != nil {
 		return mw, err
 	}
-	flags, err := r.getUint8()
+	flags, err := r.GetUint8()
 	if err != nil {
 		return mw, err
 	}
@@ -1206,7 +1207,7 @@ func (r *binReader) getMailboxWait() (record.MailboxWait, error) {
 			Unread: flags&(1<<3) != 0,
 		}
 		if flags&(1<<4) != 0 {
-			v, err := r.getInt64()
+			v, err := r.GetInt64()
 			if err != nil {
 				return mw, err
 			}
@@ -1215,20 +1216,20 @@ func (r *binReader) getMailboxWait() (record.MailboxWait, error) {
 		}
 		mw.Batch = b
 	}
-	if mw.Meta, err = r.getBytes(); err != nil {
+	if mw.Meta, err = r.GetBytes(); err != nil {
 		return mw, err
 	}
 	return mw, nil
 }
 
-func (w *binWriter) putMailboxWake(wake *record.MailboxWake) {
+func (w *BinWriter) putMailboxWake(wake *record.MailboxWake) {
 	if wake == nil {
-		w.putBool(false)
+		w.PutBool(false)
 		return
 	}
-	w.putBool(true)
+	w.PutBool(true)
 	w.putMailboxWait(wake.Wait)
-	w.putString(wake.ItemID)
+	w.PutString(wake.ItemID)
 	var flags uint8
 	if wake.TimedOut {
 		flags |= 1 << 0
@@ -1242,11 +1243,11 @@ func (w *binWriter) putMailboxWake(wake *record.MailboxWake) {
 	if wake.Ended {
 		flags |= 1 << 3
 	}
-	w.putUint8(flags)
+	w.PutUint8(flags)
 }
 
-func (r *binReader) getMailboxWake() (*record.MailboxWake, error) {
-	has, err := r.getBool()
+func (r *BinReader) getMailboxWake() (*record.MailboxWake, error) {
+	has, err := r.GetBool()
 	if err != nil || !has {
 		return nil, err
 	}
@@ -1254,10 +1255,10 @@ func (r *binReader) getMailboxWake() (*record.MailboxWake, error) {
 	if wake.Wait, err = r.getMailboxWait(); err != nil {
 		return nil, err
 	}
-	if wake.ItemID, err = r.getString(); err != nil {
+	if wake.ItemID, err = r.GetString(); err != nil {
 		return nil, err
 	}
-	flags, err := r.getUint8()
+	flags, err := r.GetUint8()
 	if err != nil {
 		return nil, err
 	}
@@ -1268,27 +1269,27 @@ func (r *binReader) getMailboxWake() (*record.MailboxWake, error) {
 	return &wake, nil
 }
 
-func (w *binWriter) putMailboxWaitSet(ws record.MailboxWaitSet) {
-	w.putUint32(uint32(len(ws.Waits)))
+func (w *BinWriter) putMailboxWaitSet(ws record.MailboxWaitSet) {
+	w.PutUint32(uint32(len(ws.Waits)))
 	for _, mw := range ws.Waits {
 		w.putMailboxWait(mw)
 	}
 	w.putStringSlice(ws.Closed)
-	w.putUint32(uint32(len(ws.Answered)))
+	w.PutUint32(uint32(len(ws.Answered)))
 	for _, a := range ws.Answered {
-		w.putString(a.Mailbox)
-		w.putString(a.WaitID)
-		w.putString(a.ItemID)
+		w.PutString(a.Mailbox)
+		w.PutString(a.WaitID)
+		w.PutString(a.ItemID)
 	}
 }
 
-func (r *binReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
+func (r *BinReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
 	var ws record.MailboxWaitSet
-	nWaits, err := r.getUint32()
+	nWaits, err := r.GetUint32()
 	if err != nil {
 		return ws, err
 	}
-	if uint64(nWaits) > uint64(r.remaining()/16+1) || nWaits > math.MaxInt32 {
+	if uint64(nWaits) > uint64(r.Remaining()/16+1) || nWaits > math.MaxInt32 {
 		return ws, fmt.Errorf("%w: implausible mailbox waits len %d", ErrInvalidMessage, nWaits)
 	}
 	if nWaits > 0 {
@@ -1304,24 +1305,24 @@ func (r *binReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
 	if ws.Closed, err = r.getStringSlice(); err != nil {
 		return ws, err
 	}
-	nAns, err := r.getUint32()
+	nAns, err := r.GetUint32()
 	if err != nil {
 		return ws, err
 	}
-	if uint64(nAns) > uint64(r.remaining()/12+1) || nAns > math.MaxInt32 {
+	if uint64(nAns) > uint64(r.Remaining()/12+1) || nAns > math.MaxInt32 {
 		return ws, fmt.Errorf("%w: implausible mailbox answers len %d", ErrInvalidMessage, nAns)
 	}
 	if nAns > 0 {
 		ws.Answered = make([]record.MailboxAnswer, nAns)
 		for i := range nAns {
 			var a record.MailboxAnswer
-			if a.Mailbox, err = r.getString(); err != nil {
+			if a.Mailbox, err = r.GetString(); err != nil {
 				return ws, err
 			}
-			if a.WaitID, err = r.getString(); err != nil {
+			if a.WaitID, err = r.GetString(); err != nil {
 				return ws, err
 			}
-			if a.ItemID, err = r.getString(); err != nil {
+			if a.ItemID, err = r.GetString(); err != nil {
 				return ws, err
 			}
 			ws.Answered[i] = a
@@ -1343,62 +1344,62 @@ type ClientHeader struct {
 	OwnershipEpoch partition.OwnershipEpoch
 }
 
-func (w *binWriter) putClientHeader(h ClientHeader) {
-	w.putUint32(h.ShardID)
-	w.putUint64(h.Epoch)
-	w.putUint64(h.TableVersion)
+func (w *BinWriter) putClientHeader(h ClientHeader) {
+	w.PutUint32(h.ShardID)
+	w.PutUint64(h.Epoch)
+	w.PutUint64(h.TableVersion)
 }
 
-func (r *binReader) getClientHeader() (ClientHeader, error) {
+func (r *BinReader) getClientHeader() (ClientHeader, error) {
 	var h ClientHeader
 	var err error
-	if h.ShardID, err = r.getUint32(); err != nil {
+	if h.ShardID, err = r.GetUint32(); err != nil {
 		return h, err
 	}
-	if h.Epoch, err = r.getUint64(); err != nil {
+	if h.Epoch, err = r.GetUint64(); err != nil {
 		return h, err
 	}
-	if h.TableVersion, err = r.getUint64(); err != nil {
+	if h.TableVersion, err = r.GetUint64(); err != nil {
 		return h, err
 	}
 	return h, nil
 }
 
-func (w *binWriter) putKey128(k record.Key128) {
-	w.buf = append(w.buf, k[:]...)
+func (w *BinWriter) putKey128(k record.Key128) {
+	w.Buf = append(w.Buf, k[:]...)
 }
 
-func (r *binReader) getKey128() (record.Key128, error) {
+func (r *BinReader) getKey128() (record.Key128, error) {
 	var k record.Key128
-	if len(r.b)-r.off < 16 {
+	if len(r.B)-r.Off < 16 {
 		return k, fmt.Errorf("%w: truncated key128", ErrInvalidMessage)
 	}
-	copy(k[:], r.b[r.off:r.off+16])
-	r.off += 16
+	copy(k[:], r.B[r.Off:r.Off+16])
+	r.Off += 16
 	return k, nil
 }
 
-func (w *binWriter) putRecordKeys(keys record.RecordKeys) {
-	w.putUint16(uint16(len(keys.LocalKeys)))
+func (w *BinWriter) putRecordKeys(keys record.RecordKeys) {
+	w.PutUint16(uint16(len(keys.LocalKeys)))
 	for _, k := range keys.LocalKeys {
 		w.putKey128(k)
 	}
 	if keys.GlobalKey != nil && keys.GlobalKey.Key != "" {
-		w.putBool(true)
-		w.putString(keys.GlobalKey.Namespace)
-		w.putString(keys.GlobalKey.Key)
+		w.PutBool(true)
+		w.PutString(keys.GlobalKey.Namespace)
+		w.PutString(keys.GlobalKey.Key)
 	} else {
-		w.putBool(false)
+		w.PutBool(false)
 	}
 }
 
-func (r *binReader) getRecordKeys() (record.RecordKeys, error) {
+func (r *BinReader) getRecordKeys() (record.RecordKeys, error) {
 	var keys record.RecordKeys
-	n, err := r.getUint16()
+	n, err := r.GetUint16()
 	if err != nil {
 		return keys, err
 	}
-	if int(n)*16 > r.remaining() {
+	if int(n)*16 > r.Remaining() {
 		return keys, fmt.Errorf("%w: implausible local key count %d", ErrInvalidMessage, n)
 	}
 	if n > 0 {
@@ -1409,16 +1410,16 @@ func (r *binReader) getRecordKeys() (record.RecordKeys, error) {
 			}
 		}
 	}
-	hasGlobal, err := r.getBool()
+	hasGlobal, err := r.GetBool()
 	if err != nil {
 		return keys, err
 	}
 	if hasGlobal {
-		ns, err := r.getString()
+		ns, err := r.GetString()
 		if err != nil {
 			return keys, err
 		}
-		k, err := r.getString()
+		k, err := r.GetString()
 		if err != nil {
 			return keys, err
 		}
@@ -1446,10 +1447,10 @@ type CreateRunResp struct {
 
 // EncodeCreateRunReq encodes CreateRunReq to compact binary form.
 func EncodeCreateRunReq(req CreateRunReq) ([]byte, error) {
-	return appendCreateRunReq(nil, req), nil
+	return AppendCreateRunReq(nil, req), nil
 }
 
-func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
+func AppendCreateRunReq(dst []byte, req CreateRunReq) []byte {
 	cr := req.Req
 	hint := 256 + len(cr.Meta.Body)
 	for _, ev := range cr.Events {
@@ -1458,13 +1459,13 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
 	for _, it := range cr.Items {
 		hint += 12 + len(it.ID) + len(it.Data) + len(it.Tag)
 	}
-	w := newBinWriterInto(dst, hint+req.Header.Attribution.wireSize())
+	w := newBinWriterInto(dst, hint+req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(cr.ID)
-	w.putBool(cr.ReplaceIfExists)
+	w.PutBool(cr.ReplaceIfExists)
 	w.putRecordMeta(cr.Meta)
 	w.putByteSlices(cr.Events)
-	w.putInt32(int32(cr.EventSize))
+	w.PutInt32(int32(cr.EventSize))
 	w.putKeyedBlobs(cr.Items)
 	w.putKeyedBlobs(cr.ItemInputs)
 	w.putStringSlice(cr.Order)
@@ -1477,7 +1478,7 @@ func appendCreateRunReq(dst []byte, req CreateRunReq) []byte {
 
 // DecodeCreateRunReq decodes CreateRunReq from binary bytes.
 func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req CreateRunReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1486,7 +1487,7 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.Req.ReplaceIfExists, err = r.getBool(); err != nil {
+	if req.Req.ReplaceIfExists, err = r.GetBool(); err != nil {
 		return req, err
 	}
 	if req.Req.Meta, err = r.getRecordMeta(); err != nil {
@@ -1495,7 +1496,7 @@ func DecodeCreateRunReq(b []byte) (CreateRunReq, error) {
 	if req.Req.Events, err = r.getByteSlices(); err != nil {
 		return req, err
 	}
-	evSz, err := r.getInt32()
+	evSz, err := r.GetInt32()
 	if err != nil {
 		return req, err
 	}
@@ -1539,24 +1540,24 @@ func EncodeCreateRunResp(resp CreateRunResp) ([]byte, error) {
 			hint += 8 + len(k) + len(v)
 		}
 	}
-	w := newBinWriter(hint)
-	w.putWireError(resp.Err)
-	w.putBool(resp.HasSections)
+	w := NewBinWriter(hint)
+	w.PutWireError(resp.Err)
+	w.PutBool(resp.HasSections)
 	if resp.HasSections {
 		w.putRecordSections(resp.Mask, resp.Sections)
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 // DecodeCreateRunResp decodes CreateRunResp.
 func DecodeCreateRunResp(b []byte) (CreateRunResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp CreateRunResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
-	if resp.HasSections, err = r.getBool(); err != nil {
+	if resp.HasSections, err = r.GetBool(); err != nil {
 		return resp, err
 	}
 	if resp.HasSections {
@@ -1564,7 +1565,7 @@ func DecodeCreateRunResp(b []byte) (CreateRunResp, error) {
 			return resp, err
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -1578,11 +1579,11 @@ type RunIDReq struct {
 
 // EncodeRunIDReq encodes RunIDReq.
 func EncodeRunIDReq(req RunIDReq) []byte {
-	return appendRunIDReq(nil, req)
+	return AppendRunIDReq(nil, req)
 }
 
-func appendRunIDReq(dst []byte, req RunIDReq) []byte {
-	w := newBinWriterInto(dst, 40+req.Header.Attribution.wireSize())
+func AppendRunIDReq(dst []byte, req RunIDReq) []byte {
+	w := newBinWriterInto(dst, 40+req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	return w.finishRecordRequest(req.Header.Attribution)
@@ -1590,7 +1591,7 @@ func appendRunIDReq(dst []byte, req RunIDReq) []byte {
 
 // DecodeRunIDReq decodes RunIDReq.
 func DecodeRunIDReq(b []byte) (RunIDReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req RunIDReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1612,19 +1613,19 @@ type ErrorResp struct {
 
 // EncodeErrorResp encodes ErrorResp.
 func EncodeErrorResp(err error) []byte {
-	w := newBinWriter(32)
-	w.putWireError(EncodeWireError(err))
-	return w.buf
+	w := NewBinWriter(32)
+	w.PutWireError(EncodeWireError(err))
+	return w.Buf
 }
 
 // DecodeErrorResp decodes ErrorResp into a Go error.
 func DecodeErrorResp(b []byte) error {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return err
 	}
 	return DecodeWireError(we)
@@ -1638,24 +1639,24 @@ type BoolResp struct {
 
 // EncodeBoolResp encodes BoolResp.
 func EncodeBoolResp(val bool, err error) []byte {
-	w := newBinWriter(36)
-	w.putWireError(EncodeWireError(err))
-	w.putBool(val)
-	return w.buf
+	w := NewBinWriter(36)
+	w.PutWireError(EncodeWireError(err))
+	w.PutBool(val)
+	return w.Buf
 }
 
 // DecodeBoolResp decodes BoolResp.
 func DecodeBoolResp(b []byte) (bool, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return false, err
 	}
-	val, err := r.getBool()
+	val, err := r.GetBool()
 	if err != nil {
 		return false, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return false, err
 	}
 	return val, DecodeWireError(we)
@@ -1663,24 +1664,24 @@ func DecodeBoolResp(b []byte) (bool, error) {
 
 // EncodeByteMapResp encodes a map[string][]byte response.
 func EncodeByteMapResp(m map[string][]byte, err error) []byte {
-	w := newBinWriter(128)
+	w := NewBinWriter(128)
 	we := EncodeWireError(err)
-	w.putWireError(we)
+	w.PutWireError(we)
 	if we.Code == WireErrNone {
 		w.putByteMap(m)
 	}
-	return w.buf
+	return w.Buf
 }
 
 // DecodeByteMapResp decodes a map[string][]byte response.
 func DecodeByteMapResp(b []byte) (map[string][]byte, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return nil, err
 	}
 	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
+		if err := r.CheckDone(); err != nil {
 			return nil, err
 		}
 		return nil, DecodeWireError(we)
@@ -1689,7 +1690,7 @@ func DecodeByteMapResp(b []byte) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -1704,7 +1705,7 @@ type LoadStepsWithIDsReq struct {
 
 // EncodeLoadStepsWithIDsReq encodes LoadStepsWithIDsReq.
 func EncodeLoadStepsWithIDsReq(req LoadStepsWithIDsReq) []byte {
-	w := newBinWriter(64 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.ItemIDs)
@@ -1713,7 +1714,7 @@ func EncodeLoadStepsWithIDsReq(req LoadStepsWithIDsReq) []byte {
 
 // DecodeLoadStepsWithIDsReq decodes LoadStepsWithIDsReq.
 func DecodeLoadStepsWithIDsReq(b []byte) (LoadStepsWithIDsReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req LoadStepsWithIDsReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1740,20 +1741,20 @@ type LoadSectionsReq struct {
 
 // EncodeLoadSectionsReq encodes LoadSectionsReq.
 func EncodeLoadSectionsReq(req LoadSectionsReq) []byte {
-	return appendLoadSectionsReq(nil, req)
+	return AppendLoadSectionsReq(nil, req)
 }
 
-func appendLoadSectionsReq(dst []byte, req LoadSectionsReq) []byte {
-	w := newBinWriterInto(dst, 44+req.Header.Attribution.wireSize())
+func AppendLoadSectionsReq(dst []byte, req LoadSectionsReq) []byte {
+	w := newBinWriterInto(dst, 44+req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
-	w.putUint32(uint32(req.Mask))
+	w.PutUint32(uint32(req.Mask))
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeLoadSectionsReq decodes LoadSectionsReq.
 func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req LoadSectionsReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1762,7 +1763,7 @@ func DecodeLoadSectionsReq(b []byte) (LoadSectionsReq, error) {
 	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	m, err := r.getUint32()
+	m, err := r.GetUint32()
 	if err != nil {
 		return req, err
 	}
@@ -1798,24 +1799,24 @@ func EncodeLoadSectionsResp(mask record.SectionMask, sec record.RecordSections, 
 			}
 		}
 	}
-	w := newBinWriter(hint)
-	w.putWireError(we)
+	w := NewBinWriter(hint)
+	w.PutWireError(we)
 	if we.Code != WireErrNone {
-		return w.buf
+		return w.Buf
 	}
 	w.putRecordSections(mask, sec)
-	return w.buf
+	return w.Buf
 }
 
 // DecodeLoadSectionsResp decodes a LoadSections response.
 func DecodeLoadSectionsResp(b []byte) (record.RecordSections, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return record.RecordSections{}, err
 	}
 	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
+		if err := r.CheckDone(); err != nil {
 			return record.RecordSections{}, err
 		}
 		return record.RecordSections{}, DecodeWireError(we)
@@ -1824,7 +1825,7 @@ func DecodeLoadSectionsResp(b []byte) (record.RecordSections, error) {
 	if err != nil {
 		return record.RecordSections{}, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return record.RecordSections{}, err
 	}
 	return sec, nil
@@ -1839,23 +1840,23 @@ type SaveStepReq struct {
 // EncodeSaveStepReq encodes SaveStepReq using pure binary framing so large
 // (>256 KiB) item payloads incur zero base64 or JSON re-encoding overhead.
 func EncodeSaveStepReq(req SaveStepReq) []byte {
-	return appendSaveStepReq(nil, req)
+	return AppendSaveStepReq(nil, req)
 }
 
-func appendSaveStepReq(dst []byte, req SaveStepReq) []byte {
-	w := newBinWriterInto(dst, 64+len(req.Req.ItemID)+len(req.Req.Data)+len(req.Req.Tag)+req.Header.Attribution.wireSize())
+func AppendSaveStepReq(dst []byte, req SaveStepReq) []byte {
+	w := newBinWriterInto(dst, 64+len(req.Req.ItemID)+len(req.Req.Data)+len(req.Req.Tag)+req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.Req.ID)
-	w.putString(req.Req.ItemID)
-	w.putBytes(req.Req.Data)
-	w.putInt64(req.Req.MetaSizeDelta)
-	w.putString(req.Req.Tag)
+	w.PutString(req.Req.ItemID)
+	w.PutBytes(req.Req.Data)
+	w.PutInt64(req.Req.MetaSizeDelta)
+	w.PutString(req.Req.Tag)
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeSaveStepReq decodes SaveStepReq.
 func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req SaveStepReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1864,16 +1865,16 @@ func DecodeSaveStepReq(b []byte) (SaveStepReq, error) {
 	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.Req.ItemID, err = r.getString(); err != nil {
+	if req.Req.ItemID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if req.Req.Data, err = r.getBytes(); err != nil {
+	if req.Req.Data, err = r.GetBytes(); err != nil {
 		return req, err
 	}
-	if req.Req.MetaSizeDelta, err = r.getInt64(); err != nil {
+	if req.Req.MetaSizeDelta, err = r.GetInt64(); err != nil {
 		return req, err
 	}
-	if req.Req.Tag, err = r.getString(); err != nil {
+	if req.Req.Tag, err = r.GetString(); err != nil {
 		return req, err
 	}
 	if err := r.finishRecordRequest(&req.Header); err != nil {
@@ -1891,7 +1892,7 @@ type SavePendingReq struct {
 
 // EncodeSavePendingReq encodes SavePendingReq.
 func EncodeSavePendingReq(req SavePendingReq) []byte {
-	w := newBinWriter(64 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.Pending)
@@ -1900,7 +1901,7 @@ func EncodeSavePendingReq(req SavePendingReq) []byte {
 
 // DecodeSavePendingReq decodes SavePendingReq.
 func DecodeSavePendingReq(b []byte) (SavePendingReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req SavePendingReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1927,7 +1928,7 @@ type UpdateMetadataReq struct {
 
 // EncodeUpdateMetadataReq encodes UpdateMetadataReq.
 func EncodeUpdateMetadataReq(req UpdateMetadataReq) []byte {
-	w := newBinWriter(64 + len(req.Patch.Body) + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + len(req.Patch.Body) + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putMetaPatch(req.Patch)
@@ -1936,7 +1937,7 @@ func EncodeUpdateMetadataReq(req UpdateMetadataReq) []byte {
 
 // DecodeUpdateMetadataReq decodes UpdateMetadataReq.
 func DecodeUpdateMetadataReq(b []byte) (UpdateMetadataReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req UpdateMetadataReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1963,16 +1964,16 @@ type IncrementMetadataSizeReq struct {
 
 // EncodeIncrementMetadataSizeReq encodes IncrementMetadataSizeReq.
 func EncodeIncrementMetadataSizeReq(req IncrementMetadataSizeReq) []byte {
-	w := newBinWriter(48 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(48 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
-	w.putInt64(req.Delta)
+	w.PutInt64(req.Delta)
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIncrementMetadataSizeReq decodes IncrementMetadataSizeReq.
 func DecodeIncrementMetadataSizeReq(b []byte) (IncrementMetadataSizeReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req IncrementMetadataSizeReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -1981,7 +1982,7 @@ func DecodeIncrementMetadataSizeReq(b []byte) (IncrementMetadataSizeReq, error) 
 	if req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.Delta, err = r.getInt64(); err != nil {
+	if req.Delta, err = r.GetInt64(); err != nil {
 		return req, err
 	}
 	if err := r.finishRecordRequest(&req.Header); err != nil {
@@ -1999,7 +2000,7 @@ type UpdateStackReq struct {
 
 // EncodeUpdateStackReq encodes UpdateStackReq.
 func EncodeUpdateStackReq(req UpdateStackReq) []byte {
-	w := newBinWriter(64 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.ID)
 	w.putStringSlice(req.Stack)
@@ -2008,7 +2009,7 @@ func EncodeUpdateStackReq(req UpdateStackReq) []byte {
 
 // DecodeUpdateStackReq decodes UpdateStackReq.
 func DecodeUpdateStackReq(b []byte) (UpdateStackReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req UpdateStackReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -2034,20 +2035,20 @@ type DeleteRunReq struct {
 
 // EncodeDeleteRunReq encodes DeleteRunReq.
 func EncodeDeleteRunReq(req DeleteRunReq) []byte {
-	return appendDeleteRunReq(nil, req)
+	return AppendDeleteRunReq(nil, req)
 }
 
-func appendDeleteRunReq(dst []byte, req DeleteRunReq) []byte {
-	w := newBinWriterInto(dst, 44+req.Header.Attribution.wireSize())
+func AppendDeleteRunReq(dst []byte, req DeleteRunReq) []byte {
+	w := newBinWriterInto(dst, 44+req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.Req.ID)
-	w.putBool(req.Req.SkipOutbox)
+	w.PutBool(req.Req.SkipOutbox)
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeDeleteRunReq decodes DeleteRunReq.
 func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req DeleteRunReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -2056,7 +2057,7 @@ func DecodeDeleteRunReq(b []byte) (DeleteRunReq, error) {
 	if req.Req.ID, err = r.getULID(); err != nil {
 		return req, err
 	}
-	if req.Req.SkipOutbox, err = r.getBool(); err != nil {
+	if req.Req.SkipOutbox, err = r.GetBool(); err != nil {
 		return req, err
 	}
 	if err := r.finishRecordRequest(&req.Header); err != nil {
@@ -2092,34 +2093,34 @@ type SubRecordOpResp struct {
 
 // EncodeSubRecordOpReq encodes SubRecordOpReq.
 func EncodeSubRecordOpReq(req SubRecordOpReq) []byte {
-	w := newBinWriter(64 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
-	w.putUint8(uint8(req.SubOp))
+	w.PutUint8(uint8(req.SubOp))
 	w.putULID(req.ID)
 	switch req.SubOp {
 	case SubRecordOpPut:
 		w.putSubRecord(req.Put.Record)
-		w.putInt32(int32(req.Put.MaxCount))
-		w.putInt64(req.Put.MaxAggPayload)
-		w.putUint8(req.Put.OverflowStatus)
-		w.putBool(req.Put.RejectOnOverflow)
+		w.PutInt32(int32(req.Put.MaxCount))
+		w.PutInt64(req.Put.MaxAggPayload)
+		w.PutUint8(req.Put.OverflowStatus)
+		w.PutBool(req.Put.RejectOnOverflow)
 	case SubRecordOpSetStatus:
-		w.putString(req.Key)
-		w.putUint8(req.Status)
-		w.putBool(req.DropPayload)
+		w.PutString(req.Key)
+		w.PutUint8(req.Status)
+		w.PutBool(req.DropPayload)
 	}
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeSubRecordOpReq decodes SubRecordOpReq.
 func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req SubRecordOpReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	op, err := r.getUint8()
+	op, err := r.GetUint8()
 	if err != nil {
 		return req, err
 	}
@@ -2132,28 +2133,28 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 		if req.Put.Record, err = r.getSubRecord(); err != nil {
 			return req, err
 		}
-		maxCount, err := r.getInt32()
+		maxCount, err := r.GetInt32()
 		if err != nil {
 			return req, err
 		}
 		req.Put.MaxCount = int(maxCount)
-		if req.Put.MaxAggPayload, err = r.getInt64(); err != nil {
+		if req.Put.MaxAggPayload, err = r.GetInt64(); err != nil {
 			return req, err
 		}
-		if req.Put.OverflowStatus, err = r.getUint8(); err != nil {
+		if req.Put.OverflowStatus, err = r.GetUint8(); err != nil {
 			return req, err
 		}
-		if req.Put.RejectOnOverflow, err = r.getBool(); err != nil {
+		if req.Put.RejectOnOverflow, err = r.GetBool(); err != nil {
 			return req, err
 		}
 	case SubRecordOpSetStatus:
-		if req.Key, err = r.getString(); err != nil {
+		if req.Key, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.Status, err = r.getUint8(); err != nil {
+		if req.Status, err = r.GetUint8(); err != nil {
 			return req, err
 		}
-		if req.DropPayload, err = r.getBool(); err != nil {
+		if req.DropPayload, err = r.GetBool(); err != nil {
 			return req, err
 		}
 	default:
@@ -2167,26 +2168,26 @@ func DecodeSubRecordOpReq(b []byte) (SubRecordOpReq, error) {
 
 // EncodeSubRecordOpResp encodes SubRecordOpResp.
 func EncodeSubRecordOpResp(resp SubRecordOpResp) []byte {
-	w := newBinWriter(40)
-	w.putWireError(resp.Err)
-	w.putUint8(uint8(resp.SubOp))
-	return w.buf
+	w := NewBinWriter(40)
+	w.PutWireError(resp.Err)
+	w.PutUint8(uint8(resp.SubOp))
+	return w.Buf
 }
 
 // DecodeSubRecordOpResp decodes SubRecordOpResp.
 func DecodeSubRecordOpResp(b []byte) (SubRecordOpResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp SubRecordOpResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
-	op, err := r.getUint8()
+	op, err := r.GetUint8()
 	if err != nil {
 		return resp, err
 	}
 	resp.SubOp = SubRecordSubOp(op)
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -2226,30 +2227,30 @@ type MailboxOpResp struct {
 
 // EncodeMailboxOpReq encodes MailboxOpReq using compact binary framing.
 func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
-	w := newBinWriter(64 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(64 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
-	w.putUint8(uint8(req.SubOp))
+	w.PutUint8(uint8(req.SubOp))
 	w.putULID(req.ID)
 	switch req.SubOp {
 	case MailboxOpSaveItem:
-		w.putString(req.Append.ItemID)
-		w.putString(req.Append.Mailbox)
-		w.putBytes(req.Append.Value)
-		w.putString(req.Append.ItemTag)
-		w.putInt64(int64(req.Append.MaxItems))
-		w.putInt64(int64(req.Append.MaxStateSize))
+		w.PutString(req.Append.ItemID)
+		w.PutString(req.Append.Mailbox)
+		w.PutBytes(req.Append.Value)
+		w.PutString(req.Append.ItemTag)
+		w.PutInt64(int64(req.Append.MaxItems))
+		w.PutInt64(int64(req.Append.MaxStateSize))
 	case MailboxOpRecordWait:
 		w.putMailboxWait(req.Wait)
 	case MailboxOpTimeoutWait:
-		w.putString(req.Mailbox)
-		w.putString(req.WaitID)
-		w.putBytes(req.Data)
+		w.PutString(req.Mailbox)
+		w.PutString(req.WaitID)
+		w.PutBytes(req.Data)
 	case MailboxOpClose:
-		w.putString(req.Closing.ItemID)
-		w.putString(req.Closing.Mailbox)
+		w.PutString(req.Closing.ItemID)
+		w.PutString(req.Closing.Mailbox)
 	case MailboxOpDeleteWait:
-		w.putString(req.Mailbox)
-		w.putString(req.WaitID)
+		w.PutString(req.Mailbox)
+		w.PutString(req.WaitID)
 	default:
 		return nil, fmt.Errorf("%w: unknown mailbox sub-op %d", ErrInvalidMessage, req.SubOp)
 	}
@@ -2258,13 +2259,13 @@ func EncodeMailboxOpReq(req MailboxOpReq) ([]byte, error) {
 
 // DecodeMailboxOpReq decodes MailboxOpReq.
 func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req MailboxOpReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	op, err := r.getUint8()
+	op, err := r.GetUint8()
 	if err != nil {
 		return req, err
 	}
@@ -2274,24 +2275,24 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 	}
 	switch req.SubOp {
 	case MailboxOpSaveItem:
-		if req.Append.ItemID, err = r.getString(); err != nil {
+		if req.Append.ItemID, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.Append.Mailbox, err = r.getString(); err != nil {
+		if req.Append.Mailbox, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.Append.Value, err = r.getBytes(); err != nil {
+		if req.Append.Value, err = r.GetBytes(); err != nil {
 			return req, err
 		}
-		if req.Append.ItemTag, err = r.getString(); err != nil {
+		if req.Append.ItemTag, err = r.GetString(); err != nil {
 			return req, err
 		}
-		mi, err := r.getInt64()
+		mi, err := r.GetInt64()
 		if err != nil {
 			return req, err
 		}
 		req.Append.MaxItems = int(mi)
-		mss, err := r.getInt64()
+		mss, err := r.GetInt64()
 		if err != nil {
 			return req, err
 		}
@@ -2301,27 +2302,27 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 			return req, err
 		}
 	case MailboxOpTimeoutWait:
-		if req.Mailbox, err = r.getString(); err != nil {
+		if req.Mailbox, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.WaitID, err = r.getString(); err != nil {
+		if req.WaitID, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.Data, err = r.getBytes(); err != nil {
+		if req.Data, err = r.GetBytes(); err != nil {
 			return req, err
 		}
 	case MailboxOpClose:
-		if req.Closing.ItemID, err = r.getString(); err != nil {
+		if req.Closing.ItemID, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.Closing.Mailbox, err = r.getString(); err != nil {
+		if req.Closing.Mailbox, err = r.GetString(); err != nil {
 			return req, err
 		}
 	case MailboxOpDeleteWait:
-		if req.Mailbox, err = r.getString(); err != nil {
+		if req.Mailbox, err = r.GetString(); err != nil {
 			return req, err
 		}
-		if req.WaitID, err = r.getString(); err != nil {
+		if req.WaitID, err = r.GetString(); err != nil {
 			return req, err
 		}
 	default:
@@ -2335,30 +2336,30 @@ func DecodeMailboxOpReq(b []byte) (MailboxOpReq, error) {
 
 // EncodeMailboxOpResp encodes MailboxOpResp using compact binary framing.
 func EncodeMailboxOpResp(resp MailboxOpResp) ([]byte, error) {
-	w := newBinWriter(64)
-	w.putWireError(resp.Err)
-	w.putUint8(uint8(resp.SubOp))
+	w := NewBinWriter(64)
+	w.PutWireError(resp.Err)
+	w.PutUint8(uint8(resp.SubOp))
 	if resp.Err.Code == WireErrNone {
 		switch resp.SubOp {
 		case MailboxOpSaveItem, MailboxOpRecordWait, MailboxOpTimeoutWait:
 			w.putMailboxWake(resp.Wake)
 		case MailboxOpClose:
 			w.putMailboxWake(resp.Wake)
-			w.putBool(resp.HasPending)
+			w.PutBool(resp.HasPending)
 		}
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 // DecodeMailboxOpResp decodes MailboxOpResp.
 func DecodeMailboxOpResp(b []byte) (MailboxOpResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp MailboxOpResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
-	op, err := r.getUint8()
+	op, err := r.GetUint8()
 	if err != nil {
 		return resp, err
 	}
@@ -2370,13 +2371,13 @@ func DecodeMailboxOpResp(b []byte) (MailboxOpResp, error) {
 				return resp, err
 			}
 			if resp.SubOp == MailboxOpClose {
-				if resp.HasPending, err = r.getBool(); err != nil {
+				if resp.HasPending, err = r.GetBool(); err != nil {
 					return resp, err
 				}
 			}
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -2417,25 +2418,25 @@ type FinalizationClaimResp struct {
 
 // EncodeFinalizationClaimReq encodes FinalizationClaimReq.
 func EncodeFinalizationClaimReq(req FinalizationClaimReq) ([]byte, error) {
-	w := newBinWriter(96 + req.Header.Attribution.wireSize())
+	w := NewBinWriter(96 + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
-	w.putUint8(uint8(req.SubOp))
+	w.PutUint8(uint8(req.SubOp))
 	w.putULID(req.RouteID)
 	w.putKey128(req.Key)
-	w.putUint64(req.HandleID)
-	w.putInt64(req.TTLMS)
+	w.PutUint64(req.HandleID)
+	w.PutInt64(req.TTLMS)
 	return w.finishRecordRequest(req.Header.Attribution), nil
 }
 
 // DecodeFinalizationClaimReq decodes FinalizationClaimReq.
 func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req FinalizationClaimReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	op, err := r.getUint8()
+	op, err := r.GetUint8()
 	if err != nil {
 		return req, err
 	}
@@ -2446,11 +2447,11 @@ func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
 	if req.Key, err = r.getKey128(); err != nil {
 		return req, err
 	}
-	if req.HandleID, err = r.getUint64(); err != nil {
+	if req.HandleID, err = r.GetUint64(); err != nil {
 		return req, err
 	}
-	if r.remaining() > 0 {
-		if req.TTLMS, err = r.getInt64(); err != nil {
+	if r.Remaining() > 0 {
+		if req.TTLMS, err = r.GetInt64(); err != nil {
 			return req, err
 		}
 	}
@@ -2462,34 +2463,34 @@ func DecodeFinalizationClaimReq(b []byte) (FinalizationClaimReq, error) {
 
 // EncodeFinalizationClaimResp encodes FinalizationClaimResp.
 func EncodeFinalizationClaimResp(resp FinalizationClaimResp) []byte {
-	w := newBinWriter(48)
-	w.putWireError(resp.Err)
-	w.putBool(resp.Claimed)
-	w.putUint64(resp.HandleID)
-	w.putInt64(resp.ExpiresAtMS)
-	return w.buf
+	w := NewBinWriter(48)
+	w.PutWireError(resp.Err)
+	w.PutBool(resp.Claimed)
+	w.PutUint64(resp.HandleID)
+	w.PutInt64(resp.ExpiresAtMS)
+	return w.Buf
 }
 
 // DecodeFinalizationClaimResp decodes FinalizationClaimResp.
 func DecodeFinalizationClaimResp(b []byte) (FinalizationClaimResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp FinalizationClaimResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
-	if resp.Claimed, err = r.getBool(); err != nil {
+	if resp.Claimed, err = r.GetBool(); err != nil {
 		return resp, err
 	}
-	if resp.HandleID, err = r.getUint64(); err != nil {
+	if resp.HandleID, err = r.GetUint64(); err != nil {
 		return resp, err
 	}
-	if r.remaining() > 0 {
-		if resp.ExpiresAtMS, err = r.getInt64(); err != nil {
+	if r.Remaining() > 0 {
+		if resp.ExpiresAtMS, err = r.GetInt64(); err != nil {
 			return resp, err
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -2512,26 +2513,26 @@ type IdemClaimResp struct {
 
 // EncodeIdemClaimReq encodes IdemClaimReq.
 func EncodeIdemClaimReq(req IdemClaimReq) []byte {
-	w := newBinWriter(56 + len(req.AccountID) + len(req.IdemKey) + req.Header.Attribution.wireSize())
+	w := NewBinWriter(56 + len(req.AccountID) + len(req.IdemKey) + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
-	w.putString(req.AccountID)
-	w.putString(req.IdemKey)
+	w.PutString(req.AccountID)
+	w.PutString(req.IdemKey)
 	w.putULID(req.RunID)
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIdemClaimReq decodes IdemClaimReq.
 func DecodeIdemClaimReq(b []byte) (IdemClaimReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req IdemClaimReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.AccountID, err = r.getString(); err != nil {
+	if req.AccountID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if req.IdemKey, err = r.getString(); err != nil {
+	if req.IdemKey, err = r.GetString(); err != nil {
 		return req, err
 	}
 	if req.RunID, err = r.getULID(); err != nil {
@@ -2545,30 +2546,30 @@ func DecodeIdemClaimReq(b []byte) (IdemClaimReq, error) {
 
 // EncodeIdemClaimResp encodes IdemClaimResp.
 func EncodeIdemClaimResp(resp IdemClaimResp) []byte {
-	w := newBinWriter(40)
-	w.putWireError(resp.Err)
+	w := NewBinWriter(40)
+	w.PutWireError(resp.Err)
 	w.putULID(resp.RunID)
-	w.putUint8(uint8(resp.Status))
-	return w.buf
+	w.PutUint8(uint8(resp.Status))
+	return w.Buf
 }
 
 // DecodeIdemClaimResp decodes IdemClaimResp.
 func DecodeIdemClaimResp(b []byte) (IdemClaimResp, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var resp IdemClaimResp
 	var err error
-	if resp.Err, err = r.getWireError(); err != nil {
+	if resp.Err, err = r.GetWireError(); err != nil {
 		return resp, err
 	}
 	if resp.RunID, err = r.getULID(); err != nil {
 		return resp, err
 	}
-	st, err := r.getUint8()
+	st, err := r.GetUint8()
 	if err != nil {
 		return resp, err
 	}
 	resp.Status = IdemClaimStatus(st)
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -2585,18 +2586,18 @@ type IdemLookupReq struct {
 
 // EncodeIdemLookupReq encodes IdemLookupReq.
 func EncodeIdemLookupReq(req IdemLookupReq) []byte {
-	w := newBinWriter(80 + len(req.Namespace) + len(req.Key) + req.Header.Attribution.wireSize())
+	w := NewBinWriter(80 + len(req.Namespace) + len(req.Key) + req.Header.Attribution.WireSize())
 	w.putClientHeader(req.Header)
 	w.putULID(req.RouteID)
 	w.putKey128(req.LocalKey)
-	w.putString(req.Namespace)
-	w.putString(req.Key)
+	w.PutString(req.Namespace)
+	w.PutString(req.Key)
 	return w.finishRecordRequest(req.Header.Attribution)
 }
 
 // DecodeIdemLookupReq decodes IdemLookupReq.
 func DecodeIdemLookupReq(b []byte) (IdemLookupReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req IdemLookupReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
@@ -2608,10 +2609,10 @@ func DecodeIdemLookupReq(b []byte) (IdemLookupReq, error) {
 	if req.LocalKey, err = r.getKey128(); err != nil {
 		return req, err
 	}
-	if req.Namespace, err = r.getString(); err != nil {
+	if req.Namespace, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if req.Key, err = r.getString(); err != nil {
+	if req.Key, err = r.GetString(); err != nil {
 		return req, err
 	}
 	if err := r.finishRecordRequest(&req.Header); err != nil {
@@ -2644,33 +2645,33 @@ type ReportResp struct {
 
 // EncodeReportResp encodes ReportResp.
 func EncodeReportResp(reply ReportReply, err error) ([]byte, error) {
-	w := newBinWriter(128)
+	w := NewBinWriter(128)
 	we := EncodeWireError(err)
-	w.putWireError(we)
+	w.PutWireError(we)
 	if we.Code == WireErrNone {
 		raw, err := json.Marshal(reply)
 		if err != nil {
 			return nil, err
 		}
-		w.putBytes(raw)
+		w.PutBytes(raw)
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 // DecodeReportResp decodes ReportResp.
 func DecodeReportResp(b []byte) (ReportReply, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return ReportReply{}, err
 	}
 	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
+		if err := r.CheckDone(); err != nil {
 			return ReportReply{}, err
 		}
 		return ReportReply{}, DecodeWireError(we)
 	}
-	raw, err := r.getBytes()
+	raw, err := r.GetBytes()
 	if err != nil {
 		return ReportReply{}, err
 	}
@@ -2683,27 +2684,27 @@ func DecodeReportResp(b []byte) (ReportReply, error) {
 			reply.Table.Normalize()
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return ReportReply{}, err
 	}
 	return reply, nil
 }
 
 // EncodeProposeReq encodes a Table Command for MsgProposeReq.
-func EncodeProposeReq(cmd Command) ([]byte, error) {
-	return EncodeCommand(cmd)
+func EncodeProposeReq(cmd topology.Command) ([]byte, error) {
+	return topology.EncodeCommand(cmd)
 }
 
 // DecodeProposeReq decodes a Table Command from MsgProposeReq.
-func DecodeProposeReq(b []byte) (Command, error) {
-	return DecodeCommand(b)
+func DecodeProposeReq(b []byte) (topology.Command, error) {
+	return topology.DecodeCommand(b)
 }
 
 // EncodeProposeResp encodes a proposed Table result or error for MsgProposeResp.
-func EncodeProposeResp(tbl *Table, err error) ([]byte, error) {
-	w := newBinWriter(128)
+func EncodeProposeResp(tbl *topology.Table, err error) ([]byte, error) {
+	w := NewBinWriter(128)
 	we := EncodeWireError(err)
-	w.putWireError(we)
+	w.PutWireError(we)
 	if we.Code == WireErrNone {
 		var raw []byte
 		if tbl != nil {
@@ -2713,35 +2714,35 @@ func EncodeProposeResp(tbl *Table, err error) ([]byte, error) {
 				return nil, mErr
 			}
 		}
-		w.putBytes(raw)
+		w.PutBytes(raw)
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 // DecodeProposeResp decodes MsgProposeResp.
-func DecodeProposeResp(b []byte) (*Table, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+func DecodeProposeResp(b []byte) (*topology.Table, error) {
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return nil, err
 	}
 	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
+		if err := r.CheckDone(); err != nil {
 			return nil, err
 		}
 		return nil, DecodeWireError(we)
 	}
-	raw, err := r.getBytes()
+	raw, err := r.GetBytes()
 	if err != nil {
 		return nil, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return nil, err
 	}
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	return DecodeTable(raw)
+	return topology.DecodeTable(raw)
 }
 
 // GetTableReq requests the latest routing table known to a node or coordinator.
@@ -2756,7 +2757,7 @@ type GetTableReq struct {
 // GetTableResp carries the routing table and current coordinator leader address.
 type GetTableResp struct {
 	Err        WireError
-	Table      *Table
+	Table      *topology.Table
 	LeaderAddr string
 }
 
@@ -2764,14 +2765,14 @@ type GetTableResp struct {
 // legacy 8-byte encoding; linearizable requests append a 1-byte flag (1).
 func EncodeGetTableReq(req GetTableReq) []byte {
 	if req.Linearizable {
-		w := newBinWriter(9)
-		w.putUint64(req.KnownVersion)
-		w.putUint8(1)
-		return w.buf
+		w := NewBinWriter(9)
+		w.PutUint64(req.KnownVersion)
+		w.PutUint8(1)
+		return w.Buf
 	}
-	w := newBinWriter(8)
-	w.putUint64(req.KnownVersion)
-	return w.buf
+	w := NewBinWriter(8)
+	w.PutUint64(req.KnownVersion)
+	return w.Buf
 }
 
 // DecodeGetTableReq decodes GetTableReq, supporting legacy empty/8-byte cached
@@ -2786,14 +2787,14 @@ func DecodeGetTableReq(b []byte) (GetTableReq, error) {
 		}
 		return GetTableReq{Linearizable: b[0] == 1}, nil
 	}
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req GetTableReq
 	var err error
-	if req.KnownVersion, err = r.getUint64(); err != nil {
+	if req.KnownVersion, err = r.GetUint64(); err != nil {
 		return req, err
 	}
-	if r.remaining() == 1 {
-		flag, err := r.getUint8()
+	if r.Remaining() == 1 {
+		flag, err := r.GetUint8()
 		if err != nil {
 			return req, err
 		}
@@ -2802,18 +2803,18 @@ func DecodeGetTableReq(b []byte) (GetTableReq, error) {
 		}
 		req.Linearizable = flag == 1
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
 }
 
 // EncodeGetTableResp encodes GetTableResp.
-func EncodeGetTableResp(tbl *Table, leaderAddr string, err error) ([]byte, error) {
-	w := newBinWriter(128)
+func EncodeGetTableResp(tbl *topology.Table, leaderAddr string, err error) ([]byte, error) {
+	w := NewBinWriter(128)
 	we := EncodeWireError(err)
-	w.putWireError(we)
-	w.putString(leaderAddr)
+	w.PutWireError(we)
+	w.PutString(leaderAddr)
 	if we.Code == WireErrNone {
 		var raw []byte
 		if tbl != nil {
@@ -2823,39 +2824,39 @@ func EncodeGetTableResp(tbl *Table, leaderAddr string, err error) ([]byte, error
 				return nil, mErr
 			}
 		}
-		w.putBytes(raw)
+		w.PutBytes(raw)
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 // DecodeGetTableResp decodes GetTableResp.
-func DecodeGetTableResp(b []byte) (*Table, string, error) {
-	r := newBinReader(b)
-	we, err := r.getWireError()
+func DecodeGetTableResp(b []byte) (*topology.Table, string, error) {
+	r := NewBinReader(b)
+	we, err := r.GetWireError()
 	if err != nil {
 		return nil, "", err
 	}
-	leaderAddr, err := r.getString()
+	leaderAddr, err := r.GetString()
 	if err != nil {
 		return nil, "", err
 	}
 	if we.Code != WireErrNone {
-		if err := r.checkDone(); err != nil {
+		if err := r.CheckDone(); err != nil {
 			return nil, leaderAddr, err
 		}
 		return nil, leaderAddr, DecodeWireError(we)
 	}
-	raw, err := r.getBytes()
+	raw, err := r.GetBytes()
 	if err != nil {
 		return nil, leaderAddr, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return nil, leaderAddr, err
 	}
 	if len(raw) == 0 {
 		return nil, leaderAddr, nil
 	}
-	tbl, err := DecodeTable(raw)
+	tbl, err := topology.DecodeTable(raw)
 	if err != nil {
 		return nil, leaderAddr, err
 	}
@@ -2871,36 +2872,36 @@ type WatchTableReq struct {
 
 // EncodeWatchTableReq encodes WatchTableReq.
 func EncodeWatchTableReq(req WatchTableReq) []byte {
-	w := newBinWriter(16)
-	w.putUint64(req.AfterVersion)
-	w.putInt64(req.TimeoutMS)
-	return w.buf
+	w := NewBinWriter(16)
+	w.PutUint64(req.AfterVersion)
+	w.PutInt64(req.TimeoutMS)
+	return w.Buf
 }
 
 // DecodeWatchTableReq decodes WatchTableReq.
 func DecodeWatchTableReq(b []byte) (WatchTableReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req WatchTableReq
 	var err error
-	if req.AfterVersion, err = r.getUint64(); err != nil {
+	if req.AfterVersion, err = r.GetUint64(); err != nil {
 		return req, err
 	}
-	if req.TimeoutMS, err = r.getInt64(); err != nil {
+	if req.TimeoutMS, err = r.GetInt64(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
 }
 
 // EncodeWatchTableResp encodes a table watch response.
-func EncodeWatchTableResp(tbl *Table, leaderAddr string, err error) ([]byte, error) {
+func EncodeWatchTableResp(tbl *topology.Table, leaderAddr string, err error) ([]byte, error) {
 	return EncodeGetTableResp(tbl, leaderAddr, err)
 }
 
 // DecodeWatchTableResp decodes a table watch response.
-func DecodeWatchTableResp(b []byte) (*Table, string, error) {
+func DecodeWatchTableResp(b []byte) (*topology.Table, string, error) {
 	return DecodeGetTableResp(b)
 }
 
@@ -2909,51 +2910,51 @@ func DecodeWatchTableResp(b []byte) (*Table, string, error) {
 // AdminAddEpochReq schedules a new placement epoch starting at StartMS.
 type AdminAddEpochReq struct {
 	StartMS int64
-	Shards  []WeightedShard
+	Shards  []topology.WeightedShard
 }
 
 // EncodeAdminAddEpochReq encodes AdminAddEpochReq.
 func EncodeAdminAddEpochReq(req AdminAddEpochReq) []byte {
-	w := newBinWriter(16 + len(req.Shards)*8)
-	w.putInt64(req.StartMS)
-	w.putUint32(uint32(len(req.Shards)))
+	w := NewBinWriter(16 + len(req.Shards)*8)
+	w.PutInt64(req.StartMS)
+	w.PutUint32(uint32(len(req.Shards)))
 	for _, ws := range req.Shards {
-		w.putUint32(ws.ShardID)
-		w.putUint32(ws.Weight)
+		w.PutUint32(ws.ShardID)
+		w.PutUint32(ws.Weight)
 	}
-	return w.buf
+	return w.Buf
 }
 
 // DecodeAdminAddEpochReq decodes AdminAddEpochReq.
 func DecodeAdminAddEpochReq(b []byte) (AdminAddEpochReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminAddEpochReq
 	var err error
-	if req.StartMS, err = r.getInt64(); err != nil {
+	if req.StartMS, err = r.GetInt64(); err != nil {
 		return req, err
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return req, err
 	}
-	if uint64(n) > uint64(r.remaining()/8+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/8+1) || n > math.MaxInt32 {
 		return req, fmt.Errorf("%w: implausible epoch shard count %d", ErrInvalidMessage, n)
 	}
 	if n > 0 {
-		req.Shards = make([]WeightedShard, n)
+		req.Shards = make([]topology.WeightedShard, n)
 		for i := range n {
-			sid, err := r.getUint32()
+			sid, err := r.GetUint32()
 			if err != nil {
 				return req, err
 			}
-			wt, err := r.getUint32()
+			wt, err := r.GetUint32()
 			if err != nil {
 				return req, err
 			}
-			req.Shards[i] = WeightedShard{ShardID: sid, Weight: wt}
+			req.Shards[i] = topology.WeightedShard{ShardID: sid, Weight: wt}
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2961,24 +2962,24 @@ func DecodeAdminAddEpochReq(b []byte) (AdminAddEpochReq, error) {
 
 // EncodeAdminTransferPrimaryReq encodes AdminTransferPrimaryReq.
 func EncodeAdminTransferPrimaryReq(req AdminTransferPrimaryReq) []byte {
-	w := newBinWriter(12 + len(req.ToNodeID))
-	w.putUint32(req.ShardID)
-	w.putString(req.ToNodeID)
-	return w.buf
+	w := NewBinWriter(12 + len(req.ToNodeID))
+	w.PutUint32(req.ShardID)
+	w.PutString(req.ToNodeID)
+	return w.Buf
 }
 
 // DecodeAdminTransferPrimaryReq decodes AdminTransferPrimaryReq.
 func DecodeAdminTransferPrimaryReq(b []byte) (AdminTransferPrimaryReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminTransferPrimaryReq
 	var err error
-	if req.ShardID, err = r.getUint32(); err != nil {
+	if req.ShardID, err = r.GetUint32(); err != nil {
 		return req, err
 	}
-	if req.ToNodeID, err = r.getString(); err != nil {
+	if req.ToNodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -2986,28 +2987,28 @@ func DecodeAdminTransferPrimaryReq(b []byte) (AdminTransferPrimaryReq, error) {
 
 // EncodeAdminMoveShardReq encodes AdminMoveShardReq.
 func EncodeAdminMoveShardReq(req AdminMoveShardReq) []byte {
-	w := newBinWriter(16 + len(req.FromNodeID) + len(req.ToNodeID))
-	w.putUint32(req.ShardID)
-	w.putString(req.FromNodeID)
-	w.putString(req.ToNodeID)
-	return w.buf
+	w := NewBinWriter(16 + len(req.FromNodeID) + len(req.ToNodeID))
+	w.PutUint32(req.ShardID)
+	w.PutString(req.FromNodeID)
+	w.PutString(req.ToNodeID)
+	return w.Buf
 }
 
 // DecodeAdminMoveShardReq decodes AdminMoveShardReq.
 func DecodeAdminMoveShardReq(b []byte) (AdminMoveShardReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminMoveShardReq
 	var err error
-	if req.ShardID, err = r.getUint32(); err != nil {
+	if req.ShardID, err = r.GetUint32(); err != nil {
 		return req, err
 	}
-	if req.FromNodeID, err = r.getString(); err != nil {
+	if req.FromNodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if req.ToNodeID, err = r.getString(); err != nil {
+	if req.ToNodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -3015,24 +3016,24 @@ func DecodeAdminMoveShardReq(b []byte) (AdminMoveShardReq, error) {
 
 // EncodeAdminDrainNodeReq encodes AdminDrainNodeReq.
 func EncodeAdminDrainNodeReq(req AdminDrainNodeReq) []byte {
-	w := newBinWriter(12 + len(req.NodeID))
-	w.putString(req.NodeID)
-	w.putBool(req.Drain)
-	return w.buf
+	w := NewBinWriter(12 + len(req.NodeID))
+	w.PutString(req.NodeID)
+	w.PutBool(req.Drain)
+	return w.Buf
 }
 
 // DecodeAdminDrainNodeReq decodes AdminDrainNodeReq.
 func DecodeAdminDrainNodeReq(b []byte) (AdminDrainNodeReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminDrainNodeReq
 	var err error
-	if req.NodeID, err = r.getString(); err != nil {
+	if req.NodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if req.Drain, err = r.getBool(); err != nil {
+	if req.Drain, err = r.GetBool(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -3040,24 +3041,24 @@ func DecodeAdminDrainNodeReq(b []byte) (AdminDrainNodeReq, error) {
 
 // EncodeAdminForceRemoveMemberReq encodes AdminForceRemoveMemberReq.
 func EncodeAdminForceRemoveMemberReq(req AdminForceRemoveMemberReq) []byte {
-	w := newBinWriter(12 + len(req.NodeID))
-	w.putUint32(req.ShardID)
-	w.putString(req.NodeID)
-	return w.buf
+	w := NewBinWriter(12 + len(req.NodeID))
+	w.PutUint32(req.ShardID)
+	w.PutString(req.NodeID)
+	return w.Buf
 }
 
 // DecodeAdminForceRemoveMemberReq decodes AdminForceRemoveMemberReq.
 func DecodeAdminForceRemoveMemberReq(b []byte) (AdminForceRemoveMemberReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminForceRemoveMemberReq
 	var err error
-	if req.ShardID, err = r.getUint32(); err != nil {
+	if req.ShardID, err = r.GetUint32(); err != nil {
 		return req, err
 	}
-	if req.NodeID, err = r.getString(); err != nil {
+	if req.NodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -3065,30 +3066,30 @@ func DecodeAdminForceRemoveMemberReq(b []byte) (AdminForceRemoveMemberReq, error
 
 // EncodeAdminForceElectReq encodes AdminForceElectReq.
 func EncodeAdminForceElectReq(req AdminForceElectReq) []byte {
-	w := newBinWriter(13 + len(req.CandidateNodeID))
-	w.putUint32(req.ShardID)
-	w.putString(req.CandidateNodeID)
-	w.putBool(req.AllowDataLoss)
-	return w.buf
+	w := NewBinWriter(13 + len(req.CandidateNodeID))
+	w.PutUint32(req.ShardID)
+	w.PutString(req.CandidateNodeID)
+	w.PutBool(req.AllowDataLoss)
+	return w.Buf
 }
 
 // DecodeAdminForceElectReq decodes AdminForceElectReq.
 func DecodeAdminForceElectReq(b []byte) (AdminForceElectReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminForceElectReq
 	var err error
-	if req.ShardID, err = r.getUint32(); err != nil {
+	if req.ShardID, err = r.GetUint32(); err != nil {
 		return req, err
 	}
-	if req.CandidateNodeID, err = r.getString(); err != nil {
+	if req.CandidateNodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if r.remaining() > 0 {
-		if req.AllowDataLoss, err = r.getBool(); err != nil {
+	if r.Remaining() > 0 {
+		if req.AllowDataLoss, err = r.GetBool(); err != nil {
 			return req, err
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -3096,20 +3097,20 @@ func DecodeAdminForceElectReq(b []byte) (AdminForceElectReq, error) {
 
 // EncodeAdminRemoveNodeReq encodes AdminRemoveNodeReq.
 func EncodeAdminRemoveNodeReq(req AdminRemoveNodeReq) []byte {
-	w := newBinWriter(8 + len(req.NodeID))
-	w.putString(req.NodeID)
-	return w.buf
+	w := NewBinWriter(8 + len(req.NodeID))
+	w.PutString(req.NodeID)
+	return w.Buf
 }
 
 // DecodeAdminRemoveNodeReq decodes AdminRemoveNodeReq.
 func DecodeAdminRemoveNodeReq(b []byte) (AdminRemoveNodeReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminRemoveNodeReq
 	var err error
-	if req.NodeID, err = r.getString(); err != nil {
+	if req.NodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -3117,20 +3118,20 @@ func DecodeAdminRemoveNodeReq(b []byte) (AdminRemoveNodeReq, error) {
 
 // EncodeAdminClearNodeDegradedReq encodes AdminClearNodeDegradedReq.
 func EncodeAdminClearNodeDegradedReq(req AdminClearNodeDegradedReq) []byte {
-	w := newBinWriter(8 + len(req.NodeID))
-	w.putString(req.NodeID)
-	return w.buf
+	w := NewBinWriter(8 + len(req.NodeID))
+	w.PutString(req.NodeID)
+	return w.Buf
 }
 
 // DecodeAdminClearNodeDegradedReq decodes AdminClearNodeDegradedReq.
 func DecodeAdminClearNodeDegradedReq(b []byte) (AdminClearNodeDegradedReq, error) {
-	r := newBinReader(b)
+	r := NewBinReader(b)
 	var req AdminClearNodeDegradedReq
 	var err error
-	if req.NodeID, err = r.getString(); err != nil {
+	if req.NodeID, err = r.GetString(); err != nil {
 		return req, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return req, err
 	}
 	return req, nil

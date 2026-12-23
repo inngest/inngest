@@ -104,7 +104,6 @@ const (
 	minSlowLatencySamples         = 2
 
 	replBatchHeaderBytes       = 72
-	replRecordHeaderBytes      = 33
 	maxTruncateAttempts        = 4
 	slowFollowerNotifyCooldown = 100 * time.Millisecond
 

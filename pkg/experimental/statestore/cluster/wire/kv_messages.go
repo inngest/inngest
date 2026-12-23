@@ -1,9 +1,22 @@
-package cluster
+package wire
 
 import (
+	"errors"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+)
+
+var (
+	// ErrKVBulkReadLimit is returned when a KV shard's per-shard concurrent bulk
+	// read semaphore is saturated. Excess reads are shed without blocking so one
+	// stalled shard cannot exhaust node-wide bulk transport slots; callers and
+	// clients may safely retry with backoff.
+	ErrKVBulkReadLimit = errors.New("cluster: kv concurrent bulk read limit exceeded")
+
+	// ErrNotFenced is returned when a truncate operation is called on a shard
+	// whose primary writes are not fenced.
+	ErrNotFenced = errors.New("cluster: kv shard must be fenced before truncate")
 )
 
 const (

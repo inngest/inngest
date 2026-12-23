@@ -1,9 +1,10 @@
-package cluster
+package wire
 
 import (
 	"errors"
 	"math"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
@@ -61,10 +62,10 @@ var (
 	}
 
 	// ErrPartNotFound is returned when a group does not host the requested
-	// logical partition. Wraps ErrPartitionNotFound.
+	// logical partition. Wraps topology.ErrPartitionNotFound.
 	ErrPartNotFound error = &wireWrappedError{
 		msg:      "cluster: partition not found on group",
-		sentinel: ErrPartitionNotFound,
+		sentinel: topology.ErrPartitionNotFound,
 	}
 
 	// ErrPartSeqGap is returned when streamed tail batches are non-contiguous,
@@ -133,7 +134,7 @@ func EncodePartError(err error) PartWireError {
 		return PartWireError{Code: PartErrStaleEpoch, Msg: err.Error()}
 	case errors.Is(err, ErrPartFutureEpoch) || errors.Is(err, partition.ErrFutureOwnershipEpoch):
 		return PartWireError{Code: PartErrFutureEpoch, Msg: err.Error()}
-	case errors.Is(err, ErrPartNotFound) || errors.Is(err, ErrPartitionNotFound):
+	case errors.Is(err, ErrPartNotFound) || errors.Is(err, topology.ErrPartitionNotFound):
 		return PartWireError{Code: PartErrNotFound, Msg: err.Error()}
 	case errors.Is(err, ErrPartSeqGap) || errors.Is(err, partition.ErrNonContiguousSeq):
 		return PartWireError{Code: PartErrSeqGap, Msg: err.Error()}

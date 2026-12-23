@@ -584,22 +584,22 @@ func pwriteAllFile(f sys.File, data []byte, off int64) error {
 func encodeIdemDiskSnapshot(term, snapLSN, prefixHash uint64, items []idemSnapItem) []byte {
 	sortIdemSnapItems(items)
 	w := newBinWriter(40 + len(items)*64)
-	w.putUint32(idemDiskSnapMagic)
-	w.putUint8(idemDiskSnapVersion)
-	w.putUint64(term)
-	w.putUint64(snapLSN)
-	w.putUint64(prefixHash)
-	w.putUint32(uint32(len(items)))
+	w.PutUint32(idemDiskSnapMagic)
+	w.PutUint8(idemDiskSnapVersion)
+	w.PutUint64(term)
+	w.PutUint64(snapLSN)
+	w.PutUint64(prefixHash)
+	w.PutUint32(uint32(len(items)))
 	for _, it := range items {
-		w.putString(it.mk.accountID)
-		w.putString(it.mk.key)
-		w.buf = append(w.buf, it.ent.runID[:]...)
-		w.putInt64(it.ent.expiresAtMS)
-		w.putBool(it.ent.tombstoned)
+		w.PutString(it.mk.accountID)
+		w.PutString(it.mk.key)
+		w.Buf = append(w.Buf, it.ent.runID[:]...)
+		w.PutInt64(it.ent.expiresAtMS)
+		w.PutBool(it.ent.tombstoned)
 	}
-	checksum := crc32.Checksum(w.buf, idemSnapCRC32Table)
-	w.putUint32(checksum)
-	return w.buf
+	checksum := crc32.Checksum(w.Buf, idemSnapCRC32Table)
+	w.PutUint32(checksum)
+	return w.Buf
 }
 
 func decodeIdemDiskSnapshot(buf []byte, filename string) (term, snapLSN, prefixHash uint64, items []idemSnapItem, err error) {
@@ -615,57 +615,57 @@ func decodeIdemDiskSnapshot(buf []byte, filename string) (term, snapLSN, prefixH
 	}
 
 	r := newBinReader(body)
-	magic, err := r.getUint32()
+	magic, err := r.GetUint32()
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
 	if magic != idemDiskSnapMagic {
 		return 0, 0, 0, nil, fmt.Errorf("%w: bad %s magic 0x%x", ErrInvalidMessage, filename, magic)
 	}
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
 	if ver != idemDiskSnapVersion {
 		return 0, 0, 0, nil, fmt.Errorf("%w: unsupported %s version %d", ErrInvalidMessage, filename, ver)
 	}
-	if term, err = r.getUint64(); err != nil {
+	if term, err = r.GetUint64(); err != nil {
 		return 0, 0, 0, nil, err
 	}
-	if snapLSN, err = r.getUint64(); err != nil {
+	if snapLSN, err = r.GetUint64(); err != nil {
 		return 0, 0, 0, nil, err
 	}
-	if prefixHash, err = r.getUint64(); err != nil {
+	if prefixHash, err = r.GetUint64(); err != nil {
 		return 0, 0, 0, nil, err
 	}
-	count, err := r.getUint32()
+	count, err := r.GetUint32()
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
-		return 0, 0, 0, nil, fmt.Errorf("%w: implausible %s entry count %d (remaining=%d)", ErrInvalidMessage, filename, count, r.remaining())
+	if uint64(count) > uint64(r.Remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
+		return 0, 0, 0, nil, fmt.Errorf("%w: implausible %s entry count %d (remaining=%d)", ErrInvalidMessage, filename, count, r.Remaining())
 	}
 	items = make([]idemSnapItem, 0, count)
 	for range count {
-		acct, err := r.getString()
+		acct, err := r.GetString()
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		key, err := r.getString()
+		key, err := r.GetString()
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		if r.remaining() < 16 {
+		if r.Remaining() < 16 {
 			return 0, 0, 0, nil, fmt.Errorf("%w: truncated runID in %s", ErrInvalidMessage, filename)
 		}
 		var runID ulid.ULID
-		copy(runID[:], r.b[r.off:r.off+16])
-		r.off += 16
-		expMS, err := r.getInt64()
+		copy(runID[:], r.B[r.Off:r.Off+16])
+		r.Off += 16
+		expMS, err := r.GetInt64()
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		tomb, err := r.getBool()
+		tomb, err := r.GetBool()
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
@@ -678,7 +678,7 @@ func decodeIdemDiskSnapshot(buf []byte, filename string) (term, snapLSN, prefixH
 			},
 		})
 	}
-	if err := r.checkExact(); err != nil {
+	if err := r.CheckExact(); err != nil {
 		return 0, 0, 0, nil, err
 	}
 	return term, snapLSN, prefixHash, items, nil

@@ -265,17 +265,17 @@ func TestIdemStoreDoubleCrashCrossFileLifecycleFuzz(t *testing.T) {
 				}
 				sortIdemSnapItems(items)
 				bw := newBinWriter(16 + len(items)*48)
-				bw.putUint32(idemSnapMagic)
-				bw.putUint8(idemSnapVersion)
-				bw.putUint32(uint32(len(items)))
+				bw.PutUint32(idemSnapMagic)
+				bw.PutUint8(idemSnapVersion)
+				bw.PutUint32(uint32(len(items)))
 				for _, it := range items {
-					bw.putString(it.mk.accountID)
-					bw.putString(it.mk.key)
-					bw.buf = append(bw.buf, it.ent.runID[:]...)
-					bw.putInt64(it.ent.expiresAtMS)
-					bw.putBool(it.ent.tombstoned)
+					bw.PutString(it.mk.accountID)
+					bw.PutString(it.mk.key)
+					bw.Buf = append(bw.Buf, it.ent.runID[:]...)
+					bw.PutInt64(it.ent.expiresAtMS)
+					bw.PutBool(it.ent.tombstoned)
 				}
-				return bw.buf
+				return bw.Buf
 			}
 
 			openStore := func() (*IdemStore, *wal.NodeWALCoordinator, *wal.WAL) {

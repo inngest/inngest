@@ -29,17 +29,6 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// IdemClaimStatus reports the outcome of a Claim or Lookup against an
-// IdemStore.
-type IdemClaimStatus uint8
-
-const (
-	IdemClaimNotFound  IdemClaimStatus = 0
-	IdemClaimCreated   IdemClaimStatus = 1
-	IdemClaimExists    IdemClaimStatus = 2
-	IdemClaimTombstone IdemClaimStatus = 3
-)
-
 const (
 	followerExpiryGrace = time.Hour
 	idemStripeCount     = 16
@@ -55,15 +44,7 @@ const (
 	idemSnapMinItemBytes        = 4 + 4 + 16 + 8 + 1 // acct len + key len + runID + expiresAtMS + tombstoned
 )
 
-var (
-	idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
-
-	// ErrIdemOverlayFull is returned by foreground Claim calls when a
-	// Pebble-backed IdemStore's in-memory write overlay reaches its hard item
-	// cap (e.g. while Pebble flushing is stalled) so Go heap growth remains
-	// strictly bounded.
-	ErrIdemOverlayFull = errors.New("cluster: idem overlay full")
-)
+var idemSnapCRC32Table = crc32.MakeTable(crc32.Castagnoli)
 
 // IdemStoreConfig configures an IdemStore backing one ShardKindIdem shard.
 type IdemStoreConfig struct {
@@ -2590,8 +2571,8 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 
 	cutoffMS := s.sweepCutoffMS()
 	w := newBinWriter(256)
-	w.putUint32(idemSnapMagic)
-	w.putUint8(idemSnapVersion)
+	w.PutUint32(idemSnapMagic)
+	w.PutUint8(idemSnapVersion)
 
 	var (
 		items       []idemSnapItem
@@ -2624,15 +2605,15 @@ func (s *IdemStore) SnapshotUpToWithLSN(minCommittedLSN uint64) ([]byte, uint64,
 	}
 
 	sortIdemSnapItems(items)
-	w.putUint32(uint32(len(items)))
+	w.PutUint32(uint32(len(items)))
 	for _, it := range items {
-		w.putString(it.mk.accountID)
-		w.putString(it.mk.key)
-		w.buf = append(w.buf, it.ent.runID[:]...)
-		w.putInt64(it.ent.expiresAtMS)
-		w.putBool(it.ent.tombstoned)
+		w.PutString(it.mk.accountID)
+		w.PutString(it.mk.key)
+		w.Buf = append(w.Buf, it.ent.runID[:]...)
+		w.PutInt64(it.ent.expiresAtMS)
+		w.PutBool(it.ent.tombstoned)
 	}
-	return w.buf, safeLSN, nil
+	return w.Buf, safeLSN, nil
 }
 
 // Restore replaces all idempotency state from a wire Snapshot blob using the
@@ -2687,48 +2668,48 @@ func decodeIdemWireSnapshot(data []byte) ([]idemSnapItem, error) {
 		return nil, nil
 	}
 	r := newBinReader(data)
-	magic, err := r.getUint32()
+	magic, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
 	if magic != idemSnapMagic {
 		return nil, fmt.Errorf("%w: bad idem snapshot magic 0x%x", ErrInvalidMessage, magic)
 	}
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return nil, err
 	}
 	if ver != idemSnapVersion {
 		return nil, fmt.Errorf("%w: unsupported idem snapshot version %d", ErrInvalidMessage, ver)
 	}
-	count, err := r.getUint32()
+	count, err := r.GetUint32()
 	if err != nil {
 		return nil, err
 	}
-	if uint64(count) > uint64(r.remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: implausible idem snapshot entry count %d (remaining=%d)", ErrInvalidMessage, count, r.remaining())
+	if uint64(count) > uint64(r.Remaining()/idemSnapMinItemBytes) || count > math.MaxInt32 {
+		return nil, fmt.Errorf("%w: implausible idem snapshot entry count %d (remaining=%d)", ErrInvalidMessage, count, r.Remaining())
 	}
 	items := make([]idemSnapItem, 0, count)
 	for range count {
-		acct, err := r.getString()
+		acct, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
-		key, err := r.getString()
+		key, err := r.GetString()
 		if err != nil {
 			return nil, err
 		}
-		if r.remaining() < 16 {
+		if r.Remaining() < 16 {
 			return nil, fmt.Errorf("%w: truncated runID in idem snapshot", ErrInvalidMessage)
 		}
 		var runID ulid.ULID
-		copy(runID[:], r.b[r.off:r.off+16])
-		r.off += 16
-		expMS, err := r.getInt64()
+		copy(runID[:], r.B[r.Off:r.Off+16])
+		r.Off += 16
+		expMS, err := r.GetInt64()
 		if err != nil {
 			return nil, err
 		}
-		tomb, err := r.getBool()
+		tomb, err := r.GetBool()
 		if err != nil {
 			return nil, err
 		}
@@ -2741,7 +2722,7 @@ func decodeIdemWireSnapshot(data []byte) ([]idemSnapItem, error) {
 			},
 		})
 	}
-	if err := r.checkExact(); err != nil {
+	if err := r.CheckExact(); err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -2956,12 +2937,12 @@ func (s *IdemStore) Close() error {
 
 func encodeIdemWALPayload(op uint8, accountID, key string, runID ulid.ULID, expiresAtMS int64) []byte {
 	w := newBinWriter(33 + len(accountID) + len(key))
-	w.putUint8(op)
-	w.putString(accountID)
-	w.putString(key)
-	w.buf = append(w.buf, runID[:]...)
-	w.putInt64(expiresAtMS)
-	return w.buf
+	w.PutUint8(op)
+	w.PutString(accountID)
+	w.PutString(key)
+	w.Buf = append(w.Buf, runID[:]...)
+	w.PutInt64(expiresAtMS)
+	return w.Buf
 }
 
 func decodeIdemWALPayload(b []byte) (op uint8, accountID, key string, runID ulid.ULID, expiresAtMS int64, err error) {
@@ -2969,23 +2950,23 @@ func decodeIdemWALPayload(b []byte) (op uint8, accountID, key string, runID ulid
 		return 0, "", "", ulid.ULID{}, 0, fmt.Errorf("%w: truncated idem WAL payload", ErrInvalidMessage)
 	}
 	r := newBinReader(b)
-	if op, err = r.getUint8(); err != nil {
+	if op, err = r.GetUint8(); err != nil {
 		return 0, "", "", ulid.ULID{}, 0, err
 	}
-	if accountID, err = r.getString(); err != nil {
+	if accountID, err = r.GetString(); err != nil {
 		return 0, "", "", ulid.ULID{}, 0, err
 	}
-	if key, err = r.getString(); err != nil {
+	if key, err = r.GetString(); err != nil {
 		return 0, "", "", ulid.ULID{}, 0, err
 	}
-	if r.remaining() < 24 {
+	if r.Remaining() < 24 {
 		return 0, "", "", ulid.ULID{}, 0, fmt.Errorf("%w: truncated idem WAL entry", ErrInvalidMessage)
 	}
-	copy(runID[:], r.b[r.off:r.off+16])
-	r.off += 16
-	expiresAtMS = int64(binary.LittleEndian.Uint64(r.b[r.off : r.off+8]))
-	r.off += 8
-	if err := r.checkExact(); err != nil {
+	copy(runID[:], r.B[r.Off:r.Off+16])
+	r.Off += 16
+	expiresAtMS = int64(binary.LittleEndian.Uint64(r.B[r.Off : r.Off+8]))
+	r.Off += 8
+	if err := r.CheckExact(); err != nil {
 		return 0, "", "", ulid.ULID{}, 0, err
 	}
 	return op, accountID, key, runID, expiresAtMS, nil

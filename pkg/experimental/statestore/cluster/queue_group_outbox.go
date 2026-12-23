@@ -60,28 +60,28 @@ func EncodeEnqueueOutboxPayload(req stqueue.EnqueueReq) ([]byte, error) {
 		return nil, err
 	}
 	w := newBinWriter(1 + stqueue.PointerKeyWireLen + 64 + len(req.ItemID) + len(req.ConstraintKeys) + len(req.Payload))
-	w.putUint8(enqueueOutboxPayloadV1)
+	w.PutUint8(enqueueOutboxPayloadV1)
 	var ptrBuf [stqueue.PointerKeyWireLen]byte
 	req.Pointer.EncodeCanonical(&ptrBuf)
-	w.buf = append(w.buf, ptrBuf[:]...)
-	w.putBytes(req.ItemID)
-	w.buf = append(w.buf, req.GroupID[:]...)
-	w.putUint64(uint64(req.AtMS))
+	w.Buf = append(w.Buf, ptrBuf[:]...)
+	w.PutBytes(req.ItemID)
+	w.Buf = append(w.Buf, req.GroupID[:]...)
+	w.PutUint64(uint64(req.AtMS))
 	flags := req.Flags &^ stqueue.ItemFlagFinalize
 	if req.FinalizeOnEmpty {
 		flags |= stqueue.ItemFlagFinalizeOnEmpty
 	}
-	w.putUint16(flags)
-	w.putUint32(req.Attempt)
-	w.putUint16(req.PointerFlags)
+	w.PutUint16(flags)
+	w.PutUint32(req.Attempt)
+	w.PutUint16(req.PointerFlags)
 	var seqByte uint8
 	if req.Sequential {
 		seqByte = 1
 	}
-	w.putUint8(seqByte)
-	w.putBytes(req.ConstraintKeys)
-	w.putBytes(req.Payload)
-	return w.buf, nil
+	w.PutUint8(seqByte)
+	w.PutBytes(req.ConstraintKeys)
+	w.PutBytes(req.Payload)
+	return w.Buf, nil
 }
 
 // DecodeEnqueueOutboxPayload decodes a binary EnqueueOutboxPayload into a
@@ -91,59 +91,59 @@ func DecodeEnqueueOutboxPayload(raw []byte) (stqueue.EnqueueReq, error) {
 		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated enqueue outbox payload", ErrInvalidMessage)
 	}
 	r := newBinReader(raw)
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
 	if ver != enqueueOutboxPayloadV1 {
 		return stqueue.EnqueueReq{}, fmt.Errorf("%w: unsupported enqueue outbox payload version %d", ErrInvalidMessage, ver)
 	}
-	if r.remaining() < stqueue.PointerKeyWireLen {
+	if r.Remaining() < stqueue.PointerKeyWireLen {
 		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated pointer in enqueue outbox payload", ErrInvalidMessage)
 	}
-	ptr := stqueue.DecodePointerKey(r.b[r.off : r.off+stqueue.PointerKeyWireLen])
-	r.off += stqueue.PointerKeyWireLen
+	ptr := stqueue.DecodePointerKey(r.B[r.Off : r.Off+stqueue.PointerKeyWireLen])
+	r.Off += stqueue.PointerKeyWireLen
 
-	itemID, err := r.getBytes()
+	itemID, err := r.GetBytes()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	if r.remaining() < 16 {
+	if r.Remaining() < 16 {
 		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated group id in enqueue outbox payload", ErrInvalidMessage)
 	}
 	var groupID [16]byte
-	copy(groupID[:], r.b[r.off:r.off+16])
-	r.off += 16
+	copy(groupID[:], r.B[r.Off:r.Off+16])
+	r.Off += 16
 
-	atU, err := r.getUint64()
+	atU, err := r.GetUint64()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	flags, err := r.getUint16()
+	flags, err := r.GetUint16()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	attempt, err := r.getUint32()
+	attempt, err := r.GetUint32()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	ptrFlags, err := r.getUint16()
+	ptrFlags, err := r.GetUint16()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	seqB, err := r.getUint8()
+	seqB, err := r.GetUint8()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	ck, err := r.getBytes()
+	ck, err := r.GetBytes()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	payload, err := r.getBytes()
+	payload, err := r.GetBytes()
 	if err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
 	flags &= ^stqueue.ItemFlagFinalize
@@ -197,35 +197,35 @@ func encodeOutboxBatchPayload(pebbleOps []outboxPebbleOp, queueOps []queueengine
 		est += 10 + len(op.key) + len(op.val) + len(op.end)
 	}
 	w := newBinWriter(est)
-	w.putUint8(queuePartOutboxTag)
-	w.putUint8(queueOutboxBatchVer)
-	w.putUint32(uint32(len(pebbleOps)))
+	w.PutUint8(queuePartOutboxTag)
+	w.PutUint8(queueOutboxBatchVer)
+	w.PutUint32(uint32(len(pebbleOps)))
 	for _, op := range pebbleOps {
-		w.putUint8(op.kind)
-		w.putBytes(op.key)
+		w.PutUint8(op.kind)
+		w.PutBytes(op.key)
 		switch op.kind {
 		case outboxPebbleOpSet:
-			w.putBytes(op.val)
+			w.PutBytes(op.val)
 		case outboxPebbleOpDelete:
 			// key only
 		case outboxPebbleOpDelRange:
 			if op.hasEnd {
-				w.putUint8(1)
-				w.putBytes(op.end)
+				w.PutUint8(1)
+				w.PutBytes(op.end)
 			} else {
-				w.putUint8(0)
+				w.PutUint8(0)
 			}
 		default:
 			return nil, fmt.Errorf("%w: unknown outbox pebble op %d", ErrInvalidMessage, op.kind)
 		}
 	}
 	if len(queueBytes) > 0 {
-		w.putUint8(1)
-		w.putBytes(queueBytes)
+		w.PutUint8(1)
+		w.PutBytes(queueBytes)
 	} else {
-		w.putUint8(0)
+		w.PutUint8(0)
 	}
-	return w.buf, nil
+	return w.Buf, nil
 }
 
 func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
@@ -233,47 +233,47 @@ func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
 		return outboxBatchPayload{}, fmt.Errorf("%w: invalid outbox batch tag", ErrInvalidMessage)
 	}
 	r := newBinReader(raw[1:])
-	ver, err := r.getUint8()
+	ver, err := r.GetUint8()
 	if err != nil {
 		return outboxBatchPayload{}, err
 	}
 	if ver != queueOutboxBatchVer {
 		return outboxBatchPayload{}, fmt.Errorf("%w: unsupported outbox batch version %d", ErrInvalidMessage, ver)
 	}
-	n, err := r.getUint32()
+	n, err := r.GetUint32()
 	if err != nil {
 		return outboxBatchPayload{}, err
 	}
-	if uint64(n) > uint64(r.remaining()/5+1) || n > math.MaxInt32 {
+	if uint64(n) > uint64(r.Remaining()/5+1) || n > math.MaxInt32 {
 		return outboxBatchPayload{}, fmt.Errorf("%w: implausible outbox pebble op count %d", ErrInvalidMessage, n)
 	}
 	ops := make([]outboxPebbleOp, 0, n)
 	for range n {
-		k, err := r.getUint8()
+		k, err := r.GetUint8()
 		if err != nil {
 			return outboxBatchPayload{}, err
 		}
-		key, err := r.getBytes()
+		key, err := r.GetBytes()
 		if err != nil {
 			return outboxBatchPayload{}, err
 		}
 		op := outboxPebbleOp{kind: k, key: key}
 		switch k {
 		case outboxPebbleOpSet:
-			op.val, err = r.getBytes()
+			op.val, err = r.GetBytes()
 			if err != nil {
 				return outboxBatchPayload{}, err
 			}
 		case outboxPebbleOpDelete:
 			// no value
 		case outboxPebbleOpDelRange:
-			hasEnd, err := r.getUint8()
+			hasEnd, err := r.GetUint8()
 			if err != nil {
 				return outboxBatchPayload{}, err
 			}
 			if hasEnd != 0 {
 				op.hasEnd = true
-				op.end, err = r.getBytes()
+				op.end, err = r.GetBytes()
 				if err != nil {
 					return outboxBatchPayload{}, err
 				}
@@ -283,13 +283,13 @@ func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
 		}
 		ops = append(ops, op)
 	}
-	hasQ, err := r.getUint8()
+	hasQ, err := r.GetUint8()
 	if err != nil {
 		return outboxBatchPayload{}, err
 	}
 	var qBytes []byte
 	if hasQ != 0 {
-		qBytes, err = r.getBytes()
+		qBytes, err = r.GetBytes()
 		if err != nil {
 			return outboxBatchPayload{}, err
 		}
@@ -297,7 +297,7 @@ func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
 			return outboxBatchPayload{}, err
 		}
 	}
-	if err := r.checkDone(); err != nil {
+	if err := r.CheckDone(); err != nil {
 		return outboxBatchPayload{}, err
 	}
 	return outboxBatchPayload{pebbleOps: ops, queueBytes: qBytes}, nil

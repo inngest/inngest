@@ -1,8 +1,9 @@
-package cluster
+package wire
 
 import (
 	"errors"
 	"fmt"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"strings"
 	"testing"
 
@@ -26,7 +27,7 @@ func TestWireErrorWALHaltedRoundTrip(t *testing.T) {
 	require.ErrorIs(t, out, wal.ErrWALHalted)
 	require.Equal(t, in.Error(), out.Error())
 	require.Equal(t, shard.ClassFatalStorage, shard.Classify(out))
-	require.False(t, errors.Is(out, ErrNotPrimary))
+	require.False(t, errors.Is(out, topology.ErrNotPrimary))
 }
 
 func TestWireErrOverloadedRoundTrip(t *testing.T) {
@@ -50,10 +51,10 @@ func TestWireErrOverloadedRoundTrip(t *testing.T) {
 			require.Equal(t, []byte{byte(reason)}, we.Data)
 
 			// Exercise binary framing round-trip as well as struct decode.
-			var w binWriter
-			w.putWireError(we)
-			r := binReader{b: w.buf}
-			framed, err := r.getWireError()
+			var w BinWriter
+			w.PutWireError(we)
+			r := BinReader{B: w.Buf}
+			framed, err := r.GetWireError()
 			require.NoError(t, err)
 			require.Equal(t, we, framed)
 
