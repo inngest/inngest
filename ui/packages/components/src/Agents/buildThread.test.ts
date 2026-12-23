@@ -190,9 +190,9 @@ describe('planTimeline', () => {
       )
     );
 
-  it('gives waits no room at all', () => {
+  it('gives a wait within a run no more than a minute', () => {
     const plan = planTimeline(turns(2, 3_600_000));
-    expect(measureTimeline(plan, base + 8_000_000).total).toBe(200);
+    expect(measureTimeline(plan, base + 8_000_000).total).toBe(200 + 2 * 60_000);
   });
 
   it('keeps runs queued together in one order, however they are read', () => {
@@ -341,10 +341,9 @@ describe('live work under a started agent', () => {
     step(child, 'agent:model:2', 1700, 2000),
   ];
 
-  it('leaves out a wait the started agent has recorded, as it will once over', () => {
+  it('counts the pause after a started agent as it will once over', () => {
     const plan = planTimeline(buildThread('root', runs(live), steps, base + 3000));
-    // 0 to 700, then 1700 to 3000.
-    expect(measureTimeline(plan, base + 3000).total).toBe(2000);
+    expect(measureTimeline(plan, base + 3000).total).toBe(3000);
   });
 });
 
@@ -442,8 +441,8 @@ describe('timeline view', () => {
       plan.blocks.filter((b) => !b.runId.endsWith('C1')).map((b) => b.id)
     );
     const { work } = measureTimeline(plan, base + 5000);
-    // The cut is where the next run starts: after 500ms and 300ms of turns.
-    expect(work[plan.cuts[0] as number]).toBe(800);
+    // The cut is where the next run starts: after the 1000ms of the first.
+    expect(work[plan.cuts[0] as number]).toBe(1000);
   });
 });
 

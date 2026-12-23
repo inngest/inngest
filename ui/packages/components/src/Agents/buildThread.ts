@@ -522,42 +522,91 @@ function createLanes() {
 // The rows a run and its tools occupy, and when.
 type Footprint = { runId: string; start: number; end: number; top: number; bottom: number };
 
+// How long a run may go with nothing recorded and still be taken to be working.
+const quietMs = 60_000;
+
+// When a run was at it: from its start to its end, but for the time after an
+// answer, when it only waits for more to arrive.
+function stretches(run: ThreadRun, pieces: Piece[]): Array<[number, number]> {
+  if (run.queued) return [];
+  const recorded = pieces.filter((piece) => !piece.live).sort((a, b) => a.startedAt - b.startedAt);
+  const answers = new Set(
+    run.items.flatMap((item) =>
+      item.kind === 'turn' && item.status === 'COMPLETED' && askedForNothing(item.raw)
+        ? [item.key]
+        : []
+    )
+  );
+  const out: Array<[number, number]> = [];
+  let from: number | undefined = run.startedAt;
+  let last = run.startedAt;
+  for (const piece of recorded) {
+    from ??= piece.startedAt;
+    last = Math.max(last, endOf(piece));
+    if (piece.kind === 'model' && answers.has(piece.key)) {
+      out.push([from, last]);
+      from = undefined;
+    }
+  }
+  if (from !== undefined) {
+    out.push([from, run.status === 'RUNNING' ? Infinity : Math.max(last, run.endedAt)]);
+  }
+  return out;
+}
+
+// The moments at which work started or stopped. A run counts by one rule whether
+// it is live or over: were the pauses between its steps work until a read told of
+// the next step and nothing after, the axis would have to run backwards.
+function workOf(runs: ThreadRun[], pieces: Map<string, Piece[]>) {
+  const changes = new Map<number, { open: number; steps: number }>();
+  const change = (time: number, by: { open?: number; steps?: number }) => {
+    if (time === Infinity) return;
+    const at = changes.get(time) ?? { open: 0, steps: 0 };
+    changes.set(time, { open: at.open + (by.open ?? 0), steps: at.steps + (by.steps ?? 0) });
+  };
+  for (const run of runs) {
+    const own = pieces.get(run.id) ?? [];
+    change(run.queued ? run.queuedAt : run.startedAt, {});
+    for (const [from, to] of stretches(run, own)) {
+      change(from, { open: 1 });
+      change(to, { open: -1 });
+    }
+    for (const piece of own) {
+      if (piece.live && piece.kind === 'model') continue;
+      change(piece.startedAt, { steps: 1 });
+      change(piece.live ? Infinity : endOf(piece), { steps: -1 });
+    }
+  }
+  const moments = [...changes.keys()].sort((a, b) => a - b);
+  const times: number[] = [];
+  const busy: boolean[] = [];
+  let open = 0;
+  let steps = 0;
+  let quietFrom: number | undefined;
+  moments.forEach((time, i) => {
+    const by = changes.get(time) as { open: number; steps: number };
+    open += by.open;
+    steps += by.steps;
+    const quiet = steps <= 0 && open > 0;
+    quietFrom = quiet ? quietFrom ?? time : undefined;
+    const limit = quietFrom === undefined ? Infinity : quietFrom + quietMs;
+    times.push(time);
+    busy.push(steps > 0 || (quiet && time < limit));
+    if (time < limit && limit < (moments[i + 1] ?? Infinity)) {
+      times.push(limit);
+      busy.push(false);
+    }
+  });
+  return { times, busy };
+}
+
 // Works out everything about the timeline that only changes when a read brings
 // something new: which blocks there are, which row each is on and which moments
 // it spans. Each run is a bar with its tool calls directly beneath, and then the
 // runs of agents it started. Rows are only added for work that overlaps.
 export function planTimeline(thread: Thread): TimelinePlan {
   const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
-  const changes = new Map<number, number>();
-  const change = (time: number, by: number) => changes.set(time, (changes.get(time) ?? 0) + by);
-  // An asking agent's unrecorded time is mostly waiting: what those it started
-  // have recorded says how that went, so its own guess starts after theirs.
-  const recordedTo = new Map<string, number>();
-  for (const run of thread.runs) {
-    const last = (pieces.get(run.id) ?? []).reduce(
-      (max, piece) => (piece.live ? max : Math.max(max, endOf(piece))),
-      0
-    );
-    for (const above of runChain(thread.runs, run.id)) {
-      recordedTo.set(above.id, Math.max(recordedTo.get(above.id) ?? 0, last));
-    }
-  }
-  for (const run of thread.runs) {
-    if (run.queued) change(run.queuedAt, 0);
-    for (const piece of pieces.get(run.id) ?? []) {
-      if (piece.live && piece.kind === 'model') {
-        const from = Math.max(piece.startedAt, recordedTo.get(run.id) ?? 0);
-        change(piece.startedAt, 0);
-        if (!piece.idle) change(from, 1);
-        continue;
-      }
-      change(piece.startedAt, 1);
-      if (!piece.live) change(endOf(piece), -1);
-    }
-  }
-  const times = [...changes.keys()].sort((a, b) => a - b);
-  let open = 0;
-  const busy = times.map((time) => (open += changes.get(time) as number) > 0);
+  const { times, busy } = workOf(thread.runs, pieces);
   const index = new Map(times.map((time, i) => [time, i]));
   const at = (time: number) => index.get(time) ?? times.length;
 
@@ -572,10 +621,10 @@ export function planTimeline(thread: Thread): TimelinePlan {
     if (own.length === 0 && !run.queued) continue;
     const start = own.reduce(
       (min, p) => Math.min(min, p.startedAt),
-      run.queued ? run.queuedAt : Infinity
+      run.queued ? run.queuedAt : run.startedAt
     );
     const live = run.queued || own.some((piece) => piece.live);
-    const end = own.reduce((max, p) => (p.live ? max : Math.max(max, endOf(p))), start);
+    const end = Math.max(start + 1, stretches(run, own).pop()?.[1] ?? 0);
     const until = live ? Infinity : end;
     const tools = own.filter((piece) => piece.kind === 'tool');
 
