@@ -46,7 +46,7 @@ export type Rows = Selection & {
 
 // The grey fill that bleeds 8px past a row, behind what it holds.
 const bleed =
-  "relative isolate before:pointer-events-none before:absolute before:-inset-x-2 before:inset-y-0 before:-z-10 before:rounded-md before:content-['']";
+  "relative isolate before:absolute before:-inset-x-2 before:inset-y-0 before:-z-10 before:rounded-md before:content-['']";
 
 const rowClass = (selected: boolean) =>
   cn(
