@@ -64,7 +64,9 @@ function axisLabel(start: number, index: number, count: number, step: BucketStep
   }
   if (step.unit === 'hour' && step.count === 1) return at.getHours() % 4 === 0 ? clock(at) : '';
   if (step.unit === 'hour') return at.getHours() === 0 ? date(at) : '';
-  return index % Math.ceil(count / 7) === 0 ? date(at) : '';
+  if (index % Math.ceil(count / 7)) return '';
+  // A month says its year: a long range has the same one twice.
+  return date(at, step.unit === 'month' ? { month: 'short', year: 'numeric' } : undefined);
 }
 
 export function ThreadsChart({
