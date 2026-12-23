@@ -15,10 +15,9 @@ import {
   cost,
   duration,
   linkClass,
+  percent,
 } from './primitives';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
-
-const num = 'tabular-nums';
 
 function errorRate(a: AgentSummary): number {
   return a.runs > 0 ? a.failedRuns / a.runs : 0;
@@ -46,7 +45,7 @@ const columns: ListColumn<Agent>[] = [
     align: 'right',
     width: 88,
     sortValue: (a) => a.threads,
-    cell: (a) => <span className={num}>{a.threads}</span>,
+    cell: (a) => a.threads,
   },
   {
     id: 'errorRate',
@@ -54,13 +53,12 @@ const columns: ListColumn<Agent>[] = [
     align: 'right',
     width: 96,
     sortValue: errorRate,
-    cell: (a) => (
-      <span className={num}>{a.runs > 0 ? `${Math.round(errorRate(a) * 100)}%` : '-'}</span>
-    ),
+    cell: (a) => (a.runs > 0 ? percent(a.failedRuns, a.runs) : '-'),
   },
   {
     id: 'avgModel',
     header: 'Avg model time',
+    dropOrder: 1,
     align: 'right',
     width: 130,
     sortValue: (a) => a.avgModelMs ?? -1,
@@ -73,14 +71,16 @@ const columns: ListColumn<Agent>[] = [
   {
     id: 'toolCalls',
     header: 'Tool calls',
+    dropOrder: 3,
     align: 'right',
     width: 96,
     sortValue: (a) => a.toolCalls,
-    cell: (a) => <span className={num}>{a.toolCalls.toLocaleString()}</span>,
+    cell: (a) => a.toolCalls.toLocaleString(),
   },
   {
     id: 'cost',
     header: 'Est. cost',
+    dropOrder: 2,
     align: 'right',
     width: 96,
     sortValue: (a) => a.costUsd ?? 0,
@@ -157,7 +157,7 @@ export function AgentsTable({
   };
 
   return (
-    <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
+    <div className="flex flex-col gap-4 px-8 pb-14 pt-8 text-sm">
       <StatCards>
         <StatCard label="Agents" value={agents.length} />
         <StatCard
@@ -170,7 +170,7 @@ export function AgentsTable({
           tone={threadTotals && threadTotals.failed > 0 ? 'error' : 'default'}
           detail={
             threadTotals && threadTotals.threads > 0
-              ? `/ ${Math.round((threadTotals.failed / threadTotals.threads) * 100)}%`
+              ? `/ ${percent(threadTotals.failed, threadTotals.threads)}`
               : undefined
           }
           action={

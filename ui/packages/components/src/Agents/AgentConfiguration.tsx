@@ -209,7 +209,7 @@ export function AgentConfiguration({
   if (threads !== undefined) tabs.unshift(['threads', 'Threads']);
 
   return (
-    <div className="flex justify-center px-8 pb-14 pt-8">
+    <div className="flex justify-center px-8 pb-14 pt-8 text-sm">
       <div className="flex w-full min-w-0 max-w-[1158px] flex-col gap-4">
         <div className="flex items-center gap-3">
           <h1 className="text-basis min-w-0 truncate font-mono text-base font-normal">
@@ -313,7 +313,9 @@ export function AgentConfiguration({
                   <div className="flex flex-col gap-4 p-4">
                     {agent.skills.map((skill) => (
                       <div key={skill.name} className="flex flex-col gap-1">
-                        <span className="text-basis break-all font-mono text-sm">{skill.name}</span>
+                        <span className="text-basis break-all font-mono text-sm leading-4">
+                          {skill.name}
+                        </span>
                         {skill.description && (
                           <span className="text-muted text-sm">{skill.description}</span>
                         )}

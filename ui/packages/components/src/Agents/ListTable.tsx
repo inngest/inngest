@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -15,15 +15,35 @@ export type ListColumn<T> = {
   sortValue?: (row: T) => number | string;
   // Sortable by the caller, which passes `sort` and `onSortChange`.
   sortable?: boolean;
+  // Present when the column may be left out of a narrow table, lowest first.
+  dropOrder?: number;
 };
 
 export type ListSort = { id: string; desc: boolean };
 
-const flexibleMinWidth = 200;
+const flexibleMinWidth = 150;
+// The tray's side padding, which the columns do not get.
+const trayPadding = 8;
 
 // A grey tray holding a header row and an inner card of clickable rows.
+const widthOf = <T,>(columns: ListColumn<T>[]) =>
+  columns.reduce((sum, c) => sum + (c.width ?? flexibleMinWidth), 0);
+
+// Leaves out optional columns until the rest fit, keeping the sorted one.
+function fitColumns<T>(columns: ListColumn<T>[], width: number, sortId?: string) {
+  let shown = columns;
+  const optional = columns
+    .filter((c) => c.dropOrder !== undefined && c.id !== sortId)
+    .sort((a, b) => a.dropOrder! - b.dropOrder!);
+  for (const column of optional) {
+    if (widthOf(shown) <= width) break;
+    shown = shown.filter((c) => c !== column);
+  }
+  return shown;
+}
+
 export function ListTable<T>({
-  columns,
+  columns: allColumns,
   rows,
   rowKey,
   rowHref,
@@ -50,6 +70,18 @@ export function ListTable<T>({
 }) {
   const [localSort, setSort] = useState<ListSort | undefined>(defaultSort);
   const sort = controlledSort ?? localSort;
+  const tray = useRef<HTMLElement>(null);
+  const [width, setWidth] = useState(Infinity);
+  useLayoutEffect(() => {
+    const element = tray.current;
+    if (!element) return;
+    const measure = () => setWidth(element.clientWidth - trayPadding);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const columns = fitColumns(allColumns, width, sort?.id);
   const canSort = (column: ListColumn<T>) =>
     onSortChange ? Boolean(column.sortable) : Boolean(column.sortValue);
 
@@ -74,7 +106,7 @@ export function ListTable<T>({
 
   const padding = (c: number) => cn('px-2', c === 0 && 'pl-4', c === columns.length - 1 && 'pr-4');
   const align = (column: ListColumn<T>) => (column.align === 'right' ? 'text-right' : 'text-left');
-  const minWidth = columns.reduce((sum, c) => sum + (c.width ?? flexibleMinWidth), 0);
+  const minWidth = widthOf(columns);
 
   // The card's border and corners are drawn by its edge cells.
   const edge = (r: number, c: number, last: number) =>
@@ -91,7 +123,7 @@ export function ListTable<T>({
     );
 
   return (
-    <section className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
+    <section ref={tray} className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
       <table
         className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
         style={{ minWidth }}

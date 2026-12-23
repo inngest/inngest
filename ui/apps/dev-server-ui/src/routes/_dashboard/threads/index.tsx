@@ -28,7 +28,7 @@ function ThreadsPage() {
   const search = Route.useSearch();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
   const { data, error, isPending, refetch } = useThreads(filters, sort);
-  const { data: agents } = useAgents();
+  const { data: agents, isLoading: agentsLoading } = useAgents();
   const agentOptions = useMemo(
     () =>
       (agents ?? [])
@@ -85,7 +85,10 @@ function ThreadsPage() {
                     }
                   : undefined
               }
-              isLoading={isPending}
+              // Whether an empty list is a new environment waits on the agents.
+              isLoading={
+                isPending || (agentsLoading && data?.threads.length === 0)
+              }
               getThreadHref={({ thread }) => pathCreator.thread({ thread })}
               onOpen={({ thread }) =>
                 navigate({ to: '/threads/$thread', params: { thread } })

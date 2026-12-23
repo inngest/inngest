@@ -19,6 +19,11 @@ function ago(value: string): string {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
+// One decimal, none when it is a whole number: 4.9%, 7%.
+export function percent(part: number, whole: number): string {
+  return `${Number(((part / whole) * 100).toFixed(1))}%`;
+}
+
 export function cost(usd: number): string {
   return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
 }
@@ -60,8 +65,8 @@ export function buttonClass({
     size === 'small' ? 'h-6 px-2 text-xs' : 'h-8 px-3 text-sm',
     iconOnly && (size === 'small' ? 'w-6 px-0' : 'w-8 px-0'),
     kind === 'primary'
-      ? 'border-[#1a7f4b] bg-[#1a7f4b] text-white hover:brightness-110 dark:border-[#7fd6a8] dark:bg-[#7fd6a8]'
-      : 'border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle',
+      ? 'border-[#1a7f4b] bg-[#1a7f4b] text-white hover:brightness-[1.08] dark:border-[#7fd6a8] dark:bg-[#7fd6a8]'
+      : 'border-muted bg-canvasBase text-basis hover:bg-canvasSubtle disabled:hover:bg-canvasBase',
     focusRing
   );
 }
@@ -344,7 +349,7 @@ export function FilterSearch({
       aria-label={placeholder}
       placeholder={placeholder}
       className={cn(
-        'border-muted bg-canvasBase text-basis placeholder:text-muted h-6 w-60 rounded border px-1.5 py-0 text-xs focus:border-[rgb(var(--color-border-muted))] focus:ring-0',
+        'border-muted bg-canvasBase text-basis placeholder:text-muted h-6 w-60 max-w-60 grow basis-40 rounded border px-1.5 py-0 text-xs focus:border-[rgb(var(--color-border-muted))] focus:ring-0',
         focusRing
       )}
     />

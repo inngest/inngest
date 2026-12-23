@@ -14,6 +14,7 @@ import {
   cost,
   duration,
   linkClass,
+  percent,
   type FilterOption,
 } from './primitives';
 import {
@@ -32,8 +33,6 @@ type Thread = ThreadSummary & { costUsd?: number };
 function agentName({ app, leadAgent }: ThreadSummary): string {
   return leadAgent.startsWith(`${app}-`) ? leadAgent.slice(app.length + 1) : leadAgent;
 }
-
-const num = 'tabular-nums';
 
 const columns: ListColumn<Thread>[] = [
   {
@@ -67,26 +66,33 @@ const columns: ListColumn<Thread>[] = [
     align: 'right',
     width: 60,
     sortable: true,
-    cell: (row) => <span className={num}>{row.runs}</span>,
+    cell: (row) => row.runs,
   },
   {
     id: 'toolCalls',
     header: 'Tool calls',
+    dropOrder: 2,
     align: 'right',
     width: 84,
-    cell: (row) => <span className={num}>{row.toolCalls}</span>,
+    cell: (row) => row.toolCalls,
   },
   {
     id: 'runMs',
     header: 'Run time',
+    dropOrder: 1,
     align: 'right',
     width: 84,
     sortable: true,
-    cell: (row) => <span className="text-muted font-mono text-xs">{duration(row.runMs)}</span>,
+    cell: (row) => (
+      <span className="text-muted font-mono text-xs">
+        {duration(row.runMs).replace(/m (\d)s/, 'm 0$1s')}
+      </span>
+    ),
   },
   {
     id: 'cost',
     header: 'Est. cost',
+    dropOrder: 3,
     align: 'right',
     width: 80,
     cell: (row) => (
@@ -110,9 +116,9 @@ const columns: ListColumn<Thread>[] = [
 const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
+  { value: 'Completed', label: 'Completed' },
   { value: 'Failed', label: 'Failed' },
   { value: 'Cancelled', label: 'Cancelled' },
-  { value: 'Completed', label: 'Completed' },
 ];
 
 type Props = {
@@ -187,7 +193,7 @@ export function ThreadsTable({
   }
 
   return (
-    <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
+    <div className="flex flex-col gap-4 px-8 pb-14 pt-8 text-sm">
       {!hideStats && (
         <StatCards>
           <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
@@ -203,7 +209,7 @@ export function ThreadsTable({
             }
             detail={
               totals && totals.threads > 0
-                ? `/ ${Math.round((totals.failed / totals.threads) * 100)}%`
+                ? `/ ${percent(totals.failed, totals.threads)}`
                 : undefined
             }
           />
