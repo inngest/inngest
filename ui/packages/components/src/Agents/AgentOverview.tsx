@@ -216,7 +216,7 @@ export function AgentOverview({
               value={threads === undefined ? '-' : threads.toLocaleString()}
               detail={counts ? `/ ${counts.Failed.toLocaleString()} failed` : undefined}
             />
-            {(data?.costUsd !== undefined || (!data && seenCost)) && (
+            {(data?.costUsd !== undefined || (!threads && seenCost)) && (
               <StatCard
                 label="Est. cost"
                 value={data?.costUsd === undefined ? '-' : cost(data.costUsd)}
