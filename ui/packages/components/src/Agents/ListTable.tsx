@@ -101,6 +101,39 @@ class HoldPlace extends Component<{
   }
 }
 
+const holdMs = 2000;
+
+// Rows trade places as runs arrive. While the mouse moves over them they stay put,
+// so a click lands on the row it was aimed at.
+function useStillRows<T>(rows: T[], rowKey: (row: T) => string) {
+  const [holding, setHolding] = useState(false);
+  const order = useRef<string[]>([]);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  useLayoutEffect(() => {
+    if (!holding) order.current = rows.map(rowKey);
+  });
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const release = () => {
+    clearTimeout(timer.current);
+    setHolding(false);
+  };
+  const hold = (event: React.PointerEvent) => {
+    if (event.pointerType !== 'mouse') return;
+    clearTimeout(timer.current);
+    timer.current = setTimeout(release, holdMs);
+    setHolding(true);
+  };
+
+  let still = rows;
+  if (holding) {
+    const now = new Map(rows.map((row) => [rowKey(row), row]));
+    const held = order.current.flatMap((key) => now.get(key) ?? []);
+    if (held.length > 0) still = held;
+  }
+  return { still, hold, release };
+}
+
 export function ListTable<T>({
   columns: allColumns,
   rows,
@@ -155,6 +188,8 @@ export function ListTable<T>({
       return sort.desc ? -result : result;
     });
   }, [rows, columns, sort, onSortChange]);
+
+  const { still, hold, release } = useStillRows(sorted, rowKey);
 
   const toggle = (column: ListColumn<T>) => {
     const next =
@@ -240,9 +275,9 @@ export function ListTable<T>({
             })}
           </tr>
         </thead>
-        <HoldPlace order={sorted.map(rowKey).join()} tray={tray}>
-          <tbody>
-            {sorted.map((row, r) => (
+        <HoldPlace order={still.map(rowKey).join()} tray={tray}>
+          <tbody onPointerMove={hold} onPointerLeave={release}>
+            {still.map((row, r) => (
               <tr
                 key={rowKey(row)}
                 data-row={rowKey(row)}
@@ -272,7 +307,7 @@ export function ListTable<T>({
                       'group-focus-visible:shadow-[inset_0_2px_0_rgb(var(--color-foreground-link)),inset_0_-2px_0_rgb(var(--color-foreground-link))]',
                       padding(c),
                       align(column),
-                      edge(r, c, sorted.length - 1)
+                      edge(r, c, still.length - 1)
                     )}
                   >
                     {c === 0 ? (
@@ -298,7 +333,7 @@ export function ListTable<T>({
                 ))}
               </tr>
             ))}
-            {sorted.length === 0 && (
+            {still.length === 0 && (
               <tr>
                 <td
                   colSpan={columns.length}
