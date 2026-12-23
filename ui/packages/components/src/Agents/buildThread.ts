@@ -843,7 +843,9 @@ export function easeCorrection({ x, v }: Correction, dt: number, growth?: number
   if (x > 0 && growth !== undefined) cap = Math.min(cap, 250 * Math.max(growth, 0));
   const target = -Math.sign(x) * Math.min(cap, Math.abs(x) * 1.2);
   const limit = Math.max(200, cap * 2) * dt;
-  const speed = v + Math.max(-limit, Math.min(limit, target - v));
+  let speed = v + Math.max(-limit, Math.min(limit, target - v));
+  // The moment growth stops, so does taking back.
+  if (x > 0 && growth !== undefined) speed = Math.max(speed, -cap);
   const next = x + speed * dt;
   if (Math.abs(next) < 1 || Math.sign(next) !== Math.sign(x)) return { x: 0, v: 0 };
   return { x: next, v: speed };

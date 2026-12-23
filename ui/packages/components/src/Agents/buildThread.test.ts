@@ -390,8 +390,10 @@ describe('playhead', () => {
 
   it('takes nothing back while a live thread is not growing', () => {
     expect(easeCorrection({ x: 2000, v: 0 }, 1 / 60, 0)).toEqual({ x: 2000, v: 0 });
+    expect(easeCorrection({ x: 2000, v: -200 }, 1 / 60, 0).x).toBe(2000);
     const [slow, full] = [0.2, 1].map((growth) => easeCorrection({ x: 2000, v: -50 }, 1, growth));
     expect(slow?.v).toBe(-50);
+
     expect(full?.v).toBeGreaterThanOrEqual(-250);
     expect(easeCorrection({ x: -2000, v: 0 }, 1 / 60, 0).v).toBeGreaterThan(0);
   });
