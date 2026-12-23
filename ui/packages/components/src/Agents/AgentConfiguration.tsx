@@ -227,7 +227,7 @@ export function AgentConfiguration({
         {tab === 'threads' && threads !== undefined ? (
           threads
         ) : (
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+          <div className="flex flex-col gap-4 [overflow-wrap:anywhere] lg:flex-row lg:items-start">
             <div className="flex min-w-0 flex-1 flex-col gap-4">
               <Panel
                 title="Instructions"

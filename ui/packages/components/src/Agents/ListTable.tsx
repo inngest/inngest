@@ -21,7 +21,8 @@ export type ListColumn<T> = {
 
 export type ListSort = { id: string; desc: boolean };
 
-const flexibleMinWidth = 150;
+// Room for a 20 character id in mono.
+const flexibleMinWidth = 195;
 // The tray's side padding, which the columns do not get.
 const trayPadding = 8;
 

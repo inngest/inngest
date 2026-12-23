@@ -4,6 +4,7 @@ import {
   type AgentTab,
 } from '@inngest/components/Agents/AgentConfiguration';
 import { ThreadsTable } from '@inngest/components/Agents/ThreadsTable';
+import { shortThreadKey } from '@inngest/components/Agents/threadShared';
 import {
   fromThreadSearch,
   toThreadSearch,
@@ -116,7 +117,11 @@ function AgentPage() {
       <Header
         breadcrumb={[
           { text: 'Agents', href: pathCreator.agents() },
-          { text: agent?.name ?? (isPending ? '...' : functionSlug) },
+          {
+            text: shortThreadKey(
+              agent?.name ?? (isPending ? '...' : functionSlug),
+            ),
+          },
         ]}
       />
       <ClientOnly>
