@@ -52,7 +52,7 @@ const columns: ListColumn<Agent>[] = [
     align: 'right',
     width: 88,
     sortValue: (a) => a.threads,
-    cell: (a) => a.threads,
+    cell: (a) => a.threads.toLocaleString(),
   },
   {
     id: 'errorRate',
