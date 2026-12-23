@@ -3847,10 +3847,11 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		require.NoError(t, err)
 
 		beforeApplied := node.group.appliedGroupLSN.Load()
-		node.group.applyQMu.Lock()
-		require.Len(t, node.group.applyQueue, 2)
-		window := append([]queueGroupApplyEntry(nil), node.group.applyQueue...)
-		node.group.applyQMu.Unlock()
+		node.group.applyQ.Lock()
+		entries := node.group.applyQ.EntriesLocked()
+		require.Len(t, entries, 2)
+		window := append([]queueGroupApplyEntry(nil), entries...)
+		node.group.applyQ.Unlock()
 
 		// Swap g.memDB to a closed MemDB while keeping partition handles on the
 		// live DB so per-partition parallel applies succeed while the final
@@ -3868,11 +3869,14 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		require.ErrorIs(t, err, pebblepool.ErrClosed)
 		require.Equal(t, beforeApplied, node.group.appliedGroupLSN.Load(), "appliedGroupLSN must not advance on setDBGroupAppliedLSN error")
 
-		node.group.applyQMu.Lock()
-		require.Len(t, node.group.applyQueue, 2, "applyQueue heads must not be popped on setDBGroupAppliedLSN error")
-		require.True(t, node.group.applyQueue[0].skip, "already-applied entry 0 must be marked skip=true")
-		require.True(t, node.group.applyQueue[1].skip, "already-applied entry 1 must be marked skip=true")
-		node.group.applyQMu.Unlock()
+		node.group.applyQ.Lock()
+		entries = node.group.applyQ.EntriesLocked()
+		require.Len(t, entries, 2, "applyQueue heads must not be popped on setDBGroupAppliedLSN error")
+		require.True(t, entries[0].skip, "already-applied entry 0 must be marked skip=true")
+		require.True(t, entries[1].skip, "already-applied entry 1 must be marked skip=true")
+		node.group.applyQ.Unlock()
+		require.Equal(t, 0, node.group.applyQ.PendingForPartition(p1), "marking skip=true must decrement pendingByPart for p1")
+		require.Equal(t, 0, node.group.applyQ.PendingForPartition(p2), "marking skip=true must decrement pendingByPart for p2")
 
 		// Subsequent applyUpTo retry on the healthy DB drains the skip=true entries
 		// cleanly without re-applying them.
@@ -4076,7 +4080,7 @@ func TestQueueGroupPersistCommitCoalescesConcurrentWaiters(t *testing.T) {
 	// Verify context cancellation unblocks a waiter waiting on an in-flight leader
 	// without disturbing the leader's flight.
 	g.persistCommitMu.Lock()
-	blocker := &qGroupPersistFlight{done: make(chan struct{})}
+	blocker := &partPersistFlight{done: make(chan struct{})}
 	g.persistCommitFlight = blocker
 	g.persistCommitMu.Unlock()
 

@@ -77,6 +77,7 @@ func TestApplyPurityQueueGroup(t *testing.T) {
 			"part_group_meta.go",
 			"part_group_snap_common.go",
 			"part_group_snap_sessions.go",
+			"part_group_staging.go",
 			"part_state.go",
 			"queue_group.go",
 			"queue_group_control.go",
@@ -117,6 +118,7 @@ func TestApplyPurityKVGroup(t *testing.T) {
 			"part_group_meta.go",
 			"part_group_snap_common.go",
 			"part_group_snap_sessions.go",
+			"part_group_staging.go",
 			"part_state.go",
 		},
 	})

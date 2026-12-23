@@ -192,6 +192,17 @@ type queueGroupApplyEntry struct {
 	memCommitted     bool
 }
 
+func (e *queueGroupApplyEntry) entryLSN() uint64                   { return e.lsn }
+func (e *queueGroupApplyEntry) entryPartID() partition.PartitionID { return e.partID }
+func (e *queueGroupApplyEntry) entryPayloadBytes() int32           { return e.payloadBytes }
+func (e *queueGroupApplyEntry) entrySkip() bool                    { return e.skip }
+func (e *queueGroupApplyEntry) setEntrySkip(v bool)                { e.skip = v }
+func (e *queueGroupApplyEntry) entryControlOp() (byte, bool) {
+	return e.ctrl.op, e.kind == qApplyKindControl
+}
+func (e *queueGroupApplyEntry) entryMemCommitted() bool     { return e.memCommitted }
+func (e *queueGroupApplyEntry) setEntryMemCommitted(v bool) { e.memCommitted = v }
+
 type stagedItem struct {
 	key   stqueue.ItemKey
 	entry stagedItemKeyEntry
@@ -958,28 +969,9 @@ type QueueGroup struct {
 	coldFSByStore     map[*coldlog.Store]*coldReadCountingFS
 	reclaimDirSeq     atomic.Uint64
 
-	// applyQMu guards applyQueue, applyQueueBytes, pendingApplyByPart, and lastStagedLSN.
-	applyQMu           lockrank.Mutex[lockrank.PartGroupApplyQ]
-	applyQueue         []queueGroupApplyEntry
-	applyQueueBytes    int64
-	pendingApplyByPart map[partition.PartitionID]int
-	lastStagedLSN      uint64
-
-	appliedGroupLSN    atomic.Uint64
-	committedLSN       atomic.Uint64
-	persistedCommitLSN atomic.Uint64
-	stagingInFlightLSN atomic.Uint64
-
-	// applyNotifyMu guards applyNotifyCh, closed and replaced whenever
-	// appliedGroupLSN advances or apply state changes so waitApplied and
-	// FlushPendingUpToContext wake immediately without blocking on Runtime.applyCond.
-	applyNotifyMu sync.Mutex
-	applyNotifyCh chan struct{}
-
-	// persistCommitMu coalesces concurrent FlushWAL + PersistCommit calls across
-	// waitApplied and FlushPendingUpToContext waiters onto one single-flight sync.
-	persistCommitMu     sync.Mutex
-	persistCommitFlight *qGroupPersistFlight
+	applyQ partApplyQueue[queueGroupApplyEntry, *queueGroupApplyEntry]
+	partGroupStageCoord
+	partApplyNotify
 
 	// Group-level catchup snapshot state.
 	snap qGroupSnapState
@@ -1203,10 +1195,9 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		primaryCh:          primaryCh,
 		ptrToPart:          make(map[stqueue.PointerKey]partition.PartitionID),
 		nonceFlight:        make(map[queueengine.ClaimWorkNonceKey]chan struct{}),
-		partGroupMeta:      newPartGroupMeta[*queueGroupPartition](),
-		knownColdLogParts:  make(map[partition.PartitionID]struct{}),
-		pendingApplyByPart: make(map[partition.PartitionID]int),
-		partMig:            newPartSnapSessionTable[*qPartSnapReadSession, *qPartSnapInstallBuffer](nextPartSnapIDSalt(), cfg.OnMigrationSessionActivity),
+		partGroupMeta:     newPartGroupMeta[*queueGroupPartition](),
+		knownColdLogParts: make(map[partition.PartitionID]struct{}),
+		partMig:           newPartSnapSessionTable[*qPartSnapReadSession, *qPartSnapInstallBuffer](nextPartSnapIDSalt(), cfg.OnMigrationSessionActivity),
 		scrubInterval:      scrubInterval,
 		scrubBudgetBytes:   scrubBudget,
 	}
@@ -1554,10 +1545,7 @@ func (g *QueueGroup) OverlayBytes() int64 {
 	if g == nil {
 		return 0
 	}
-	g.applyQMu.Lock()
-	b := g.applyQueueBytes
-	g.applyQMu.Unlock()
-	return b
+	return g.applyQ.Bytes()
 }
 
 // OverlayBudget returns the current overlay byte budget for this group.
@@ -2809,11 +2797,9 @@ func (g *QueueGroup) WALReclaimFloor() uint64 {
 		return b
 	}
 
-	g.applyQMu.Lock()
-	if len(g.applyQueue) > 0 {
-		floor = minNZ(floor, g.applyQueue[0].lsn)
+	if head, ok := g.applyQ.PeekHead(); ok {
+		floor = minNZ(floor, head.lsn)
 	}
-	g.applyQMu.Unlock()
 
 	if ctrlLSN := g.unflushedControlLSN.Load(); ctrlLSN > 0 {
 		floor = minNZ(floor, ctrlLSN)
@@ -3999,12 +3985,8 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 		p.qv2.SetRole(g.Role())
 	}
 
-	g.applyQMu.Lock()
-	g.applyQueue = nil
-	g.applyQueueBytes = 0
-	clear(g.pendingApplyByPart)
-	g.lastStagedLSN = effectiveGroupLSN
-	g.applyQMu.Unlock()
+	g.applyQ.Reset(effectiveGroupLSN)
+	g.resetStageCoord()
 
 	g.appliedGroupLSN.Store(effectiveGroupLSN)
 	return effectiveGroupLSN, nil
@@ -4144,14 +4126,9 @@ func (g *QueueGroup) resetGroupMemory() {
 		g.clearReadyHubLocked()
 	}()
 
-	g.applyQMu.Lock()
-	g.applyQueue = nil
-	g.applyQueueBytes = 0
-	clear(g.pendingApplyByPart)
-	g.lastStagedLSN = 0
-	g.applyQMu.Unlock()
-	g.appliedGroupLSN.Store(0)
-	g.committedLSN.Store(0)
+	g.applyQ.Reset(0)
+	g.resetStageCoord()
+	g.resetAllWatermarks()
 }
 
 func (g *QueueGroup) setDBGroupAppliedLSN(lsn uint64) error {
@@ -4189,26 +4166,6 @@ func (g *QueueGroup) flushDBContext(ctx context.Context) (uint64, error) {
 	return 0, engine.ErrEngineClosed
 }
 
-func (g *QueueGroup) notifyApplied() {
-	g.applyNotifyMu.Lock()
-	if g.applyNotifyCh != nil {
-		close(g.applyNotifyCh)
-		g.applyNotifyCh = nil
-	}
-	g.applyNotifyMu.Unlock()
-}
-
-func (g *QueueGroup) appliedWaitChan() <-chan struct{} {
-	g.applyNotifyMu.Lock()
-	ch := g.applyNotifyCh
-	if ch == nil {
-		ch = make(chan struct{})
-		g.applyNotifyCh = ch
-	}
-	g.applyNotifyMu.Unlock()
-	return ch
-}
-
 func (g *QueueGroup) nonTransientApplyErr() error {
 	g.statsMu.Lock()
 	err := g.lastApplyErr
@@ -4222,56 +4179,16 @@ func (g *QueueGroup) nonTransientApplyErr() error {
 	return err
 }
 
-func (g *QueueGroup) advanceAppliedGroupLSN(lsn uint64) {
-	for {
-		cur := g.appliedGroupLSN.Load()
-		if lsn <= cur {
-			return
-		}
-		if g.appliedGroupLSN.CompareAndSwap(cur, lsn) {
-			g.notifyApplied()
-			return
-		}
-	}
-}
-
 // stageWithApplyHook stages payload into shard.Runtime while keeping
 // stagingInFlightLSN pinned from under the WAL lock until onStaged has
-// registered the entry in applyQueue under RuntimeStage. This closes the
-// window where a concurrent commit + applyUpTo could observe an empty
-// applyQueue and advance appliedGroupLSN past an un-enqueued LSN.
+// registered the entry in applyQueue under RuntimeStage.
 // Caller must hold g.stageOrderMu.
 func (g *QueueGroup) stageWithApplyHook(
 	payload []byte,
 	bypassAdmission bool,
 	onStaged func(id shard.RecordID, resetGen uint64) error,
 ) (shard.Staged, error) {
-	inflightSet := false
-	defer func() {
-		if inflightSet {
-			g.stagingInFlightLSN.Store(0)
-		}
-	}()
-	st, err := g.rt.StageWithLSNHook(
-		payload,
-		bypassAdmission,
-		func(lsn uint64) {
-			if lsn > 0 {
-				g.stagingInFlightLSN.Store(lsn)
-				inflightSet = true
-			}
-		},
-		func(id shard.RecordID) error {
-			hookErr := onStaged(id, g.rt.ResetGen())
-			g.stagingInFlightLSN.Store(0)
-			inflightSet = false
-			return hookErr
-		},
-	)
-	if err == nil && g.rt.CommittedLSN() >= st.ID.LSN {
-		g.rt.WakeApplier()
-	}
-	return st, err
+	return g.partGroupStageCoord.stageWithApplyHook(g.rt, payload, bypassAdmission, onStaged)
 }
 
 // bypassDiskFull reports whether env can be staged while the disk-full latch is
@@ -4289,19 +4206,7 @@ func (g *QueueGroup) bypassDiskFull(env partition.MutationEnvelope) bool {
 }
 
 func (g *QueueGroup) enqueueApplyEntry(ent queueGroupApplyEntry) {
-	g.applyQMu.Lock()
-	g.applyQueue = append(g.applyQueue, ent)
-	g.applyQueueBytes += int64(ent.payloadBytes)
-	if ent.partID.Valid() {
-		if g.pendingApplyByPart == nil {
-			g.pendingApplyByPart = make(map[partition.PartitionID]int)
-		}
-		g.pendingApplyByPart[ent.partID]++
-	}
-	if ent.lsn > g.lastStagedLSN {
-		g.lastStagedLSN = ent.lsn
-	}
-	g.applyQMu.Unlock()
+	g.applyQ.Enqueue(ent)
 }
 
 // needsFlushForPartition reports whether partID has any queued unapplied
@@ -4312,176 +4217,19 @@ func (g *QueueGroup) needsFlushForPartition(partID partition.PartitionID) bool {
 	if g.rt.AppliedLSN() >= committed {
 		return false
 	}
-	g.applyQMu.Lock()
-	pending := g.pendingApplyByPart[partID] > 0 || committed > g.lastStagedLSN
-	g.applyQMu.Unlock()
-	return pending
+	return g.applyQ.PendingOrBeyond(partID, committed)
 }
 
 func (g *QueueGroup) hasCommittedBeyondLastStaged(committed uint64) bool {
-	g.applyQMu.Lock()
-	beyond := committed > g.lastStagedLSN
-	g.applyQMu.Unlock()
-	return beyond
+	return g.applyQ.HasCommittedBeyondLastStaged(committed)
 }
 
-type qGroupPersistFlight struct {
-	done chan struct{}
-	err  error
-}
-
-// persistCommitCoalesced runs FlushWAL (when needed) and PersistCommit for at
-// least minLSN (advancing through the latest CommittedLSN) under a single-flight
-// leader per QueueGroup so concurrent waitApplied and FlushPendingUpToContext
-// callers share one wal.ckpt fsync instead of serializing on wal.PersistCommittedLSN.
 func (g *QueueGroup) persistCommitCoalesced(ctx context.Context, minLSN uint64) error {
-	for {
-		if g.rt.PersistedCommittedLSN() >= minLSN {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return contextCauseOrErr(ctx)
-		}
-
-		g.persistCommitMu.Lock()
-		if g.rt.PersistedCommittedLSN() >= minLSN {
-			g.persistCommitMu.Unlock()
-			return nil
-		}
-		flight := g.persistCommitFlight
-		if flight != nil {
-			g.persistCommitMu.Unlock()
-			select {
-			case <-flight.done:
-				if flight.err != nil && g.rt.PersistedCommittedLSN() < minLSN {
-					return flight.err
-				}
-				continue
-			case <-ctx.Done():
-				return contextCauseOrErr(ctx)
-			}
-		}
-		flight = &qGroupPersistFlight{done: make(chan struct{})}
-		g.persistCommitFlight = flight
-		g.persistCommitMu.Unlock()
-
-		var err error
-		func() {
-			defer func() {
-				g.persistCommitMu.Lock()
-				if g.persistCommitFlight == flight {
-					g.persistCommitFlight = nil
-				}
-				g.persistCommitMu.Unlock()
-				flight.err = err
-				close(flight.done)
-			}()
-
-			target := max(minLSN, g.rt.CommittedLSN())
-			if g.wal != nil && g.rt.DurableLSN() < target {
-				if ferr := g.rt.FlushWAL(); ferr != nil {
-					err = ferr
-					return
-				}
-			}
-			// Re-read CommittedLSN after FlushWAL so commits that arrived during
-			// WAL flush are persisted in the same wal.ckpt sync.
-			target = max(target, g.rt.CommittedLSN())
-			err = g.rt.PersistCommit(target)
-		}()
-
-		return err
-	}
+	return g.partApplyNotify.persistCommitCoalesced(ctx, g.rt, g.wal != nil, minLSN)
 }
 
 func (g *QueueGroup) waitApplied(ctx context.Context, st shard.Staged) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for g.appliedGroupLSN.Load() < st.ID.LSN {
-		if g.rt.ResetGen() != st.ResetGen || g.rt.Fenced() || g.rt.Wiping() {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
-		}
-		if g.rt.Closed() {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
-		}
-		if g.rt.Installing() || g.rt.NeedsCatchup() {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, ErrNeedCatchup)
-		}
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
-		}
-
-		if g.rt.PersistedCommittedLSN() < st.ID.LSN {
-			if err := g.persistCommitCoalesced(ctx, st.ID.LSN); err != nil {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
-			}
-		}
-
-		if !g.deferEngineApply {
-			// ApplyModeManual has no background runApplier goroutine; step apply directly.
-			if g.rt.PersistedCommittedLSN() >= st.ID.LSN {
-				if _, _, err := g.rt.StepApplyUpToWithGen(ctx, st.ID.LSN, st.ResetGen); err != nil {
-					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
-				}
-			}
-			if g.appliedGroupLSN.Load() >= st.ID.LSN {
-				break
-			}
-			if g.rt.ResetGen() != st.ResetGen || g.rt.Fenced() || g.rt.Wiping() {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
-			}
-			if g.rt.Closed() {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
-			}
-			if err := g.rt.UnhealthyError(); err != nil {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
-			}
-			if err := ctx.Err(); err != nil {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
-			}
-			tm := time.NewTimer(time.Millisecond)
-			select {
-			case <-tm.C:
-			case <-ctx.Done():
-				tm.Stop()
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
-			}
-			continue
-		}
-
-		waitCh := g.appliedWaitChan()
-		if g.appliedGroupLSN.Load() >= st.ID.LSN {
-			break
-		}
-		if g.rt.ResetGen() != st.ResetGen || g.rt.Fenced() || g.rt.Wiping() {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
-		}
-		if g.rt.Closed() {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
-		}
-		if err := g.nonTransientApplyErr(); err != nil && g.appliedGroupLSN.Load() < st.ID.LSN {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
-		}
-		g.rt.WakeApplier()
-
-		tm := time.NewTimer(5 * time.Millisecond)
-		select {
-		case <-waitCh:
-			tm.Stop()
-		case <-tm.C:
-		case <-ctx.Done():
-			tm.Stop()
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
-		}
-	}
-	return nil
+	return g.partApplyNotify.waitApplied(ctx, g.rt, g.wal != nil, g.deferEngineApply, st, g.nonTransientApplyErr, mapQueueGroupErr)
 }
 
 // -----------------------------------------------------------------------------
@@ -6027,182 +5775,11 @@ func (g *QueueGroup) FlushPendingReplicated() error {
 // FlushPendingUpToContext persists and applies committed records strictly up to
 // min(targetLSN, CommittedLSN()) rather than chasing a moving CommittedLSN().
 func (g *QueueGroup) FlushPendingUpToContext(ctx context.Context, targetLSN uint64) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return contextCauseOrErr(ctx)
-	}
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if g.rt.Wiping() {
-		return engine.ErrFenced
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if g.rt.Installing() || g.rt.NeedsCatchup() {
-		return ErrNeedCatchup
-	}
-	if targetLSN == 0 {
-		return nil
-	}
-	startResetGen := g.rt.ResetGen()
-	for {
-		if err := ctx.Err(); err != nil {
-			return contextCauseOrErr(ctx)
-		}
-		if g.rt.Closed() {
-			return engine.ErrEngineClosed
-		}
-		if g.rt.Wiping() || g.rt.ResetGen() != startResetGen {
-			return engine.ErrFenced
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if g.rt.Installing() || g.rt.NeedsCatchup() {
-			return ErrNeedCatchup
-		}
-		needTarget := min(targetLSN, g.rt.CommittedLSN())
-		if needTarget == 0 || g.appliedGroupLSN.Load() >= needTarget {
-			return nil
-		}
-
-		if g.rt.PersistedCommittedLSN() < needTarget {
-			if err := g.persistCommitCoalesced(ctx, needTarget); err != nil {
-				return mapQueueGroupErr(err)
-			}
-		}
-
-		if !g.deferEngineApply {
-			// ApplyModeManual has no background runApplier goroutine; step apply directly.
-			if g.rt.PersistedCommittedLSN() >= needTarget {
-				progressed, needRetry, err := g.rt.StepApplyUpTo(ctx, needTarget)
-				if err != nil {
-					return mapQueueGroupErr(err)
-				}
-				if g.appliedGroupLSN.Load() >= needTarget {
-					return nil
-				}
-				if progressed && !needRetry {
-					continue
-				}
-			}
-			timer := time.NewTimer(time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return contextCauseOrErr(ctx)
-			}
-			continue
-		}
-
-		waitCh := g.appliedWaitChan()
-		if g.appliedGroupLSN.Load() >= needTarget {
-			return nil
-		}
-		if g.rt.Closed() {
-			return engine.ErrEngineClosed
-		}
-		if g.rt.Wiping() || g.rt.ResetGen() != startResetGen {
-			return engine.ErrFenced
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if err := g.nonTransientApplyErr(); err != nil && g.appliedGroupLSN.Load() < needTarget {
-			return mapQueueGroupErr(err)
-		}
-		g.rt.WakeApplier()
-
-		timer := time.NewTimer(5 * time.Millisecond)
-		select {
-		case <-waitCh:
-			timer.Stop()
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return contextCauseOrErr(ctx)
-		}
-	}
+	return g.partApplyNotify.flushPendingUpToContext(ctx, g.rt, g.wal != nil, g.deferEngineApply, targetLSN, g.nonTransientApplyErr, mapQueueGroupErr)
 }
 
 func (g *QueueGroup) FlushPendingReplicatedContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return contextCauseOrErr(ctx)
-	}
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if g.rt.Installing() || g.rt.NeedsCatchup() {
-		return ErrNeedCatchup
-	}
-
-	target := g.rt.CommittedLSN()
-	if target == 0 {
-		return nil
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return contextCauseOrErr(ctx)
-		}
-		if g.rt.Closed() {
-			return engine.ErrEngineClosed
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if g.rt.Installing() || g.rt.NeedsCatchup() {
-			return ErrNeedCatchup
-		}
-		needTarget := min(target, g.rt.CommittedLSN())
-		if needTarget == 0 || g.rt.AppliedLSN() >= needTarget {
-			return nil
-		}
-
-		done, getErr, _, ok := g.rt.StartOrJoinSharedFlush(g.FlushPendingReplicated)
-		if !ok {
-			return engine.ErrEngineClosed
-		}
-
-		select {
-		case <-done:
-			if err := getErr(); err != nil {
-				return err
-			}
-			if g.rt.Closed() {
-				return engine.ErrEngineClosed
-			}
-			if err := g.rt.UnhealthyError(); err != nil {
-				return err
-			}
-			if g.rt.Installing() || g.rt.NeedsCatchup() {
-				return ErrNeedCatchup
-			}
-			needTarget = min(target, g.rt.CommittedLSN())
-			if needTarget == 0 || g.rt.AppliedLSN() >= needTarget {
-				return nil
-			}
-			timer := time.NewTimer(time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return contextCauseOrErr(ctx)
-			}
-		case <-ctx.Done():
-			return contextCauseOrErr(ctx)
-		}
-	}
+	return g.partApplyNotify.flushPendingReplicatedContext(ctx, g.rt, g.FlushPendingReplicated)
 }
 
 func (g *QueueGroup) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
@@ -6808,9 +6385,10 @@ func (s *queueGroupStaging) Admit(items []shard.AdmitItem) (bool, error) {
 
 func (g *QueueGroup) partSeqAtLSN(p *queueGroupPartition, anchorLSN uint64) partition.PartitionSeq {
 	seq := p.durableAppliedSeq()
-	g.applyQMu.Lock()
-	for i := range g.applyQueue {
-		ent := &g.applyQueue[i]
+	g.applyQ.Lock()
+	entries := g.applyQ.EntriesLocked()
+	for i := range entries {
+		ent := &entries[i]
 		if ent.lsn > anchorLSN {
 			break
 		}
@@ -6833,7 +6411,7 @@ func (g *QueueGroup) partSeqAtLSN(p *queueGroupPartition, anchorLSN uint64) part
 			}
 		}
 	}
-	g.applyQMu.Unlock()
+	g.applyQ.Unlock()
 	return seq
 }
 
@@ -6991,35 +6569,20 @@ func (s *queueGroupStaging) Add(lsn uint64, payload []byte) error {
 }
 
 func (s *queueGroupStaging) SetLastLSN(lsn uint64) {
-	g := s.group
-	g.applyQMu.Lock()
-	if lsn > g.lastStagedLSN {
-		g.lastStagedLSN = lsn
-	}
-	g.applyQMu.Unlock()
+	s.group.applyQ.SetLastLSN(lsn)
 }
 
 func (s *queueGroupStaging) SetPersistedCommitLSN(lsn uint64) {
-	for {
-		cur := s.group.persistedCommitLSN.Load()
-		if lsn <= cur || s.group.persistedCommitLSN.CompareAndSwap(cur, lsn) {
-			return
-		}
-	}
+	s.group.SetPersistedCommitLSN(lsn)
 }
 
 func (s *queueGroupStaging) MinNonTruncatableLSN() uint64 {
-	return max(s.group.appliedGroupLSN.Load(), s.group.persistedCommitLSN.Load())
+	return s.group.MinNonTruncatableLSN()
 }
 
 func (s *queueGroupStaging) AdvanceCommit(lsn uint64) {
 	g := s.group
-	for {
-		cur := g.committedLSN.Load()
-		if lsn <= cur || g.committedLSN.CompareAndSwap(cur, lsn) {
-			break
-		}
-	}
+	g.advanceCommittedLSN(lsn)
 	g.applyCommittedControlUpTo(lsn)
 }
 
@@ -7075,10 +6638,7 @@ func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err err
 		return false, nil
 	}
 	reqUpTo := upTo
-	if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
-		upTo = inflight - 1
-		waitingOnStage = true
-	}
+	upTo, waitingOnStage = g.clampUpToByInFlight(upTo)
 	if upTo <= g.appliedGroupLSN.Load() {
 		return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
 	}
@@ -7106,22 +6666,23 @@ func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err err
 			window   []queueGroupApplyEntry
 			winBytes int64
 		)
-		g.applyQMu.Lock()
-		if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
-			upTo = inflight - 1
+		g.applyQ.Lock()
+		if clamped, w := g.clampUpToByInFlight(upTo); w {
+			upTo = clamped
 			waitingOnStage = true
 		}
-		if len(g.applyQueue) == 0 || g.applyQueue[0].lsn > upTo {
-			g.applyQMu.Unlock()
+		entries := g.applyQ.EntriesLocked()
+		if len(entries) == 0 || entries[0].lsn > upTo {
+			g.applyQ.Unlock()
 			break
 		}
-		head = g.applyQueue[0]
-		if !head.skip && head.kind == qApplyKindQueue && len(g.applyQueue) > 1 {
+		head = entries[0]
+		if !head.skip && head.kind == qApplyKindQueue && len(entries) > 1 {
 			winLen := 1
 			winBytes = int64(head.payloadBytes)
 			multiPart := false
-			for winLen < len(g.applyQueue) && winLen < maxParallelWindowEntries {
-				e := &g.applyQueue[winLen]
+			for winLen < len(entries) && winLen < maxParallelWindowEntries {
+				e := &entries[winLen]
 				if e.lsn > upTo || e.skip || e.kind != qApplyKindQueue {
 					break
 				}
@@ -7136,10 +6697,10 @@ func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err err
 			}
 			if multiPart {
 				window = make([]queueGroupApplyEntry, winLen)
-				copy(window, g.applyQueue[:winLen])
+				copy(window, entries[:winLen])
 			}
 		}
-		g.applyQMu.Unlock()
+		g.applyQ.Unlock()
 
 		if len(window) > 0 {
 			if err := g.applyParallelQueueWindow(ctx, window); err != nil {
@@ -7191,8 +6752,8 @@ func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err err
 	if stepBudgetYielded {
 		return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
 	}
-	if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
-		upTo = inflight - 1
+	if clamped, w := g.clampUpToByInFlight(upTo); w {
+		upTo = clamped
 		waitingOnStage = true
 	}
 	if g.appliedGroupLSN.Load() < upTo {
@@ -7265,13 +6826,9 @@ func (g *QueueGroup) applyParallelQueueWindow(ctx context.Context, window []queu
 	if firstFailErr == nil {
 		lastLSN := window[len(window)-1].lsn
 		if err := g.setDBGroupAppliedLSN(lastLSN); err != nil {
-			g.applyQMu.Lock()
-			for i := 0; i < len(window) && i < len(g.applyQueue); i++ {
-				if g.applyQueue[i].lsn == window[i].lsn {
-					g.applyQueue[i].skip = true
-				}
-			}
-			g.applyQMu.Unlock()
+			g.applyQ.MarkSkipMatching(len(window), func(i int, e *queueGroupApplyEntry) bool {
+				return e.lsn == window[i].lsn
+			})
 			return err
 		}
 		g.advanceAppliedGroupLSN(lastLSN)
@@ -7288,13 +6845,9 @@ func (g *QueueGroup) applyParallelQueueWindow(ctx context.Context, window []queu
 	for okPrefix < len(window) && window[okPrefix].lsn < firstFailLSN {
 		okPrefix++
 	}
-	g.applyQMu.Lock()
-	for i := okPrefix; i < len(window) && i < len(g.applyQueue); i++ {
-		if g.applyQueue[i].lsn == window[i].lsn && window[i].lsn <= appliedByPart[window[i].partID] {
-			g.applyQueue[i].skip = true
-		}
-	}
-	g.applyQMu.Unlock()
+	g.applyQ.MarkSkipMatching(len(window), func(i int, e *queueGroupApplyEntry) bool {
+		return i >= okPrefix && e.lsn == window[i].lsn && window[i].lsn <= appliedByPart[window[i].partID]
+	})
 
 	if okPrefix > 0 {
 		lastOK := window[okPrefix-1].lsn
@@ -7302,13 +6855,9 @@ func (g *QueueGroup) applyParallelQueueWindow(ctx context.Context, window []queu
 			g.advanceAppliedGroupLSN(lastOK)
 			g.popApplyHeads(uint64(okPrefix))
 		} else {
-			g.applyQMu.Lock()
-			for i := 0; i < okPrefix && i < len(g.applyQueue); i++ {
-				if g.applyQueue[i].lsn == window[i].lsn {
-					g.applyQueue[i].skip = true
-				}
-			}
-			g.applyQMu.Unlock()
+			g.applyQ.MarkSkipMatching(okPrefix, func(i int, e *queueGroupApplyEntry) bool {
+				return e.lsn == window[i].lsn
+			})
 		}
 	}
 	return firstFailErr
@@ -7483,29 +7032,7 @@ func (g *QueueGroup) applyPartitionQueueSlice(ctx context.Context, entries []que
 }
 
 func (g *QueueGroup) popApplyHeads(n uint64) {
-	g.applyQMu.Lock()
-	for ; n > 0 && len(g.applyQueue) != 0; n-- {
-		head := g.applyQueue[0]
-		g.applyQueueBytes -= int64(head.payloadBytes)
-		if g.applyQueueBytes < 0 {
-			g.applyQueueBytes = 0
-		}
-		if head.partID.Valid() && g.pendingApplyByPart != nil {
-			if rem := g.pendingApplyByPart[head.partID] - 1; rem <= 0 {
-				delete(g.pendingApplyByPart, head.partID)
-			} else {
-				g.pendingApplyByPart[head.partID] = rem
-			}
-		}
-		g.applyQueue[0] = queueGroupApplyEntry{}
-		g.applyQueue = g.applyQueue[1:]
-		if len(g.applyQueue) == 0 {
-			g.applyQueue = nil
-			g.applyQueueBytes = 0
-			clear(g.pendingApplyByPart)
-		}
-	}
-	g.applyQMu.Unlock()
+	g.applyQ.PopHeads(int(n))
 }
 
 // isDeterministicQueueLogicalErr reports whether err is a deterministic logical
@@ -7666,13 +7193,10 @@ func (g *QueueGroup) applyEnqueueTail(ctx context.Context, part *queueGroupParti
 	const maxBytes = 1 << 20
 	size := len(last.env.Payload)
 	for i := 1; i < maxEntries && last.lsn < upTo && size < maxBytes; i++ {
-		g.applyQMu.Lock()
-		if i >= len(g.applyQueue) {
-			g.applyQMu.Unlock()
+		next, ok := g.applyQ.EntryAt(i)
+		if !ok {
 			break
 		}
-		next := g.applyQueue[i]
-		g.applyQMu.Unlock()
 		size += len(next.env.Payload)
 		if size > maxBytes || next.kind != qApplyKindQueue || next.skip || next.fromPrimaryQueue ||
 			next.partID != part.partID || next.env.OwnershipEpoch != last.env.OwnershipEpoch ||
@@ -7692,57 +7216,8 @@ func (g *QueueGroup) applyEnqueueTail(ctx context.Context, part *queueGroupParti
 
 func (s *queueGroupStaging) Truncate(lsn uint64) {
 	g := s.group
-	g.applyQMu.Lock()
-	kept := g.applyQueue[:0]
-	var keptBytes int64
-	var pendingFreeze map[partition.PartitionID]bool
-	var pendingReclaim map[partition.PartitionID]bool
-	clear(g.pendingApplyByPart)
-	for _, ent := range g.applyQueue {
-		if ent.lsn <= lsn {
-			kept = append(kept, ent)
-			keptBytes += int64(ent.payloadBytes)
-			if ent.partID.Valid() {
-				if g.pendingApplyByPart == nil {
-					g.pendingApplyByPart = make(map[partition.PartitionID]int)
-				}
-				g.pendingApplyByPart[ent.partID]++
-			}
-			if ent.kind == qApplyKindControl && !ent.skip {
-				switch ent.ctrl.op {
-				case partOpFreeze:
-					if pendingFreeze == nil {
-						pendingFreeze = make(map[partition.PartitionID]bool)
-					}
-					pendingFreeze[ent.partID] = true
-				case partOpReclaim:
-					if pendingReclaim == nil {
-						pendingReclaim = make(map[partition.PartitionID]bool)
-					}
-					pendingReclaim[ent.partID] = true
-				}
-			}
-		}
-	}
-	if len(kept) == 0 {
-		g.applyQueue = nil
-		g.applyQueueBytes = 0
-	} else {
-		clear(g.applyQueue[len(kept):])
-		g.applyQueue = kept
-		g.applyQueueBytes = keptBytes
-	}
-	if g.lastStagedLSN > lsn {
-		g.lastStagedLSN = max(lsn, g.appliedGroupLSN.Load())
-	}
-	g.applyQMu.Unlock()
-
-	for {
-		c := g.committedLSN.Load()
-		if c <= lsn || g.committedLSN.CompareAndSwap(c, lsn) {
-			break
-		}
-	}
+	pendingFreeze, pendingReclaim := g.applyQ.Truncate(lsn, g.appliedGroupLSN.Load())
+	g.truncateCommittedLSN(lsn)
 
 	for _, p := range g.sortedPartitionsSnapshot() {
 		var qv2Floor partition.PartitionSeq
@@ -7782,15 +7257,9 @@ func (s *queueGroupStaging) Reset(baseLSN uint64) {
 	for _, p := range g.sortedPartitionsSnapshot() {
 		p.clearClaimReplay()
 	}
-	g.applyQMu.Lock()
-	g.applyQueue = nil
-	g.applyQueueBytes = 0
-	clear(g.pendingApplyByPart)
-	g.lastStagedLSN = baseLSN
-	g.applyQMu.Unlock()
-
-	g.committedLSN.Store(baseLSN)
-	g.persistedCommitLSN.Store(baseLSN)
+	g.applyQ.Reset(baseLSN)
+	g.resetStageCoord()
+	g.resetAppliedAndWatermarks(baseLSN)
 
 	for _, p := range g.sortedPartitionsSnapshot() {
 		var qv2Floor partition.PartitionSeq

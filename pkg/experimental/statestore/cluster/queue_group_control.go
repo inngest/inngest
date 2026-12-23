@@ -167,18 +167,7 @@ func (g *QueueGroup) applyCommittedControlUpTo(upTo uint64) {
 	g.controlApplyMu.Lock()
 	defer g.controlApplyMu.Unlock()
 
-	var toApply []queueGroupApplyEntry
-	g.applyQMu.Lock()
-	for i := range g.applyQueue {
-		if g.applyQueue[i].lsn > upTo {
-			break
-		}
-		if !g.applyQueue[i].memCommitted {
-			g.applyQueue[i].memCommitted = true
-			toApply = append(toApply, g.applyQueue[i])
-		}
-	}
-	g.applyQMu.Unlock()
+	toApply := g.applyQ.TakeUncommittedEntries(upTo, nil)
 
 	for _, ent := range toApply {
 		if ent.skip {
@@ -641,16 +630,6 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 	}
 }
 
-func (g *QueueGroup) hasPendingControlOpLocked(partID partition.PartitionID, op byte) bool {
-	for i := range g.applyQueue {
-		ent := &g.applyQueue[i]
-		if !ent.skip && ent.kind == qApplyKindControl && ent.partID == partID && ent.ctrl.op == op {
-			return true
-		}
-	}
-	return false
-}
-
 func (g *QueueGroup) stageAndCommitControlOp(
 	ctx context.Context,
 	partID partition.PartitionID,
@@ -806,12 +785,12 @@ func (g *QueueGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (Pa
 				(*hook)()
 			}
 			// Lock order: PartGroupApplyQ [26] -> PartGroupPartMu [29].
-			g.applyQMu.Lock()
-			if g.rt.ResetGen() != stageResetGen && !g.hasPendingControlOpLocked(req.PartitionID, partOpFreeze) {
+			g.applyQ.Lock()
+			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpFreeze) {
 				keepFenced = false
 			}
 			cleared = part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 		} else {
 			cleared = part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
 		}
@@ -1635,12 +1614,12 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 				(*hook)()
 			}
 			// Lock order: PartGroupApplyQ [26] -> PartGroupPartMu [29].
-			g.applyQMu.Lock()
-			if g.rt.ResetGen() != stageResetGen && !g.hasPendingControlOpLocked(req.PartitionID, partOpReclaim) {
+			g.applyQ.Lock()
+			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpReclaim) {
 				keepFenced = false
 			}
 			cleared = part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 		} else {
 			cleared = part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
 		}

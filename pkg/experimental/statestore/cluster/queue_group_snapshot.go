@@ -1285,15 +1285,7 @@ func (g *QueueGroup) validateSnapInstallEligibility(req PartSnapInstallReq) (*qu
 }
 
 func (g *QueueGroup) hasPendingApplyForPartition(partID partition.PartitionID) bool {
-	g.applyQMu.Lock()
-	defer g.applyQMu.Unlock()
-	for i := range g.applyQueue {
-		ent := &g.applyQueue[i]
-		if !ent.skip && ent.partID == partID {
-			return true
-		}
-	}
-	return false
+	return g.applyQ.PendingForPartition(partID) > 0
 }
 
 func (g *QueueGroup) installOrStagePartitionSnapshotChunk(

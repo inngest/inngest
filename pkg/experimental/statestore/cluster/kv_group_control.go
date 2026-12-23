@@ -25,16 +25,6 @@ const (
 	partSnapSessionIdleTTL  = 60 * time.Second
 )
 
-func (g *KVGroup) hasPendingControlOpLocked(partID partition.PartitionID, op byte) bool {
-	for i := range g.applyQueue {
-		ent := &g.applyQueue[i]
-		if !ent.skip && ent.isControl && ent.partID == partID && ent.ctrl.op == op {
-			return true
-		}
-	}
-	return false
-}
-
 func (g *KVGroup) stageAndCommitControlOp(
 	ctx context.Context,
 	partID partition.PartitionID,
@@ -69,7 +59,7 @@ func (g *KVGroup) stageAndCommitControlOp(
 		defer g.stageOrderMu.Unlock()
 
 		var stageErr error
-		st, stageErr = g.rt.StageWithHookBypassAdmission(raw, func(id shard.RecordID) error {
+		st, stageErr = g.stageWithApplyHook(g.rt, raw, true, func(id shard.RecordID, _ uint64) error {
 			g.enqueueApplyEntry(kvGroupApplyEntry{
 				lsn:       id.LSN,
 				partID:    partID,
@@ -611,15 +601,7 @@ func (g *KVGroup) validateSnapInstallEligibility(req PartSnapInstallReq) (*kvGro
 }
 
 func (g *KVGroup) hasPendingApplyForPartition(partID partition.PartitionID) bool {
-	g.applyQMu.Lock()
-	defer g.applyQMu.Unlock()
-	for i := range g.applyQueue {
-		ent := &g.applyQueue[i]
-		if !ent.skip && ent.partID == partID {
-			return true
-		}
-	}
-	return false
+	return g.applyQ.PendingForPartition(partID) > 0
 }
 
 func validatePartSnapEntriesSorted(entries []PartSnapEntry) error {
@@ -1361,20 +1343,32 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 				g.stageOrderMu.Lock()
 				defer g.stageOrderMu.Unlock()
 
+				ready := make(chan struct{})
+				handedOff := false
+				defer func() {
+					if !handedOff {
+						close(ready)
+					}
+				}()
 				var stageErr error
-				st, stageErr = g.rt.Stage(raw)
+				// Compose stageWithApplyHook (closes Window 1: WAL append ->
+				// applyQ.Enqueue) with head.ready (closes Window 2:
+				// applyQ.Enqueue -> Table.enqueueLocked).
+				st, stageErr = g.stageWithApplyHook(g.rt, raw, false, func(id shard.RecordID, _ uint64) error {
+					g.enqueueApplyEntry(kvGroupApplyEntry{
+						lsn:          id.LSN,
+						partID:       req.PartitionID,
+						isControl:    false,
+						lastPartSeq:  seq,
+						payloadBytes: int32(min(len(encoded), math.MaxInt32)),
+						ready:        ready,
+					})
+					return nil
+				})
 				if stageErr != nil {
 					return 0, nil, stageErr
 				}
-				ready := make(chan struct{})
-				g.enqueueApplyEntry(kvGroupApplyEntry{
-					lsn:          st.ID.LSN,
-					partID:       req.PartitionID,
-					isControl:    false,
-					lastPartSeq:  seq,
-					payloadBytes: int32(min(len(encoded), math.MaxInt32)),
-					ready:        ready,
-				})
+				handedOff = true
 				return st.ID.LSN, func() { close(ready) }, nil
 			})
 			return stageEnvErr
@@ -1482,16 +1476,16 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 				(*hook)()
 			}
 			// Lock order: PartGroupApplyQ [26] -> PartGroupPartMu [29].
-			// Holding applyQMu across the ResetGen/applyQueue check and
+			// Holding applyQ.Lock across the ResetGen/applyQ check and
 			// rollbackFreeze serializes atomically against Truncate/Reset so a
 			// Truncate that runs after Finish unwinds can never race with
 			// freezeFenceLatched.
-			g.applyQMu.Lock()
-			if g.rt.ResetGen() != stageResetGen && !g.hasPendingControlOpLocked(req.PartitionID, partOpFreeze) {
+			g.applyQ.Lock()
+			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpFreeze) {
 				keepFenced = false
 			}
 			part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 		} else {
 			part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
 		}
@@ -1813,12 +1807,12 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 				(*hook)()
 			}
 			// Lock order: PartGroupApplyQ [26] -> PartGroupPartMu [29].
-			g.applyQMu.Lock()
-			if g.rt.ResetGen() != stageResetGen && !g.hasPendingControlOpLocked(req.PartitionID, partOpReclaim) {
+			g.applyQ.Lock()
+			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpReclaim) {
 				keepFenced = false
 			}
 			part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 		} else {
 			part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
 		}

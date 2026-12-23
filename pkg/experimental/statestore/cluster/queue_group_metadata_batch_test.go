@@ -25,6 +25,13 @@ func (s *queueMetaObserver) OnPointerReady(stqueue.PointerKey, int64, int64) {
 	}
 }
 
+func (s *queueMetaObserver) OnPointerEvent(ev stqueue.ReadyEvent) {
+	s.ReadyHubSink.OnPointerEvent(ev)
+	if ev.Kind == stqueue.ReadyEventReady && s.onReady != nil {
+		s.onReady()
+	}
+}
+
 func TestQueueGroupEnqueueMetadataPrefix(t *testing.T) {
 	for _, usePebble := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pebble=%v", usePebble), func(t *testing.T) {
@@ -55,10 +62,11 @@ func TestQueueGroupEnqueueMetadataPrefix(t *testing.T) {
 			require.NoError(t, node.wal.PersistCommittedLSN(g.ShardID(), base+6))
 
 			// truncate only the queued copy.  recovery still has the full record in the WAL.
-			g.applyQMu.Lock()
-			raw := g.applyQueue[3].env.Payload
-			g.applyQueue[3].env.Payload = raw[:len(raw)-1]
-			g.applyQMu.Unlock()
+			g.applyQ.Lock()
+			entries := g.applyQ.EntriesLocked()
+			raw := entries[3].env.Payload
+			entries[3].env.Payload = raw[:len(raw)-1]
+			g.applyQ.Unlock()
 			seen := 0
 			sink.onReady = func() {
 				seen++
@@ -79,15 +87,19 @@ func TestQueueGroupEnqueueMetadataPrefix(t *testing.T) {
 			require.Equal(t, base+3, part.poolMeta().AppliedGroupLSN)
 			require.Equal(t, uint64(3), part.poolMeta().AppliedPartitionSeq)
 			require.Equal(t, base+1, g.WALReclaimFloor())
-			require.Len(t, g.applyQueue, 3)
-			require.Equal(t, base+4, g.applyQueue[0].lsn)
-			require.Equal(t, 3, g.pendingApplyByPart[pid])
+			require.Equal(t, 3, g.applyQ.Len())
+			head, ok := g.applyQ.PeekHead()
+			require.True(t, ok)
+			require.Equal(t, base+4, head.lsn)
+			require.Equal(t, 3, g.applyQ.PendingForPartition(pid))
 
-			g.applyQueue[0].env.Payload = raw
+			g.applyQ.Lock()
+			g.applyQ.EntriesLocked()[0].env.Payload = raw
+			g.applyQ.Unlock()
 			require.NoError(t, g.applyUpTo(base+5))
 			require.Equal(t, base+5, g.EngineAppliedLSN())
 			require.Equal(t, base+5, part.poolMeta().AppliedGroupLSN)
-			require.Len(t, g.applyQueue, 1)
+			require.Equal(t, 1, g.applyQ.Len())
 			_, err = g.flushDBContext(ctx)
 			require.NoError(t, err)
 			node.close()
@@ -184,7 +196,7 @@ func TestQueueGroupEnqueueMetadataWriteFailure(t *testing.T) {
 	require.Equal(t, base, g.EngineAppliedLSN())
 	require.Equal(t, base, p.poolMeta().AppliedGroupLSN)
 	require.Equal(t, base+1, g.WALReclaimFloor())
-	require.Len(t, g.applyQueue, 4)
+	require.Equal(t, 4, g.applyQ.Len())
 	_, staged := p.lookupStagedItemKey(stqueue.HashItemID([]byte("retry-0")))
 	require.True(t, staged)
 	node.close()

@@ -12,12 +12,10 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -170,6 +168,15 @@ type kvGroupApplyEntry struct {
 	ready        chan struct{}
 }
 
+func (e *kvGroupApplyEntry) entryLSN() uint64                   { return e.lsn }
+func (e *kvGroupApplyEntry) entryPartID() partition.PartitionID { return e.partID }
+func (e *kvGroupApplyEntry) entryPayloadBytes() int32           { return e.payloadBytes }
+func (e *kvGroupApplyEntry) entrySkip() bool                    { return e.skip }
+func (e *kvGroupApplyEntry) setEntrySkip(v bool)                { e.skip = v }
+func (e *kvGroupApplyEntry) entryControlOp() (byte, bool)       { return e.ctrl.op, e.isControl }
+func (e *kvGroupApplyEntry) entryMemCommitted() bool            { return e.memCommitted }
+func (e *kvGroupApplyEntry) setEntryMemCommitted(v bool)        { e.memCommitted = v }
+
 // KVGroup hosts 0..N logical KV partitions owned by (or staging on) one
 // physical PacificA replication group (GroupID == ShardID) backed by a
 // node-wide pebblepool.DB or pebblepool.MemDB and ONE shard.Runtime.
@@ -199,16 +206,12 @@ type KVGroup struct {
 
 	partGroupMeta[*kvGroupPartition]
 
-	// applyQMu guards applyQueue and lastStagedLSN.
-	applyQMu      lockrank.Mutex[lockrank.PartGroupApplyQ]
-	applyQueue    []kvGroupApplyEntry
-	lastStagedLSN uint64
+	applyQ partApplyQueue[kvGroupApplyEntry, *kvGroupApplyEntry]
+	partGroupStageCoord
+	partApplyNotify
 
-	appliedGroupLSN    atomic.Uint64
-	committedLSN       atomic.Uint64
-	persistedCommitLSN atomic.Uint64
-	maxOverlayBytes    atomic.Int64
-	nextSweepPartID    atomic.Uint64
+	maxOverlayBytes atomic.Int64
+	nextSweepPartID atomic.Uint64
 
 	// Group-level catchup snapshot state.
 	snap kvGroupSnapState
@@ -1138,10 +1141,8 @@ func (g *KVGroup) reopenAllPartitionsFromDB(
 		old.closeHandles()
 	}
 
-	g.applyQMu.Lock()
-	g.applyQueue = nil
-	g.lastStagedLSN = groupLSN
-	g.applyQMu.Unlock()
+	g.applyQ.Reset(groupLSN)
+	g.resetStageCoord()
 
 	g.appliedGroupLSN.Store(groupLSN)
 	return nil
@@ -1251,13 +1252,9 @@ func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
 
 func (g *KVGroup) resetGroupMemory() {
 	g.resetMaps()
-
-	g.applyQMu.Lock()
-	g.applyQueue = nil
-	g.lastStagedLSN = 0
-	g.applyQMu.Unlock()
-	g.appliedGroupLSN.Store(0)
-	g.committedLSN.Store(0)
+	g.applyQ.Reset(0)
+	g.resetStageCoord()
+	g.resetAllWatermarks()
 }
 
 func (g *KVGroup) setDBGroupAppliedLSN(lsn uint64) error {
@@ -1295,22 +1292,8 @@ func (g *KVGroup) flushDBContext(ctx context.Context) (uint64, error) {
 	return 0, engine.ErrEngineClosed
 }
 
-func (g *KVGroup) advanceAppliedGroupLSN(lsn uint64) {
-	for {
-		cur := g.appliedGroupLSN.Load()
-		if lsn <= cur || g.appliedGroupLSN.CompareAndSwap(cur, lsn) {
-			return
-		}
-	}
-}
-
 func (g *KVGroup) enqueueApplyEntry(ent kvGroupApplyEntry) {
-	g.applyQMu.Lock()
-	g.applyQueue = append(g.applyQueue, ent)
-	if ent.lsn > g.lastStagedLSN {
-		g.lastStagedLSN = ent.lsn
-	}
-	g.applyQMu.Unlock()
+	g.applyQ.Enqueue(ent)
 }
 
 // applyCommittedControlUpTo applies in-memory state transitions for committed
@@ -1321,18 +1304,7 @@ func (g *KVGroup) applyCommittedControlUpTo(upTo uint64) {
 	g.controlApplyMu.Lock()
 	defer g.controlApplyMu.Unlock()
 
-	var toApply []kvGroupApplyEntry
-	g.applyQMu.Lock()
-	for i := range g.applyQueue {
-		if g.applyQueue[i].lsn > upTo {
-			break
-		}
-		if !g.applyQueue[i].memCommitted {
-			g.applyQueue[i].memCommitted = true
-			toApply = append(toApply, g.applyQueue[i])
-		}
-	}
-	g.applyQMu.Unlock()
+	toApply := g.applyQ.TakeUncommittedEntries(upTo, nil)
 
 	for _, ent := range toApply {
 		if ent.skip {
@@ -1995,78 +1967,7 @@ func (g *KVGroup) FlushPendingReplicated() error {
 }
 
 func (g *KVGroup) FlushPendingReplicatedContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return contextCauseOrErr(ctx)
-	}
-	if g.rt.Closed() {
-		return engine.ErrEngineClosed
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return err
-	}
-	if g.rt.Installing() || g.rt.NeedsCatchup() {
-		return ErrNeedCatchup
-	}
-
-	target := g.rt.CommittedLSN()
-	if target == 0 {
-		return nil
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return contextCauseOrErr(ctx)
-		}
-		if g.rt.Closed() {
-			return engine.ErrEngineClosed
-		}
-		if err := g.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if g.rt.Installing() || g.rt.NeedsCatchup() {
-			return ErrNeedCatchup
-		}
-		needTarget := min(target, g.rt.CommittedLSN())
-		if needTarget == 0 || g.rt.AppliedLSN() >= needTarget {
-			return nil
-		}
-
-		done, getErr, _, ok := g.rt.StartOrJoinSharedFlush(g.FlushPendingReplicated)
-		if !ok {
-			return engine.ErrEngineClosed
-		}
-
-		select {
-		case <-done:
-			if err := getErr(); err != nil {
-				return err
-			}
-			if g.rt.Closed() {
-				return engine.ErrEngineClosed
-			}
-			if err := g.rt.UnhealthyError(); err != nil {
-				return err
-			}
-			if g.rt.Installing() || g.rt.NeedsCatchup() {
-				return ErrNeedCatchup
-			}
-			needTarget = min(target, g.rt.CommittedLSN())
-			if needTarget == 0 || g.rt.AppliedLSN() >= needTarget {
-				return nil
-			}
-			timer := time.NewTimer(time.Millisecond)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return contextCauseOrErr(ctx)
-			}
-		case <-ctx.Done():
-			return contextCauseOrErr(ctx)
-		}
-	}
+	return g.flushPendingReplicatedContext(ctx, g.rt, g.FlushPendingReplicated)
 }
 
 func (g *KVGroup) TruncateUnappliedSuffix(anchorLSN, anchorTerm, anchorHash uint64) error {
@@ -2365,31 +2266,34 @@ func (l *kvGroupPartitionLog) stage(payload []byte, bypassAdmission bool) (kveng
 		if !l.isCurrentTable() {
 			return engine.ErrFenced
 		}
-		// Serialize rt.Stage + enqueueApplyEntry across sibling partitions so
-		// applyQueue stays in strict ascending GroupLSN order. The caller
-		// (kvengine.Table.appendLocked) holds its partition's qmu until after
-		// enqueueLocked completes, so Apply(upTo) waiting on that partition's
-		// qmu will always observe the record in the partition's overlay queue.
+		// Serialize rt.StageWithLSNHook + enqueueApplyEntry across sibling
+		// partitions so applyQueue stays in strict ascending GroupLSN order and
+		// stagingInFlightLSN pins concurrent appliers until the entry is
+		// registered. The caller (kvengine.Table.appendLocked) holds its
+		// partition's qmu until after enqueueLocked completes, so Apply(upTo)
+		// waiting on that partition's qmu always observes the record in the
+		// partition's overlay queue.
+		//
+		// Pooled-slice lifetime safety: StageWithLSNHook copies payload into
+		// the WAL buffer inside AppendStagedWithLSNHook, and
+		// kvGroupPartitionLog.Finish reconstructs shard.Staged{Record: st.Record}
+		// with ownsPayload: false so Runtime.Finish clones Record.Payload before
+		// replication/tail publication while Table still owns the pooled buffer.
 		g.stageOrderMu.Lock()
 		defer g.stageOrderMu.Unlock()
 
 		var stageErr error
-		if bypassAdmission {
-			st, stageErr = g.rt.StageBypassAdmission(payload)
-		} else {
-			st, stageErr = g.rt.Stage(payload)
-		}
-		if stageErr != nil {
-			return stageErr
-		}
-		g.enqueueApplyEntry(kvGroupApplyEntry{
-			lsn:          st.ID.LSN,
-			partID:       l.partID,
-			isControl:    false,
-			lastPartSeq:  lastSeq,
-			payloadBytes: int32(min(len(payload), math.MaxInt32)),
+		st, stageErr = g.stageWithApplyHook(g.rt, payload, bypassAdmission, func(id shard.RecordID, _ uint64) error {
+			g.enqueueApplyEntry(kvGroupApplyEntry{
+				lsn:          id.LSN,
+				partID:       l.partID,
+				isControl:    false,
+				lastPartSeq:  lastSeq,
+				payloadBytes: int32(min(len(payload), math.MaxInt32)),
+			})
+			return nil
 		})
-		return nil
+		return stageErr
 	})
 	if err != nil {
 		return kvengine.Staged{}, mapKVShardErr(err)
@@ -2996,11 +2900,7 @@ func (s *kvGroupStaging) Add(lsn uint64, payload []byte) error {
 
 func (s *kvGroupStaging) SetLastLSN(lsn uint64) {
 	g := s.group
-	g.applyQMu.Lock()
-	if lsn > g.lastStagedLSN {
-		g.lastStagedLSN = lsn
-	}
-	g.applyQMu.Unlock()
+	g.applyQ.SetLastLSN(lsn)
 
 	g.mu.RLock()
 	for _, p := range g.partitions {
@@ -3012,26 +2912,16 @@ func (s *kvGroupStaging) SetLastLSN(lsn uint64) {
 }
 
 func (s *kvGroupStaging) SetPersistedCommitLSN(lsn uint64) {
-	for {
-		cur := s.group.persistedCommitLSN.Load()
-		if lsn <= cur || s.group.persistedCommitLSN.CompareAndSwap(cur, lsn) {
-			return
-		}
-	}
+	s.group.SetPersistedCommitLSN(lsn)
 }
 
 func (s *kvGroupStaging) MinNonTruncatableLSN() uint64 {
-	return max(s.group.appliedGroupLSN.Load(), s.group.persistedCommitLSN.Load())
+	return s.group.MinNonTruncatableLSN()
 }
 
 func (s *kvGroupStaging) AdvanceCommit(lsn uint64) {
 	g := s.group
-	for {
-		cur := g.committedLSN.Load()
-		if lsn <= cur || g.committedLSN.CompareAndSwap(cur, lsn) {
-			break
-		}
-	}
+	g.advanceCommittedLSN(lsn)
 	g.mu.RLock()
 	for _, p := range g.partitions {
 		if p.tbl != nil {
@@ -3044,68 +2934,93 @@ func (s *kvGroupStaging) AdvanceCommit(lsn uint64) {
 
 func (s *kvGroupStaging) Apply(upTo uint64) shard.ApplyResult {
 	g := s.group
-	if g.rt != nil {
-		g.emitKVTrace("KV.StartApply", []any{upTo}, map[string]any{"target_lsn": upTo})
+	clampedUpTo, clamped := g.clampUpToByInFlight(upTo)
+	if clamped && clampedUpTo <= g.appliedGroupLSN.Load() && g.appliedGroupLSN.Load() < upTo {
+		return shard.ApplyResult{
+			AppliedThrough: g.appliedGroupLSN.Load(),
+			WaitingOnStage: true,
+		}
 	}
-	err := g.applyUpTo(upTo)
+	if g.rt != nil {
+		g.emitKVTrace("KV.StartApply", []any{clampedUpTo}, map[string]any{"target_lsn": clampedUpTo})
+	}
+	waitingOnStage, err := g.applyUpToTracked(clampedUpTo)
+	waitingOnStage = waitingOnStage || (clamped && g.appliedGroupLSN.Load() < upTo)
 	if err == nil {
 		g.statsMu.Lock()
 		g.lastApplyErr = nil
 		g.statsMu.Unlock()
 		g.applyErrWarn.Succeed()
-	} else if !errors.Is(err, engine.ErrEngineClosed) &&
-		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) {
-		g.statsMu.Lock()
-		g.lastApplyErr = err
-		g.statsMu.Unlock()
-		g.applyErrors.Add(1)
-		msg := err.Error()
-		g.lastApplyMsg.Store(&msg)
-		if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-			g.log().Warn("cluster: kvgroup apply persisted failed",
-				"group_id", g.groupID,
-				"target_lsn", upTo,
-				"err", err,
-				"consecutive", consecutive,
-				"suppressed", suppressed,
-			)
+	} else {
+		if !errors.Is(err, engine.ErrEngineClosed) &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, context.DeadlineExceeded) {
+			g.statsMu.Lock()
+			g.lastApplyErr = err
+			g.statsMu.Unlock()
+			g.applyErrors.Add(1)
+			msg := err.Error()
+			g.lastApplyMsg.Store(&msg)
+			if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
+				g.log().Warn("cluster: kvgroup apply persisted failed",
+					"group_id", g.groupID,
+					"target_lsn", upTo,
+					"err", err,
+					"consecutive", consecutive,
+					"suppressed", suppressed,
+				)
+			}
 		}
+		g.notifyApplied()
 	}
 	return shard.ApplyResult{
 		AppliedThrough: g.appliedGroupLSN.Load(),
+		WaitingOnStage: waitingOnStage,
 		Err:            err,
 	}
 }
 
 func (g *KVGroup) applyUpTo(upTo uint64) error {
+	for {
+		prev := g.appliedGroupLSN.Load()
+		waiting, err := g.applyUpToTracked(upTo)
+		if err != nil || waiting || g.appliedGroupLSN.Load() >= upTo || g.appliedGroupLSN.Load() <= prev {
+			return err
+		}
+	}
+}
+
+func (g *KVGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err error) {
 	if upTo == 0 {
-		return nil
+		return false, nil
+	}
+	reqUpTo := upTo
+	upTo, waitingOnStage = g.clampUpToByInFlight(upTo)
+	if upTo <= g.appliedGroupLSN.Load() {
+		return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
 	}
 	// Ensure committed control transitions <= upTo are applied in memory.
 	g.applyCommittedControlUpTo(upTo)
 
 	for {
-		g.applyQMu.Lock()
-		if len(g.applyQueue) == 0 || g.applyQueue[0].lsn > upTo {
-			g.applyQMu.Unlock()
+		g.applyQ.Lock()
+		if clamped, w := g.clampUpToByInFlight(upTo); w {
+			upTo = clamped
+			waitingOnStage = true
+		}
+		entries := g.applyQ.EntriesLocked()
+		if len(entries) == 0 || entries[0].lsn > upTo {
+			g.applyQ.Unlock()
 			break
 		}
-		head := g.applyQueue[0]
+		head := entries[0]
 		if head.skip {
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 			if err := g.setDBGroupAppliedLSN(head.lsn); err != nil {
-				return err
+				return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 			}
 			g.advanceAppliedGroupLSN(head.lsn)
-			g.applyQMu.Lock()
-			if len(g.applyQueue) >= 1 {
-				g.applyQueue = g.applyQueue[1:]
-				if len(g.applyQueue) == 0 {
-					g.applyQueue = nil
-				}
-			}
-			g.applyQMu.Unlock()
+			g.applyQ.PopHeads(1)
 			continue
 		}
 		if !head.isControl {
@@ -3152,8 +3067,8 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 			// ONE atomic Pebble batch. Stop strictly before any control or skip
 			// boundary, and preserve single-partition runs when wrapEngine hooks
 			// are installed.
-			for spanLen < len(g.applyQueue) && (singlePartOnly || spanLen < maxGroupApplyEntries) {
-				next := g.applyQueue[spanLen]
+			for spanLen < len(entries) && (singlePartOnly || spanLen < maxGroupApplyEntries) {
+				next := entries[spanLen]
 				if next.lsn > upTo || next.isControl || next.skip {
 					break
 				}
@@ -3180,7 +3095,7 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 				}
 				spanLen++
 			}
-			g.applyQMu.Unlock()
+			g.applyQ.Unlock()
 
 			// Wait for any StageReplicatedEnvelope enqueueLocked to finish
 			// before reading any touched partition's overlay queue.
@@ -3195,11 +3110,11 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 				if part != nil && part.tbl != nil {
 					part.tbl.AdvanceCommit(spanEndLSN)
 					if err := part.tbl.Apply(spanEndLSN); err != nil {
-						return err
+						return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 					}
 				} else {
 					if err := g.setDBGroupAppliedLSN(spanEndLSN); err != nil {
-						return err
+						return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 					}
 				}
 			} else {
@@ -3214,7 +3129,7 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 				}
 				if allValid {
 					if err := g.applyMultiPartitionSpan(touched, spanEndLSN); err != nil {
-						return err
+						return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 					}
 				} else {
 					// Fallback when any partition in the span is missing/reclaimed:
@@ -3225,50 +3140,39 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 					if part != nil && part.tbl != nil {
 						part.tbl.AdvanceCommit(firstRunEndLSN)
 						if err := part.tbl.Apply(firstRunEndLSN); err != nil {
-							return err
+							return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 						}
 					} else {
 						if err := g.setDBGroupAppliedLSN(firstRunEndLSN); err != nil {
-							return err
+							return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 						}
 					}
 				}
 			}
 			g.advanceAppliedGroupLSN(appliedLSN)
-
-			g.applyQMu.Lock()
-			if len(g.applyQueue) >= popLen {
-				g.applyQueue = g.applyQueue[popLen:]
-				if len(g.applyQueue) == 0 {
-					g.applyQueue = nil
-				}
-			}
-			g.applyQMu.Unlock()
+			g.applyQ.PopHeads(popLen)
 			continue
 		}
 
 		// Control op entry: apply atomically in strict GroupLSN order.
-		g.applyQMu.Unlock()
+		g.applyQ.Unlock()
 		if err := g.applyControlEntryToEngine(head); err != nil {
-			return err
+			return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 		}
 		g.advanceAppliedGroupLSN(head.lsn)
+		g.applyQ.PopHeads(1)
+	}
 
-		g.applyQMu.Lock()
-		if len(g.applyQueue) >= 1 {
-			g.applyQueue = g.applyQueue[1:]
-			if len(g.applyQueue) == 0 {
-				g.applyQueue = nil
-			}
-		}
-		g.applyQMu.Unlock()
+	if clamped, w := g.clampUpToByInFlight(upTo); w {
+		upTo = clamped
+		waitingOnStage = true
 	}
 
 	// Advance [0x00][groupID] for trailing control-only WAL records
 	// (RecTermBarrier / RecShardReset) so WAL recovery & reclaim never lag.
 	if g.appliedGroupLSN.Load() < upTo {
 		if err := g.setDBGroupAppliedLSN(upTo); err != nil {
-			return err
+			return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 		}
 		g.advanceAppliedGroupLSN(upTo)
 		g.mu.RLock()
@@ -3279,7 +3183,7 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 		}
 		g.mu.RUnlock()
 	}
-	return nil
+	return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
 }
 
 type kvGroupTouchedPart struct {
@@ -3352,45 +3256,8 @@ func (g *KVGroup) applyMultiPartitionSpan(touched []kvGroupTouchedPart, spanEndL
 
 func (s *kvGroupStaging) Truncate(lsn uint64) {
 	g := s.group
-	g.applyQMu.Lock()
-	kept := g.applyQueue[:0]
-	var pendingFreeze map[partition.PartitionID]bool
-	var pendingReclaim map[partition.PartitionID]bool
-	for _, ent := range g.applyQueue {
-		if ent.lsn <= lsn {
-			kept = append(kept, ent)
-			if ent.isControl && !ent.skip {
-				switch ent.ctrl.op {
-				case partOpFreeze:
-					if pendingFreeze == nil {
-						pendingFreeze = make(map[partition.PartitionID]bool)
-					}
-					pendingFreeze[ent.partID] = true
-				case partOpReclaim:
-					if pendingReclaim == nil {
-						pendingReclaim = make(map[partition.PartitionID]bool)
-					}
-					pendingReclaim[ent.partID] = true
-				}
-			}
-		}
-	}
-	if len(kept) == 0 {
-		g.applyQueue = nil
-	} else {
-		g.applyQueue = kept
-	}
-	if g.lastStagedLSN > lsn {
-		g.lastStagedLSN = max(lsn, g.appliedGroupLSN.Load())
-	}
-	g.applyQMu.Unlock()
-
-	for {
-		c := g.committedLSN.Load()
-		if c <= lsn || g.committedLSN.CompareAndSwap(c, lsn) {
-			break
-		}
-	}
+	pendingFreeze, pendingReclaim := g.applyQ.Truncate(lsn, g.appliedGroupLSN.Load())
+	g.truncateCommittedLSN(lsn)
 
 	parts := g.sortedPartitionsSnapshot()
 	for _, p := range parts {
@@ -3402,7 +3269,30 @@ func (s *kvGroupStaging) Truncate(lsn uint64) {
 		p.clearStuckFreezeFencing(pendingFreeze[p.partID])
 		p.clearStuckReclaimFencing(pendingReclaim[p.partID])
 	}
+	g.notifyApplied()
 }
+
+// Reset implements shard.StagingResetter, clearing all staged overlay state
+// and resetting group staging watermarks to baseLSN after snapshot install,
+// RecShardReset to a lower LSN, or demotion rebuild.
+func (s *kvGroupStaging) Reset(baseLSN uint64) {
+	g := s.group
+	g.applyQ.Reset(baseLSN)
+	g.resetStageCoord()
+	g.resetAppliedAndWatermarks(baseLSN)
+
+	parts := g.sortedPartitionsSnapshot()
+	for _, p := range parts {
+		if p.tbl != nil {
+			p.tbl.Truncate(baseLSN)
+		}
+		p.clearStuckFreezeFencing(false)
+		p.clearStuckReclaimFencing(false)
+	}
+	g.notifyApplied()
+}
+
+var _ shard.StagingResetter = (*kvGroupStaging)(nil)
 
 func (s *kvGroupStaging) Bytes() int64 { return s.group.OverlayBytes() }
 

@@ -514,7 +514,7 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
         `inUse` buffer survival under `advanceStagingGen`/`CloseAll`, `KVGroup`
         `CloseOnly` + fence/unfreeze/TTL drain-to-zero, `TestSnapshotCrashMatrix`,
         `TestSnapshotTransferAdversarial`, `TestQueueGroupSnapshotHardening`.
-    - [ ] **6.0c — Shared `applyQueue`, `stageWithApplyHook` & `StagingResetter`** (~650 LOC deduplicated):
+    - [x] **6.0c — Shared `applyQueue`, `stageWithApplyHook` & `StagingResetter`** (~650 LOC deduplicated):
       - `cluster/part_group_staging.go`: Generic `partApplyQueue[E]` (under
         `PartGroupApplyQ`, slot-zeroing on pop + backing-array compaction, O(1)
         non-skip `PendingForPartition`), `stageWithApplyHook` (`StageWithLSNHook`

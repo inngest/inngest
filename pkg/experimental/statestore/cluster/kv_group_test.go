@@ -3131,9 +3131,7 @@ func TestKVGroupMultiPartitionSpanBatchApply(t *testing.T) {
 			}
 
 			// Verify all 60 entries are queued and unapplied before PersistAndApplyCommitted.
-			g.applyQMu.Lock()
-			queued := len(g.applyQueue)
-			g.applyQMu.Unlock()
+			queued := g.applyQ.Len()
 			require.Equal(t, rounds*len(partIDs), queued)
 
 			require.NoError(t, g.PersistAndApplyCommitted())

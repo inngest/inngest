@@ -242,8 +242,9 @@ func (a *kvPartControlFuzzAdapter) Fence() (uint64, uint64, uint64, error) {
 func (a *kvPartControlFuzzAdapter) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	return a.g.TruncateWAL(targetTerm, targetLSN, targetHash)
 }
-func (a *kvPartControlFuzzAdapter) StagingReset(uint64) bool {
-	return false
+func (a *kvPartControlFuzzAdapter) StagingReset(baseLSN uint64) bool {
+	(&kvGroupStaging{group: a.g}).Reset(baseLSN)
+	return true
 }
 func (a *kvPartControlFuzzAdapter) UnfenceAndAdvanceTerm(newTerm uint64) error {
 	a.g.SetReplicationHook(nil)
@@ -319,11 +320,12 @@ func (a *kvPartControlFuzzAdapter) ReclaimedBelow(partID partition.PartitionID) 
 	return a.g.reclaimedBelowFor(partID)
 }
 func (a *kvPartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
-	a.g.applyQMu.Lock()
-	defer a.g.applyQMu.Unlock()
-	out := make([]applyQSnapEntry, 0, len(a.g.applyQueue))
-	for i := range a.g.applyQueue {
-		ent := &a.g.applyQueue[i]
+	a.g.applyQ.Lock()
+	defer a.g.applyQ.Unlock()
+	entries := a.g.applyQ.EntriesLocked()
+	out := make([]applyQSnapEntry, 0, len(entries))
+	for i := range entries {
+		ent := &entries[i]
 		out = append(out, applyQSnapEntry{
 			lsn:       ent.lsn,
 			partID:    ent.partID,
@@ -559,11 +561,12 @@ func (a *queuePartControlFuzzAdapter) ReclaimedBelow(partID partition.PartitionI
 	return a.g.reclaimedBelowFor(partID)
 }
 func (a *queuePartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
-	a.g.applyQMu.Lock()
-	defer a.g.applyQMu.Unlock()
-	out := make([]applyQSnapEntry, 0, len(a.g.applyQueue))
-	for i := range a.g.applyQueue {
-		ent := &a.g.applyQueue[i]
+	a.g.applyQ.Lock()
+	defer a.g.applyQ.Unlock()
+	entries := a.g.applyQ.EntriesLocked()
+	out := make([]applyQSnapEntry, 0, len(entries))
+	for i := range entries {
+		ent := &entries[i]
 		out = append(out, applyQSnapEntry{
 			lsn:       ent.lsn,
 			partID:    ent.partID,

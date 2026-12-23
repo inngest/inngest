@@ -557,12 +557,14 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			if transientRetries != nil {
 				*transientRetries = 0
 			}
-			sim.BuggifyYield("shard.apply.complete")
-			r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
-				Term:     r.term.Load(),
-				LSN:      bounded,
-				StageGen: r.stageGen.Load(),
-			}, bounded, nil)
+			if bounded > prevApplied || !res.WaitingOnStage {
+				sim.BuggifyYield("shard.apply.complete")
+				r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
+					Term:     r.term.Load(),
+					LSN:      bounded,
+					StageGen: r.stageGen.Load(),
+				}, bounded, nil)
+			}
 			if bounded > prevApplied {
 				if r.advanceAppliedLSN(bounded) {
 					progressed = true
@@ -671,12 +673,14 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 				if transientRetries != nil {
 					*transientRetries = 0
 				}
-				sim.BuggifyYield("shard.apply.complete")
-				r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
-					Term:     r.term.Load(),
-					LSN:      retryBounded,
-					StageGen: r.stageGen.Load(),
-				}, retryBounded, map[string]any{"partial": retryRes.Partial})
+				if retryBounded > beforeRetry || !retryRes.WaitingOnStage {
+					sim.BuggifyYield("shard.apply.complete")
+					r.emitTraceWithAppliedLSN("ApplyCompleteHead", RecordID{
+						Term:     r.term.Load(),
+						LSN:      retryBounded,
+						StageGen: r.stageGen.Load(),
+					}, retryBounded, map[string]any{"partial": retryRes.Partial})
+				}
 			}
 			if retryBounded > beforeRetry {
 				if r.advanceAppliedLSN(retryBounded) {
