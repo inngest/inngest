@@ -130,7 +130,10 @@ describe('secret editor', () => {
     paste('FIRST=one\nSECOND=two');
     fireEvent.click(screen.getByRole('button', { name: 'Save 2 Secrets' }));
     expect(mutations.create).toHaveBeenCalledOnce();
+    expect(callbacks.onSavingChange).toHaveBeenLastCalledWith(true);
     unmount();
+    expect(callbacks.onSavingChange).toHaveBeenLastCalledWith(false);
+    expect(callbacks.onDirtyChange).toHaveBeenLastCalledWith(false);
     await act(async () => {
       finish({ data: { createEnvSecret: { id: 'saved' } } });
     });

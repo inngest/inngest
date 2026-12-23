@@ -1,5 +1,6 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useMemo, useState } from 'react';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Search } from '@inngest/components/Forms/Search';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
 import useDebounce from '@inngest/components/hooks/useDebounce';
@@ -15,6 +16,7 @@ import { EnvKeysDropdownButton } from './row-actions/EnvKeysDropdownButton';
 import { EnvViewButton } from './row-actions/EnvViewButton';
 
 export default function Environments() {
+  const can = usePermissions();
   const [{ data: envs = [], fetching }] = useEnvironments();
 
   const [filterStatus, setFilterStatus] = useState<'active' | 'archived'>(
@@ -146,7 +148,8 @@ export default function Environments() {
 
             <div className="flex w-full flex-wrap items-center justify-between gap-3">
               <h2 className="text-md font-medium">Custom environments</h2>
-              <Button
+              <PermissionButton
+                allowed={can('environments:write:create')}
                 className="text-sm"
                 href="/create-environment"
                 kind="primary"

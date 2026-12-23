@@ -17,7 +17,6 @@ const GetEnvironmentBySlugDocument = graphql(`
       lastDeployedAt
       isArchived
       isAutoArchiveEnabled
-      webhookSigningKey
     }
   }
 `);
@@ -35,7 +34,6 @@ const GetProductionWorkspaceDocument = graphql(`
       lastDeployedAt
       isArchived
       isAutoArchiveEnabled
-      webhookSigningKey
     }
   }
 `);

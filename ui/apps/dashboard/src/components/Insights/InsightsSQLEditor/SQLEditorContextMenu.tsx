@@ -1,3 +1,5 @@
+import { usePermissions } from '@/queries/usePermissions';
+import { PermissionMenuItem } from '@/components/PermissionMenuItem';
 import { useEffect, useState } from 'react';
 import {
   DropdownMenu,
@@ -29,6 +31,7 @@ export function SQLEditorContextMenu({
   hasSelection,
   hasUnsavedChanges,
 }: SQLEditorContextMenuProps) {
+  const can = usePermissions();
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -134,7 +137,11 @@ export function SQLEditorContextMenu({
             />
           </span>
         </DropdownMenuItem>
-        <DropdownMenuItem disabled={!hasUnsavedChanges} onSelect={onSaveQuery}>
+        <PermissionMenuItem
+          allowed={can('insights:write:manage')}
+          disabled={!hasUnsavedChanges}
+          onSelect={onSaveQuery}
+        >
           <span>Save query</span>
           <span className="ml-auto">
             <KeyboardShortcut
@@ -143,7 +150,7 @@ export function SQLEditorContextMenu({
               keys={['cmd', 'ctrl', 'alt', 'S']}
             />
           </span>
-        </DropdownMenuItem>
+        </PermissionMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

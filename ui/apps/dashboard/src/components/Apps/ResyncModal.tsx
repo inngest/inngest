@@ -55,9 +55,7 @@ export default function ResyncModal({
   const [, resyncApp] = useMutation(ResyncAppDocument);
   const syncButtonRef = useRef<HTMLButtonElement>(null);
 
-  if (isURLOverridden) {
-    url = overrideValue;
-  }
+  const replaceURL = isURLOverridden && overrideValue !== url;
 
   async function onSync() {
     setIsSyncing(true);
@@ -66,7 +64,7 @@ export default function ResyncModal({
       const res = await resyncApp(
         {
           appExternalID,
-          appURL: url,
+          appURL: replaceURL ? overrideValue : null,
           envID: env.id,
         },
         {
@@ -155,7 +153,7 @@ export default function ResyncModal({
             <Input
               placeholder="https://example.com/api/inngest"
               name="url"
-              value={url}
+              value={isURLOverridden ? overrideValue : url}
               onChange={(e) => {
                 setOverrideValue(e.target.value);
               }}

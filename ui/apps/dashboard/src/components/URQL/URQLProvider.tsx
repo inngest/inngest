@@ -1,3 +1,5 @@
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
+import { handleForbiddenGraphQL } from '@/queries/permissionErrors';
 import { useEffect, useMemo, useRef } from 'react';
 import { authExchange } from '@urql/exchange-auth';
 import { requestPolicyExchange } from '@urql/exchange-request-policy';
@@ -49,6 +51,12 @@ export default function URQLProviderWrapper({
 export function URQLProvider({ children }: { children: React.ReactNode }) {
   const { getToken, signOut } = useAuth();
   const navigate = useNavigate();
+  const { value: showPermissionErrors } = useBooleanFlag('dashboard-rbac');
+
+  const permissionErrors = useRef(showPermissionErrors);
+  useEffect(() => {
+    permissionErrors.current = showPermissionErrors;
+  }, [showPermissionErrors]);
 
   const client = useMemo(() => {
     return createClient({
@@ -68,7 +76,13 @@ export function URQLProvider({ children }: { children: React.ReactNode }) {
         }),
         cacheExchange,
         mapExchange({
-          onError(error) {
+          onError(error, operation) {
+            if (
+              permissionErrors.current &&
+              handleForbiddenGraphQL(error, operation)
+            ) {
+              return;
+            }
             // Handle unauthenticated errors after (1) trying to refresh the token and (2) retrying the operation.
             if (isUnauthenticatedError(error)) {
               // Log to Sentry if it still fails after trying to refresh the token and retrying the operation.

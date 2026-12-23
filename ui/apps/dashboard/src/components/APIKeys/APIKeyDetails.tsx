@@ -2,8 +2,9 @@ import { Button } from '@inngest/components/Button';
 import { Pill } from '@inngest/components/Pill';
 import { Time } from '@inngest/components/Time';
 
-import { APIKeyPanel } from './APIKeyPanel';
-import { APIKeyPermissions } from './APIKeyPermissions';
+import { PermissionSummary } from '@/components/Settings/PermissionSummary';
+import { SettingsPanel } from '@/components/Settings/SettingsPanel';
+
 import {
   apiKeyEnvironment,
   apiKeyStatus,
@@ -38,7 +39,11 @@ export function APIKeyDetails({
   onRevoke: () => void;
 }) {
   return (
-    <APIKeyPanel title="API key details" onClose={onClose}>
+    <SettingsPanel
+      closeLabel="Close API key panel"
+      title="API key details"
+      onClose={onClose}
+    >
       <div className="flex flex-col gap-6">
         <div className="flex items-center gap-3">
           <h2 className="text-basis min-w-0 break-words text-lg">
@@ -73,7 +78,7 @@ export function APIKeyDetails({
             </dd>
           </div>
         </dl>
-        <APIKeyPermissions permissions={apiKey.permissions} />
+        <PermissionSummary permissions={apiKey.permissions} />
         <div>
           <Button
             label="Revoke key"
@@ -84,6 +89,6 @@ export function APIKeyDetails({
           />
         </div>
       </div>
-    </APIKeyPanel>
+    </SettingsPanel>
   );
 }

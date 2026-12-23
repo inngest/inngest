@@ -8,10 +8,12 @@ import {
   useMatch,
 } from '@tanstack/react-router';
 
+import { PageAccess } from '@/components/Layout/PageAccess';
 import LayoutV1 from '@/components/Layout/Layout';
 import LayoutV2 from '@/components/Layout/LayoutV2';
 import { useNavigationV2 } from '@/components/Layout/useNavigationV2';
 import { navCollapsed } from '@/lib/nav';
+import { PermissionProvider } from '@/queries/usePermissions';
 import { getProfileDisplay } from '@/queries/server/profile';
 import NotFound from '@/components/Error/NotFound';
 import { clearSignupLinkAttribution } from '@/utils/signupAttribution';
@@ -84,8 +86,12 @@ function Authed() {
   }
 
   return (
-    <Layout collapsed={navCollapsed} activeEnv={activeEnv} profile={profile}>
-      <Outlet />
-    </Layout>
+    <PermissionProvider>
+      <Layout collapsed={navCollapsed} activeEnv={activeEnv} profile={profile}>
+        <PageAccess>
+          <Outlet />
+        </PageAccess>
+      </Layout>
+    </PermissionProvider>
   );
 }

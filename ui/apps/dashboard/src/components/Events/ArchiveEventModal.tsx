@@ -34,11 +34,15 @@ export default function ArchiveEventModal({
 
   const handleSubmit = async () => {
     try {
-      await archiveEvent({ name: eventName, environmentId: environment.id });
+      const result = await archiveEvent({
+        name: eventName,
+        environmentId: environment.id,
+      });
+      if (result.error) throw result.error;
       navigate({ to: pathCreator.eventTypes({ envSlug: environment.slug }) });
     } catch (error) {
       setError('Failed to archive event, please try again later.');
-      console.error('error achiving event', eventName, error);
+      console.error('error archiving event', eventName, error);
     }
   };
 

@@ -13,10 +13,10 @@ import LoadingIcon from '@/components/Icons/LoadingIcon';
 export const Route = createFileRoute(
   '/_authed/env/$envSlug/manage/signing-key/',
 )({
-  component: SigningKeyComponent,
+  component: SigningKeys,
 });
 
-function SigningKeyComponent() {
+function SigningKeys() {
   const env = useEnvironment();
 
   const { data, error, isLoading } = useSigningKeys({ envID: env.id });

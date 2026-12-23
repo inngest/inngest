@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { Alert } from '@inngest/components/Alert';
@@ -33,6 +35,8 @@ import {
 } from '@/queries/server/integrations/vercel';
 
 export default function SyncApp() {
+  const can = usePermissions();
+  const canSync = can('apps:write:sync');
   const currentStepName = OnboardingSteps.SyncApp;
   const nextStepName = getNextStepName(currentStepName);
   const [inputValue, setInputValue] = useState('');
@@ -103,6 +107,7 @@ export default function SyncApp() {
   );
 
   const handleSyncAppManually = async () => {
+    if (!canSync) return;
     setIsLoading(true);
     setError(null);
     setApp('');
@@ -209,7 +214,8 @@ export default function SyncApp() {
           {error && <SyncFailure className="mb-3 mt-0 text-sm" error={error} />}
           {!app && (
             <div className="flex items-center gap-2">
-              <Button
+              <PermissionButton
+                allowed={canSync}
                 loading={isLoading}
                 label="Sync app here"
                 onClick={() => {

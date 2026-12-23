@@ -1,12 +1,17 @@
 import type { Features } from '@inngest/components/types/features';
 
 import { graphql } from '@/gql';
-import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
+import type {
+  GetAccountEntitlementsQuery,
+  GetHistoryLimitQuery,
+} from '@/gql/graphql';
+import { useCanQuery } from '@/queries/usePermissions';
+import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 
-const query = graphql(`
+const entitlements = graphql(`
   query GetAccountEntitlements {
     account {
-      entitlements: ents {
+      ents {
         history {
           limit
         }
@@ -15,12 +20,34 @@ const query = graphql(`
   }
 `);
 
+const historyLimit = graphql(`
+  query GetHistoryLimit {
+    account {
+      historyLimit
+    }
+  }
+`);
+
 export function useAccountFeatures() {
-  const res = useGraphQLQuery({ query, variables: {} });
+  const allowed = useCanQuery('accounts:read:profile');
+  const fullAccount = useCanQuery('accounts:read:get');
+  const res = useSkippableGraphQLQuery<
+    GetAccountEntitlementsQuery | GetHistoryLimitQuery,
+    Record<string, never>
+  >({
+    query: fullAccount ? entitlements : historyLimit,
+    variables: {},
+    skip: !allowed,
+  });
 
   if (res.data) {
+    const { account } = res.data;
+    const limit =
+      'historyLimit' in account
+        ? account.historyLimit
+        : account.ents.history.limit;
     const features: Features = {
-      history: res.data.account.entitlements.history.limit || 7,
+      history: limit || 7,
     };
 
     return {

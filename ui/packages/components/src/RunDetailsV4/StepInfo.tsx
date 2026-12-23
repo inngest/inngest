@@ -3,7 +3,7 @@ import { RiArrowRightSLine } from '@remixicon/react';
 
 import { looksLikeAIOutput } from '../AI/utils';
 import { Alert } from '../Alert';
-import { Button } from '../Button/Button';
+import { PermissionButton } from '../Button/PermissionButton';
 import {
   CodeElement,
   ElementWrapper,
@@ -16,6 +16,7 @@ import { Pill } from '../Pill/Pill';
 import { RerunModal } from '../Rerun/RerunModal';
 import { ScoresAttrs } from '../RunDetails/ScoresAttrs';
 import { hasMetadataKind } from '../RunDetailsShared/metadataKind';
+import { useShared } from '../SharedContext/SharedContext';
 import { useGetTraceResult } from '../SharedContext/useGetTraceResult';
 import { usePathCreator } from '../SharedContext/usePathCreator';
 import { getStatusBackgroundClass, getStatusTextClass } from '../Status/statusClasses';
@@ -189,6 +190,7 @@ export const StepInfo = ({
   isDurableEndpoint?: boolean;
 }) => {
   const [expanded, setExpanded] = useState(true);
+  const { cloud, can } = useShared();
   const [rerunModalOpen, setRerunModalOpen] = useState(false);
   const { runID, trace } = selectedStep;
   const [pollInterval, setPollInterval] = useState(initialPollInterval);
@@ -224,6 +226,7 @@ export const StepInfo = ({
   const prettyShortError = usePrettyShortError(result?.error);
   const spanGroup = isSpanGroup(trace);
   const rerunStepID = spanGroup ? firstStepID(trace) : trace.stepID;
+  const canRerun = !cloud || !!can?.('runs:write:rerun');
   const showRerunFromStep = !isDurableEndpoint && !debug && runID && rerunStepID;
   const editableInput =
     trace.stepOp === 'RUN' || trace.stepOp === 'AI_GATEWAY' || Boolean(result?.input);
@@ -327,7 +330,8 @@ export const StepInfo = ({
         </div>
         {showRerunFromStep && (
           <>
-            <Button
+            <PermissionButton
+              allowed={canRerun}
               kind="primary"
               appearance="outlined"
               size="medium"
@@ -335,7 +339,7 @@ export const StepInfo = ({
               onClick={() => setRerunModalOpen(true)}
             />
             <RerunModal
-              open={rerunModalOpen}
+              open={canRerun && rerunModalOpen}
               setOpen={setRerunModalOpen}
               runID={runID}
               stepID={rerunStepID!}

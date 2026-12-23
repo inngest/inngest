@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import {
@@ -119,6 +121,8 @@ export function ReplayList({
 }: Props) {
   const environment = useEnvironment();
   const navigate = useNavigate();
+  const can = usePermissions();
+  const canReplay = can('runs:write:replay');
   const [replayOpen, setReplayOpen] = useState(false);
 
   const { isLoading, error, data: replays } = useGetReplays(functionSlug);
@@ -148,7 +152,8 @@ export function ReplayList({
             icon={<IconReplay />}
             actions={
               <>
-                <Button
+                <PermissionButton
+                  allowed={canReplay}
                   label="New replay"
                   onClick={() => setReplayOpen(true)}
                   disabled={disableNewReplay || !functionID}
@@ -168,7 +173,7 @@ export function ReplayList({
           />
         }
       />
-      {replayOpen && functionID && (
+      {canReplay && replayOpen && functionID && (
         <NewReplayModal
           isOpen={replayOpen}
           functionID={functionID}

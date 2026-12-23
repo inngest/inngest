@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { RiCheckboxCircleFill, RiExternalLinkLine } from '@remixicon/react';
 import { toast } from 'sonner';
 
-import { Button } from '../Button';
+import { PermissionButton } from '../Button/PermissionButton';
 import { Link } from '../Link';
 import { useShared } from '../SharedContext/SharedContext';
 import { useCancelRun } from '../SharedContext/useCancelRun';
@@ -23,13 +23,20 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
   const [cancelOpen, setCancelOpen] = useState(false);
   const { rerun } = useRerun();
   const { cancelRun } = useCancelRun();
-  const { cloud } = useShared();
+  const { cloud, can } = useShared();
+  const canRerun = !cloud || !!can?.('runs:write:rerun');
+  const canCancel = !cloud || !!can?.('runs:write:cancel');
 
   return (
     <div className="flex flex-row items-center justify-end gap-2">
-      <CancelModal runID={runID} open={cancelOpen} onClose={() => setCancelOpen(false)} />
+      <CancelModal
+        runID={runID}
+        open={canCancel && cancelOpen}
+        onClose={() => setCancelOpen(false)}
+      />
       {!isDurableEndpoint && (
-        <Button
+        <PermissionButton
+          allowed={canRerun}
           kind="primary"
           appearance="outlined"
           size="medium"
@@ -63,8 +70,9 @@ export const Actions = ({ allowCancel, runID, fnID, isDurableEndpoint }: RunActi
           }}
         />
       )}
-      <OptionalTooltip tooltip={!allowCancel && 'Only active runs can be cancelled'}>
-        <Button
+      <OptionalTooltip tooltip={canCancel && !allowCancel && 'Only active runs can be cancelled'}>
+        <PermissionButton
+          allowed={canCancel}
           kind="danger"
           appearance="outlined"
           size="medium"

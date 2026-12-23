@@ -1,5 +1,6 @@
 import { graphql } from '@/gql';
-import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
+import { useCanQuery } from '@/queries/usePermissions';
+import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const seatOverageQuery = graphql(`
   query SeatOverageCheck {
@@ -24,7 +25,9 @@ export type SeatOverageData = {
 };
 
 export function useSeatOverageCheck() {
-  return useGraphQLQuery({
+  const allowed = useCanQuery('accounts:read:get');
+  return useSkippableGraphQLQuery({
+    skip: !allowed,
     query: seatOverageQuery,
     variables: {},
   });

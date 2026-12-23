@@ -1,3 +1,4 @@
+import { useCanQuery, usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   OrganizationProfile,
@@ -34,6 +35,7 @@ export const Route = createFileRoute('/_authed/settings/organization/$')({
 
 function OrganizationSettingsPage() {
   const location = useLocation();
+  const canReadEmail = useCanQuery('accounts:read:security_email');
   const isBaseOrganizationPage =
     location.pathname === '/settings/organization' ||
     location.pathname === '/settings/organization/';
@@ -55,7 +57,7 @@ function OrganizationSettingsPage() {
           },
         }}
       />
-      {isBaseOrganizationPage && <SecurityEmailSettings />}
+      {isBaseOrganizationPage && canReadEmail && <SecurityEmailSettings />}
     </div>
   );
 }
@@ -68,7 +70,11 @@ function SecurityEmailSettings() {
     UpdateSecurityEmailDocument,
   );
   const { isLoaded: orgLoaded, membership } = useOrganization();
-  const isAdmin = membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canEdit = can(
+    'accounts:write:update',
+    orgLoaded && membership?.role === 'org:admin',
+  );
   const currentSecurityEmail = data?.account.securityEmail ?? '';
   const [securityEmail, setSecurityEmail] = useState(currentSecurityEmail);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -79,7 +85,7 @@ function SecurityEmailSettings() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!isAdmin) return;
+    if (!canEdit) return;
 
     const trimmedSecurityEmail = securityEmail.trim();
     setSaveError(null);
@@ -98,7 +104,6 @@ function SecurityEmailSettings() {
     toast.success('Security email updated');
   }
 
-  const canEdit = orgLoaded && isAdmin;
   const trimmedSecurityEmail = securityEmail.trim();
   const isDirty = trimmedSecurityEmail !== currentSecurityEmail;
 

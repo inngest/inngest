@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import {
   SharedProvider,
   type SharedHandlers,
@@ -19,6 +20,7 @@ export const SharedContextProvider = ({
 }: {
   children: React.ReactNode;
 }) => {
+  const can = usePermissions();
   const rerunFromStep = useRerunFromStep();
   const invokeRun = useInvokeRun();
   const rerun = useRerun();
@@ -35,6 +37,7 @@ export const SharedContextProvider = ({
     rerun,
     cancelRun,
     cloud: true,
+    can,
     booleanFlag: useBooleanFlag,
     pathCreator,
     getRun,
