@@ -43,7 +43,8 @@ export function isULID(value: string): boolean {
 }
 
 const defaultParseSearch = parseSearchWith(JSON.parse);
-const defaultStringifySearch = stringifySearchWith(JSON.stringify);
+// The parser makes strings like "88121" go out quoted, so they come back as strings.
+const defaultStringifySearch = stringifySearchWith(JSON.stringify, JSON.parse);
 
 // parseDevServerSearch wraps TanStack Router's default JSON search parser
 // while preserving `eventID` as its exact raw string so numeric-looking
