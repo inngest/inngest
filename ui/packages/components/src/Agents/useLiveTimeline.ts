@@ -573,14 +573,12 @@ function createController(onChrome: (chrome: Chrome) => void, initial: TimelineV
   function pan(delta: number) {
     const next = panView(view, total, shown, delta);
     if (next === view || next.mode !== 'range') return;
-    const changed = view.mode !== 'range' || !history.entries[history.at + 1];
     history = visitPan(history, next);
     view = next;
     shown = next.window;
     tween = undefined;
     hideHover();
-    // The breadcrumb and Forward only change on the first move.
-    if (changed) publish();
+    publish();
     kick();
   }
 

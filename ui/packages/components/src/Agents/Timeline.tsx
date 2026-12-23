@@ -5,6 +5,7 @@ import * as Portal from '@radix-ui/react-portal';
 import { AgentIcon } from './AgentIcon';
 import { timeLabel, type CrumbTrail, type PlannedBlock } from './buildThread';
 import { focusRing } from './primitives';
+import { rangeShown } from './scope';
 import { shortId, type Matching } from './threadShared';
 import type { ItemStatus, Thread } from './threadTypes';
 import { zoomMs, type LiveTimeline } from './useLiveTimeline';
@@ -227,7 +228,7 @@ export function Timeline({
 
   const { view } = chrome;
   const item = view.mode === 'all' ? undefined : view.item;
-  const band = view.mode === 'item' ? undefined : view.band;
+  const band = view.mode === 'item' ? undefined : rangeShown(view);
   const run = item?.type === 'run' ? thread.runs.find((r) => r.id === item.id) : undefined;
   const picked = item?.type === 'block' ? item.id : undefined;
   const root: Crumb = {
