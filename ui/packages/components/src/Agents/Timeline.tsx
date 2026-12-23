@@ -130,9 +130,12 @@ const Block = memo(
     a.block.starting === b.block.starting
 );
 
+// Slower than a zoom: the conversation below moves with it.
+const growMs = 600;
+
 const motion = `
 .agents-block { transition: top ${zoomMs}ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-.agents-rows { transition: height ${zoomMs}ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.agents-rows { transition: height ${growMs}ms cubic-bezier(0.4, 0, 0.2, 1); }
 @media (prefers-reduced-motion: reduce) { .agents-block, .agents-rows { transition: none; } }
 `;
 
@@ -301,7 +304,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
             onClick={controller.reset}
             className={cn(
               focusRing,
-              'border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40'
+              'border-muted bg-canvasBase text-basis hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40'
             )}
           >
             View full thread

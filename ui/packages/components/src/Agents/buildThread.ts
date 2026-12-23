@@ -877,9 +877,30 @@ export function advancePlayhead(
   return { at: at + dt * 1000 * rate, delay: nextDelay };
 }
 
+// A bar as it is about to be drawn, in places on the axis.
+export type Spot<T> = { item: T; row: number; place: number; end: number };
+
+// Bars of a row are eased each on its own, so that one can run into the next.
+// Given in order of row and time, each ends by the time the next one starts.
+export function keepApart<T>(spots: Spot<T>[]): Array<Spot<T> & { next: number }> {
+  const kept = spots.map((spot) => ({ ...spot, next: Infinity }));
+  for (let i = 1; i < kept.length; i++) {
+    const before = kept[i - 1] as (typeof kept)[number];
+    const spot = kept[i] as (typeof kept)[number];
+    if (spot.row !== before.row) continue;
+    spot.place = Math.max(spot.place, before.place);
+    spot.end = Math.max(spot.end, spot.place);
+    before.end = Math.min(before.end, spot.place);
+    before.next = spot.place;
+  }
+  return kept;
+}
+
 // A correction still to be eased out: how many milliseconds of work a bar is
 // drawn from where the latest read says it belongs, and how fast that closes.
 export type Correction = { x: number; v: number };
+
+const spring = 3.5;
 
 // Closes a correction. While the thread is live, `growth` is how much of the
 // clock's pace it is growing at: it closes at no more than 150ms a second (longer
@@ -889,8 +910,11 @@ export type Correction = { x: number; v: number };
 export function easeCorrection({ x, v }: Correction, dt: number, growth?: number): Correction {
   if (x === 0) return { x: 0, v: 0 };
   if (growth === undefined) {
-    const next = x * Math.exp(-2.5 * dt);
-    return Math.abs(next) < 1 ? { x: 0, v: 0 } : { x: next, v: (next - x) / (dt || 1) };
+    // A critically damped spring: it sets off gently, so the end is not a lurch.
+    const speed = v + (-spring * spring * x - 2 * spring * v) * dt;
+    const next = x + speed * dt;
+    if (Math.abs(next) < 1 || Math.sign(next) !== Math.sign(x)) return { x: 0, v: 0 };
+    return { x: next, v: speed };
   }
   let cap = Math.max(150, Math.abs(x) / 10);
   if (x > 0) cap = Math.min(cap, 250 * Math.max(growth, 0));

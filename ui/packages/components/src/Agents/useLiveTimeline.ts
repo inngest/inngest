@@ -7,6 +7,7 @@ import {
   cubicBezier,
   easeCorrection,
   fitLabel,
+  keepApart,
   measureTimeline,
   newHistory,
   panView,
@@ -27,6 +28,7 @@ import {
   type Correction,
   type PlannedBlock,
   type Playhead,
+  type Spot,
   type TimelineItem,
   type TimelineView,
 } from './buildThread';
@@ -103,6 +105,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
   let runs: Thread['runs'] = [];
   let placed = new Map<string, Placed>();
   let cutEls: HTMLElement[] = [];
+  // The blocks row by row, earliest first within each.
+  let rows: Placed[] = [];
   let view: TimelineView = { mode: 'all' };
   let history = newHistory();
   // The stretch of work on screen as of the last frame; none is all of it.
@@ -304,6 +308,12 @@ function createController(onChrome: (chrome: Chrome) => void) {
     publish();
   }
 
+  function hide(item: Placed, off: boolean) {
+    if (off === item.hidden) return;
+    item.hidden = off;
+    item.el.style.visibility = off ? 'hidden' : '';
+  }
+
   function draw(stamp: number): boolean {
     const dt = Math.min(Math.max(stamp - last, 0), 100) / 1000;
     const unwatched = stamp - last > unwatchedMs;
@@ -346,28 +356,39 @@ function createController(onChrome: (chrome: Chrome) => void) {
     } else transform = target;
     if (head.at >= nextEnd) follow();
 
-    // The last frame before coming to rest is written exactly.
-    const exact = over && !moving && !tween;
-    for (const item of placed.values()) {
+    const spots: Spot<Placed>[] = [];
+    for (const item of rows) {
       const { block } = item;
+      // Before the playhead gets to a new thread, what opens it is all there is.
+      const opening = block.from === 0 && block.kind === 'agent';
+      if (!reached(block) && !opening) {
+        hide(item, true);
+        continue;
+      }
       const [start, end] = drawnSpan(item);
       let place = start / whole;
-      let share = (end - start) / whole;
+      let share = opening && total <= 0 ? 1 : (end - start) / whole;
       if (block.starting) {
         place = Math.min(place, 1 - startingWidth);
         share = startingWidth;
       }
-      const x = screenX(place);
-      const w = Math.max(share * transform.s * width - 1, 3);
+      spots.push({ item, row: block.depth, place, end: place + share });
+    }
 
-      const off = !reached(block) || x + w <= 0 || x >= width;
-      if (off !== item.hidden) {
-        item.hidden = off;
-        item.el.style.visibility = off ? 'hidden' : '';
-      }
+    // The last frame before coming to rest is written exactly.
+    const exact = over && !moving && !tween;
+    for (const { item, place, end, next } of keepApart(spots)) {
+      const { block } = item;
+      const x = screenX(place);
+      // Never into its neighbour, however either is being eased.
+      const room = (next - place) * transform.s * width - 1;
+      const w = Math.max(Math.min(Math.max((end - place) * transform.s * width - 1, 3), room), 0);
+
+      const off = w <= 0 || x + w <= 0 || x >= width;
+      hide(item, off);
       if (off) continue;
 
-      const duration = block.starting ? '' : timeLabel(length(block));
+      const duration = block.starting || !reached(block) ? '' : timeLabel(length(block));
       const unmoved =
         !exact &&
         Math.abs(x - item.drawn.x) < visiblePx &&
@@ -708,6 +729,9 @@ function createController(onChrome: (chrome: Chrome) => void) {
         });
       });
       placed = next;
+      rows = [...next.values()].sort(
+        (a, b) => a.block.depth - b.block.depth || a.block.from - b.block.from
+      );
       cutEls = [...(els.chart?.querySelectorAll<HTMLElement>('[data-cut]') ?? [])];
       plan = nextPlan;
       runs = thread.runs;
@@ -731,6 +755,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     // Forgets everything, for another thread.
     clear() {
       placed = new Map();
+      rows = [];
       view = { mode: 'all' };
       history = newHistory();
       shown = undefined;

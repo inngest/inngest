@@ -8,6 +8,7 @@ import {
   cubicBezier,
   easeCorrection,
   fitLabel,
+  keepApart,
   measureTimeline,
   newHistory,
   panBy,
@@ -479,6 +480,14 @@ describe('playhead', () => {
     return { left: fix.x, fastest, seconds: steps / 60 };
   };
 
+  it('sets off gently once the thread is over', () => {
+    const first = easeCorrection({ x: 2000, v: 0 }, 1 / 60);
+    expect(2000 - first.x).toBeLessThan(10);
+    let fix = first;
+    for (let i = 0; i < 240 && fix.x !== 0; i++) fix = easeCorrection(fix, 1 / 60);
+    expect(fix).toEqual({ x: 0, v: 0 });
+  });
+
   it('eases a correction out slowly while live, without overshooting', () => {
     const { left, fastest, seconds } = settle(2000, 1);
     expect(left).toBe(0);
@@ -515,6 +524,28 @@ describe('playhead', () => {
 
     expect(full?.v).toBeGreaterThanOrEqual(-250);
     expect(easeCorrection({ x: -2000, v: 0 }, 1 / 60, 0).v).toBeGreaterThan(0);
+  });
+});
+
+describe('keeping bars apart', () => {
+  it('ends each bar of a row where the next one starts', () => {
+    const [first, second, other] = keepApart([
+      { item: 'a', row: 0, place: 0, end: 0.6 },
+      { item: 'b', row: 0, place: 0.5, end: 0.8 },
+      { item: 'c', row: 1, place: 0.2, end: 0.9 },
+    ]);
+    expect(first).toMatchObject({ end: 0.5, next: 0.5 });
+    expect(second).toMatchObject({ place: 0.5, end: 0.8, next: Infinity });
+    expect(other).toMatchObject({ place: 0.2, end: 0.9 });
+  });
+
+  it('never starts a bar before the one ahead of it', () => {
+    const [first, second] = keepApart([
+      { item: 'a', row: 0, place: 0.4, end: 0.6 },
+      { item: 'b', row: 0, place: 0.3, end: 0.35 },
+    ]);
+    expect(first).toMatchObject({ place: 0.4, end: 0.4 });
+    expect(second).toMatchObject({ place: 0.4, end: 0.4 });
   });
 });
 
