@@ -72,7 +72,7 @@ function columnsFor(rows: ThreadSummary[]): ListColumn<ThreadSummary>[] {
     ...(rows.some((t) => t.askedBy)
       ? [{ ...(startedByColumn as ListColumn<ThreadSummary>), width: 160 }]
       : []),
-    column('lastActivity', { header: 'Updated at', width: 130, sortable: false }),
+    column('lastActivity', { header: 'Updated at', width: 130 }),
   ];
 }
 
@@ -254,57 +254,53 @@ export function AgentOverview({
         </div>
       </div>
 
-      {!loadError && (
+      {/* Comes in at once: About and the map grow as they load, and would push it. */}
+      {!loadError && data && !mapLoading && (
         <>
-          {/* Comes in at once: About and the map grow as they load, and would push it. */}
-          {data && !mapLoading && (
-            <>
-              {map}
+          {map}
 
-              {data.attention.length > 0 && (
-                <Section
-                  title="Needs attention"
-                  link={
-                    <ViewLink
-                      href={threadsHref(attentionStatus)}
-                      onClick={() => onViewThreads(attentionStatus)}
-                    >
-                      View all {attention.toLocaleString()}
-                    </ViewLink>
-                  }
+          {data.attention.length > 0 && (
+            <Section
+              title="Needs attention"
+              link={
+                <ViewLink
+                  href={threadsHref(attentionStatus)}
+                  onClick={() => onViewThreads(attentionStatus)}
                 >
-                  <ListTable
-                    columns={columnsFor(data.attention)}
-                    rows={data.attention}
-                    rowKey={(t) => t.thread}
-                    rowHref={getThreadHref}
-                    onOpen={onOpen}
-                    view={data.view}
-                    empty={null}
-                  />
-                </Section>
-              )}
-
-              <Section
-                title="Recent threads"
-                link={
-                  <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
-                    View all threads
-                  </ViewLink>
-                }
-              >
-                <ListTable
-                  columns={columnsFor(data.recent)}
-                  rows={data.recent}
-                  rowKey={(t) => t.thread}
-                  rowHref={getThreadHref}
-                  onOpen={onOpen}
-                  view={data.view}
-                  empty={empty}
-                />
-              </Section>
-            </>
+                  View all {attention.toLocaleString()}
+                </ViewLink>
+              }
+            >
+              <ListTable
+                columns={columnsFor(data.attention)}
+                rows={data.attention}
+                rowKey={(t) => t.thread}
+                rowHref={getThreadHref}
+                onOpen={onOpen}
+                view={data.view}
+                empty={null}
+              />
+            </Section>
           )}
+
+          <Section
+            title="Recent threads"
+            link={
+              <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
+                View all threads
+              </ViewLink>
+            }
+          >
+            <ListTable
+              columns={columnsFor(data.recent)}
+              rows={data.recent}
+              rowKey={(t) => t.thread}
+              rowHref={getThreadHref}
+              onOpen={onOpen}
+              view={data.view}
+              empty={empty}
+            />
+          </Section>
         </>
       )}
     </>

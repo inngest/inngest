@@ -29,9 +29,9 @@ import {
 } from './threadsQuery';
 import type { ThreadSummary } from './types';
 
-// A function slug is `<app>-<agent id>`.
 type Thread = ThreadSummary & { costUsd?: number };
 
+// A function slug is `<app>-<agent id>`.
 function agentName({ app, leadAgent }: ThreadSummary): string {
   return leadAgent.startsWith(`${app}-`) ? leadAgent.slice(app.length + 1) : leadAgent;
 }

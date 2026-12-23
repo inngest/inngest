@@ -31,7 +31,6 @@ const rem = (px: number) => `${px / 16}rem`;
 const inDesignPixels = (px: number) =>
   (px * 16) / (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
 
-// A grey tray holding a header row and an inner card of clickable rows.
 const widthOf = <T,>(columns: ListColumn<T>[]) =>
   columns.reduce((sum, c) => sum + (c.width ?? flexibleMinWidth), 0);
 
@@ -136,6 +135,7 @@ function useStillRows<T>(rows: T[], rowKey: (row: T) => string, view: string) {
   return { still, hold, release };
 }
 
+// A grey tray holding a header row and an inner card of clickable rows.
 export function ListTable<T>({
   columns: allColumns,
   rows,
@@ -247,7 +247,7 @@ export function ListTable<T>({
               const active = sort?.id === column.id;
               // The order the list opens in needs no mark until it is changed.
               const marked =
-                active && !(sort?.id === defaultSortId(defaultSort) && sort?.desc === true);
+                active && !(column.id === (defaultSort?.id ?? 'lastActivity') && sort.desc);
               return (
                 <th
                   key={column.id}
@@ -373,8 +373,4 @@ function Loading() {
     return () => clearTimeout(timer);
   }, []);
   return <span className={cn(!shown && 'invisible')}>Loading...</span>;
-}
-
-function defaultSortId(sort: ListSort | undefined): string {
-  return sort?.id ?? 'lastActivity';
 }
