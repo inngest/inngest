@@ -31,7 +31,10 @@ function ThreadsPage() {
   const query = useThreads(filters, sort);
   const { data, isPending } = query;
   const loadError = useLoadError(query);
-  const { data: agents, isLoading: agentsLoading } = useAgents();
+  const agentsQuery = useAgents();
+  const agents = agentsQuery.data;
+  // A stand-in from another list counts only that list's time range.
+  const agentsLoading = agentsQuery.isLoading || agentsQuery.isPlaceholderData;
   const agentOptions = useMemo(
     () =>
       (agents ?? [])
@@ -79,9 +82,9 @@ function ThreadsPage() {
             onSortChange={(next) => update(filters, next)}
             agents={agentOptions}
             tools={toolOptions}
-            toolsLoading={agentsLoading}
+            toolsLoading={agentsQuery.isLoading}
             setup={
-              agents?.every((agent) => agent.threads === 0)
+              !agentsLoading && agents?.every((agent) => agent.threads === 0)
                 ? {
                     hasAgents: agents.length > 0,
                     href: pathCreator.agents(),
