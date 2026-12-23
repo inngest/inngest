@@ -2843,8 +2843,8 @@ func TestNodeQueueTrackCPart2Regressions(t *testing.T) {
 
 		partID := defaultQueuePartitionIDForGroup(1)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(context.Background(), partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -3092,8 +3092,8 @@ func TestNodeQueueTrackCPart2Regressions(t *testing.T) {
 		partID := defaultQueuePartitionIDForGroup(1)
 		require.GreaterOrEqual(t, uint64(partID), DefaultQueuePartitionIDBase)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(context.Background(), partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -3160,8 +3160,8 @@ func TestNodeQueueAdversarialFixRegressions(t *testing.T) {
 
 		partID := defaultQueuePartitionIDForGroup(1)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -3276,8 +3276,8 @@ func TestNodeQueueAdversarialFixRegressions(t *testing.T) {
 
 		partID := defaultQueuePartitionIDForGroup(1)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -3636,8 +3636,8 @@ func TestNodeQueueRF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 
 		partID := defaultQueuePartitionIDForGroup(1)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -4001,8 +4001,8 @@ func TestNodeQueueRF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 
 		partID := defaultQueuePartitionIDForGroup(1)
 		epoch := partition.OwnershipEpoch(1)
-		qg.recordCPKnownEpoch(partID, epoch)
-		qg.recordCPActivatedEpoch(partID, epoch)
+		qg.meta.RecordCPKnownEpoch(partID, epoch)
+		qg.meta.RecordCPActivatedEpoch(partID, epoch)
 		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
 		require.NoError(t, err)
 
@@ -4160,9 +4160,7 @@ func TestNodeQueue_ClaimBatchRetriesOnPendingCancelRetrySelection(t *testing.T) 
 	// in pendingQueue (unapplied) while MsgQueueClaimBatch enters the handler,
 	// forcing v2 ClaimBatch(MaxItems=32) to drop all 32 head items and return
 	// Items=nil with RetrySelection=true.
-	qg.hookMu.Lock()
-	prevHook := qg.repHook
-	qg.hookMu.Unlock()
+	prevHook := qg.GetReplicationHook()
 
 	cancelEntered := make(chan struct{})
 	cancelRelease := make(chan struct{})

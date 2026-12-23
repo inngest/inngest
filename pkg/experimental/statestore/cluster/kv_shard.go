@@ -188,8 +188,6 @@ type pebbleHealthStatsEngine interface {
 	HealthStats() kvpebble.PebbleHealthStats
 }
 
-const defaultKVReclaimFlushTimeout = 10 * time.Second
-
 type flushContextEngine interface {
 	FlushContext(ctx context.Context) (uint64, error)
 }
@@ -478,31 +476,10 @@ func (s *KVShard) SetReplicationHook(hook engine.ReplicationHook) {
 		return
 	}
 	if lsh, ok := hook.(localSyncReplicationHook); ok {
-		s.rt.SetReplicationHook(&kvLocalSyncHookAdapter{base: hook, inner: lsh})
+		s.rt.SetReplicationHook(&kvLocalSyncHookAdapter{Base: hook, Inner: lsh})
 		return
 	}
-	s.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
-}
-
-type kvRepHookAdapter struct {
-	inner engine.ReplicationHook
-}
-
-func (a *kvRepHookAdapter) OnMutation(ctx context.Context, rec wal.Record) error {
-	return a.inner.OnMutation(ctx, rec)
-}
-
-type kvLocalSyncHookAdapter struct {
-	base  engine.ReplicationHook
-	inner localSyncReplicationHook
-}
-
-func (a *kvLocalSyncHookAdapter) OnMutation(ctx context.Context, rec wal.Record) error {
-	return a.base.OnMutation(ctx, rec)
-}
-
-func (a *kvLocalSyncHookAdapter) OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error {
-	return a.inner.OnMutationWithLocalSync(ctx, rec, waitLocal)
+	s.rt.SetReplicationHook(&kvRepHookAdapter{Inner: hook})
 }
 
 type kvTailAdapter struct {
@@ -528,18 +505,6 @@ func (s *KVShard) EnableCommitTracking(enabled bool) {
 	s.rt.SetCommitTracking(enabled)
 }
 
-type kvReadWaiterAdapter struct {
-	inner engine.ReadCommitWaiter
-}
-
-func (a *kvReadWaiterAdapter) WaitCommitted(ctx context.Context, lsn uint64) error {
-	err := a.inner(ctx, lsn)
-	if errors.Is(err, ErrNotPrimary) {
-		return fmt.Errorf("%w: %w", shard.ErrFenced, err)
-	}
-	return err
-}
-
 // SetReadCommitWaiter installs or clears the waiter invoked when a reader or
 // writer encounters an uncommitted overlay record.
 func (s *KVShard) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
@@ -547,7 +512,7 @@ func (s *KVShard) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
 		s.rt.SetReadCommitWaiter(nil)
 		return
 	}
-	s.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{inner: fn})
+	s.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{Inner: fn})
 }
 
 // CommittedLSN returns the highest WAL LSN confirmed committed on this shard.

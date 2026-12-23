@@ -4,15 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -219,7 +225,7 @@ func TestKVGroupPromotionDrainsLatchedApplyErrorAtEqualLSN(t *testing.T) {
 			// Part A1: Latch stale apply error at CommittedLSN == 0 && AppliedLSN == 0,
 			// then promote via real Replica (with Kind omitted so shardKindProvider
 			// infers ShardKindKV!).
-			g.recordApplyStats(0, &shard.OverloadError{Reason: shard.OverloadBackpressure})
+			g.RecordApplyStats(0, &shard.OverloadError{Reason: shard.OverloadBackpressure})
 			require.True(t, g.HasPendingApply())
 			require.NotNil(t, g.LastApplyError())
 
@@ -276,7 +282,7 @@ func TestKVGroupPromotionDrainsLatchedApplyErrorAtEqualLSN(t *testing.T) {
 			row, _ = cp.Table().Shard(shardID)
 			require.NoError(t, rep.ApplyTable(ctx, tbl))
 
-			g.recordApplyStats(g.CommittedLSN(), &shard.OverloadError{Reason: shard.OverloadBackpressure})
+			g.RecordApplyStats(g.CommittedLSN(), &shard.OverloadError{Reason: shard.OverloadBackpressure})
 			require.True(t, g.HasPendingApply())
 			require.NotNil(t, g.LastApplyError())
 
@@ -658,5 +664,182 @@ func TestKVGroupAllowZeroInitialTermAndKeepDataParity(t *testing.T) {
 				_ = engine.ErrEngineClosed
 			})
 		}
+	})
+}
+
+func TestClassifyPartGroupErrorCrossGroupParity(t *testing.T) {
+	t.Parallel()
+
+	fatalSentinels := []struct {
+		name string
+		err  error
+	}{
+		{"pebble.ErrCorruption", pebble.ErrCorruption},
+		{"pebble.ErrReadOnly", pebble.ErrReadOnly},
+		{"pebblepool.ErrCorruptMeta", pebblepool.ErrCorruptMeta},
+		{"io.ErrUnexpectedEOF", io.ErrUnexpectedEOF},
+		{"engine.ErrInstallMarkerIndeterminate", engine.ErrInstallMarkerIndeterminate},
+		{"ErrIncompatibleFormat", ErrIncompatibleFormat},
+	}
+
+	controlSentinels := []struct {
+		name string
+		err  error
+	}{
+		{"engine.ErrEngineClosed", engine.ErrEngineClosed},
+		{"pebble.ErrClosed", pebble.ErrClosed},
+		{"pebblepool.ErrClosed", pebblepool.ErrClosed},
+		{"engine.ErrFenced", engine.ErrFenced},
+		{"engine.ErrMutationOutcomeUnknown", engine.ErrMutationOutcomeUnknown},
+		{"engine.ErrNeedCatchup", engine.ErrNeedCatchup},
+		{"ErrNeedCatchup", ErrNeedCatchup},
+		{"ErrNotPrimary", ErrNotPrimary},
+		{"ErrCatchupAborted", ErrCatchupAborted},
+	}
+
+	validationSentinels := []struct {
+		name string
+		err  error
+	}{
+		{"ErrNotFenced", ErrNotFenced},
+		{"ErrInvalidMessage", ErrInvalidMessage},
+		{"engine.ErrSuffixAlreadyApplied", engine.ErrSuffixAlreadyApplied},
+		{"ErrPartFrozen", ErrPartFrozen},
+		{"ErrPartStaleEpoch", ErrPartStaleEpoch},
+		{"ErrPartFutureEpoch", ErrPartFutureEpoch},
+		{"ErrPartNotFound", ErrPartNotFound},
+		{"ErrPartReclaimed", ErrPartReclaimed},
+		{"ErrPartSeqGap", ErrPartSeqGap},
+		{"ErrPartitionMoved", ErrPartitionMoved},
+		{"ErrPartitionNotFound", ErrPartitionNotFound},
+		{"partition.ErrInvalidPartitionID", partition.ErrInvalidPartitionID},
+		{"partition.ErrInvalidOwnershipEpoch", partition.ErrInvalidOwnershipEpoch},
+		{"partition.ErrInvalidPartitionSeq", partition.ErrInvalidPartitionSeq},
+		{"partition.ErrInvalidBatchCount", partition.ErrInvalidBatchCount},
+		{"partition.ErrPartitionSeqOverflow", partition.ErrPartitionSeqOverflow},
+		{"partition.ErrBatchIndexOutOfRange", partition.ErrBatchIndexOutOfRange},
+		{"partition.ErrOwnershipEpochMismatch", partition.ErrOwnershipEpochMismatch},
+		{"partition.ErrStaleOwnershipEpoch", partition.ErrStaleOwnershipEpoch},
+		{"partition.ErrFutureOwnershipEpoch", partition.ErrFutureOwnershipEpoch},
+		{"partition.ErrWrongPartition", partition.ErrWrongPartition},
+		{"partition.ErrPartitionMismatch", partition.ErrPartitionMismatch},
+		{"partition.ErrNonMonotonicSeq", partition.ErrNonMonotonicSeq},
+		{"partition.ErrNonMonotonicPartitionSeq", partition.ErrNonMonotonicPartitionSeq},
+		{"partition.ErrNonContiguousSeq", partition.ErrNonContiguousSeq},
+		{"partition.ErrShortBuffer", partition.ErrShortBuffer},
+		{"partition.ErrInvalidEnvelope", partition.ErrInvalidEnvelope},
+		{"partition.ErrUnsupportedEnvelopeVersion", partition.ErrUnsupportedEnvelopeVersion},
+		{"partition.ErrPayloadTooLarge", partition.ErrPayloadTooLarge},
+	}
+
+	kvEng := &kvGroupEngine{}
+	qEng := &queueGroupEngine{}
+
+	cls, ok := kvEng.ClassifyError(nil)
+	require.False(t, ok)
+	require.Equal(t, shard.ClassNone, cls)
+	cls, ok = qEng.ClassifyError(nil)
+	require.False(t, ok)
+	require.Equal(t, shard.ClassNone, cls)
+
+	unknown := errors.New("custom unrecognized error")
+	cls, ok = kvEng.ClassifyError(unknown)
+	require.False(t, ok)
+	require.Equal(t, shard.ClassNone, cls)
+	cls, ok = qEng.ClassifyError(unknown)
+	require.False(t, ok)
+	require.Equal(t, shard.ClassNone, cls)
+
+	checkGroup := func(want shard.ErrorClass, list []struct {
+		name string
+		err  error
+	}) {
+		for _, tc := range list {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				wrapped := fmt.Errorf("outer context: %w", tc.err)
+				for _, e := range []error{tc.err, wrapped} {
+					got, matched := partgroup.ClassifyError(e)
+					require.True(t, matched, "partgroup.ClassifyError(%v)", e)
+					require.Equal(t, want, got, "partgroup.ClassifyError(%v)", e)
+
+					kvGot, kvMatched := kvEng.ClassifyError(e)
+					require.True(t, kvMatched, "kvGroupEngine.ClassifyError(%v)", e)
+					require.Equal(t, want, kvGot, "kvGroupEngine.ClassifyError(%v)", e)
+
+					qGot, qMatched := qEng.ClassifyError(e)
+					require.True(t, qMatched, "queueGroupEngine.ClassifyError(%v)", e)
+					require.Equal(t, want, qGot, "queueGroupEngine.ClassifyError(%v)", e)
+				}
+			})
+		}
+	}
+
+	checkGroup(shard.ClassFatalStorage, fatalSentinels)
+	checkGroup(shard.ClassRuntimeControl, controlSentinels)
+	checkGroup(shard.ClassCallerValidation, validationSentinels)
+
+	t.Run("engine_specific_precedence", func(t *testing.T) {
+		kvFatalOverVal := fmt.Errorf("%w: %w", ErrPartNotFound, kvengine.ErrBadPayload)
+		got, ok := kvEng.ClassifyError(kvFatalOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassFatalStorage, got)
+
+		for _, decodeErr := range []error{
+			errors.New("statestore/kvpool: malformed meta record"),
+			errors.New("statestore/kvpebble: invalid list item"),
+		} {
+			for _, other := range []error{ErrPartSeqGap, ErrPartNotFound, engine.ErrFenced} {
+				compound := fmt.Errorf("%w: %w", other, decodeErr)
+				got, ok = kvEng.ClassifyError(compound)
+				require.True(t, ok, "kvEng.ClassifyError(%v)", compound)
+				require.Equal(t, shard.ClassFatalStorage, got, "kvEng.ClassifyError(%v)", compound)
+			}
+		}
+
+		kvCtrlOverVal := fmt.Errorf("%w: %w", partition.ErrInvalidEnvelope, kvengine.ErrClosed)
+		got, ok = kvEng.ClassifyError(kvCtrlOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassRuntimeControl, got)
+
+		got, ok = kvEng.ClassifyError(kvstore.ErrOverlayFull)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassTransient, got)
+		got, ok = kvEng.ClassifyError(kvstore.ErrNotFound)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassCallerValidation, got)
+
+		qFatalOverVal := fmt.Errorf("%w: %w", ErrPartSeqGap, coldlog.ErrCorruptSegment)
+		got, ok = qEng.ClassifyError(qFatalOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassFatalStorage, got)
+
+		qFatalOpOverVal := fmt.Errorf("%w: %w", partition.ErrInvalidEnvelope, queueengine.ErrCorruptOp)
+		got, ok = qEng.ClassifyError(qFatalOpOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassFatalStorage, got)
+
+		qCtrlOverVal := fmt.Errorf("%w: %w", ErrPartNotFound, stqueue.ErrClosed)
+		got, ok = qEng.ClassifyError(qCtrlOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassRuntimeControl, got)
+
+		qCatchupOverVal := fmt.Errorf("%w: %w", partition.ErrNonContiguousSeq, coldlog.ErrNeedsCatchup)
+		got, ok = qEng.ClassifyError(qCatchupOverVal)
+		require.True(t, ok)
+		require.Equal(t, shard.ClassRuntimeControl, got)
+
+		for _, compound := range []error{
+			fmt.Errorf("%w: %w", ErrPartNotFound, stqueue.ErrNeedCatchup),
+			fmt.Errorf("%w: %w", ErrPartSeqGap, stqueue.ErrFenced),
+			fmt.Errorf("%w: %w", partition.ErrWrongPartition, queueengine.ErrWaitAborted),
+		} {
+			got, ok = qEng.ClassifyError(compound)
+			require.True(t, ok, "qEng.ClassifyError(%v)", compound)
+			require.Equal(t, shard.ClassRuntimeControl, got, "qEng.ClassifyError(%v)", compound)
+		}
+
+		// Nil-receiver safety on QueueGroup.PersistedCommitLSN.
+		require.Equal(t, uint64(0), (*QueueGroup)(nil).PersistedCommitLSN())
 	})
 }

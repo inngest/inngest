@@ -159,8 +159,8 @@ func openTestPipelinedQueueGroup(
 	for i := range partCount {
 		pid := partition.PartitionID(uint64(DefaultQueuePartitionIDBase) + uint64(i+1))
 		partIDs[i] = pid
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err := qg.ensurePartition(context.Background(), pid, epoch, true, epoch)
 		require.NoError(t, err)
 	}
@@ -506,7 +506,7 @@ func TestNodeQueueMultiPartitionBatchFanOut(t *testing.T) {
 	// Install a 50ms commit RTT hook on the QueueGroup so sequential 4-partition
 	// execution would take >= 200ms while concurrent fan-out takes ~1 RTT + OS fsync.
 	const rttDelay = 50 * time.Millisecond
-	origHook := qg.repHook
+	origHook := qg.GetReplicationHook()
 	hook := &delayedQueueRepHook{delay: rttDelay, primary: qg, next: origHook}
 	qg.SetReplicationHook(hook)
 	defer qg.SetReplicationHook(origHook)
@@ -714,7 +714,7 @@ func TestNodeQueueConcurrentFreezeStepDownTruncateMidPipeline(t *testing.T) {
 		part := qg.partition(partID)
 		drainCtx, drainCancel := context.WithTimeout(ctx, time.Second)
 		defer drainCancel()
-		require.NoError(t, part.waitInFlightWrites(drainCtx), "inFlightWrites must return to 0")
+		require.NoError(t, part.WaitInFlightWrites(drainCtx), "inFlightWrites must return to 0")
 
 		_, err = qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 			Pointer: ptrs[0],
@@ -827,7 +827,7 @@ func TestNodeQueueConcurrentFreezeStepDownTruncateMidPipeline(t *testing.T) {
 		part := qg.partition(partID)
 		drainCtx, drainCancel := context.WithTimeout(ctx, time.Second)
 		defer drainCancel()
-		require.NoError(t, part.waitInFlightWrites(drainCtx), "inFlightWrites must return to 0 after step-down")
+		require.NoError(t, part.WaitInFlightWrites(drainCtx), "inFlightWrites must return to 0 after step-down")
 
 		_, err = qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
 			Pointer: ptrs[0],
@@ -1608,8 +1608,8 @@ func TestNodeQueueDeferEngineApplyDeleteWALPinNotClearedEarly(t *testing.T) {
 	qg, w := openQG()
 	partID := partition.PartitionID(uint64(DefaultQueuePartitionIDBase) + 1)
 	epoch := partition.OwnershipEpoch(1)
-	qg.recordCPKnownEpoch(partID, epoch)
-	qg.recordCPActivatedEpoch(partID, epoch)
+	qg.meta.RecordCPKnownEpoch(partID, epoch)
+	qg.meta.RecordCPActivatedEpoch(partID, epoch)
 	_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
 	require.NoError(t, err)
 
@@ -1670,8 +1670,8 @@ func TestNodeQueueDeferEngineApplyDeleteWALPinNotClearedEarly(t *testing.T) {
 		_ = qg2.Close()
 		_ = w2.Close()
 	}()
-	qg2.recordCPKnownEpoch(partID, epoch)
-	qg2.recordCPActivatedEpoch(partID, epoch)
+	qg2.meta.RecordCPKnownEpoch(partID, epoch)
+	qg2.meta.RecordCPActivatedEpoch(partID, epoch)
 	qg2.MarkCPActivated(partID, epoch)
 	require.NoError(t, qg2.FlushPendingReplicatedContext(ctx))
 

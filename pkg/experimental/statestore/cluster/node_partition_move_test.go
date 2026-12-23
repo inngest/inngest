@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -1503,10 +1504,10 @@ func TestNodePartitionMoveP0_1_FollowerActivateMissingSeqFailsClosed(t *testing.
 	require.NoError(t, err)
 
 	// Deliver kvPartOpActivate expecting seq=20 when follower only has seq=1.
-	payload, err := encodePartControlEnvelope(partID, 2, 20, partControlOp{
-		op:          partOpActivate,
-		epoch:       2,
-		expectedSeq: 20,
+	payload, err := partgroup.EncodeControlEnvelope(partID, 2, 20, partControlOp{
+		Op:          partOpActivate,
+		Epoch:       2,
+		ExpectedSeq: 20,
 	}, false)
 	require.NoError(t, err)
 
@@ -1811,7 +1812,7 @@ func TestNodePartitionMoveP1_3_RecoverDeadDestMonotonicCPKnownEpochFencesOldRPCs
 	// G2 reconciles Epoch 3 where G1 owns partID again: cpKnownEpochs[partID] MUST remain 3!
 	g2Primary := tc.nodes[recTbl.Shards[g2].Primary]
 	require.NoError(t, g2Primary.ReconcileTable(ctx, recTbl))
-	require.Equal(t, partition.OwnershipEpoch(3), g2Primary.KVGroup(g2).cpKnownEpochFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(3), g2Primary.KVGroup(g2).meta.CPKnownEpochFor(partID))
 
 	// Delayed Epoch-1 SnapInstall and TailInstall MUST fail closed both via RPC and directly on KVGroup!
 	staleSnap, err := client.InstallSnapshotChunk(ctx, g2, PartSnapInstallReq{
@@ -1945,12 +1946,12 @@ func TestNodePartitionMoveP1_SameEpochResnapshotWALReplay(t *testing.T) {
 	// Simulate WAL replay of Snapshot 1's superseded kvPartOpSnapInstall record
 	// against the durable Pebble/MemDB state holding Snapshot 2.
 	supersededCtrl := partControlOp{
-		op:          partOpSnapInstall,
-		snapSeq:     10,
-		snapEpoch:   1,
-		incarnation: 1,
-		targetGen:   1,
-		snapDigest:  digest1,
+		Op:          partOpSnapInstall,
+		SnapSeq:     10,
+		SnapEpoch:   1,
+		Incarnation: 1,
+		TargetGen:   1,
+		SnapDigest:  digest1,
 	}
 	require.True(t, g.isStaleControlRecord(partID, supersededCtrl),
 		"superseded same-epoch partOpSnapInstall must be classified as stale during WAL replay")
@@ -1958,12 +1959,12 @@ func TestNodePartitionMoveP1_SameEpochResnapshotWALReplay(t *testing.T) {
 	// A same-seq, same-gen record with a mismatched digest must NOT be classified
 	// as stale and must still fail closed with shard.ErrNeedsCatchup.
 	corruptCtrl := partControlOp{
-		op:          partOpSnapInstall,
-		snapSeq:     20,
-		snapEpoch:   1,
-		incarnation: 2,
-		targetGen:   2,
-		snapDigest:  digest1, // mismatched digest!
+		Op:          partOpSnapInstall,
+		SnapSeq:     20,
+		SnapEpoch:   1,
+		Incarnation: 2,
+		TargetGen:   2,
+		SnapDigest:  digest1, // mismatched digest!
 	}
 	require.False(t, g.isStaleControlRecord(partID, corruptCtrl))
 	require.ErrorIs(t, g.validateSnapInstallLocalData(partID, corruptCtrl), shard.ErrNeedsCatchup)

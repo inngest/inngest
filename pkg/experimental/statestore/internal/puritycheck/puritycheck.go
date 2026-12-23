@@ -142,6 +142,8 @@ func recvName(x ast.Expr) string {
 		return recvName(t.X)
 	case *ast.IndexExpr:
 		return recvName(t.X)
+	case *ast.IndexListExpr:
+		return recvName(t.X)
 	case *ast.Ident:
 		return t.Name
 	}
@@ -242,8 +244,15 @@ func (c *checker) hasReplayConjunct(cond ast.Expr, op token.Token) bool {
 }
 
 func (c *checker) funcOf(call *ast.CallExpr) *types.Func {
+	fun := ast.Unparen(call.Fun)
+	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		fun = ast.Unparen(f.X)
+	case *ast.IndexListExpr:
+		fun = ast.Unparen(f.X)
+	}
 	var id *ast.Ident
-	switch f := ast.Unparen(call.Fun).(type) {
+	switch f := fun.(type) {
 	case *ast.Ident:
 		id = f
 	case *ast.SelectorExpr:
@@ -252,6 +261,9 @@ func (c *checker) funcOf(call *ast.CallExpr) *types.Func {
 		return nil
 	}
 	fn, _ := c.info.Uses[id].(*types.Func)
+	if fn != nil {
+		fn = fn.Origin()
+	}
 	return fn
 }
 
@@ -338,7 +350,11 @@ func (c *checker) reachable(byName map[string]*ast.FuncDecl) map[*ast.FuncDecl]b
 				return
 			}
 			fn, ok := c.info.Uses[id].(*types.Func)
-			if !ok || c.wrappers[fn] {
+			if !ok {
+				return
+			}
+			fn = fn.Origin()
+			if c.wrappers[fn] {
 				return
 			}
 			if callee := c.decls[fn]; callee != nil && !reach[callee] {

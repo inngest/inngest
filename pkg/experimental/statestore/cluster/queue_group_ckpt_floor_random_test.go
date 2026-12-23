@@ -240,16 +240,16 @@ func (r *ckptFloorRandomRig) openGroup() error {
 		return outbox.Accepted(nil), nil
 	})
 	for _, p := range qg.sortedPartitionsSnapshot() {
-		p.mu.Lock()
-		ep := p.localEpoch
-		if p.active {
-			p.cpActivatedEpoch = ep
+		p.Mu.Lock()
+		ep := p.LocalEpoch
+		if p.Active {
+			p.CPActivatedEpoch = ep
 		}
-		act := p.active
-		p.mu.Unlock()
-		qg.recordCPKnownEpoch(p.partID, ep)
+		act := p.Active
+		p.Mu.Unlock()
+		qg.meta.RecordCPKnownEpoch(p.PartID, ep)
 		if act {
-			qg.recordCPActivatedEpoch(p.partID, ep)
+			qg.meta.RecordCPActivatedEpoch(p.PartID, ep)
 		}
 	}
 	return nil
@@ -264,9 +264,9 @@ func (r *ckptFloorRandomRig) state(pid partition.PartitionID) (ep partition.Owne
 	if p == nil {
 		return 0, false, false, false
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.localEpoch, p.active, p.frozen, !p.reclaimed
+	p.Mu.RLock()
+	defer p.Mu.RUnlock()
+	return p.LocalEpoch, p.Active, p.Frozen, !p.Reclaimed
 }
 
 func (r *ckptFloorRandomRig) enqueue(ctx context.Context, pid partition.PartitionID) {
@@ -386,13 +386,13 @@ func runQueueGroupCheckpointFloorRandom(t *testing.T, seed uint64, steps int, sn
 	require.NoError(t, r.openDisk())
 	require.NoError(t, r.openGroup())
 	for _, p := range []partition.PartitionID{ckptGapA, ckptGapB} {
-		r.qg.recordCPKnownEpoch(p, 1)
+		r.qg.meta.RecordCPKnownEpoch(p, 1)
 		require.NoError(t, r.qg.InitPartition(t.Context(), p, 1))
-		r.qg.recordCPActivatedEpoch(p, 1)
+		r.qg.meta.RecordCPActivatedEpoch(p, 1)
 		pp := r.qg.partition(p)
-		pp.mu.Lock()
-		pp.cpActivatedEpoch = 1
-		pp.mu.Unlock()
+		pp.Mu.Lock()
+		pp.CPActivatedEpoch = 1
+		pp.Mu.Unlock()
 	}
 	cEpoch := partition.OwnershipEpoch(1)
 	var trace []string
@@ -497,7 +497,7 @@ func runQueueGroupCheckpointFloorRandom(t *testing.T, seed uint64, steps int, sn
 				trace = append(trace, fmt.Sprintf("unfreeze%d", pid-ckptGapA))
 				_, err := r.qg.UnfreezePartition(ctx, PartUnfreezeReq{PartitionID: pid, ExpectedEpoch: ep, NewEpoch: ep + 1})
 				if err == nil {
-					r.qg.recordCPKnownEpoch(pid, ep+1)
+					r.qg.meta.RecordCPKnownEpoch(pid, ep+1)
 					r.qg.MarkCPActivated(pid, ep+1)
 				}
 			}
@@ -563,7 +563,7 @@ func runQueueGroupCheckpointFloorRandom(t *testing.T, seed uint64, steps int, sn
 					for i := range 3 {
 						r.maybe[ckptFloorRandomPartC][fmt.Sprintf("job-%d-%d", ckptFloorRandomPartC, i)] = true
 					}
-					r.qg.recordCPKnownEpoch(ckptFloorRandomPartC, cEpoch)
+					r.qg.meta.RecordCPKnownEpoch(ckptFloorRandomPartC, cEpoch)
 					_, err = r.qg.ActivatePartition(ctx, PartActivateReq{
 						PartitionID: ckptFloorRandomPartC,
 						Epoch:       cEpoch,

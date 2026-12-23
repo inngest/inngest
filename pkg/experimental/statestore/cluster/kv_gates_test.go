@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
@@ -416,14 +417,14 @@ func importKVGroupPinnedSnapshot(
 		require.Equal(t, f.Size, off)
 		blobs[f.Name] = buf
 	}
-	man, err := decodeKVGroupManifest(blobs[kvGroupSnapManifestName])
+	man, err := partgroup.DecodeGroupManifest(blobs[kvGroupSnapManifestName])
 	require.NoError(t, err)
 
 	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
 	require.NoError(t, err)
 	db := mp.DBForGroup(sh.GroupID())
 	for _, pr := range man.Parts {
-		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 		_, err := pebblepool.ImportMemPartition(context.Background(), db, sh.GroupID(), pr.PartID, pr.Meta, it)
 		require.NoError(t, err)
 	}
@@ -625,7 +626,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 									return err
 								}
 								if shRef != nil {
-									shRef.advanceAppliedGroupLSN(recCopy.LSN)
+									shRef.AdvanceAppliedGroupLSN(recCopy.LSN)
 								}
 							}
 							return nil
@@ -896,7 +897,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				blob, found, lErr := loadKVGroupMemSnapFile(metaFS)
 				require.NoError(t, lErr)
 				require.True(t, found)
-				man, blobs, dErr := decodeKVGroupMemSnap(blob)
+				man, blobs, dErr := partgroup.DecodeGroupMemSnap(blob)
 				require.NoError(t, dErr)
 				staleLSN := frozenMarker.Load()
 				man.SnapLSN = staleLSN
@@ -904,7 +905,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 					man.Parts[i].Meta.AppliedGroupLSN = staleLSN
 					man.Parts[i].Meta.AppliedPartitionSeq = staleLSN
 				}
-				mutBlob := encodeKVGroupMemSnap(man, blobs)
+				mutBlob := partgroup.EncodeGroupMemSnap(man, blobs)
 				f, oErr := metaFS.Open(kvGroupMemSnapName)
 				require.NoError(t, oErr)
 				require.NoError(t, f.Truncate(0))
@@ -1149,11 +1150,11 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		// Guard check: if appliedGroupLSN (2) exceeds CommittedLSN (1),
 		// KVGroup.PinSnapshotWithHandle MUST reject with ErrCatchupAborted and
 		// leave zero active WAL pins.
-		shMut.appliedGroupLSN.Store(2)
+		shMut.AppliedGroupLSN.Store(2)
 		_, _, _, _, pinErr := shMut.PinSnapshotWithHandle(1)
 		require.ErrorIs(t, pinErr, ErrCatchupAborted, "KVGroup.PinSnapshotWithHandle must catch snapshot above CommittedLSN")
 		require.Zero(t, shMut.Runtime().MinActivePinLSN(), "KVGroup.PinSnapshotWithHandle must unpin WAL on rejected snapshot")
-		shMut.appliedGroupLSN.Store(1)
+		shMut.AppliedGroupLSN.Store(1)
 
 		// Oracle check: if the commit-point guard were bypassed and the leaked
 		// snapshot were exported, both the snapshot-vs-committed-prefix oracle
@@ -3271,14 +3272,14 @@ func readKVGroupDurableMemSpecEng(t *testing.T, kvFS *sim.SimFS, groupID uint32,
 	if !found {
 		return kvEmptyEng()
 	}
-	man, blobs, err := decodeKVGroupMemSnap(blob)
+	man, blobs, err := partgroup.DecodeGroupMemSnap(blob)
 	require.NoError(t, err)
 	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
 	require.NoError(t, err)
 	defer func() { _ = mp.Close() }()
 	db := mp.DBForGroup(groupID)
 	for _, pr := range man.Parts {
-		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 		_, err := pebblepool.ImportMemPartition(context.Background(), db, groupID, pr.PartID, pr.Meta, it)
 		require.NoError(t, err)
 	}

@@ -85,8 +85,8 @@ func openIsolationGroup(
 	for i := range partCount {
 		pid := partition.PartitionID(uint64(DefaultQueuePartitionIDBase) + uint64(groupID)*16 + uint64(i+1))
 		partIDs[i] = pid
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err := qg.ensurePartition(context.Background(), pid, epoch, true, epoch)
 		require.NoError(t, err)
 	}

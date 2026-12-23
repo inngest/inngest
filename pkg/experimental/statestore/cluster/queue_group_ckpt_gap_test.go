@@ -74,7 +74,7 @@ func newCkptGapRig(t *testing.T, pids ...partition.PartitionID) *ckptGapRig {
 	r.openDisk()
 	require.NoError(t, r.openGroup())
 	for _, pid := range pids {
-		r.qg.recordCPKnownEpoch(pid, 1)
+		r.qg.meta.RecordCPKnownEpoch(pid, 1)
 		require.NoError(t, r.qg.InitPartition(t.Context(), pid, 1))
 	}
 	r.pids = pids
@@ -107,12 +107,12 @@ func (r *ckptGapRig) openGroup() error {
 
 func (r *ckptGapRig) activate() {
 	for _, pid := range r.pids {
-		r.qg.recordCPKnownEpoch(pid, 1)
-		r.qg.recordCPActivatedEpoch(pid, 1)
+		r.qg.meta.RecordCPKnownEpoch(pid, 1)
+		r.qg.meta.RecordCPActivatedEpoch(pid, 1)
 		p := r.qg.partition(pid)
-		p.mu.Lock()
-		p.cpActivatedEpoch = 1
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.CPActivatedEpoch = 1
+		p.Mu.Unlock()
 	}
 }
 
@@ -182,8 +182,8 @@ func (r *ckptGapRig) commitWithoutApply(epoch partition.OwnershipEpoch, op partC
 		_, _, _ = r.qg.stageAndCommitControlOp(ctx, ckptGapA, epoch, p.currentLastSeq(), op)
 	}()
 	require.Eventually(r.t, func() bool {
-		p.mu.RLock()
-		defer p.mu.RUnlock()
+		p.Mu.RLock()
+		defer p.Mu.RUnlock()
 		return inMemory(p)
 	}, 5*time.Second, time.Millisecond)
 	return func() {
@@ -224,14 +224,14 @@ func TestQueueGroupCheckpointWithUnsavedRecord(t *testing.T) {
 					})
 				}()
 				require.Eventually(r.t, func() bool {
-					p.mu.RLock()
-					defer p.mu.RUnlock()
-					return p.freezeFencing
+					p.Mu.RLock()
+					defer p.Mu.RUnlock()
+					return p.FreezeFencing
 				}, 5*time.Second, time.Millisecond)
 				return func() {
 					cancel()
 					<-done
-					part.endWrite()
+					part.EndWrite()
 				}
 			},
 		},
@@ -239,19 +239,19 @@ func TestQueueGroupCheckpointWithUnsavedRecord(t *testing.T) {
 			name: "freeze is committed but not applied",
 			start: func(r *ckptGapRig) func() {
 				return r.commitWithoutApply(1, partControlOp{
-					op:          partOpFreeze,
-					frozenEpoch: 1,
-					frozenAtSeq: r.qg.partition(ckptGapA).currentLastSeq(),
-				}, func(p *queueGroupPartition) bool { return p.frozen })
+					Op:          partOpFreeze,
+					FrozenEpoch: 1,
+					FrozenAtSeq: r.qg.partition(ckptGapA).currentLastSeq(),
+				}, func(p *queueGroupPartition) bool { return p.Frozen })
 			},
 		},
 		{
 			name: "reclaim is committed but not applied",
 			start: func(r *ckptGapRig) func() {
 				return r.commitWithoutApply(2, partControlOp{
-					op:                partOpReclaim,
-					reclaimBelowEpoch: 2,
-				}, func(p *queueGroupPartition) bool { return p.reclaimed })
+					Op:                partOpReclaim,
+					ReclaimBelowEpoch: 2,
+				}, func(p *queueGroupPartition) bool { return p.Reclaimed })
 			},
 			deleted: true,
 		},
@@ -262,7 +262,7 @@ func TestQueueGroupCheckpointWithUnsavedRecord(t *testing.T) {
 			r.checkpoint()
 			r.enqueue(ckptGapB, 5)
 			r.enqueue(ckptGapA, 1)
-			unsaved := r.qg.appliedGroupLSN.Load()
+			unsaved := r.qg.AppliedGroupLSN.Load()
 			release := tc.start(r)
 			r.checkpoint()
 			if tc.deleted {
@@ -317,7 +317,7 @@ func TestQueueGroupCheckpointWithStagedPartition(t *testing.T) {
 	for range 2 {
 		r.enqueue(ckptGapB, 3)
 		r.checkpoint()
-		require.Equal(t, r.qg.appliedGroupLSN.Load()+1, r.savedFloor())
+		require.Equal(t, r.qg.AppliedGroupLSN.Load()+1, r.savedFloor())
 		r.enqueue(ckptGapB, 1)
 		r.flushPebble()
 		r.powerLoss(nil)
@@ -457,14 +457,14 @@ func TestOpenQueueGroupWithNilWAL(t *testing.T) {
 	}
 
 	g := openGroup()
-	g.recordCPKnownEpoch(ckptGapA, 1)
+	g.meta.RecordCPKnownEpoch(ckptGapA, 1)
 	require.NoError(t, g.InitPartition(ctx, ckptGapA, 1))
-	g.recordCPActivatedEpoch(ckptGapA, 1)
+	g.meta.RecordCPActivatedEpoch(ckptGapA, 1)
 	p := g.partition(ckptGapA)
 	require.NotNil(t, p)
-	p.mu.Lock()
-	p.cpActivatedEpoch = 1
-	p.mu.Unlock()
+	p.Mu.Lock()
+	p.CPActivatedEpoch = 1
+	p.Mu.Unlock()
 
 	_, err = g.Enqueue(ctx, ckptGapA, 1, stqueue.EnqueueReq{
 		Pointer: makeQueuePointerForGroup(makeQueueV2Scope16(0xCA50, 1), 1, 1),
@@ -557,13 +557,13 @@ func TestQueueGroupMemPoolFirstWALFloorAfterReopen(t *testing.T) {
 			g, err := openGroup(wc, mp)
 			require.NoError(t, err)
 
-			g.recordCPKnownEpoch(ckptGapA, 1)
+			g.meta.RecordCPKnownEpoch(ckptGapA, 1)
 			require.NoError(t, g.InitPartition(ctx, ckptGapA, 1))
-			g.recordCPActivatedEpoch(ckptGapA, 1)
+			g.meta.RecordCPActivatedEpoch(ckptGapA, 1)
 			p := g.partition(ckptGapA)
-			p.mu.Lock()
-			p.cpActivatedEpoch = 1
-			p.mu.Unlock()
+			p.Mu.Lock()
+			p.CPActivatedEpoch = 1
+			p.Mu.Unlock()
 
 			// Enqueue one job and checkpoint qv2 only (without saving wal.ckpt),
 			// then close without flushing MemDB/memsnap (InitPartition + Enqueue

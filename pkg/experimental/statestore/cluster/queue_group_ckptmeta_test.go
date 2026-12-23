@@ -56,14 +56,14 @@ func TestQueueGroupCkptMetaReadOnce(t *testing.T) {
 	}
 	replace := func(epoch partition.OwnershipEpoch) *queueGroupPartition {
 		if old := qg.partition(pid); old != nil {
-			qg.mu.Lock()
-			delete(qg.partitions, pid)
-			qg.mu.Unlock()
+			qg.meta.Mu.Lock()
+			delete(qg.meta.Partitions, pid)
+			qg.meta.Mu.Unlock()
 			old.closeHandles()
 			require.NoError(t, qg.removePartColdLogDir(pid))
 		}
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		part, err := qg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 		return part

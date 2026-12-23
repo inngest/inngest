@@ -6617,9 +6617,9 @@ func TestKVShardFlushForSnapshotFlushesBufferedWAL(t *testing.T) {
 func (s *KVShard) getReplicationHook() engine.ReplicationHook {
 	switch h := s.rt.ReplicationHook().(type) {
 	case *kvLocalSyncHookAdapter:
-		return h.base
+		return h.Base
 	case *kvRepHookAdapter:
-		return h.inner
+		return h.Inner
 	default:
 		return nil
 	}
@@ -6627,7 +6627,7 @@ func (s *KVShard) getReplicationHook() engine.ReplicationHook {
 
 func (s *KVShard) getReadCommitWaiter() engine.ReadCommitWaiter {
 	if a, ok := s.rt.ReadCommitWaiter().(*kvReadWaiterAdapter); ok {
-		return a.inner
+		return a.Inner
 	}
 	return nil
 }

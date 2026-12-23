@@ -705,6 +705,7 @@ func bad(c *wal.NodeWALCoordinator) { c.RegisterShard(1) }
 		recordOK := writeTempGo("record/ok.go", "package record\n")
 		topologyOK := writeTempGo("cluster/topology/ok.go", "package topology\n")
 		wireOK := writeTempGo("cluster/wire/ok.go", "package wire\n")
+		partgroupOK := writeTempGo("cluster/partgroup/ok.go", "package partgroup\n")
 		allowlisted := writeTempGo("cluster/node.go", "package cluster\n")
 		nodeKV := writeTempGo("cluster/node_kv.go", "package cluster\n")
 		extraKV := writeTempGo("cluster/kv_extra.go", "package cluster\n")
@@ -720,7 +721,7 @@ func bad(c *wal.NodeWALCoordinator) { c.RegisterShard(1) }
 			got[filepath.Clean(f)] = true
 		}
 
-		for _, mustInclude := range []string{kvOK, queueOK, recordOK, topologyOK, wireOK, nodeKV, extraKV, extraQueue} {
+		for _, mustInclude := range []string{kvOK, queueOK, recordOK, topologyOK, wireOK, partgroupOK, nodeKV, extraKV, extraQueue} {
 			if !got[mustInclude] {
 				t.Fatalf("expected %s to be automatically guarded, got %v", mustInclude, files)
 			}
@@ -740,6 +741,20 @@ func helper(w *WAL) { _ = w.Close(); _, _ = Open(nil) }
 		vs := checkSyntheticWALSource(t, walPkg, "cluster/kv_extra.go", extraSrc)
 		if len(vs) < 2 {
 			t.Fatalf("expected violations for Close and Open in cluster/kv_extra.go, got %v", vs)
+		}
+
+		// Prove that a forbidden WAL call placed in cluster/partgroup/bad.go is
+		// caught by the typed analyzer.
+		const partgroupBadSrc = `package partgroup
+import "github.com/inngest/inngest/pkg/experimental/statestore/wal"
+func bad(w *wal.WAL, c *wal.NodeWALCoordinator) {
+	_, _ = w.AppendStaged(wal.Record{}, true)
+	c.RegisterShard(1)
+}
+`
+		pgVs := checkSyntheticWALSource(t, walPkg, "cluster/partgroup/bad.go", partgroupBadSrc)
+		if len(pgVs) < 2 {
+			t.Fatalf("expected violations for AppendStaged and RegisterShard in cluster/partgroup/bad.go, got %v", pgVs)
 		}
 	})
 }
@@ -799,6 +814,9 @@ func collectWALLifecycleGuardFiles(root string) ([]string, error) {
 		return nil, err
 	}
 	if err := walkSubtree("cluster/wire", nil); err != nil {
+		return nil, err
+	}
+	if err := walkSubtree("cluster/partgroup", nil); err != nil {
 		return nil, err
 	}
 

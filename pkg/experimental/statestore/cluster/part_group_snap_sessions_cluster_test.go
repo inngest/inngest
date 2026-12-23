@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -42,20 +43,20 @@ func TestQueueGroupAdvanceStagingGenWhileInstallInUse(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, basePins+2, f.group.memDB.PinnedCount())
 
-		keyOld := partSnapInstallKey{partID: installReclaimPart, snapID: 101}
+		keyOld := partSnapInstallKey{PartID: installReclaimPart, SnapID: 101}
 		bufOld := &qPartSnapInstallBuffer{
-			partSnapInstallBase: partSnapInstallBase{
-				epoch:     2,
-				targetGen: 2,
+			SnapInstallBase: partSnapInstallBase{
+				Epoch:     2,
+				TargetGen: 2,
 			},
 			partID:      installReclaimPart,
 			memImporter: impOld,
 		}
-		keyNew := partSnapInstallKey{partID: installReclaimPart, snapID: 102}
+		keyNew := partSnapInstallKey{PartID: installReclaimPart, SnapID: 102}
 		bufNew := &qPartSnapInstallBuffer{
-			partSnapInstallBase: partSnapInstallBase{
-				epoch:     2,
-				targetGen: 5,
+			SnapInstallBase: partSnapInstallBase{
+				Epoch:     2,
+				TargetGen: 5,
 			},
 			partID:      installReclaimPart,
 			memImporter: impNew,
@@ -122,14 +123,14 @@ func TestKVGroupCloseAllMigrationSessionsWhileInstallInUse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, basePins+1, f.dst.memDB.PinnedCount())
 
-	key := partSnapInstallKey{partID: kvInstallReclaimPart, snapID: 777}
+	key := partSnapInstallKey{PartID: kvInstallReclaimPart, SnapID: 777}
 	buf := &partSnapInstallBuffer{
-		partSnapInstallBase: partSnapInstallBase{
-			epoch:     2,
-			targetGen: 5,
+		SnapInstallBase: partSnapInstallBase{
+			Epoch:     2,
+			TargetGen: 5,
 		},
 		memImporter: imp,
-		digest:      newPartSnapDigestState(),
+		digest:      partgroup.NewSnapDigestState(),
 	}
 	now := f.dst.clock.MonoNow()
 	require.NoError(t, f.dst.partMig.RegisterInstall(key, buf, now, nil))
@@ -1039,7 +1040,7 @@ func TestKVGroupFinalizeSnapshotFileRejectsNonEmptyZeroCRC(t *testing.T) {
 	// 2. Write + finalize manifest.bin, then overwrite via WriteSnapshotChunk:
 	// finalized[manifest.bin] MUST be cleared so openStagedGroupSnapshot fails
 	// until FinalizeSnapshotFile is called again.
-	manBytes := encodeKVGroupManifest(kvGroupSnapManifest{SnapLSN: 0})
+	manBytes := partgroup.EncodeGroupManifest(kvGroupSnapManifest{SnapLSN: 0})
 	require.NoError(t, g.WriteSnapshotChunk(SnapshotFamilyBlock, kvGroupSnapManifestName, 0, manBytes))
 	require.NoError(t, g.FinalizeSnapshotFile(SnapshotFamilyBlock, kvGroupSnapManifestName, crc32.Checksum(manBytes, kvSnapCRC32Table)))
 
@@ -1102,7 +1103,7 @@ func TestKVGroupConcurrentPersistAndRemoveMemGroupSnapRace(t *testing.T) {
 	blob, found, err := loadKVGroupMemSnapFile(g.metaFS)
 	require.NoError(t, err)
 	require.True(t, found)
-	man, blobs, err := decodeKVGroupMemSnap(blob)
+	man, blobs, err := partgroup.DecodeGroupMemSnap(blob)
 	require.NoError(t, err)
 	require.Len(t, man.Parts, 1)
 	require.Equal(t, partID, man.Parts[0].PartID)

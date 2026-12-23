@@ -246,7 +246,7 @@ func TestQueueClusterRF3ParityWithFailoverAndCommitTimeouts(t *testing.T) {
 		t.Helper()
 		curPri := tc.coord.Table().Shards[sid].Primary
 		priQG := tc.nodes[curPri].QueueGroup(sid)
-		origHook := priQG.repHook
+		origHook := priQG.GetReplicationHook()
 		require.NotNil(t, origHook)
 		th := &qv2ParityTimeoutHook{next: origHook}
 		priQG.SetReplicationHook(th)

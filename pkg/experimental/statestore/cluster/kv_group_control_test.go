@@ -178,7 +178,7 @@ func TestKVGroupReclaimKeepsNewerInstallAndFencesStale(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.True(t, resp.Reclaimed)
-		require.Equal(t, partition.OwnershipEpoch(3), dst.reclaimedBelowFor(kvInstallReclaimPart))
+		require.Equal(t, partition.OwnershipEpoch(3), dst.meta.ReclaimedBelowFor(kvInstallReclaimPart))
 
 		// A late install at epoch 2 MUST now be rejected with ErrPartReclaimed.
 		_, err = dst.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
@@ -352,7 +352,7 @@ func TestKVGroupReclaimAbsentPartitionTombstoneSurvivesCrashAndReopen(t *testing
 	_, err = g2.AppendTermBarrier(2)
 	require.NoError(t, err)
 
-	require.Equal(t, partition.OwnershipEpoch(4), g2.reclaimedBelowFor(kvInstallReclaimPart))
+	require.Equal(t, partition.OwnershipEpoch(4), g2.meta.ReclaimedBelowFor(kvInstallReclaimPart))
 	_, err = g2.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
 		PartitionID:   kvInstallReclaimPart,
 		ExpectedEpoch: 3,
@@ -409,11 +409,11 @@ func TestKVGroupReclaimFollowerDetachesStagingAndPersistsTombstone(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, basePins+1, fol.memDB.PinnedCount())
 
-	key := partSnapInstallKey{partID: absentPart, snapID: 55}
+	key := partSnapInstallKey{PartID: absentPart, SnapID: 55}
 	cand := &partSnapInstallBuffer{
-		partSnapInstallBase: partSnapInstallBase{
-			epoch:     2,
-			targetGen: 1,
+		SnapInstallBase: partSnapInstallBase{
+			Epoch:     2,
+			TargetGen: 1,
 		},
 		memImporter: imp,
 	}
@@ -436,7 +436,7 @@ func TestKVGroupReclaimFollowerDetachesStagingAndPersistsTombstone(t *testing.T)
 	_, installs, _ := fol.partMig.Counts()
 	require.Zero(t, installs, "follower must detach stale staging buffer on kvPartOpReclaim")
 	require.Equal(t, basePins, fol.memDB.PinnedCount(), "follower must abort importer and release pin")
-	require.Equal(t, partition.OwnershipEpoch(3), fol.reclaimedBelowFor(absentPart))
+	require.Equal(t, partition.OwnershipEpoch(3), fol.meta.ReclaimedBelowFor(absentPart))
 
 	pm, found, err := fol.memDB.ReadPartitionMeta(gid, absentPart)
 	require.NoError(t, err)
@@ -461,9 +461,9 @@ func TestKVGroupReclaimAlreadyReclaimedDeferredApplyRaisesEpochAndAbortsStaging(
 	f.reclaim(t, 2)
 	part := f.dst.partition(kvInstallReclaimPart)
 	require.NotNil(t, part, "deferred apply must still hold reclaimed partition in map")
-	part.mu.RLock()
-	require.True(t, part.reclaimed)
-	part.mu.RUnlock()
+	part.Mu.RLock()
+	require.True(t, part.Reclaimed)
+	part.Mu.RUnlock()
 
 	// Stage chunk 0 of an epoch-3 install (3 >= 2, allowed while E1=2).
 	chunk0 := f.chunks[0]
@@ -491,7 +491,7 @@ func TestKVGroupReclaimAlreadyReclaimedDeferredApplyRaisesEpochAndAbortsStaging(
 	require.NoError(t, err)
 	require.True(t, resp.Reclaimed)
 	f.requireNoStagingLeak(t)
-	require.Equal(t, partition.OwnershipEpoch(4), f.dst.reclaimedBelowFor(kvInstallReclaimPart))
+	require.Equal(t, partition.OwnershipEpoch(4), f.dst.meta.ReclaimedBelowFor(kvInstallReclaimPart))
 
 	// Flush deferred apply and confirm durable tombstone reached E2=4.
 	require.NoError(t, f.dst.FlushPendingReplicatedContext(ctx))

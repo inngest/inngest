@@ -449,7 +449,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = kvSh.Close() })
 	require.False(t, kvSh.rt.CommitTracking())
-	require.Nil(t, kvSh.getReadCommitWaiter())
+	require.Nil(t, kvSh.GetReadCommitWaiter())
 
 	addr := primaryID + ":9000"
 	// Intentionally leave Kind unset to also verify withDefaults infers ShardKindKV.
@@ -474,7 +474,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	rep.OnReportAck(clk.MonoNow(), 30*time.Second, clk.NowMS())
 
 	require.Equal(t, ModePrimary, rep.Mode())
-	require.NotNil(t, kvSh.getReadCommitWaiter(), "primary promotion must install ReadCommitWaiter on ReplicaConfig.Store")
+	require.NotNil(t, kvSh.GetReadCommitWaiter(), "primary promotion must install ReadCommitWaiter on ReplicaConfig.Store")
 
 	// Verify a primary write commits cleanly through the wired Replicator.
 	k := kvTestKey(t, kvstore.KindValue, "loops", "loop-1")
@@ -500,7 +500,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	deposedTbl.Shards[shardID] = sr
 
 	require.True(t, rep.RevokeIfDeposedBy(deposedTbl))
-	require.Nil(t, kvSh.getReadCommitWaiter(), "deposition must detach ReadCommitWaiter from ReplicaConfig.Store")
+	require.Nil(t, kvSh.GetReadCommitWaiter(), "deposition must detach ReadCommitWaiter from ReplicaConfig.Store")
 	require.True(t, kvSh.rt.CommitTracking(), "deposition must keep commit tracking enabled on ReplicaConfig.Store")
 }
 

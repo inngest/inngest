@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -186,10 +187,10 @@ func (a *kvPartControlFuzzAdapter) WriteProbe(ctx context.Context, partID partit
 	if err != nil {
 		return err
 	}
-	if err := p.beginWrite(epoch); err != nil {
+	if err := p.BeginWrite(epoch); err != nil {
 		return err
 	}
-	defer p.endWrite()
+	defer p.EndWrite()
 	_, err = p.tbl.Set(ctx, kvstore.SetReq{
 		Key:   makeDirKey(a.t, byte(partID), kvstore.KindValue, "cfuzz", "d", fmt.Sprintf("k-%d", seq)),
 		Value: []byte("val"),
@@ -259,7 +260,7 @@ func (a *kvPartControlFuzzAdapter) InjectStaleControlToEngine(ctx context.Contex
 	}
 	a.g.rt.PauseAndDrainApply()
 	defer a.g.rt.ResumeApply()
-	lsn := a.g.appliedGroupLSN.Load() + 1
+	lsn := a.g.AppliedGroupLSN.Load() + 1
 	return a.g.applyControlEntryToEngine(kvGroupApplyEntry{
 		lsn:       lsn,
 		partID:    partID,
@@ -272,8 +273,8 @@ func (a *kvPartControlFuzzAdapter) BumpEpochDirectly(partID partition.PartitionI
 	if p == nil {
 		return
 	}
-	appliedLSN := a.g.appliedGroupLSN.Load()
-	p.applyControlToMemory(partControlOp{op: partOpInit, epoch: newEpoch}, appliedLSN, a.g.reclaimedBelowFor(partID), newEpoch)
+	appliedLSN := a.g.AppliedGroupLSN.Load()
+	p.ApplyControlToMemory(partControlOp{Op: partOpInit, Epoch: newEpoch}, appliedLSN, a.g.meta.ReclaimedBelowFor(partID), newEpoch)
 	if p.rawEng != nil {
 		meta := p.rawEng.Meta()
 		meta.OwnershipEpoch = uint64(newEpoch)
@@ -293,23 +294,23 @@ func (a *kvPartControlFuzzAdapter) InspectPartition(partID partition.PartitionID
 	if p == nil {
 		return partFuzzSnapshot{}, false
 	}
-	p.mu.RLock()
+	p.Mu.RLock()
 	snap := partFuzzSnapshot{
-		localEpoch:          p.localEpoch,
-		active:              p.active,
-		cpActivatedEpoch:    p.cpActivatedEpoch,
-		frozen:              p.frozen,
-		frozenEpoch:         p.frozenEpoch,
-		freezeFencing:       p.freezeFencing,
-		freezeFenceLatched:  p.freezeFenceLatched,
-		freezeInProgress:    p.freezeInProgress,
-		reclaimed:           p.reclaimed,
-		reclaimFencing:      p.reclaimFencing,
-		reclaimFenceLatched: p.reclaimFenceLatched,
-		reclaimInProgress:   p.reclaimInProgress,
-		inFlightWrites:      p.inFlightWrites,
+		localEpoch:          p.LocalEpoch,
+		active:              p.Active,
+		cpActivatedEpoch:    p.CPActivatedEpoch,
+		frozen:              p.Frozen,
+		frozenEpoch:         p.FrozenEpoch,
+		freezeFencing:       p.FreezeFencing,
+		freezeFenceLatched:  p.FreezeFenceLatched,
+		freezeInProgress:    p.FreezeInProgress,
+		reclaimed:           p.Reclaimed,
+		reclaimFencing:      p.ReclaimFencing,
+		reclaimFenceLatched: p.ReclaimFenceLatched,
+		reclaimInProgress:   p.ReclaimInProgress,
+		inFlightWrites:      p.InFlightWrites,
 	}
-	p.mu.RUnlock()
+	p.Mu.RUnlock()
 	if p.rawEng != nil {
 		snap.durableMeta = p.rawEng.Meta()
 		snap.hasDurableMeta = true
@@ -317,7 +318,7 @@ func (a *kvPartControlFuzzAdapter) InspectPartition(partID partition.PartitionID
 	return snap, true
 }
 func (a *kvPartControlFuzzAdapter) ReclaimedBelow(partID partition.PartitionID) partition.OwnershipEpoch {
-	return a.g.reclaimedBelowFor(partID)
+	return a.g.meta.ReclaimedBelowFor(partID)
 }
 func (a *kvPartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
 	a.g.applyQ.Lock()
@@ -331,7 +332,7 @@ func (a *kvPartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
 			partID:    ent.partID,
 			isControl: ent.isControl,
 			skip:      ent.skip,
-			ctrlOp:    ent.ctrl.op,
+			ctrlOp:    ent.ctrl.Op,
 		})
 	}
 	return out
@@ -504,7 +505,7 @@ func (a *queuePartControlFuzzAdapter) InjectStaleControlToEngine(ctx context.Con
 	}
 	a.g.rt.PauseAndDrainApply()
 	defer a.g.rt.ResumeApply()
-	lsn := a.g.appliedGroupLSN.Load() + 1
+	lsn := a.g.AppliedGroupLSN.Load() + 1
 	return a.g.applyControlEntryToEngine(queueGroupApplyEntry{
 		lsn:    lsn,
 		partID: partID,
@@ -517,8 +518,8 @@ func (a *queuePartControlFuzzAdapter) BumpEpochDirectly(partID partition.Partiti
 	if p == nil {
 		return
 	}
-	appliedLSN := a.g.appliedGroupLSN.Load()
-	p.applyControlToMemory(partControlOp{op: partOpInit, epoch: newEpoch}, appliedLSN, a.g.reclaimedBelowFor(partID), newEpoch)
+	appliedLSN := a.g.AppliedGroupLSN.Load()
+	p.ApplyControlToMemory(partControlOp{Op: partOpInit, Epoch: newEpoch}, appliedLSN, a.g.meta.ReclaimedBelowFor(partID), newEpoch)
 	meta := p.poolMeta()
 	meta.OwnershipEpoch = uint64(newEpoch)
 	meta.State = pebblepool.StateActive
@@ -536,29 +537,29 @@ func (a *queuePartControlFuzzAdapter) InspectPartition(partID partition.Partitio
 	if p == nil {
 		return partFuzzSnapshot{}, false
 	}
-	p.mu.RLock()
+	p.Mu.RLock()
 	snap := partFuzzSnapshot{
-		localEpoch:          p.localEpoch,
-		active:              p.active,
-		cpActivatedEpoch:    p.cpActivatedEpoch,
-		frozen:              p.frozen,
-		frozenEpoch:         p.frozenEpoch,
-		freezeFencing:       p.freezeFencing,
-		freezeFenceLatched:  p.freezeFenceLatched,
-		freezeInProgress:    p.freezeInProgress,
-		reclaimed:           p.reclaimed,
-		reclaimFencing:      p.reclaimFencing,
-		reclaimFenceLatched: p.reclaimFenceLatched,
-		reclaimInProgress:   p.reclaimInProgress,
-		inFlightWrites:      p.inFlightWrites,
+		localEpoch:          p.LocalEpoch,
+		active:              p.Active,
+		cpActivatedEpoch:    p.CPActivatedEpoch,
+		frozen:              p.Frozen,
+		frozenEpoch:         p.FrozenEpoch,
+		freezeFencing:       p.FreezeFencing,
+		freezeFenceLatched:  p.FreezeFenceLatched,
+		freezeInProgress:    p.FreezeInProgress,
+		reclaimed:           p.Reclaimed,
+		reclaimFencing:      p.ReclaimFencing,
+		reclaimFenceLatched: p.ReclaimFenceLatched,
+		reclaimInProgress:   p.ReclaimInProgress,
+		inFlightWrites:      p.InFlightWrites,
 	}
-	p.mu.RUnlock()
+	p.Mu.RUnlock()
 	snap.durableMeta = p.poolMeta()
 	snap.hasDurableMeta = true
 	return snap, true
 }
 func (a *queuePartControlFuzzAdapter) ReclaimedBelow(partID partition.PartitionID) partition.OwnershipEpoch {
-	return a.g.reclaimedBelowFor(partID)
+	return a.g.meta.ReclaimedBelowFor(partID)
 }
 func (a *queuePartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
 	a.g.applyQ.Lock()
@@ -572,7 +573,7 @@ func (a *queuePartControlFuzzAdapter) ApplyQueueSnapshot() []applyQSnapEntry {
 			partID:    ent.partID,
 			isControl: ent.kind == qApplyKindControl,
 			skip:      ent.skip,
-			ctrlOp:    ent.ctrl.op,
+			ctrlOp:    ent.ctrl.Op,
 		})
 	}
 	return out
@@ -748,8 +749,8 @@ func runSplitBoundaryRace(
 
 	adapter.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 		if rec.Type == wal.RecPartitionBatch {
-			if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && isPartControlPayload(env.Payload) {
-				if ctrl, cerr := decodePartControlPayload(env.Payload); cerr == nil && ctrl.op == targetOp {
+			if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && partgroup.IsControlPayload(env.Payload) {
+				if ctrl, cerr := partgroup.DecodeControlPayload(env.Payload); cerr == nil && ctrl.Op == targetOp {
 					hookOnce.Do(func() { close(enteredHook) })
 					<-releaseHook
 					return context.DeadlineExceeded
@@ -1027,7 +1028,7 @@ func TestPartControlLifecycleConcurrencyFaultFuzzer(t *testing.T) {
 								var once sync.Once
 								adapter.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 									if rec.Type == wal.RecPartitionBatch {
-										if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && isPartControlPayload(env.Payload) {
+										if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && partgroup.IsControlPayload(env.Payload) {
 											once.Do(func() {
 												adapter.BumpEpochDirectly(pid, ep+1)
 											})
@@ -1121,7 +1122,7 @@ func TestPartControlLifecycleConcurrencyFaultFuzzer(t *testing.T) {
 								var once sync.Once
 								adapter.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 									if rec.Type == wal.RecPartitionBatch {
-										if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && isPartControlPayload(env.Payload) {
+										if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == pid && partgroup.IsControlPayload(env.Payload) {
 											once.Do(func() {
 												adapter.BumpEpochDirectly(pid, ep+1)
 											})
@@ -1162,34 +1163,34 @@ func TestPartControlLifecycleConcurrencyFaultFuzzer(t *testing.T) {
 								ep := snap.localEpoch
 								if snap.frozen {
 									staleOps = append(staleOps,
-										partControlOp{op: partOpUnfreeze, expectedEpoch: max(ep-1, 1), newEpoch: ep},
-										partControlOp{op: partOpActivate, epoch: ep, expectedSeq: 0},
-										partControlOp{op: partOpInit, epoch: ep},
-										partControlOp{op: partOpSnapInstall, snapEpoch: ep, snapSeq: 5, snapDigest: 0xdeadbeef, coldLogDigest: 0xcafebabe},
+										partControlOp{Op: partOpUnfreeze, ExpectedEpoch: max(ep-1, 1), NewEpoch: ep},
+										partControlOp{Op: partOpActivate, Epoch: ep, ExpectedSeq: 0},
+										partControlOp{Op: partOpInit, Epoch: ep},
+										partControlOp{Op: partOpSnapInstall, SnapEpoch: ep, SnapSeq: 5, SnapDigest: 0xdeadbeef, ColdLogDigest: 0xcafebabe},
 									)
 								} else if snap.active {
 									staleOps = append(staleOps,
-										partControlOp{op: partOpSnapInstall, snapEpoch: ep, snapSeq: 5, snapDigest: 0xdeadbeef, coldLogDigest: 0xcafebabe},
+										partControlOp{Op: partOpSnapInstall, SnapEpoch: ep, SnapSeq: 5, SnapDigest: 0xdeadbeef, ColdLogDigest: 0xcafebabe},
 									)
 								}
 								if ep > 1 {
 									staleOps = append(staleOps,
-										partControlOp{op: partOpSnapInstall, snapEpoch: ep - 1, snapSeq: 7, snapDigest: 0x12345678, coldLogDigest: 0x87654321},
-										partControlOp{op: partOpActivate, epoch: ep - 1, expectedSeq: 9},
-										partControlOp{op: partOpInit, epoch: ep - 1},
+										partControlOp{Op: partOpSnapInstall, SnapEpoch: ep - 1, SnapSeq: 7, SnapDigest: 0x12345678, ColdLogDigest: 0x87654321},
+										partControlOp{Op: partOpActivate, Epoch: ep - 1, ExpectedSeq: 9},
+										partControlOp{Op: partOpInit, Epoch: ep - 1},
 									)
 								}
 							} else if rb := adapter.ReclaimedBelow(pid); rb > 1 {
 								staleOps = append(staleOps,
-									partControlOp{op: partOpSnapInstall, snapEpoch: rb - 1, snapSeq: 7, snapDigest: 0xdeadbeef, coldLogDigest: 0xcafebabe},
-									partControlOp{op: partOpActivate, epoch: rb - 1, expectedSeq: 9},
-									partControlOp{op: partOpInit, epoch: rb - 1},
+									partControlOp{Op: partOpSnapInstall, SnapEpoch: rb - 1, SnapSeq: 7, SnapDigest: 0xdeadbeef, ColdLogDigest: 0xcafebabe},
+									partControlOp{Op: partOpActivate, Epoch: rb - 1, ExpectedSeq: 9},
+									partControlOp{Op: partOpInit, Epoch: rb - 1},
 								)
 							}
 							if len(staleOps) > 0 {
 								chosen := staleOps[rng.IntN(len(staleOps))]
 								err := adapter.InjectStaleControlToEngine(ctx, pid, chosen)
-								require.NoError(t, err, "%s: stale op=%d replay must skip cleanly (not ErrNeedsCatchup)", stepDesc, chosen.op)
+								require.NoError(t, err, "%s: stale op=%d replay must skip cleanly (not ErrNeedsCatchup)", stepDesc, chosen.Op)
 							}
 
 						case 6: // SyncPartitionsFromTable with mixed KV+Queue table
@@ -1276,10 +1277,10 @@ func TestPartControlFaultFuzzer_NegativeControls(t *testing.T) {
 		// Inject the exact P0-1a bricked state: freezeFencing=true, freezeFenceLatched=true
 		// at quiesce with zero pending Freeze ops in applyQueue.
 		p := a.g.partition(pid)
-		p.mu.Lock()
-		p.freezeFencing = true
-		p.freezeFenceLatched = true
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.FreezeFencing = true
+		p.FreezeFenceLatched = true
+		p.Mu.Unlock()
 
 		oracle := newPartControlFuzzOracle()
 		err := oracle.checkQuiescedInvariants(t, a, []partition.PartitionID{pid}, "neg-P0-1a", true)
@@ -1287,7 +1288,7 @@ func TestPartControlFaultFuzzer_NegativeControls(t *testing.T) {
 		require.Contains(t, err.Error(), "BRICKED")
 
 		// Clean up so t.Cleanup closes cleanly.
-		p.clearStuckFreezeFencing(false)
+		p.ClearStuckFreezeFencing(false)
 		require.NoError(t, oracle.checkQuiescedInvariants(t, a, []partition.PartitionID{pid}, "neg-P0-1a-cleaned", true))
 	})
 
@@ -1302,7 +1303,7 @@ func TestPartControlFaultFuzzer_NegativeControls(t *testing.T) {
 			lsn:       orphanLSN,
 			partID:    pid,
 			isControl: true,
-			ctrl:      partControlOp{op: partOpFreeze, frozenEpoch: 1},
+			ctrl:      partControlOp{Op: partOpFreeze, FrozenEpoch: 1},
 		})
 
 		oracle := newPartControlFuzzOracle()
@@ -1322,10 +1323,10 @@ func TestPartControlFaultFuzzer_NegativeControls(t *testing.T) {
 		a.MarkCPActivated(pid, 1)
 
 		p := a.g.partition(pid)
-		p.mu.Lock()
-		p.reclaimFencing = true
-		p.reclaimFenceLatched = true
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.ReclaimFencing = true
+		p.ReclaimFenceLatched = true
+		p.Mu.Unlock()
 
 		oracle := newPartControlFuzzOracle()
 		err := oracle.checkQuiescedInvariants(t, a, []partition.PartitionID{pid}, "neg-P0-3", true)
@@ -1333,7 +1334,7 @@ func TestPartControlFaultFuzzer_NegativeControls(t *testing.T) {
 		require.Contains(t, err.Error(), "BRICKED")
 
 		// StagingReset must clear it and satisfy the oracle!
-		require.True(t, a.StagingReset(a.g.appliedGroupLSN.Load()))
+		require.True(t, a.StagingReset(a.g.AppliedGroupLSN.Load()))
 		require.NoError(t, oracle.checkQuiescedInvariants(t, a, []partition.PartitionID{pid}, "neg-P0-3-cleaned", true))
 	})
 }

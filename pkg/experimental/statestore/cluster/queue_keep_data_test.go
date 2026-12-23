@@ -186,17 +186,17 @@ func (r *keepRig) fill(tail int) {
 	r.t.Helper()
 	r.open()
 	for _, pid := range []partition.PartitionID{keepPartA, keepPartB} {
-		r.qg.recordCPKnownEpoch(pid, 1)
+		r.qg.meta.RecordCPKnownEpoch(pid, 1)
 		require.NoError(r.t, r.qg.InitPartition(r.t.Context(), pid, 1))
-		r.qg.recordCPActivatedEpoch(pid, 1)
+		r.qg.meta.RecordCPActivatedEpoch(pid, 1)
 		p, err := r.qg.ensurePartition(r.t.Context(), pid, 1, true, 1)
 		require.NoError(r.t, err)
 		if p == nil {
 			p = r.qg.partition(pid)
 		}
-		p.mu.Lock()
-		p.cpActivatedEpoch = 1
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.CPActivatedEpoch = 1
+		p.Mu.Unlock()
 	}
 	r.enqueue(keepPartA, 4)
 	reclaimAndSave(r.t, r.qg.ReclaimWALContext, r.qg.walCoord, r.t.Context())

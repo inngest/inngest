@@ -1188,9 +1188,9 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	} else if !qg.NeedsCatchup() {
 		defaultID := defaultQueuePartitionIDForGroup(sr.ShardID)
 		initEpoch := partition.OwnershipEpoch(1)
-		if qg.reclaimedBelowFor(defaultID) <= initEpoch {
-			qg.recordCPKnownEpoch(defaultID, initEpoch)
-			qg.recordCPActivatedEpoch(defaultID, initEpoch)
+		if qg.meta.ReclaimedBelowFor(defaultID) <= initEpoch {
+			qg.meta.RecordCPKnownEpoch(defaultID, initEpoch)
+			qg.meta.RecordCPActivatedEpoch(defaultID, initEpoch)
 			if _, err := qg.ensurePartition(context.Background(), defaultID, initEpoch, true, initEpoch); err != nil && !errors.Is(err, ErrPartReclaimed) {
 				_ = qg.Close()
 				return fmt.Errorf("cluster: ensure default queue partition %d: %w", defaultID, err)
@@ -1263,7 +1263,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 			continue
 		}
 		_, unparkRes, scavErr, unparkErr := qg.RunPartitionLeaderMaint(
-			shardCtx, p.partID, ep, nowMS, stqueue.ScavengeReq{}, unparkBudget,
+			shardCtx, p.PartID, ep, nowMS, stqueue.ScavengeReq{}, unparkBudget,
 		)
 		if unparkRes.Staged > 0 {
 			if unparkRes.Staged >= unparkBudget {
@@ -1284,7 +1284,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 				n.log().Warn("cluster: queue Scavenge failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
-					"partition_id", p.partID,
+					"partition_id", p.PartID,
 					"err", scavErr,
 				)
 			}
@@ -1298,7 +1298,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 				n.log().Warn("cluster: queue UnparkExpired failed",
 					"node_id", n.cfg.NodeID,
 					"shard_id", ms.shardID,
-					"partition_id", p.partID,
+					"partition_id", p.PartID,
 					"err", unparkErr,
 				)
 			}
@@ -1313,17 +1313,17 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 			// applyQueue triggers EmitReplicaDigest (which flushes once per 10s
 			// window) without forcing a group-wide apply flush every 50ms.
 			needDigest := (appliedSeq > 0 && (digestSeq == 0 || appliedSeq > baselineSeq || p.qv2.HasUnverifiedDigestWork())) ||
-				qg.needsFlushForPartition(p.partID)
+				qg.needsFlushForPartition(p.PartID)
 			if needDigest {
 				lastEmitMS := p.lastDigestEmitMS.Load()
 				if lastEmitMS == 0 || nowMS-lastEmitMS >= queueReplicaDigestIntervalMS {
-					if err := qg.EmitReplicaDigest(shardCtx, p.partID, ep); err != nil {
+					if err := qg.EmitReplicaDigest(shardCtx, p.PartID, ep); err != nil {
 						if !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
 							hadErr = true
 							n.log().Warn("cluster: queue EmitReplicaDigest failed",
 								"node_id", n.cfg.NodeID,
 								"shard_id", ms.shardID,
-								"partition_id", p.partID,
+								"partition_id", p.PartID,
 								"err", err,
 							)
 						}

@@ -586,10 +586,6 @@ func (s *IdemStore) ShardID() uint32 {
 // ShardKind returns ShardKindIdem.
 func (s *IdemStore) ShardKind() ShardKind { return ShardKindIdem }
 
-type localSyncReplicationHook interface {
-	OnMutationWithLocalSync(ctx context.Context, rec wal.Record, waitLocal func() error) error
-}
-
 // SetReplicationHook installs or clears the replication hook invoked after
 // staging a primary idempotency mutation into the WAL.
 func (s *IdemStore) SetReplicationHook(hook engine.ReplicationHook) {
@@ -600,10 +596,10 @@ func (s *IdemStore) SetReplicationHook(hook engine.ReplicationHook) {
 	}
 	s.hasReplHook.Store(true)
 	if lsh, ok := hook.(localSyncReplicationHook); ok {
-		s.rt.SetReplicationHook(&kvLocalSyncHookAdapter{base: hook, inner: lsh})
+		s.rt.SetReplicationHook(&kvLocalSyncHookAdapter{Base: hook, Inner: lsh})
 		return
 	}
-	s.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
+	s.rt.SetReplicationHook(&kvRepHookAdapter{Inner: hook})
 }
 
 // SetTail wires an optional live replication Tail notified on primary Finish.

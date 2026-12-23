@@ -118,11 +118,11 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				g.rt.PauseAndDrainApply()
 				defer g.rt.ResumeApply()
 
-				baseLSN := g.appliedGroupLSN.Load()
+				baseLSN := g.AppliedGroupLSN.Load()
 				_ = takeEvents()
 
 				// Pin stagingInFlightLSN at baseLSN+1 so clampedUpTo == baseLSN <= appliedGroupLSN.
-				g.stagingInFlightLSN.Store(baseLSN + 1)
+				g.stageCoord.StagingInFlightLSN.Store(baseLSN + 1)
 
 				// 1) Direct staging.Apply: must return WaitingOnStage=true with ZERO KV.StartApply!
 				res := g.staging.Apply(baseLSN + 3)
@@ -137,7 +137,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				// 2) Drive through shard.Runtime.StepApplyUpTo to verify runtime_apply.go
 				//    also suppresses ApplyCompleteHead / KV.FinishApply on zero-progress WaitingOnStage!
 				// Stage + persist a real barrier at baseLSN+1, then pin stagingInFlightLSN at baseLSN+1.
-				g.stagingInFlightLSN.Store(0)
+				g.stageCoord.StagingInFlightLSN.Store(0)
 				barrierLSN, err := g.AppendTermBarrier(1)
 				require.NoError(t, err)
 				require.Equal(t, baseLSN+1, barrierLSN)
@@ -146,7 +146,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				g.rt.NotifyPersistedCommit()
 				_ = takeEvents()
 
-				g.stagingInFlightLSN.Store(barrierLSN)
+				g.stageCoord.StagingInFlightLSN.Store(barrierLSN)
 				g.rt.ResumeApply()
 				g.rt.PauseAndDrainApply()
 				// StepApplyUpTo requires unpaused apply; run one synchronous step with pinned in-flight LSN.
@@ -156,7 +156,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				require.NoError(t, stepErr)
 				require.False(t, progressed)
 				require.False(t, needRetry)
-				require.Equal(t, baseLSN, g.appliedGroupLSN.Load())
+				require.Equal(t, baseLSN, g.AppliedGroupLSN.Load())
 				for _, ev := range takeEvents() {
 					require.NotEqual(t, "KV.StartApply", ev.Action, "StepApplyUpTo with zero-progress WaitingOnStage must not emit KV.StartApply")
 					require.NotEqual(t, "KV.FinishApply", ev.Action, "StepApplyUpTo with zero-progress WaitingOnStage must not emit KV.FinishApply")
@@ -164,7 +164,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 
 				// 3) Pin stagingInFlightLSN at baseLSN+2 and apply up to baseLSN+3:
 				//    clamps to baseLSN+1, advances to baseLSN+1, emits KV.StartApply(baseLSN+1) + WaitingOnStage=true.
-				g.stagingInFlightLSN.Store(baseLSN + 2)
+				g.stageCoord.StagingInFlightLSN.Store(baseLSN + 2)
 				res = g.staging.Apply(baseLSN + 3)
 				require.NoError(t, res.Err)
 				require.True(t, res.WaitingOnStage)
@@ -180,7 +180,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				require.True(t, sawStart, "partial-progress clamped Apply must emit KV.StartApply with clamped target")
 
 				// 4) Release pin: next Apply finishes cleanly with WaitingOnStage=false.
-				g.stagingInFlightLSN.Store(0)
+				g.stageCoord.StagingInFlightLSN.Store(0)
 				res = g.staging.Apply(baseLSN + 3)
 				require.NoError(t, res.Err)
 				require.False(t, res.WaitingOnStage)
@@ -225,7 +225,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				g.rt.PauseAndDrainApply()
 				defer g.rt.ResumeApply()
 
-				baseLSN := g.appliedGroupLSN.Load()
+				baseLSN := g.AppliedGroupLSN.Load()
 				_ = takeEvents()
 
 				// (a) Pin stagingInFlightLSN = baseLSN+2, so Apply(baseLSN+3)
@@ -233,10 +233,10 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				// Clear stagingInFlightLSN inside TraceSink right after KV.StartApply
 				// and assert Apply still caps AppliedThrough at baseLSN+1 (matching
 				// KV.StartApply) and reports WaitingOnStage=true.
-				g.stagingInFlightLSN.Store(baseLSN + 2)
+				g.stageCoord.StagingInFlightLSN.Store(baseLSN + 2)
 				evMu.Lock()
 				onStartApply = func() {
-					g.stagingInFlightLSN.Store(0)
+					g.stageCoord.StagingInFlightLSN.Store(0)
 				}
 				evMu.Unlock()
 
@@ -268,7 +268,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				require.NoError(t, w.PersistCommittedLSN(g.ShardID(), barrierLSN))
 				g.rt.NotifyPersistedCommit()
 				require.Equal(t, baseLSN, g.rt.AppliedLSN())
-				require.Equal(t, baseLSN+1, g.appliedGroupLSN.Load())
+				require.Equal(t, baseLSN+1, g.AppliedGroupLSN.Load())
 				_ = takeEvents()
 
 				g.rt.ResumeApply()
@@ -411,7 +411,7 @@ func TestKVGroupStageWithApplyHookClosesUnenqueuedLSNWindow(t *testing.T) {
 				}
 
 				require.NoError(t, g.FlushPendingReplicatedContext(ctx))
-				require.Equal(t, uint64(0), g.stagingInFlightLSN.Load())
+				require.Equal(t, uint64(0), g.stageCoord.StagingInFlightLSN.Load())
 				require.Equal(t, 0, g.applyQ.Len())
 
 				// Verify every key on BOTH activePart and stagingPart landed in durable engine.
@@ -475,7 +475,7 @@ func TestKVGroupStagingResetterResetsLowerLSNAndFencingLatches(t *testing.T) {
 					require.NoError(t, err)
 				}
 				require.NoError(t, g.FlushPendingReplicatedContext(ctx))
-				baseLSN := g.appliedGroupLSN.Load()
+				baseLSN := g.AppliedGroupLSN.Load()
 				require.GreaterOrEqual(t, baseLSN, uint64(5))
 
 				// Pause applier and stage+persist 5 more writes so persistedCommitLSN > baseLSN.
@@ -492,14 +492,14 @@ func TestKVGroupStagingResetterResetsLowerLSNAndFencingLatches(t *testing.T) {
 				require.Equal(t, highLSN, g.staging.MinNonTruncatableLSN())
 
 				// Simulate stuck uncommitted control fencing latches on both partitions.
-				p1.mu.Lock()
-				p1.freezeFencing = true
-				p1.freezeFenceLatched = true
-				p1.mu.Unlock()
-				p2.mu.Lock()
-				p2.reclaimFencing = true
-				p2.reclaimFenceLatched = true
-				p2.mu.Unlock()
+				p1.Mu.Lock()
+				p1.FreezeFencing = true
+				p1.FreezeFenceLatched = true
+				p1.Mu.Unlock()
+				p2.Mu.Lock()
+				p2.ReclaimFencing = true
+				p2.ReclaimFenceLatched = true
+				p2.Mu.Unlock()
 
 				// Fence and issue a real RecShardReset back to baseLSN (< prevPersisted)
 				// while apply stays paused so runApplier cannot apply 6..highLSN first.
@@ -513,19 +513,19 @@ func TestKVGroupStagingResetterResetsLowerLSNAndFencingLatches(t *testing.T) {
 				// StagingResetter.Reset(baseLSN) must have lowered MinNonTruncatableLSN
 				// and cleared both stuck fencing latches!
 				require.Equal(t, baseLSN, g.staging.MinNonTruncatableLSN())
-				require.LessOrEqual(t, g.appliedGroupLSN.Load(), baseLSN)
-				require.Equal(t, baseLSN, g.persistedCommitLSN.Load())
-				require.Equal(t, baseLSN, g.committedLSN.Load())
+				require.LessOrEqual(t, g.AppliedGroupLSN.Load(), baseLSN)
+				require.Equal(t, baseLSN, g.PersistedCommitLSN())
+				require.Equal(t, baseLSN, g.TrackedCommittedLSN())
 				require.Equal(t, 0, g.applyQ.Len())
 
-				p1.mu.RLock()
-				require.False(t, p1.freezeFencing, "freezeFencing must clear on RecShardReset")
-				require.False(t, p1.freezeFenceLatched, "freezeFenceLatched must clear on RecShardReset")
-				p1.mu.RUnlock()
-				p2.mu.RLock()
-				require.False(t, p2.reclaimFencing, "reclaimFencing must clear on RecShardReset")
-				require.False(t, p2.reclaimFenceLatched, "reclaimFenceLatched must clear on RecShardReset")
-				p2.mu.RUnlock()
+				p1.Mu.RLock()
+				require.False(t, p1.FreezeFencing, "freezeFencing must clear on RecShardReset")
+				require.False(t, p1.FreezeFenceLatched, "freezeFenceLatched must clear on RecShardReset")
+				p1.Mu.RUnlock()
+				p2.Mu.RLock()
+				require.False(t, p2.ReclaimFencing, "reclaimFencing must clear on RecShardReset")
+				require.False(t, p2.ReclaimFenceLatched, "reclaimFenceLatched must clear on RecShardReset")
+				p2.Mu.RUnlock()
 
 				// TruncateWAL at baseLSN MUST succeed (would fail with ErrSuffixAlreadyApplied
 				// if MinNonTruncatableLSN stayed stuck at highLSN).
@@ -564,13 +564,13 @@ func TestKVGroupStagingResetterResetsLowerLSNAndFencingLatches(t *testing.T) {
 					require.NoError(t, err)
 				}
 				require.NoError(t, g.FlushPendingReplicatedContext(ctx))
-				prevApplied := g.appliedGroupLSN.Load()
+				prevApplied := g.AppliedGroupLSN.Load()
 				require.GreaterOrEqual(t, prevApplied, uint64(9))
 
-				p.mu.Lock()
-				p.freezeFencing = true
-				p.freezeFenceLatched = true
-				p.mu.Unlock()
+				p.Mu.Lock()
+				p.FreezeFencing = true
+				p.FreezeFenceLatched = true
+				p.Mu.Unlock()
 
 				_, _, _, err := g.Fence()
 				require.NoError(t, err)
@@ -578,13 +578,13 @@ func TestKVGroupStagingResetterResetsLowerLSNAndFencingLatches(t *testing.T) {
 				lowerLSN := prevApplied - 4
 				require.NoError(t, g.AppendShardReset(2, lowerLSN, 0))
 				require.Equal(t, lowerLSN, g.staging.MinNonTruncatableLSN())
-				require.Equal(t, lowerLSN, g.appliedGroupLSN.Load())
-				require.Equal(t, lowerLSN, g.persistedCommitLSN.Load())
+				require.Equal(t, lowerLSN, g.AppliedGroupLSN.Load())
+				require.Equal(t, lowerLSN, g.PersistedCommitLSN())
 
-				p.mu.RLock()
-				require.False(t, p.freezeFencing)
-				require.False(t, p.freezeFenceLatched)
-				p.mu.RUnlock()
+				p.Mu.RLock()
+				require.False(t, p.FreezeFencing)
+				require.False(t, p.FreezeFenceLatched)
+				p.Mu.RUnlock()
 
 				_, _, _, hashAtLower := g.WALState()
 				require.NoError(t, g.TruncateWAL(2, lowerLSN, hashAtLower))
@@ -618,7 +618,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				_, err := src.partition(pid).tbl.Set(ctx, kvstore.SetReq{Key: k0, Value: []byte("v0"), TTL: time.Hour})
 				require.NoError(t, err)
 				require.NoError(t, src.FlushPendingReplicatedContext(ctx))
-				snapLSN := src.appliedGroupLSN.Load()
+				snapLSN := src.AppliedGroupLSN.Load()
 				require.NoError(t, src.FlushForSnapshot(ctx, snapLSN, 0))
 
 				// Seed dst to a strictly higher persistedCommitLSN (Init + 12 writes).
@@ -630,7 +630,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 					require.NoError(t, err)
 				}
 				require.NoError(t, dst.FlushPendingReplicatedContext(ctx))
-				prevPersisted := dst.persistedCommitLSN.Load()
+				prevPersisted := dst.PersistedCommitLSN()
 				require.Greater(t, prevPersisted, snapLSN)
 
 				// Real WipeForInstall -> stream snapshot -> ResetFromSnapshot(snapLSN < prevPersisted).
@@ -642,7 +642,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				_, _, _, err = dst.Fence()
 				require.NoError(t, err)
 				require.NoError(t, dst.WipeForInstall())
-				require.Equal(t, uint64(0), dst.persistedCommitLSN.Load(), "WipeForInstall must zero persistedCommitLSN via resetGroupMemory")
+				require.Equal(t, uint64(0), dst.PersistedCommitLSN(), "WipeForInstall must zero persistedCommitLSN via resetGroupMemory")
 				require.Equal(t, uint64(0), dst.staging.MinNonTruncatableLSN())
 
 				buf := make([]byte, 4096)
@@ -668,13 +668,13 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				}
 				require.NoError(t, dst.ResetFromSnapshot(srcTerm, snapLSN, srcHash))
 				require.Equal(t, snapLSN, dst.staging.MinNonTruncatableLSN(), "MinNonTruncatableLSN must equal snapLSN (< prevPersisted)")
-				require.Equal(t, snapLSN, dst.persistedCommitLSN.Load())
+				require.Equal(t, snapLSN, dst.PersistedCommitLSN())
 
 				// Direct resetGroupMemory() check.
 				dst.resetGroupMemory()
-				require.Equal(t, uint64(0), dst.appliedGroupLSN.Load())
-				require.Equal(t, uint64(0), dst.committedLSN.Load())
-				require.Equal(t, uint64(0), dst.persistedCommitLSN.Load())
+				require.Equal(t, uint64(0), dst.AppliedGroupLSN.Load())
+				require.Equal(t, uint64(0), dst.TrackedCommittedLSN())
+				require.Equal(t, uint64(0), dst.PersistedCommitLSN())
 				require.Equal(t, uint64(0), dst.staging.MinNonTruncatableLSN())
 			})
 		}
@@ -708,7 +708,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				_, err := src.Enqueue(ctx, pid, ep1, makeTestEnqueueReq(ptr, "q0", clk.NowMS(), []byte("v0")))
 				require.NoError(t, err)
 				require.NoError(t, src.FlushPendingReplicatedContext(ctx))
-				snapLSN := src.appliedGroupLSN.Load()
+				snapLSN := src.AppliedGroupLSN.Load()
 				require.NoError(t, src.FlushForSnapshot(ctx, snapLSN, 0))
 
 				// Seed dst to a strictly higher persistedCommitLSN.
@@ -719,7 +719,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 					require.NoError(t, err)
 				}
 				require.NoError(t, dst.FlushPendingReplicatedContext(ctx))
-				prevPersisted := dst.persistedCommitLSN.Load()
+				prevPersisted := dst.PersistedCommitLSN()
 				require.Greater(t, prevPersisted, snapLSN)
 
 				// Real WipeForInstall -> stream snapshot -> ResetFromSnapshot(snapLSN < prevPersisted).
@@ -731,7 +731,7 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				_, _, _, err = dst.Fence()
 				require.NoError(t, err)
 				require.NoError(t, dst.WipeForInstall())
-				require.Equal(t, uint64(0), dst.persistedCommitLSN.Load(), "WipeForInstall must zero persistedCommitLSN via resetGroupMemory")
+				require.Equal(t, uint64(0), dst.PersistedCommitLSN(), "WipeForInstall must zero persistedCommitLSN via resetGroupMemory")
 				require.Equal(t, uint64(0), dst.staging.MinNonTruncatableLSN())
 
 				buf := make([]byte, 8<<10)
@@ -756,13 +756,13 @@ func TestResetGroupMemoryZerosPersistedCommitLSN(t *testing.T) {
 				}
 				require.NoError(t, dst.ResetFromSnapshot(srcTerm, pinnedLSN, srcHash))
 				require.Equal(t, pinnedLSN, dst.staging.MinNonTruncatableLSN(), "MinNonTruncatableLSN must equal pinnedLSN (< prevPersisted)")
-				require.Equal(t, pinnedLSN, dst.persistedCommitLSN.Load())
+				require.Equal(t, pinnedLSN, dst.PersistedCommitLSN())
 
 				// Direct resetGroupMemory() check.
 				dst.resetGroupMemory()
-				require.Equal(t, uint64(0), dst.appliedGroupLSN.Load())
-				require.Equal(t, uint64(0), dst.committedLSN.Load())
-				require.Equal(t, uint64(0), dst.persistedCommitLSN.Load())
+				require.Equal(t, uint64(0), dst.AppliedGroupLSN.Load())
+				require.Equal(t, uint64(0), dst.TrackedCommittedLSN())
+				require.Equal(t, uint64(0), dst.PersistedCommitLSN())
 				require.Equal(t, uint64(0), dst.staging.MinNonTruncatableLSN())
 			})
 		}
@@ -802,9 +802,7 @@ func TestApplyQueueCompactionAfterBurstAndDrain(t *testing.T) {
 
 		require.Equal(t, burstCount, g.applyQ.Len())
 		require.Greater(t, g.applyQ.Bytes(), int64(0))
-		g.applyQ.Lock()
-		require.GreaterOrEqual(t, cap(g.applyQ.entries), 1024)
-		g.applyQ.Unlock()
+		require.GreaterOrEqual(t, g.applyQ.DebugStats().Cap, 1024)
 
 		committed := g.rt.CommittedLSN()
 		require.NoError(t, w.PersistCommittedLSN(g.ShardID(), committed))
@@ -813,21 +811,19 @@ func TestApplyQueueCompactionAfterBurstAndDrain(t *testing.T) {
 		// Apply down to keepTail remaining entries and verify compaction (< 256).
 		require.NoError(t, g.applyUpTo(committed-keepTail))
 		require.Equal(t, keepTail, g.applyQ.Len())
-		g.applyQ.Lock()
-		require.Less(t, cap(g.applyQ.entries), partApplyQueueCompactMinCap, "KVGroup applyQ cap must compact < 256 after burst+partial drain")
-		require.Less(t, cap(g.applyQ.entries)+g.applyQ.headDrops, partApplyQueueCompactMinCap)
-		g.applyQ.Unlock()
+		st := g.applyQ.DebugStats()
+		require.Less(t, st.Cap, partApplyQueueCompactMinCap, "KVGroup applyQ cap must compact < 256 after burst+partial drain")
+		require.Less(t, st.Cap+st.HeadDrops, partApplyQueueCompactMinCap)
 
 		// Drain remaining tail to empty and verify full resource return.
 		require.NoError(t, g.applyUpTo(committed))
-		g.applyQ.Lock()
-		require.Equal(t, 0, len(g.applyQ.entries))
-		require.Nil(t, g.applyQ.entries)
-		require.Equal(t, 0, cap(g.applyQ.entries))
-		require.Equal(t, 0, g.applyQ.headDrops)
-		require.Nil(t, g.applyQ.pendingByPart)
-		require.Equal(t, int64(0), g.applyQ.bytes)
-		g.applyQ.Unlock()
+		st = g.applyQ.DebugStats()
+		require.Equal(t, 0, st.Len)
+		require.True(t, st.EntriesNil)
+		require.Equal(t, 0, st.Cap)
+		require.Equal(t, 0, st.HeadDrops)
+		require.True(t, st.PendingMapNil)
+		require.Equal(t, int64(0), st.Bytes)
 		require.Equal(t, int64(0), g.applyQ.Bytes())
 	})
 
@@ -859,9 +855,7 @@ func TestApplyQueueCompactionAfterBurstAndDrain(t *testing.T) {
 
 		require.Equal(t, burstCount, g.applyQ.Len())
 		require.Greater(t, g.applyQ.Bytes(), int64(0))
-		g.applyQ.Lock()
-		require.GreaterOrEqual(t, cap(g.applyQ.entries), 1024)
-		g.applyQ.Unlock()
+		require.GreaterOrEqual(t, g.applyQ.DebugStats().Cap, 1024)
 
 		committed := g.rt.CommittedLSN()
 		require.NoError(t, node.wal.PersistCommittedLSN(g.ShardID(), committed))
@@ -870,21 +864,19 @@ func TestApplyQueueCompactionAfterBurstAndDrain(t *testing.T) {
 		// Apply down to keepTail remaining entries and verify compaction (< 256).
 		require.NoError(t, g.applyUpTo(committed-keepTail))
 		require.Equal(t, keepTail, g.applyQ.Len())
-		g.applyQ.Lock()
-		require.Less(t, cap(g.applyQ.entries), partApplyQueueCompactMinCap, "QueueGroup applyQ cap must compact < 256 after burst+partial drain")
-		require.Less(t, cap(g.applyQ.entries)+g.applyQ.headDrops, partApplyQueueCompactMinCap)
-		g.applyQ.Unlock()
+		st := g.applyQ.DebugStats()
+		require.Less(t, st.Cap, partApplyQueueCompactMinCap, "QueueGroup applyQ cap must compact < 256 after burst+partial drain")
+		require.Less(t, st.Cap+st.HeadDrops, partApplyQueueCompactMinCap)
 
 		// Drain remaining tail to empty and verify full resource return.
 		require.NoError(t, g.applyUpTo(committed))
-		g.applyQ.Lock()
-		require.Equal(t, 0, len(g.applyQ.entries))
-		require.Nil(t, g.applyQ.entries)
-		require.Equal(t, 0, cap(g.applyQ.entries))
-		require.Equal(t, 0, g.applyQ.headDrops)
-		require.Nil(t, g.applyQ.pendingByPart)
-		require.Equal(t, int64(0), g.applyQ.bytes)
-		g.applyQ.Unlock()
+		st = g.applyQ.DebugStats()
+		require.Equal(t, 0, st.Len)
+		require.True(t, st.EntriesNil)
+		require.Equal(t, 0, st.Cap)
+		require.Equal(t, 0, st.HeadDrops)
+		require.True(t, st.PendingMapNil)
+		require.Equal(t, int64(0), st.Bytes)
 		require.Equal(t, int64(0), g.OverlayBytes())
 	})
 }

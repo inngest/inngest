@@ -1,4 +1,4 @@
-package cluster
+package partgroup
 
 import (
 	"context"
@@ -17,19 +17,35 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
-	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/wire"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
-	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
-	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
+
+func mapTestRuntimeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, shard.ErrClosed) {
+		return fmt.Errorf("%w: %w", engine.ErrEngineClosed, err)
+	}
+	if errors.Is(err, shard.ErrFenced) {
+		return fmt.Errorf("%w: %w", engine.ErrFenced, err)
+	}
+	if errors.Is(err, shard.ErrMutationOutcomeUnknown) {
+		return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+	}
+	if errors.Is(err, shard.ErrNeedsCatchup) {
+		return fmt.Errorf("%w: %w", wire.ErrNeedCatchup, err)
+	}
+	return err
+}
 
 func TestClassifyPartGroupError(t *testing.T) {
 	t.Parallel()
@@ -43,7 +59,7 @@ func TestClassifyPartGroupError(t *testing.T) {
 		{"pebblepool.ErrCorruptMeta", pebblepool.ErrCorruptMeta},
 		{"io.ErrUnexpectedEOF", io.ErrUnexpectedEOF},
 		{"engine.ErrInstallMarkerIndeterminate", engine.ErrInstallMarkerIndeterminate},
-		{"ErrIncompatibleFormat", ErrIncompatibleFormat},
+		{"topology.ErrIncompatibleFormat", topology.ErrIncompatibleFormat},
 	}
 
 	controlSentinels := []struct {
@@ -56,26 +72,26 @@ func TestClassifyPartGroupError(t *testing.T) {
 		{"engine.ErrFenced", engine.ErrFenced},
 		{"engine.ErrMutationOutcomeUnknown", engine.ErrMutationOutcomeUnknown},
 		{"engine.ErrNeedCatchup", engine.ErrNeedCatchup},
-		{"ErrNeedCatchup", ErrNeedCatchup},
-		{"ErrNotPrimary", ErrNotPrimary},
-		{"ErrCatchupAborted", ErrCatchupAborted},
+		{"wire.ErrNeedCatchup", wire.ErrNeedCatchup},
+		{"topology.ErrNotPrimary", topology.ErrNotPrimary},
+		{"wire.ErrCatchupAborted", wire.ErrCatchupAborted},
 	}
 
 	validationSentinels := []struct {
 		name string
 		err  error
 	}{
-		{"ErrNotFenced", ErrNotFenced},
-		{"ErrInvalidMessage", ErrInvalidMessage},
+		{"wire.ErrNotFenced", wire.ErrNotFenced},
+		{"wire.ErrInvalidMessage", wire.ErrInvalidMessage},
 		{"engine.ErrSuffixAlreadyApplied", engine.ErrSuffixAlreadyApplied},
-		{"ErrPartFrozen", ErrPartFrozen},
-		{"ErrPartStaleEpoch", ErrPartStaleEpoch},
-		{"ErrPartFutureEpoch", ErrPartFutureEpoch},
-		{"ErrPartNotFound", ErrPartNotFound},
-		{"ErrPartReclaimed", ErrPartReclaimed},
-		{"ErrPartSeqGap", ErrPartSeqGap},
-		{"ErrPartitionMoved", ErrPartitionMoved},
-		{"ErrPartitionNotFound", ErrPartitionNotFound},
+		{"wire.ErrPartFrozen", wire.ErrPartFrozen},
+		{"wire.ErrPartStaleEpoch", wire.ErrPartStaleEpoch},
+		{"wire.ErrPartFutureEpoch", wire.ErrPartFutureEpoch},
+		{"wire.ErrPartNotFound", wire.ErrPartNotFound},
+		{"wire.ErrPartReclaimed", wire.ErrPartReclaimed},
+		{"wire.ErrPartSeqGap", wire.ErrPartSeqGap},
+		{"wire.ErrPartitionMoved", wire.ErrPartitionMoved},
+		{"topology.ErrPartitionNotFound", topology.ErrPartitionNotFound},
 		{"partition.ErrInvalidPartitionID", partition.ErrInvalidPartitionID},
 		{"partition.ErrInvalidOwnershipEpoch", partition.ErrInvalidOwnershipEpoch},
 		{"partition.ErrInvalidPartitionSeq", partition.ErrInvalidPartitionSeq},
@@ -96,28 +112,13 @@ func TestClassifyPartGroupError(t *testing.T) {
 		{"partition.ErrPayloadTooLarge", partition.ErrPayloadTooLarge},
 	}
 
-	kvEng := &kvGroupEngine{}
-	qEng := &queueGroupEngine{}
-
 	// Nil and unrecognized errors.
-	cls, ok := classifyPartGroupError(nil)
-	require.False(t, ok)
-	require.Equal(t, shard.ClassNone, cls)
-	cls, ok = kvEng.ClassifyError(nil)
-	require.False(t, ok)
-	require.Equal(t, shard.ClassNone, cls)
-	cls, ok = qEng.ClassifyError(nil)
+	cls, ok := ClassifyError(nil)
 	require.False(t, ok)
 	require.Equal(t, shard.ClassNone, cls)
 
 	unknown := errors.New("custom unrecognized error")
-	cls, ok = classifyPartGroupError(unknown)
-	require.False(t, ok)
-	require.Equal(t, shard.ClassNone, cls)
-	cls, ok = kvEng.ClassifyError(unknown)
-	require.False(t, ok)
-	require.Equal(t, shard.ClassNone, cls)
-	cls, ok = qEng.ClassifyError(unknown)
+	cls, ok = ClassifyError(unknown)
 	require.False(t, ok)
 	require.Equal(t, shard.ClassNone, cls)
 
@@ -130,17 +131,9 @@ func TestClassifyPartGroupError(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				wrapped := fmt.Errorf("outer context: %w", tc.err)
 				for _, e := range []error{tc.err, wrapped} {
-					got, matched := classifyPartGroupError(e)
-					require.True(t, matched, "classifyPartGroupError(%v)", e)
-					require.Equal(t, want, got, "classifyPartGroupError(%v)", e)
-
-					kvGot, kvMatched := kvEng.ClassifyError(e)
-					require.True(t, kvMatched, "kvGroupEngine.ClassifyError(%v)", e)
-					require.Equal(t, want, kvGot, "kvGroupEngine.ClassifyError(%v)", e)
-
-					qGot, qMatched := qEng.ClassifyError(e)
-					require.True(t, qMatched, "queueGroupEngine.ClassifyError(%v)", e)
-					require.Equal(t, want, qGot, "queueGroupEngine.ClassifyError(%v)", e)
+					got, matched := ClassifyError(e)
+					require.True(t, matched, "ClassifyError(%v)", e)
+					require.Equal(t, want, got, "ClassifyError(%v)", e)
 				}
 			})
 		}
@@ -153,100 +146,35 @@ func TestClassifyPartGroupError(t *testing.T) {
 	// Strict precedence: FatalStorage > RuntimeControl > CallerValidation.
 	t.Run("precedence", func(t *testing.T) {
 		fatalOverControl := fmt.Errorf("%w: %w", engine.ErrFenced, pebble.ErrCorruption)
-		fatalOverValidation := fmt.Errorf("%w: %w", ErrPartSeqGap, pebblepool.ErrCorruptMeta)
-		controlOverValidation := fmt.Errorf("%w: %w", partition.ErrNonContiguousSeq, ErrNeedCatchup)
+		fatalOverValidation := fmt.Errorf("%w: %w", wire.ErrPartSeqGap, pebblepool.ErrCorruptMeta)
+		controlOverValidation := fmt.Errorf("%w: %w", partition.ErrNonContiguousSeq, wire.ErrNeedCatchup)
 
-		got, ok := classifyPartGroupError(fatalOverControl)
+		got, ok := ClassifyError(fatalOverControl)
 		require.True(t, ok)
 		require.Equal(t, shard.ClassFatalStorage, got)
 
-		got, ok = classifyPartGroupError(fatalOverValidation)
+		got, ok = ClassifyError(fatalOverValidation)
 		require.True(t, ok)
 		require.Equal(t, shard.ClassFatalStorage, got)
 
-		got, ok = classifyPartGroupError(controlOverValidation)
+		got, ok = ClassifyError(controlOverValidation)
 		require.True(t, ok)
 		require.Equal(t, shard.ClassRuntimeControl, got)
-
-		// Engine-specific fatal errors must also beat shared validation and control errors.
-		kvFatalOverVal := fmt.Errorf("%w: %w", ErrPartNotFound, kvengine.ErrBadPayload)
-		got, ok = kvEng.ClassifyError(kvFatalOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassFatalStorage, got)
-
-		for _, decodeErr := range []error{
-			errors.New("statestore/kvpool: malformed meta record"),
-			errors.New("statestore/kvpebble: invalid list item"),
-		} {
-			for _, other := range []error{ErrPartSeqGap, ErrPartNotFound, engine.ErrFenced} {
-				compound := fmt.Errorf("%w: %w", other, decodeErr)
-				got, ok = kvEng.ClassifyError(compound)
-				require.True(t, ok, "kvEng.ClassifyError(%v)", compound)
-				require.Equal(t, shard.ClassFatalStorage, got, "kvEng.ClassifyError(%v)", compound)
-			}
-		}
-
-		kvCtrlOverVal := fmt.Errorf("%w: %w", partition.ErrInvalidEnvelope, kvengine.ErrClosed)
-		got, ok = kvEng.ClassifyError(kvCtrlOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassRuntimeControl, got)
-
-		// KV-specific validation and transient still delegate cleanly.
-		got, ok = kvEng.ClassifyError(kvstore.ErrOverlayFull)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassTransient, got)
-		got, ok = kvEng.ClassifyError(kvstore.ErrNotFound)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassCallerValidation, got)
-
-		// Queue-specific fatal & control precedence over shared validation errors.
-		qFatalOverVal := fmt.Errorf("%w: %w", ErrPartSeqGap, coldlog.ErrCorruptSegment)
-		got, ok = qEng.ClassifyError(qFatalOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassFatalStorage, got)
-
-		qFatalOpOverVal := fmt.Errorf("%w: %w", partition.ErrInvalidEnvelope, queueengine.ErrCorruptOp)
-		got, ok = qEng.ClassifyError(qFatalOpOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassFatalStorage, got)
-
-		qCtrlOverVal := fmt.Errorf("%w: %w", ErrPartNotFound, stqueue.ErrClosed)
-		got, ok = qEng.ClassifyError(qCtrlOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassRuntimeControl, got)
-
-		qCatchupOverVal := fmt.Errorf("%w: %w", partition.ErrNonContiguousSeq, coldlog.ErrNeedsCatchup)
-		got, ok = qEng.ClassifyError(qCatchupOverVal)
-		require.True(t, ok)
-		require.Equal(t, shard.ClassRuntimeControl, got)
-
-		for _, compound := range []error{
-			fmt.Errorf("%w: %w", ErrPartNotFound, stqueue.ErrNeedCatchup),
-			fmt.Errorf("%w: %w", ErrPartSeqGap, stqueue.ErrFenced),
-			fmt.Errorf("%w: %w", partition.ErrWrongPartition, queueengine.ErrWaitAborted),
-		} {
-			got, ok = qEng.ClassifyError(compound)
-			require.True(t, ok, "qEng.ClassifyError(%v)", compound)
-			require.Equal(t, shard.ClassRuntimeControl, got, "qEng.ClassifyError(%v)", compound)
-		}
-
-		// Nil-receiver safety on QueueGroup.PersistedCommitLSN.
-		require.Equal(t, uint64(0), (*QueueGroup)(nil).PersistedCommitLSN())
 	})
 }
 
 // -----------------------------------------------------------------------------
-// Mock engine & stateful fuzzer for partGroupRuntime
+// Mock engine & stateful fuzzer for Runtime
 // -----------------------------------------------------------------------------
 
 var (
 	errMockTransient  = &shard.OverloadError{Reason: shard.OverloadBackpressure}
-	errMockValidation = ErrPartNotFound
+	errMockValidation = wire.ErrPartNotFound
 	errMockFatal      = pebble.ErrCorruption
 )
 
 type mockPartRuntimeEngine struct {
-	rt *partGroupRuntime
+	rt *Runtime
 
 	mu             sync.Mutex
 	staged         map[uint64][]byte
@@ -259,7 +187,7 @@ type mockPartRuntimeEngine struct {
 	reclaimCount   atomic.Int64
 }
 
-func newMockPartRuntimeEngine(rt *partGroupRuntime) *mockPartRuntimeEngine {
+func newMockPartRuntimeEngine(rt *Runtime) *mockPartRuntimeEngine {
 	return &mockPartRuntimeEngine{
 		rt:     rt,
 		staged: make(map[uint64][]byte),
@@ -272,8 +200,8 @@ func (e *mockPartRuntimeEngine) SpillForHeadroom(context.Context, uint64) error 
 
 func (e *mockPartRuntimeEngine) Checkpoint(_ context.Context, _ uint64, _ func(uint64) (uint64, error)) shard.CheckpointResult {
 	e.reclaimCount.Add(1)
-	e.rt.recordFlushSuccess()
-	return shard.CheckpointResult{CoveredLSN: e.rt.appliedGroupLSN.Load()}
+	e.rt.RecordFlushSuccess()
+	return shard.CheckpointResult{CoveredLSN: e.rt.AppliedGroupLSN.Load()}
 }
 
 func (e *mockPartRuntimeEngine) Recover(context.Context) (uint64, error) {
@@ -290,12 +218,12 @@ func (e *mockPartRuntimeEngine) WipeLocal() error {
 	e.persistedLSN = 0
 	e.appliedLSN = 0
 	e.mu.Unlock()
-	e.rt.resetAllWatermarks()
+	e.rt.ResetAllWatermarks()
 	return nil
 }
 
 func (e *mockPartRuntimeEngine) ClassifyError(err error) (shard.ErrorClass, bool) {
-	return classifyPartGroupError(err)
+	return ClassifyError(err)
 }
 
 func (e *mockPartRuntimeEngine) Close() error { return nil }
@@ -341,7 +269,7 @@ func (e *mockPartRuntimeEngine) AdvanceCommit(lsn uint64) {
 		e.committedLSN = lsn
 	}
 	e.mu.Unlock()
-	e.rt.advanceCommittedLSN(lsn)
+	e.rt.AdvanceCommittedLSN(lsn)
 }
 
 func (e *mockPartRuntimeEngine) Apply(upTo uint64) shard.ApplyResult {
@@ -365,11 +293,11 @@ func (e *mockPartRuntimeEngine) Apply(upTo uint64) shard.ApplyResult {
 	e.mu.Unlock()
 
 	if err == nil && applied > 0 {
-		e.rt.advanceAppliedGroupLSN(applied)
+		e.rt.AdvanceAppliedGroupLSN(applied)
 	}
-	e.rt.recordApplyStats(upTo, err)
+	e.rt.RecordApplyStats(upTo, err)
 	return shard.ApplyResult{
-		AppliedThrough: e.rt.appliedGroupLSN.Load(),
+		AppliedThrough: e.rt.AppliedGroupLSN.Load(),
 		Err:            err,
 	}
 }
@@ -388,8 +316,8 @@ func (e *mockPartRuntimeEngine) Truncate(lsn uint64) {
 		e.committedLSN = max(lsn, e.appliedLSN)
 	}
 	e.mu.Unlock()
-	e.rt.truncateCommittedLSN(lsn)
-	e.rt.notifyApplied()
+	e.rt.TruncateCommittedLSN(lsn)
+	e.rt.NotifyApplied()
 }
 
 func (e *mockPartRuntimeEngine) Reset(baseLSN uint64) {
@@ -402,7 +330,7 @@ func (e *mockPartRuntimeEngine) Reset(baseLSN uint64) {
 		e.appliedLSN = baseLSN
 	}
 	e.mu.Unlock()
-	e.rt.resetAppliedAndWatermarks(baseLSN)
+	e.rt.ResetAppliedAndWatermarks(baseLSN)
 }
 
 func (e *mockPartRuntimeEngine) Bytes() int64 {
@@ -466,17 +394,17 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 			}
 
 			var (
-				pr   partGroupRuntime
+				pr   Runtime
 				eng  = newMockPartRuntimeEngine(&pr)
 				evMu sync.Mutex
 				evs  []string
 			)
 			recordEv := func(name string) {
 				// Re-enter leaf-lock accessors inside every hook to prove zero
-				// partGroupRuntime locks are held when hooks fire.
+				// Runtime locks are held when hooks fire.
 				_ = pr.LastApplyError()
-				_ = pr.getReplicationHook()
-				_ = pr.getReadCommitWaiter()
+				_ = pr.GetReplicationHook()
+				_ = pr.GetReadCommitWaiter()
 				evMu.Lock()
 				evs = append(evs, name)
 				evMu.Unlock()
@@ -496,9 +424,9 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 				}
 			}
 
-			err := openPartGroupRuntime(&pr, context.Background(), partGroupRuntimeOpenConfig{
+			err := OpenRuntime(&pr, context.Background(), RuntimeOpenConfig{
 				GroupID:                       uint32(100 + seed),
-				Kind:                          ShardKindKV,
+				Kind:                          topology.ShardKindKV,
 				LogLabel:                      "fuzzgroup",
 				NodeID:                        fmt.Sprintf("n-%d", seed),
 				Engine:                        eng,
@@ -513,35 +441,35 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 				OverlayLimitBytes:             64 << 10,
 				OverlayPressureBytes:          32 << 10,
 				ReclaimTimeout:                2 * time.Second,
-				Hooks: partGroupRuntimeHooks{
-					mapErr: mapKVShardErr,
-					onFence: func() {
+				Hooks: RuntimeHooks{
+					MapErr: mapTestRuntimeErr,
+					OnFence: func() {
 						recordEv("fence")
 					},
-					onSetFenced: func(req, now bool) {
+					OnSetFenced: func(req, now bool) {
 						recordEv(fmt.Sprintf("setFenced:%v:%v", req, now))
 					},
-					onUnfencePrimary: func(term uint64) {
+					OnUnfencePrimary: func(term uint64) {
 						recordEv(fmt.Sprintf("unfencePrimary:%d", term))
 					},
-					onBeforeUnfenceFollower: func(term uint64) {
+					OnBeforeUnfenceFollower: func(term uint64) {
 						// Verify this runs BEFORE rt.UnfenceFollower updates term / unfences.
 						recordEv(fmt.Sprintf("beforeUnfenceFollower:%d:fenced=%v", term, pr.IsFenced()))
 					},
-					onAfterUnfenceFollower: func(term uint64) {
+					OnAfterUnfenceFollower: func(term uint64) {
 						// Verify this runs AFTER rt.UnfenceFollower.
 						recordEv(fmt.Sprintf("afterUnfenceFollower:%d:fenced=%v", term, pr.IsFenced()))
 					},
-					onSetTerm: func(term uint64) {
+					OnSetTerm: func(term uint64) {
 						recordEv(fmt.Sprintf("setTerm:%d", term))
 					},
-					onRebuild: func(maxLSN uint64) {
+					OnRebuild: func(maxLSN uint64) {
 						recordEv(fmt.Sprintf("rebuild:%d", maxLSN))
 					},
-					onReclaimPreflight: func() {
+					OnReclaimPreflight: func() {
 						recordEv("reclaimPreflight")
 					},
-					onCommitPersisted: onCommitPersisted,
+					OnCommitPersisted: onCommitPersisted,
 				},
 			})
 			require.NoError(t, err)
@@ -551,7 +479,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 			require.Equal(t, uint64(0), pr.Term(), "AllowZeroInitialTerm must start fresh runtime at term 0")
 			require.Equal(t, uint32(100+seed), pr.ShardID())
 			require.Equal(t, uint32(100+seed), pr.GroupID())
-			require.Equal(t, ShardKindKV, pr.ShardKind())
+			require.Equal(t, topology.ShardKindKV, pr.ShardKind())
 			require.Equal(t, traceCommit, pr.TracesCommitPersist())
 
 			// Pause background applier when DeferEngineApply is true so step-by-step
@@ -614,7 +542,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 
 			assertInvariants := func(step int, op string) {
 				t.Helper()
-				es := pr.errorStats()
+				es := pr.ErrorStats()
 				require.GreaterOrEqual(t, es.ApplyErrors, prevApplyErrs, "seed=%d step=%d op=%s applyErrors regressed", seed, step, op)
 				require.GreaterOrEqual(t, es.FlushErrors, prevFlushErrs, "seed=%d step=%d op=%s flushErrors regressed", seed, step, op)
 				prevApplyErrs = es.ApplyErrors
@@ -623,7 +551,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 				// Exact HasPendingApply predicate check.
 				wantPending := false
 				if !pr.rt.Closed() && !pr.rt.Installing() && !pr.rt.NeedsCatchup() && pr.UnhealthyError() == nil {
-					if pr.hasLastApplyErr() {
+					if pr.HasLastApplyErr() {
 						wantPending = true
 					} else {
 						target := pr.CommittedLSN()
@@ -637,7 +565,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 				}
 				require.Equal(t, wantPending, pr.HasPendingApply(),
 					"seed=%d step=%d op=%s HasPendingApply mismatch (applied=%d committed=%d hasErr=%v unhealthy=%v)",
-					seed, step, op, pr.EngineAppliedLSN(), pr.CommittedLSN(), pr.hasLastApplyErr(), pr.UnhealthyError())
+					seed, step, op, pr.EngineAppliedLSN(), pr.CommittedLSN(), pr.HasLastApplyErr(), pr.UnhealthyError())
 				require.Equal(t, wantPending, pr.NeedsPersistedNotify(pr.PersistedCommitLSN()))
 			}
 
@@ -702,7 +630,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 					require.Equal(t, pr.CommittedLSN(), pr.EngineAppliedLSN())
 
 					// Latch a stale non-fatal apply error at AppliedLSN == CommittedLSN.
-					pr.recordApplyStats(pr.CommittedLSN(), errMockTransient)
+					pr.RecordApplyStats(pr.CommittedLSN(), errMockTransient)
 					require.True(t, pr.HasPendingApply(), "latched lastApplyErr at equal LSN must report HasPendingApply=true")
 					require.NotNil(t, pr.LastApplyError())
 
@@ -809,12 +737,12 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 					// Hook accessors round-trip.
 					opName = "hooks_roundtrip"
 					pr.SetReplicationHook(nil)
-					require.Nil(t, pr.getReplicationHook())
+					require.Nil(t, pr.GetReplicationHook())
 					waiter := func(context.Context, uint64) error { return nil }
 					pr.SetReadCommitWaiter(waiter)
-					require.NotNil(t, pr.getReadCommitWaiter())
+					require.NotNil(t, pr.GetReadCommitWaiter())
 					pr.SetReadCommitWaiter(nil)
-					require.Nil(t, pr.getReadCommitWaiter())
+					require.Nil(t, pr.GetReadCommitWaiter())
 
 				default:
 					// Fatal error path on the final seeds only (last 2 seeds, late step):
@@ -865,7 +793,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 		})
 	}
 
-	// Concurrent -race stress test exercising partGroupRuntime methods in parallel.
+	// Concurrent -race stress test exercising Runtime methods in parallel.
 	t.Run("concurrent_race_stress", func(t *testing.T) {
 		t.Parallel()
 		clk := sim.NewSimClock(time.Unix(1_767_810_000, 0))
@@ -876,11 +804,11 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 		coord := wal.NewNodeWALCoordinator(w, clk)
 		t.Cleanup(func() { _ = coord.Close() })
 
-		var pr partGroupRuntime
+		var pr Runtime
 		eng := newMockPartRuntimeEngine(&pr)
-		require.NoError(t, openPartGroupRuntime(&pr, context.Background(), partGroupRuntimeOpenConfig{
+		require.NoError(t, OpenRuntime(&pr, context.Background(), RuntimeOpenConfig{
 			GroupID:                       909,
-			Kind:                          ShardKindQueue,
+			Kind:                          topology.ShardKindQueue,
 			LogLabel:                      "racegroup",
 			NodeID:                        "race-n1",
 			Engine:                        eng,
@@ -892,19 +820,19 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 			DeferEngineApply:              true,
 			AlwaysCommitOverlayVisibility: false,
 			OverlayLimitBytes:             64 << 10,
-			Hooks: partGroupRuntimeHooks{
-				mapErr: mapQueueGroupErr,
-				onFence: func() {
+			Hooks: RuntimeHooks{
+				MapErr: mapTestRuntimeErr,
+				OnFence: func() {
 					_ = pr.LastApplyError()
 				},
-				onBeforeUnfenceFollower: func(uint64) {
-					_ = pr.getReplicationHook()
+				OnBeforeUnfenceFollower: func(uint64) {
+					_ = pr.GetReplicationHook()
 				},
-				onAfterUnfenceFollower: func(uint64) {
-					_ = pr.getReadCommitWaiter()
+				OnAfterUnfenceFollower: func(uint64) {
+					_ = pr.GetReadCommitWaiter()
 				},
-				onCommitPersisted: func(uint64) {
-					_ = pr.errorStats()
+				OnCommitPersisted: func(uint64) {
+					_ = pr.ErrorStats()
 				},
 			},
 		}))
@@ -960,13 +888,13 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 			for !stop.Load() {
 				_ = pr.HasPendingApply()
 				_ = pr.LastApplyError()
-				_ = pr.errorStats()
+				_ = pr.ErrorStats()
 				_ = pr.Watermarks()
 				_ = pr.DurableLSN()
-				pr.recordFlushStats(errMockTransient)
-				pr.recordFlushSuccess()
+				pr.RecordFlushStats(errMockTransient)
+				pr.RecordFlushSuccess()
 				pr.SetReadCommitWaiter(func(context.Context, uint64) error { return nil })
-				_ = pr.getReadCommitWaiter()
+				_ = pr.GetReadCommitWaiter()
 				pr.SetReadCommitWaiter(nil)
 			}
 		}()
@@ -984,7 +912,7 @@ func TestPartGroupRuntimeLifecycleAndDeferredApply(t *testing.T) {
 func TestPoolKeptSummaryAndHideAllPoolPartitions(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, poolBackgroundError(nil))
+	require.Nil(t, PoolBackgroundError(nil))
 
 	for _, usePebble := range []bool{false, true} {
 		usePebble := usePebble
@@ -1014,7 +942,7 @@ func TestPoolKeptSummaryAndHideAllPoolPartitions(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = pool.Close() })
 				pebbleDB = pool.DBForGroup(targetGroup)
-				require.Nil(t, poolBackgroundError(pebbleDB))
+				require.Nil(t, PoolBackgroundError(pebbleDB))
 			} else {
 				pool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
 				require.NoError(t, err)
@@ -1058,24 +986,24 @@ func TestPoolKeptSummaryAndHideAllPoolPartitions(t *testing.T) {
 				require.NoError(t, memDB.FlushContext(ctx))
 			}
 
-			// poolKeptSummary must return exact read-only summary for targetGroup
+			// PoolKeptSummary must return exact read-only summary for targetGroup
 			// without mixing in siblingGroup.
-			ckpt, partLSNs := poolKeptSummary(pebbleDB, memDB, targetGroup)
+			ckpt, partLSNs := PoolKeptSummary(pebbleDB, memDB, targetGroup)
 			require.Equal(t, uint64(250), ckpt)
 			require.Equal(t, map[string]uint64{"10": 100, "20": 250}, partLSNs)
 
-			sibCkpt, sibLSNs := poolKeptSummary(pebbleDB, memDB, siblingGroup)
+			sibCkpt, sibLSNs := PoolKeptSummary(pebbleDB, memDB, siblingGroup)
 			require.Equal(t, uint64(999), sibCkpt)
 			require.Equal(t, map[string]uint64{"30": 999}, sibLSNs)
 
-			// hideAllPoolPartitions must hide only targetGroup and return its IDs.
-			hidden, err := hideAllPoolPartitions(ctx, pebbleDB, memDB, targetGroup)
+			// HideAllPoolPartitions must hide only targetGroup and return its IDs.
+			hidden, err := HideAllPoolPartitions(ctx, pebbleDB, memDB, targetGroup)
 			require.NoError(t, err)
 			slices.Sort(hidden)
 			require.Equal(t, []partition.PartitionID{10, 20}, hidden)
 
 			// Post-drain assertions for targetGroup.
-			ckptAfter, partLSNsAfter := poolKeptSummary(pebbleDB, memDB, targetGroup)
+			ckptAfter, partLSNsAfter := PoolKeptSummary(pebbleDB, memDB, targetGroup)
 			require.Equal(t, uint64(0), ckptAfter)
 			require.Empty(t, partLSNsAfter)
 
@@ -1100,7 +1028,7 @@ func TestPoolKeptSummaryAndHideAllPoolPartitions(t *testing.T) {
 			}
 
 			// Sibling group must remain completely untouched.
-			sibCkptAfter, sibLSNsAfter := poolKeptSummary(pebbleDB, memDB, siblingGroup)
+			sibCkptAfter, sibLSNsAfter := PoolKeptSummary(pebbleDB, memDB, siblingGroup)
 			require.Equal(t, uint64(999), sibCkptAfter)
 			require.Equal(t, map[string]uint64{"30": 999}, sibLSNsAfter)
 		})

@@ -207,8 +207,8 @@ func newPromotionRetry(t *testing.T, ctx context.Context) *promotionRetry {
 			ColdLogDisableAdvise: true,
 		})
 		require.NoError(t, err)
-		qg.recordCPKnownEpoch(f.pid, f.epoch)
-		qg.recordCPActivatedEpoch(f.pid, f.epoch)
+		qg.meta.RecordCPKnownEpoch(f.pid, f.epoch)
+		qg.meta.RecordCPActivatedEpoch(f.pid, f.epoch)
 		_, err = qg.ensurePartition(ctx, f.pid, f.epoch, true, f.epoch)
 		require.NoError(t, err)
 		m := promotionRetryMember{store: &timeoutDrainStore{QueueGroup: qg}}
@@ -513,8 +513,8 @@ func TestPromotionRetryHonorsInheritedLeases(t *testing.T) {
 			ColdLogDisableAdvise: true,
 		})
 		require.NoError(t, err)
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err = qg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 		m := promotionRetryMember{store: &timeoutDrainStore{QueueGroup: qg}}
@@ -773,8 +773,8 @@ func TestPromotionRetryEnforcesInheritedKVFreeze(t *testing.T) {
 			DeferEngineApply: true,
 		})
 		require.NoError(t, err)
-		kvg.recordCPKnownEpoch(pid, epoch)
-		kvg.recordCPActivatedEpoch(pid, epoch)
+		kvg.meta.RecordCPKnownEpoch(pid, epoch)
+		kvg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err = kvg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 		m := kvMember{store: &timeoutDrainKVStore{KVGroup: kvg}}
@@ -1171,8 +1171,8 @@ func TestStateStoreProtocolSameTermPromotionRetryConform(t *testing.T) {
 			ColdLogDisableAdvise: true,
 		})
 		require.NoError(t, err)
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err = qg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 		m := conformMember{store: &timeoutDrainStore{QueueGroup: qg}, wal: w}

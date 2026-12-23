@@ -32,9 +32,9 @@ func TestKVGroupFirstWALFloorAfterReopen(t *testing.T) {
 		return g
 	}
 	g := open()
-	g.recordCPKnownEpoch(pid, 1)
+	g.meta.RecordCPKnownEpoch(pid, 1)
 	require.NoError(t, g.InitPartition(ctx, pid, 1))
-	g.recordCPActivatedEpoch(pid, 1)
+	g.meta.RecordCPActivatedEpoch(pid, 1)
 	_, err := g.ensurePartition(ctx, pid, 1, true, 1)
 	require.NoError(t, err)
 	k := kvTestKey(t, kvstore.KindValue, "p", "k")

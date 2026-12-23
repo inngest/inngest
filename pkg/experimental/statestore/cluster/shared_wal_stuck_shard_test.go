@@ -832,7 +832,7 @@ func (n *stuckWALNode) requireData(src *stuckWALNode, sids []uint32) {
 				var item stqueue.StoredItem
 				err := qs.rt.WithEngine(func(shard.Engine) error {
 					part := qs.partition(pid)
-					if part == nil || part.retired.Load() || part.qv2 == nil {
+					if part == nil || part.Retired.Load() || part.qv2 == nil {
 						return ErrPartNotFound
 					}
 					var gErr error

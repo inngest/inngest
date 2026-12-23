@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
@@ -250,7 +251,7 @@ func TestKVGroupMultiPartitionCRUDAndSweep(t *testing.T) {
 			activeParts := g.ActiveSweepPartitions(true)
 			var activeIDs []partition.PartitionID
 			for _, ap := range activeParts {
-				activeIDs = append(activeIDs, ap.partID)
+				activeIDs = append(activeIDs, ap.PartID)
 			}
 			require.Contains(t, activeIDs, partition.PartitionID(2))
 			require.NotContains(t, activeIDs, partition.PartitionID(3), "frozen partition must be excluded from ActiveSweepPartitions")
@@ -1367,10 +1368,10 @@ func TestKVGroupP0_4_StagingAddAdvancesFloorAndTruncateRollsBack(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	actPayload, err := encodePartControlEnvelope(partID, 2, 5, partControlOp{
-		op:          partOpActivate,
-		epoch:       2,
-		expectedSeq: 5,
+	actPayload, err := partgroup.EncodeControlEnvelope(partID, 2, 5, partControlOp{
+		Op:          partOpActivate,
+		Epoch:       2,
+		ExpectedSeq: 5,
 	}, false)
 	require.NoError(t, err)
 
@@ -1675,7 +1676,7 @@ func TestKVGroupP0_8_MemGroupSnapAtomicAcrossPartitions(t *testing.T) {
 		data, found, err := loadKVGroupMemSnapFile(g.metaFS)
 		require.NoError(t, err)
 		if found {
-			man, _, decErr := decodeKVGroupMemSnap(data)
+			man, _, decErr := partgroup.DecodeGroupMemSnap(data)
 			require.NoError(t, decErr)
 			for _, pr := range man.Parts {
 				require.LessOrEqual(t, pr.Meta.AppliedGroupLSN, man.SnapLSN,
@@ -1753,9 +1754,9 @@ func TestKVGroupP1_RegressionSuite(t *testing.T) {
 		require.NoError(t, g.SyncPartitionsFromTable(makeKVGroupTestTable(114, 64)))
 
 		p := g.partition(64)
-		p.mu.Lock()
-		p.freezeFencing = true
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.FreezeFencing = true
+		p.Mu.Unlock()
 
 		// Truncate must clear stuck freezeFencing when not frozen and no freeze op remains.
 		g.staging.Truncate(0)
@@ -2316,11 +2317,11 @@ func TestKVGroupPass2_P1C_SnapInstallPreWALAdmitAndEmptyOverStaleKeys(t *testing
 	t.Run("missing_snapshot_fails_before_wal_append", func(t *testing.T) {
 		fol, _, _ := openTestKVGroupPair(t, 127, true, false, clk)
 		const partID = partition.PartitionID(85)
-		payload, err := encodePartControlEnvelope(partID, 2, 3, partControlOp{
-			op:          partOpSnapInstall,
-			snapSeq:     3,
-			snapEpoch:   2,
-			incarnation: 1,
+		payload, err := partgroup.EncodeControlEnvelope(partID, 2, 3, partControlOp{
+			Op:          partOpSnapInstall,
+			SnapSeq:     3,
+			SnapEpoch:   2,
+			Incarnation: 1,
 		}, false)
 		require.NoError(t, err)
 
@@ -2347,11 +2348,11 @@ func TestKVGroupPass2_P1C_SnapInstallPreWALAdmitAndEmptyOverStaleKeys(t *testing
 		_, err := fol.partition(partID).tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("stale"), TTL: time.Hour})
 		require.NoError(t, err)
 
-		payload, err := encodePartControlEnvelope(partID, 2, 1, partControlOp{
-			op:          partOpSnapInstall,
-			snapSeq:     0,
-			snapEpoch:   2,
-			incarnation: 2,
+		payload, err := partgroup.EncodeControlEnvelope(partID, 2, 1, partControlOp{
+			Op:          partOpSnapInstall,
+			SnapSeq:     0,
+			SnapEpoch:   2,
+			Incarnation: 2,
 		}, false)
 		require.NoError(t, err)
 
@@ -2374,18 +2375,18 @@ func TestKVGroupPass2_P1D_CPActivatedEpochsClearedOnOwnerLossAndWipe(t *testing.
 
 	tblOwned := makeKVGroupTestTable(129, partID)
 	require.NoError(t, g.SyncPartitionsFromTable(tblOwned))
-	require.Equal(t, partition.OwnershipEpoch(1), g.cpActivatedEpochFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(1), g.meta.CPActivatedEpochFor(partID))
 
 	// Reassign partID to another group -> cpActivatedEpochs[partID] MUST be cleared!
 	tblOther := makeKVGroupTestTable(130, partID)
 	require.NoError(t, g.SyncPartitionsFromTable(tblOther))
-	require.Equal(t, partition.OwnershipEpoch(0), g.cpActivatedEpochFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(0), g.meta.CPActivatedEpochFor(partID))
 
 	// Restore and verify WipeForInstall clears cpActivatedEpochs too!
 	require.NoError(t, g.SyncPartitionsFromTable(tblOwned))
-	require.Equal(t, partition.OwnershipEpoch(1), g.cpActivatedEpochFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(1), g.meta.CPActivatedEpochFor(partID))
 	require.NoError(t, g.WipeForInstall())
-	require.Equal(t, partition.OwnershipEpoch(0), g.cpActivatedEpochFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(0), g.meta.CPActivatedEpochFor(partID))
 }
 
 // TestKVGroupInstallTailRejectsUncommittedImportAndSnapEpochMismatch verifies
@@ -2603,10 +2604,10 @@ func TestKVGroupPinSnapshotPreservesAppliedStagingAfterDeferredReclaim(t *testin
 	require.True(t, recResp.Reclaimed)
 
 	// Confirm in-memory p.snapInstalled was cleared by future WAL Reclaim while Pebble is still at snapAppliedLSN!
-	p.mu.RLock()
-	inMemSnapInstalled := p.snapInstalled
-	inMemReclaimed := p.reclaimed
-	p.mu.RUnlock()
+	p.Mu.RLock()
+	inMemSnapInstalled := p.SnapInstalled
+	inMemReclaimed := p.Reclaimed
+	p.Mu.RUnlock()
 	require.False(t, inMemSnapInstalled)
 	require.True(t, inMemReclaimed)
 	require.Equal(t, snapAppliedLSN, dst.EngineAppliedLSN())
@@ -2804,7 +2805,7 @@ func TestKVGroupStreamingSnapInstallOver64MiB(t *testing.T) {
 	primary, primaryPool, primaryPoolDir := openDiskGroup("n1", groupID)
 	follower, followerPool, followerPoolDir := openDiskGroup("n2", groupID)
 
-	expectedDigest := newPartSnapDigestState()
+	expectedDigest := partgroup.NewSnapDigestState()
 	valBase := bytes.Repeat([]byte("S"), valSize)
 
 	for ch := 0; ch < numChunks; ch++ {
@@ -2816,7 +2817,7 @@ func TestKVGroupStreamingSnapInstallOver64MiB(t *testing.T) {
 			copy(v, valBase)
 			binary.BigEndian.PutUint64(v[:8], uint64(globalIdx))
 			entries[i] = PartSnapEntry{Key: k, Value: v}
-			expectedDigest.add(k, v)
+			expectedDigest.Add(k, v)
 		}
 
 		req := PartSnapInstallReq{
@@ -2854,7 +2855,7 @@ func TestKVGroupStreamingSnapInstallOver64MiB(t *testing.T) {
 		}
 	}
 
-	wantDigest := expectedDigest.finalize()
+	wantDigest := expectedDigest.Finalize()
 	for _, tc := range []struct {
 		name    string
 		g       *KVGroup
@@ -3294,7 +3295,7 @@ func TestKVGroupMultiPartitionSpanBatchErrorPreservesOverlay(t *testing.T) {
 			require.ErrorIs(t, err, pebblepool.ErrPartitionFrozen)
 
 			// Verify ZERO sibling partitions dropped overlay records or updated storage.
-			require.Equal(t, uint64(0), g.appliedGroupLSN.Load())
+			require.Equal(t, uint64(0), g.AppliedGroupLSN.Load())
 			require.Equal(t, uint64(0), g.AppliedLSN())
 			for _, pid := range partIDs {
 				p := g.partition(pid)
@@ -3491,7 +3492,7 @@ func TestKVGroupSweepRoundRobinFairness(t *testing.T) {
 		idsOf := func(parts []*kvGroupPartition) []partition.PartitionID {
 			out := make([]partition.PartitionID, len(parts))
 			for i, p := range parts {
-				out[i] = p.partID
+				out[i] = p.PartID
 			}
 			return out
 		}

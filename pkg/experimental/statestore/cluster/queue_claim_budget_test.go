@@ -398,7 +398,7 @@ func TestNodeQueueReleaseUnsentClaimKeepsOtherLeases(t *testing.T) {
 			c.enqueue(t, ptr, 4, 100, -time.Second)
 			var pid partition.PartitionID
 			for _, p := range c.qg.sortedPartitionsSnapshot() {
-				pid = p.partID
+				pid = p.PartID
 			}
 			epoch, active := c.qg.partition(pid).activePrimaryEpoch()
 			require.True(t, active)

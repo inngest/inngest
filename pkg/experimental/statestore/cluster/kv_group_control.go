@@ -8,8 +8,8 @@ import (
 	"io"
 	"math"
 	"sync"
-	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -20,9 +20,6 @@ import (
 const (
 	defaultPartSnapChunkBytes = 1 << 20
 	defaultPartTailFetchBytes = 4 << 20
-
-	maxPartSnapReadSessions = 64
-	partSnapSessionIdleTTL  = 60 * time.Second
 )
 
 func (g *KVGroup) stageAndCommitControlOp(
@@ -48,18 +45,18 @@ func (g *KVGroup) stageAndCommitControlOp(
 		return 0, 0, err
 	}
 
-	raw, err := encodePartControlEnvelope(partID, envEpoch, curPartSeq, op, false)
+	raw, err := partgroup.EncodeControlEnvelope(partID, envEpoch, curPartSeq, op, false)
 	if err != nil {
 		return 0, 0, err
 	}
 
 	var st shard.Staged
 	err = g.rt.WithEngine(func(shard.Engine) error {
-		g.stageOrderMu.Lock()
-		defer g.stageOrderMu.Unlock()
+		g.meta.StageOrderMu.Lock()
+		defer g.meta.StageOrderMu.Unlock()
 
 		var stageErr error
-		st, stageErr = g.stageWithApplyHook(g.rt, raw, true, func(id shard.RecordID, _ uint64) error {
+		st, stageErr = g.stageCoord.StageWithApplyHook(g.rt, raw, true, func(id shard.RecordID, _ uint64) error {
 			g.enqueueApplyEntry(kvGroupApplyEntry{
 				lsn:       id.LSN,
 				partID:    partID,
@@ -85,11 +82,11 @@ func (g *KVGroup) stageAndCommitControlOp(
 	// shard.Runtime.stageMu to preserve lockrank (Table.qmu -> Runtime.stageMu)
 	// and never regress partSeq backwards under DeferEngineApply (P0-2).
 	if p := g.partition(partID); p != nil && p.tbl != nil {
-		switch op.op {
+		switch op.Op {
 		case partOpSnapInstall:
-			p.tbl.AdvancePartitionSeqFloor(op.snapSeq)
+			p.tbl.AdvancePartitionSeqFloor(op.SnapSeq)
 		case partOpActivate:
-			p.tbl.AdvancePartitionSeqFloor(op.expectedSeq)
+			p.tbl.AdvancePartitionSeqFloor(op.ExpectedSeq)
 		}
 	}
 	if !g.deferEngineApply && !g.rt.CommitTracking() {
@@ -111,7 +108,7 @@ func (g *KVGroup) InitPartition(ctx context.Context, partID partition.PartitionI
 	if g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
 		return shard.ErrNeedsCatchup
 	}
-	migMu := g.migMuFor(partID)
+	migMu := g.meta.MigMuFor(partID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -129,8 +126,8 @@ func (g *KVGroup) InitPartition(ctx context.Context, partID partition.PartitionI
 		return err
 	}
 	_, _, err := g.stageAndCommitControlOp(ctx, partID, epoch, curSeq, partControlOp{
-		op:    partOpInit,
-		epoch: epoch,
+		Op:    partOpInit,
+		Epoch: epoch,
 	})
 	return err
 }
@@ -140,7 +137,7 @@ func (g *KVGroup) InitPartition(ctx context.Context, partID partition.PartitionI
 // -----------------------------------------------------------------------------
 
 type partSnapReadSession struct {
-	partSnapReadBase
+	partgroup.SnapReadBase
 	mu         sync.Mutex
 	closed     bool
 	snapSeq    partition.PartitionSeq
@@ -148,7 +145,7 @@ type partSnapReadSession struct {
 	memSnap    *pebblepool.MemPartitionSnapshot
 }
 
-func (s *partSnapReadSession) closeReadSession() {
+func (s *partSnapReadSession) CloseReadSession() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -171,14 +168,14 @@ func (s *partSnapReadSession) closeUnlocked() {
 // importer/memImporter are immutable after construction so abortInstall() is
 // always thread-safe and race-free without mutating pointer fields.
 type partSnapInstallBuffer struct {
-	partSnapInstallBase
+	partgroup.SnapInstallBase
 	importer    *pebblepool.PartitionImporter
 	memImporter *pebblepool.MemPartitionImporter
-	digest      partSnapDigestState
+	digest      partgroup.SnapDigestState
 	lastKey     []byte
 }
 
-func (buf *partSnapInstallBuffer) abortInstall() {
+func (buf *partSnapInstallBuffer) AbortInstall() {
 	if buf == nil {
 		return
 	}
@@ -199,11 +196,11 @@ func (g *KVGroup) ClosePartitionSnapshotSession(snapID uint64) {
 func (g *KVGroup) effectiveStagingGen(partID partition.PartitionID, part *kvGroupPartition) uint64 {
 	var gen uint64
 	if part != nil {
-		part.mu.RLock()
-		if !part.reclaimed {
-			gen = part.stagingTargetGen
+		part.Mu.RLock()
+		if !part.Reclaimed {
+			gen = part.StagingTargetGen
 		}
-		part.mu.RUnlock()
+		part.Mu.RUnlock()
 	}
 	if mgen := g.partMig.StagingGen(partID); mgen > gen {
 		gen = mgen
@@ -217,11 +214,11 @@ func (g *KVGroup) advanceStagingGen(partID partition.PartitionID, part *kvGroupP
 	}
 	g.partMig.AdvanceStagingGen(partID, gen, clearBuffers)
 	if part != nil {
-		part.mu.Lock()
-		if !part.reclaimed && gen > part.stagingTargetGen {
-			part.stagingTargetGen = gen
+		part.Mu.Lock()
+		if !part.Reclaimed && gen > part.StagingTargetGen {
+			part.StagingTargetGen = gen
 		}
-		part.mu.Unlock()
+		part.Mu.Unlock()
 	}
 }
 
@@ -265,15 +262,15 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 	if part == nil {
 		return PartSnapReadResp{}, ErrPartNotFound
 	}
-	part.mu.RLock()
-	if part.reclaimed || part.reclaimFencing {
-		part.mu.RUnlock()
+	part.Mu.RLock()
+	if part.Reclaimed || part.ReclaimFencing {
+		part.Mu.RUnlock()
 		return PartSnapReadResp{}, ErrPartReclaimed
 	}
-	localEpoch := part.localEpoch
-	part.mu.RUnlock()
+	localEpoch := part.LocalEpoch
+	part.Mu.RUnlock()
 
-	if err := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, localEpoch)); err != nil {
+	if err := partgroup.MapEpochErr(partition.ValidateOwner(req.OwnershipEpoch, localEpoch)); err != nil {
 		return PartSnapReadResp{}, err
 	}
 
@@ -299,16 +296,16 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 		}
 
 		s := &partSnapReadSession{
-			partSnapReadBase: partSnapReadBase{
-				partID:     req.PartitionID,
-				epoch:      localEpoch,
-				lastAccess: now,
+			SnapReadBase: partSnapReadBase{
+				PartID:     req.PartitionID,
+				Epoch:      localEpoch,
+				LastAccess: now,
 			},
 		}
 		sessionRegistered := false
 		defer func() {
 			if !sessionRegistered {
-				s.closeReadSession()
+				s.CloseReadSession()
 			}
 		}()
 
@@ -326,19 +323,19 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 				return ErrNeedCatchup
 			}
 			p := g.partition(req.PartitionID)
-			if p == nil || p.retired.Load() {
+			if p == nil || p.Retired.Load() {
 				return ErrPartNotFound
 			}
-			p.mu.RLock()
-			if p.reclaimed || p.reclaimFencing {
-				p.mu.RUnlock()
+			p.Mu.RLock()
+			if p.Reclaimed || p.ReclaimFencing {
+				p.Mu.RUnlock()
 				return ErrPartReclaimed
 			}
-			if err := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, p.localEpoch)); err != nil {
-				p.mu.RUnlock()
+			if err := partgroup.MapEpochErr(partition.ValidateOwner(req.OwnershipEpoch, p.LocalEpoch)); err != nil {
+				p.Mu.RUnlock()
 				return err
 			}
-			p.mu.RUnlock()
+			p.Mu.RUnlock()
 			partRef := p
 
 			if p.pebbleHandle != nil {
@@ -387,16 +384,16 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 					return ErrNeedCatchup
 				}
 				curPart := g.partition(req.PartitionID)
-				if curPart == nil || curPart != partRef || curPart.retired.Load() {
+				if curPart == nil || curPart != partRef || curPart.Retired.Load() {
 					return ErrPartNotFound
 				}
-				curPart.mu.RLock()
-				if curPart.reclaimed || curPart.reclaimFencing {
-					curPart.mu.RUnlock()
+				curPart.Mu.RLock()
+				if curPart.Reclaimed || curPart.ReclaimFencing {
+					curPart.Mu.RUnlock()
 					return ErrPartReclaimed
 				}
-				vErr := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, curPart.localEpoch))
-				curPart.mu.RUnlock()
+				vErr := partgroup.MapEpochErr(partition.ValidateOwner(req.OwnershipEpoch, curPart.LocalEpoch))
+				curPart.Mu.RUnlock()
 				return vErr
 			}); err != nil {
 				return err
@@ -412,10 +409,10 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 	} else {
 		var ok bool
 		sess, ok = g.partMig.LookupAndTouchRead(req.SnapID, now)
-		if !ok || sess == nil || sess.partID != req.PartitionID {
+		if !ok || sess == nil || sess.PartID != req.PartitionID {
 			return PartSnapReadResp{}, fmt.Errorf("%w: partition snapshot session %d not found", ErrCatchupAborted, req.SnapID)
 		}
-		if sess.epoch != req.OwnershipEpoch {
+		if sess.Epoch != req.OwnershipEpoch {
 			return PartSnapReadResp{}, ErrPartStaleEpoch
 		}
 	}
@@ -429,7 +426,7 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 			if returnOK {
 				return
 			}
-			g.partMig.DetachAndCloseReadIfMatch(sess.id, sess)
+			g.partMig.DetachAndCloseReadIfMatch(sess.ID, sess)
 		}()
 	}
 
@@ -461,7 +458,7 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
 		if sess.closed {
-			return fmt.Errorf("%w: partition snapshot session %d closed", ErrCatchupAborted, sess.id)
+			return fmt.Errorf("%w: partition snapshot session %d closed", ErrCatchupAborted, sess.ID)
 		}
 
 		if sess.pebbleSnap != nil {
@@ -531,14 +528,14 @@ func (g *KVGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapRe
 	}
 
 	if done {
-		g.partMig.DetachAndCloseReadIfMatch(sess.id, sess)
+		g.partMig.DetachAndCloseReadIfMatch(sess.ID, sess)
 	}
 
 	returnOK = true
 	return PartSnapReadResp{
-		SnapID:         sess.id,
+		SnapID:         sess.ID,
 		SnapSeq:        sess.snapSeq,
-		OwnershipEpoch: sess.epoch,
+		OwnershipEpoch: sess.Epoch,
 		Entries:        entries,
 		NextCursor:     nextCursor,
 		Done:           done,
@@ -587,7 +584,7 @@ func (g *KVGroup) StagePartitionSnapshotChunkWithVerify(
 }
 
 func (g *KVGroup) validateSnapInstallEligibility(req PartSnapInstallReq) (*kvGroupPartition, uint64, error) {
-	existing, _, existingGen, err := g.partGroupMeta.validateSnapInstallEligibility(
+	existing, _, existingGen, err := g.meta.ValidateSnapInstallEligibility(
 		req,
 		(*kvGroupPartition).lifecycleState,
 		func(p *kvGroupPartition) partition.PartitionSeq {
@@ -656,7 +653,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		return PartSnapInstallResp{}, err
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -665,7 +662,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		return PartSnapInstallResp{}, err
 	}
 
-	key := partSnapInstallKey{partID: req.PartitionID, snapID: req.SnapID}
+	key := partSnapInstallKey{PartID: req.PartitionID, SnapID: req.SnapID}
 	now := g.clock.MonoNow()
 
 	// Pre-validate TargetGen, buffer compatibility, and idempotent retry state
@@ -691,7 +688,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 			if m.State == pebblepool.StateStaging &&
 				m.OwnershipEpoch == uint64(req.ExpectedEpoch) &&
 				m.AppliedPartitionSeq == uint64(req.SnapSeq) &&
-				m.SnapDigest == preCompleted.digest {
+				m.SnapDigest == preCompleted.Digest {
 				localMatches = true
 			}
 		}
@@ -705,21 +702,21 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 				return PartSnapInstallResp{DurableSeq: 0, SnapInstalled: false}, nil
 			}
 			if p := g.partition(req.PartitionID); p != nil {
-				p.mu.RLock()
-				alreadyCommitted := p.snapInstalled && p.snapEpoch == req.ExpectedEpoch && p.snapSeq == req.SnapSeq
-				p.mu.RUnlock()
+				p.Mu.RLock()
+				alreadyCommitted := p.SnapInstalled && p.SnapEpoch == req.ExpectedEpoch && p.SnapSeq == req.SnapSeq
+				p.Mu.RUnlock()
 				if alreadyCommitted {
 					return PartSnapInstallResp{DurableSeq: req.SnapSeq, SnapInstalled: true}, nil
 				}
 			}
-			effGen := max(curGen, max(req.TargetGen, preCompleted.targetGen))
+			effGen := max(curGen, max(req.TargetGen, preCompleted.TargetGen))
 			if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, partControlOp{
-				op:          partOpSnapInstall,
-				snapSeq:     req.SnapSeq,
-				snapEpoch:   req.ExpectedEpoch,
-				incarnation: preCompleted.incarnation,
-				targetGen:   effGen,
-				snapDigest:  preCompleted.digest,
+				Op:          partOpSnapInstall,
+				SnapSeq:     req.SnapSeq,
+				SnapEpoch:   req.ExpectedEpoch,
+				Incarnation: preCompleted.Incarnation,
+				TargetGen:   effGen,
+				SnapDigest:  preCompleted.Digest,
 			}); err != nil {
 				return PartSnapInstallResp{}, err
 			}
@@ -735,7 +732,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		}
 	}
 
-	lastChunkMeta := makePartSnapChunkMeta(req.Entries)
+	lastChunkMeta := partgroup.MakeSnapChunkMeta(req.Entries)
 	buf, foundBuf, effGen, updateExistingGen, isDuplicateChunk, lookupErr := g.partMig.CheckoutOrPrepareInstall(req, existingGen, now)
 	if lookupErr != nil {
 		return PartSnapInstallResp{}, lookupErr
@@ -772,15 +769,15 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 				return engine.ErrEngineClosed
 			}
 			cand := &partSnapInstallBuffer{
-				partSnapInstallBase: partSnapInstallBase{
-					epoch:      req.ExpectedEpoch,
-					targetGen:  req.TargetGen,
-					lastAccess: now,
-					inUse:      true,
+				SnapInstallBase: partSnapInstallBase{
+					Epoch:      req.ExpectedEpoch,
+					TargetGen:  req.TargetGen,
+					LastAccess: now,
+					InUse:      true,
 				},
 				importer:    pebImp,
 				memImporter: memImp,
-				digest:      newPartSnapDigestState(),
+				digest:      partgroup.NewSnapDigestState(),
 			}
 			if regErr := g.partMig.RegisterInstall(key, cand, now, func() error {
 				if g.rt.Closed() {
@@ -844,7 +841,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 					detachAndAbortBuf()
 					return PartSnapInstallResp{}, mapKVShardErr(addErr)
 				}
-				buf.digest.add(ent.Key, ent.Value)
+				buf.digest.Add(ent.Key, ent.Value)
 			}
 			buf.lastKey = bytes.Clone(req.Entries[len(req.Entries)-1].Key)
 			mutatingBuf = false
@@ -854,16 +851,16 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 
 	if !req.Final {
 		if updateExistingGen && existing != nil {
-			existing.mu.Lock()
-			if !existing.reclaimed && effGen > existing.stagingTargetGen {
-				existing.stagingTargetGen = effGen
+			existing.Mu.Lock()
+			if !existing.Reclaimed && effGen > existing.StagingTargetGen {
+				existing.StagingTargetGen = effGen
 			}
-			existing.mu.Unlock()
+			existing.Mu.Unlock()
 		}
 		return PartSnapInstallResp{DurableSeq: 0, SnapInstalled: false}, nil
 	}
 
-	snapDigest := buf.digest.finalize()
+	snapDigest := buf.digest.Finalize()
 	resetGenBefore := g.rt.ResetGen()
 
 	// P0-3: Drain any previously committed deferred apply entries (e.g. an
@@ -880,8 +877,8 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		finishAttempted bool
 	)
 	err = g.rt.WithEngine(func(shard.Engine) error {
-		g.snapImportMu.Lock()
-		defer g.snapImportMu.Unlock()
+		g.meta.SnapImportMu.Lock()
+		defer g.meta.SnapImportMu.Unlock()
 
 		// P0-3: Pause and drain background Apply while holding snapImportMu
 		// (matching PinSnapshotWithHandle's KVGroupSnapImport -> RuntimeApplyState
@@ -931,7 +928,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 			AppliedGroupLSN:     0,
 			AppliedPartitionSeq: uint64(req.SnapSeq),
 			OwnershipEpoch:      uint64(req.ExpectedEpoch),
-			ReclaimedBelowEpoch: uint64(g.reclaimedBelowFor(req.PartitionID)),
+			ReclaimedBelowEpoch: uint64(g.meta.ReclaimedBelowFor(req.PartitionID)),
 			StagingTargetGen:    effGen,
 			SnapDigest:          snapDigest,
 		}
@@ -964,24 +961,24 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		return PartSnapInstallResp{}, mapKVShardErr(err)
 	}
 	if reopened != nil && effGen > 0 {
-		reopened.mu.Lock()
-		if effGen > reopened.stagingTargetGen {
-			reopened.stagingTargetGen = effGen
+		reopened.Mu.Lock()
+		if effGen > reopened.StagingTargetGen {
+			reopened.StagingTargetGen = effGen
 		}
-		reopened.mu.Unlock()
+		reopened.Mu.Unlock()
 	}
 
 	// Atomically transition key from in-flight installs to completed retry
 	// metadata ONLY after Finish + reopenPartitionAfterImport succeeded.
 	g.partMig.CompleteInstall(key, buf, partSnapCompletedMeta{
-		epoch:           req.ExpectedEpoch,
-		snapSeq:         req.SnapSeq,
-		targetGen:       effGen,
-		incarnation:     stats.Incarnation,
-		digest:          snapDigest,
-		lastChunk:       lastChunkMeta,
-		finalChunkIndex: req.ChunkIndex,
-		lastAccess:      g.clock.MonoNow(),
+		Epoch:           req.ExpectedEpoch,
+		SnapSeq:         req.SnapSeq,
+		TargetGen:       effGen,
+		Incarnation:     stats.Incarnation,
+		Digest:          snapDigest,
+		LastChunk:       lastChunkMeta,
+		FinalChunkIndex: req.ChunkIndex,
+		LastAccess:      g.clock.MonoNow(),
 	})
 	mutatingBuf = false
 
@@ -993,12 +990,12 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 	}
 
 	if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, partControlOp{
-		op:          partOpSnapInstall,
-		snapSeq:     req.SnapSeq,
-		snapEpoch:   req.ExpectedEpoch,
-		incarnation: stats.Incarnation,
-		targetGen:   effGen,
-		snapDigest:  snapDigest,
+		Op:          partOpSnapInstall,
+		SnapSeq:     req.SnapSeq,
+		SnapEpoch:   req.ExpectedEpoch,
+		Incarnation: stats.Incarnation,
+		TargetGen:   effGen,
+		SnapDigest:  snapDigest,
 	}); err != nil {
 		return PartSnapInstallResp{}, err
 	}
@@ -1045,18 +1042,18 @@ func (g *KVGroup) FetchPartitionTail(ctx context.Context, req PartTailFetchReq) 
 	if part == nil {
 		return PartTailFetchResp{}, ErrPartNotFound
 	}
-	part.mu.RLock()
-	if part.reclaimed || part.reclaimFencing {
-		part.mu.RUnlock()
+	part.Mu.RLock()
+	if part.Reclaimed || part.ReclaimFencing {
+		part.Mu.RUnlock()
 		return PartTailFetchResp{}, ErrPartReclaimed
 	}
-	localEpoch := part.localEpoch
-	frozen := part.frozen
-	frozenAtSeq := part.frozenAtSeq
-	committedSeq := part.committedSeq
-	part.mu.RUnlock()
+	localEpoch := part.LocalEpoch
+	frozen := part.Frozen
+	frozenAtSeq := part.FrozenAtSeq
+	committedSeq := part.CommittedSeq
+	part.Mu.RUnlock()
 
-	if err := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, localEpoch)); err != nil {
+	if err := partgroup.MapEpochErr(partition.ValidateOwner(req.OwnershipEpoch, localEpoch)); err != nil {
 		return PartTailFetchResp{}, err
 	}
 
@@ -1093,7 +1090,7 @@ func (g *KVGroup) FetchPartitionTail(ctx context.Context, req PartTailFetchReq) 
 		lastBatchSeq partition.PartitionSeq
 	)
 
-	reclaimedBelow := g.reclaimedBelowFor(req.PartitionID)
+	reclaimedBelow := g.meta.ReclaimedBelowFor(req.PartitionID)
 	err := g.wal.ReplayShardRangeContext(ctx, g.groupID, fromLSN, committedLSN, wal.ReplayLimits{}, func(rec wal.Record) error {
 		if rec.Type != wal.RecPartitionBatch || rec.LSN > committedLSN {
 			return nil
@@ -1102,7 +1099,7 @@ func (g *KVGroup) FetchPartitionTail(ctx context.Context, req PartTailFetchReq) 
 		if decErr != nil {
 			return decErr
 		}
-		if env.PartitionID != req.PartitionID || isPartControlPayload(env.Payload) {
+		if env.PartitionID != req.PartitionID || partgroup.IsControlPayload(env.Payload) {
 			return nil
 		}
 		if env.OwnershipEpoch < reclaimedBelow || env.OwnershipEpoch > req.OwnershipEpoch {
@@ -1186,7 +1183,7 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 		return PartTailInstallResp{}, err
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -1194,37 +1191,37 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 	if part == nil {
 		return PartTailInstallResp{}, ErrPartNotFound
 	}
-	part.mu.RLock()
-	if part.reclaimed || part.reclaimFencing {
-		part.mu.RUnlock()
+	part.Mu.RLock()
+	if part.Reclaimed || part.ReclaimFencing {
+		part.Mu.RUnlock()
 		return PartTailInstallResp{}, ErrPartReclaimed
 	}
 	// P0-5 / P1-3: Strictly staging guard — never allow tail installation onto an
 	// active, frozen, freeze-fencing, CP-activated, or older-than-known-CP epoch partition.
-	if part.active ||
-		part.frozen ||
-		part.freezeFencing ||
-		(part.localEpoch.Valid() && part.cpActivatedEpoch >= part.localEpoch) {
-		part.mu.RUnlock()
+	if part.Active ||
+		part.Frozen ||
+		part.FreezeFencing ||
+		(part.LocalEpoch.Valid() && part.CPActivatedEpoch >= part.LocalEpoch) {
+		part.Mu.RUnlock()
 		return PartTailInstallResp{}, ErrPartStaleEpoch
 	}
-	if !part.snapInstalled {
-		part.mu.RUnlock()
+	if !part.SnapInstalled {
+		part.Mu.RUnlock()
 		return PartTailInstallResp{}, ErrNeedCatchup
 	}
-	if part.snapEpoch != req.ExpectedEpoch {
-		part.mu.RUnlock()
+	if part.SnapEpoch != req.ExpectedEpoch {
+		part.Mu.RUnlock()
 		return PartTailInstallResp{}, ErrPartStaleEpoch
 	}
-	localEpoch := part.localEpoch
-	part.mu.RUnlock()
-	if req.ExpectedEpoch < g.cpKnownEpochFor(req.PartitionID) {
+	localEpoch := part.LocalEpoch
+	part.Mu.RUnlock()
+	if req.ExpectedEpoch < g.meta.CPKnownEpochFor(req.PartitionID) {
 		return PartTailInstallResp{}, ErrPartStaleEpoch
 	}
-	if g.cpActivatedEpochFor(req.PartitionID) >= req.ExpectedEpoch {
+	if g.meta.CPActivatedEpochFor(req.PartitionID) >= req.ExpectedEpoch {
 		return PartTailInstallResp{}, ErrPartStaleEpoch
 	}
-	if err := mapPartEpochErr(partition.ValidateOwner(req.ExpectedEpoch, localEpoch)); err != nil {
+	if err := partgroup.MapEpochErr(partition.ValidateOwner(req.ExpectedEpoch, localEpoch)); err != nil {
 		return PartTailInstallResp{}, err
 	}
 	if req.TargetGen > 0 {
@@ -1303,7 +1300,7 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 		if err := ctx.Err(); err != nil {
 			return PartTailInstallResp{}, contextCauseOrErr(ctx)
 		}
-		if len(b.Payload) == 0 || isPartControlPayload(b.Payload) {
+		if len(b.Payload) == 0 || partgroup.IsControlPayload(b.Payload) {
 			return PartTailInstallResp{}, fmt.Errorf("%w: invalid tail batch payload", ErrInvalidMessage)
 		}
 		lastSeq, err := b.LastSeq()
@@ -1340,8 +1337,8 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 		var st shard.Staged
 		err = g.rt.WithEngine(func(shard.Engine) error {
 			_, _, stageEnvErr := part.tbl.StageReplicatedEnvelope(encoded, func(raw []byte, seq partition.PartitionSeq) (uint64, func(), error) {
-				g.stageOrderMu.Lock()
-				defer g.stageOrderMu.Unlock()
+				g.meta.StageOrderMu.Lock()
+				defer g.meta.StageOrderMu.Unlock()
 
 				ready := make(chan struct{})
 				handedOff := false
@@ -1354,7 +1351,7 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 				// Compose stageWithApplyHook (closes Window 1: WAL append ->
 				// applyQ.Enqueue) with head.ready (closes Window 2:
 				// applyQ.Enqueue -> Table.enqueueLocked).
-				st, stageErr = g.stageWithApplyHook(g.rt, raw, false, func(id shard.RecordID, _ uint64) error {
+				st, stageErr = g.stageCoord.StageWithApplyHook(g.rt, raw, false, func(id shard.RecordID, _ uint64) error {
 					g.enqueueApplyEntry(kvGroupApplyEntry{
 						lsn:          id.LSN,
 						partID:       req.PartitionID,
@@ -1403,13 +1400,13 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 	// any idempotent replay of an earlier staged batch) and NEVER advertise an
 	// uncommitted staged LastPartitionSeq as DurableSeq.
 	g.applyCommittedControlUpTo(g.rt.CommittedLSN())
-	part.mu.RLock()
-	snapInstalled := part.snapInstalled
-	durableSeq := part.committedSeq
-	if snapInstalled && part.snapSeq > durableSeq {
-		durableSeq = part.snapSeq
+	part.Mu.RLock()
+	snapInstalled := part.SnapInstalled
+	durableSeq := part.CommittedSeq
+	if snapInstalled && part.SnapSeq > durableSeq {
+		durableSeq = part.SnapSeq
 	}
-	part.mu.RUnlock()
+	part.Mu.RUnlock()
 	if snapInstalled {
 		if applied := part.tbl.AppliedPartitionSeq(); applied > durableSeq {
 			durableSeq = applied
@@ -1451,7 +1448,7 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 		return PartFreezeResp{}, err
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -1460,7 +1457,7 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 		return PartFreezeResp{}, ErrPartNotFound
 	}
 
-	alreadyFrozen, seq, drainCh, err := part.beginFreeze(req.ExpectedEpoch)
+	alreadyFrozen, seq, drainCh, err := part.BeginFreeze(req.ExpectedEpoch)
 	if err != nil {
 		return PartFreezeResp{}, err
 	}
@@ -1484,10 +1481,10 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpFreeze) {
 				keepFenced = false
 			}
-			part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
+			part.RollbackFreeze(keepFenced, req.ExpectedEpoch)
 			g.applyQ.Unlock()
 		} else {
-			part.rollbackFreeze(keepFenced, req.ExpectedEpoch)
+			part.RollbackFreeze(keepFenced, req.ExpectedEpoch)
 		}
 	}()
 
@@ -1501,7 +1498,7 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 
 	// P1-4: Re-verify partition state after draining in-flight writes in case
 	// replication/failover changed epoch or reclaimed the partition while waiting.
-	alreadyFrozen, seq, err = part.recheckAfterFreezeDrain(req.ExpectedEpoch)
+	alreadyFrozen, seq, err = part.RecheckAfterFreezeDrain(req.ExpectedEpoch)
 	if err != nil {
 		return PartFreezeResp{}, err
 	}
@@ -1512,9 +1509,9 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 	frozenAtSeq := part.tbl.LastPartitionSeq()
 	keepFenced = true
 	stagedLSN, stageResetGen, err = g.stageAndCommitControlOp(ctx, req.PartitionID, req.ExpectedEpoch, frozenAtSeq, partControlOp{
-		op:          partOpFreeze,
-		frozenEpoch: req.ExpectedEpoch,
-		frozenAtSeq: frozenAtSeq,
+		Op:          partOpFreeze,
+		FrozenEpoch: req.ExpectedEpoch,
+		FrozenAtSeq: frozenAtSeq,
 	})
 	if err != nil {
 		// Release freezeFencing if failure happened strictly before WAL staging
@@ -1527,12 +1524,12 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 	}
 	keepFenced = false
 
-	part.mu.RLock()
-	reclaimed := part.reclaimed
-	frozen := part.frozen
-	frozenEp := part.frozenEpoch
-	committedSeq := part.frozenAtSeq
-	part.mu.RUnlock()
+	part.Mu.RLock()
+	reclaimed := part.Reclaimed
+	frozen := part.Frozen
+	frozenEp := part.FrozenEpoch
+	committedSeq := part.FrozenAtSeq
+	part.Mu.RUnlock()
 	if reclaimed {
 		return PartFreezeResp{}, ErrPartReclaimed
 	}
@@ -1564,7 +1561,7 @@ func (g *KVGroup) PartitionStatus(_ context.Context, req PartStatusReq) (PartSta
 	if part.tbl != nil {
 		extraDurableSeq = part.tbl.AppliedPartitionSeq()
 	}
-	return part.status(extraDurableSeq), nil
+	return part.Status(extraDurableSeq), nil
 }
 
 // ActivatePartition verifies the CP-epoch hard fence via cpVerify, replicates &
@@ -1600,7 +1597,7 @@ func (g *KVGroup) ActivatePartition(ctx context.Context, req PartActivateReq, cp
 		}
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -1620,7 +1617,7 @@ func (g *KVGroup) ActivatePartition(ctx context.Context, req PartActivateReq, cp
 	if req.TargetGen > 0 {
 		curGen = g.effectiveStagingGen(req.PartitionID, part)
 	}
-	alreadyActive, err := part.validateActivate(req.Epoch, req.TargetGen, curGen)
+	alreadyActive, err := part.ValidateActivate(req.Epoch, req.TargetGen, curGen)
 	if err != nil {
 		return PartActivateResp{}, err
 	}
@@ -1636,9 +1633,9 @@ func (g *KVGroup) ActivatePartition(ctx context.Context, req PartActivateReq, cp
 	}
 
 	if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.Epoch, req.ExpectedSeq, partControlOp{
-		op:          partOpActivate,
-		epoch:       req.Epoch,
-		expectedSeq: req.ExpectedSeq,
+		Op:          partOpActivate,
+		Epoch:       req.Epoch,
+		ExpectedSeq: req.ExpectedSeq,
 	}); err != nil {
 		return PartActivateResp{}, err
 	}
@@ -1671,7 +1668,7 @@ func (g *KVGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq) (P
 		return PartUnfreezeResp{}, err
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -1680,7 +1677,7 @@ func (g *KVGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq) (P
 		return PartUnfreezeResp{}, ErrPartNotFound
 	}
 
-	alreadyUnfrozen, err := part.validateUnfreeze(req.ExpectedEpoch, req.NewEpoch)
+	alreadyUnfrozen, err := part.ValidateUnfreeze(req.ExpectedEpoch, req.NewEpoch)
 	if err != nil {
 		return PartUnfreezeResp{}, err
 	}
@@ -1694,9 +1691,9 @@ func (g *KVGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq) (P
 
 	curSeq := part.tbl.LastPartitionSeq()
 	if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.NewEpoch, curSeq, partControlOp{
-		op:            partOpUnfreeze,
-		expectedEpoch: req.ExpectedEpoch,
-		newEpoch:      req.NewEpoch,
+		Op:            partOpUnfreeze,
+		ExpectedEpoch: req.ExpectedEpoch,
+		NewEpoch:      req.NewEpoch,
 	}); err != nil {
 		return PartUnfreezeResp{}, err
 	}
@@ -1733,7 +1730,7 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 		return PartReclaimResp{}, err
 	}
 
-	migMu := g.migMuFor(req.PartitionID)
+	migMu := g.meta.MigMuFor(req.PartitionID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
@@ -1745,12 +1742,12 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 		snapEpoch     partition.OwnershipEpoch
 	)
 	if part != nil {
-		part.mu.RLock()
-		reclaimed = part.reclaimed
-		localEpoch = part.localEpoch
-		snapInstalled = part.snapInstalled
-		snapEpoch = part.snapEpoch
-		part.mu.RUnlock()
+		part.Mu.RLock()
+		reclaimed = part.Reclaimed
+		localEpoch = part.LocalEpoch
+		snapInstalled = part.SnapInstalled
+		snapEpoch = part.SnapEpoch
+		part.Mu.RUnlock()
 	}
 	reclaimAbsentOrReclaimed := func() (PartReclaimResp, error) {
 		if req.TargetGen > 0 {
@@ -1760,14 +1757,14 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 		}
 		g.partMig.ClearInstallsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
 		g.partMig.CloseReadsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
-		if g.reclaimedBelowFor(req.PartitionID) < req.ReclaimBelowEpoch {
+		if g.meta.ReclaimedBelowFor(req.PartitionID) < req.ReclaimBelowEpoch {
 			var curSeq partition.PartitionSeq
 			if part != nil && part.tbl != nil {
 				curSeq = part.tbl.LastPartitionSeq()
 			}
 			if _, _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.ReclaimBelowEpoch, curSeq, partControlOp{
-				op:                partOpReclaim,
-				reclaimBelowEpoch: req.ReclaimBelowEpoch,
+				Op:                partOpReclaim,
+				ReclaimBelowEpoch: req.ReclaimBelowEpoch,
 			}); err != nil {
 				return PartReclaimResp{}, err
 			}
@@ -1796,7 +1793,7 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 
 	// Fence new writers and drain any in-flight writers strictly before
 	// staging partOpReclaim so writers never race past partition hiding.
-	if part.beginReclaim() {
+	if part.BeginReclaim() {
 		return reclaimAbsentOrReclaimed()
 	}
 	keepFenced := false
@@ -1811,14 +1808,14 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 			if g.rt.ResetGen() != stageResetGen && !g.applyQ.HasPendingControlOpLocked(req.PartitionID, partOpReclaim) {
 				keepFenced = false
 			}
-			part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
+			part.RollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
 			g.applyQ.Unlock()
 		} else {
-			part.rollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
+			part.RollbackReclaim(keepFenced, req.ReclaimBelowEpoch)
 		}
 	}()
 
-	if err := part.waitInFlightWrites(ctx); err != nil {
+	if err := part.WaitInFlightWrites(ctx); err != nil {
 		return PartReclaimResp{}, err
 	}
 
@@ -1828,8 +1825,8 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 	keepFenced = true
 	var err error
 	stagedLSN, stageResetGen, err = g.stageAndCommitControlOp(ctx, req.PartitionID, req.ReclaimBelowEpoch, curSeq, partControlOp{
-		op:                partOpReclaim,
-		reclaimBelowEpoch: req.ReclaimBelowEpoch,
+		Op:                partOpReclaim,
+		ReclaimBelowEpoch: req.ReclaimBelowEpoch,
 	})
 	if err != nil {
 		if stagedLSN == 0 && !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
@@ -1843,10 +1840,10 @@ func (g *KVGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (Par
 	// P2-3: Verify PartOpReclaim actually reclaimed the partition rather than
 	// turning into a no-op because of a concurrent epoch bump.
 	if cur := g.partition(req.PartitionID); cur != nil {
-		cur.mu.RLock()
-		reclaimed := cur.reclaimed
-		ep := cur.localEpoch
-		cur.mu.RUnlock()
+		cur.Mu.RLock()
+		reclaimed := cur.Reclaimed
+		ep := cur.LocalEpoch
+		cur.Mu.RUnlock()
 		if !reclaimed && ep >= req.ReclaimBelowEpoch {
 			return PartReclaimResp{}, ErrPartStaleEpoch
 		}

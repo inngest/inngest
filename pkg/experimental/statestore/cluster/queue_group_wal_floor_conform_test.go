@@ -62,7 +62,7 @@ func TestQueueGroupCheckpointOverlappingReclaimApply(t *testing.T) {
 
 	r.enqueue(ckptGapB, 5)
 	r.enqueue(ckptGapA, 1) // unsaved record on A: durCkptSeq=3 < metaSeq=4
-	unsaved := r.qg.appliedGroupLSN.Load()
+	unsaved := r.qg.AppliedGroupLSN.Load()
 	require.Greater(t, unsaved, oldSidecarLSN)
 
 	entered := make(chan struct{})
@@ -92,8 +92,8 @@ func TestQueueGroupCheckpointOverlappingReclaimApply(t *testing.T) {
 			2,
 			pA.currentLastSeq(),
 			partControlOp{
-				op:                partOpReclaim,
-				reclaimBelowEpoch: 2,
+				Op:                partOpReclaim,
+				ReclaimBelowEpoch: 2,
 			},
 		)
 		reclaimDone <- err
@@ -319,12 +319,12 @@ func newWALFloorConformRig(t *testing.T, seed uint64, p2InitState string, direct
 	r.openDisk()
 	require.NoError(t, r.openGroup())
 
-	r.qg.recordCPKnownEpoch(ckptGapA, 1)
+	r.qg.meta.RecordCPKnownEpoch(ckptGapA, 1)
 	require.NoError(t, r.qg.InitPartition(t.Context(), ckptGapA, 1))
 	r.activatePart(ckptGapA)
 
 	if p2InitState == "Active" {
-		r.qg.recordCPKnownEpoch(ckptGapB, 1)
+		r.qg.meta.RecordCPKnownEpoch(ckptGapB, 1)
 		require.NoError(t, r.qg.InitPartition(t.Context(), ckptGapB, 1))
 		r.activatePart(ckptGapB)
 	}
@@ -360,11 +360,11 @@ func (r *walFloorConformRig) activatePart(pid partition.PartitionID) {
 	if p == nil {
 		return
 	}
-	r.qg.recordCPKnownEpoch(pid, 1)
-	r.qg.recordCPActivatedEpoch(pid, 1)
-	p.mu.Lock()
-	p.cpActivatedEpoch = 1
-	p.mu.Unlock()
+	r.qg.meta.RecordCPKnownEpoch(pid, 1)
+	r.qg.meta.RecordCPActivatedEpoch(pid, 1)
+	p.Mu.Lock()
+	p.CPActivatedEpoch = 1
+	p.Mu.Unlock()
 }
 
 func (r *walFloorConformRig) stop() {
@@ -476,7 +476,7 @@ func (r *walFloorConformRig) captureState(
 	}
 	pebbleMemLSN := r.pebbleDurableLSN
 	if r.openState == "open" && r.qg != nil {
-		pebbleMemLSN = r.relLSN(r.qg.appliedGroupLSN.Load())
+		pebbleMemLSN = r.relLSN(r.qg.AppliedGroupLSN.Load())
 	}
 	walCkptFloor := r.relFloor(r.wc.WAL().Checkpoint(1))
 
@@ -601,7 +601,7 @@ func (r *walFloorConformRig) needsSidecarCoverage(pn string) bool {
 // or CkptSidecarENOSPC) using real on-disk state.
 func (r *walFloorConformRig) runCheckpoint(expectSidecarENOSPCPart string) {
 	r.t.Helper()
-	targetLSN := r.relLSN(r.qg.appliedGroupLSN.Load())
+	targetLSN := r.relLSN(r.qg.AppliedGroupLSN.Load())
 
 	// Step 1: CkptStart (snapshot pre-checkpoint state).
 	r.trace = append(r.trace, walFloorObs{
@@ -952,15 +952,15 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		go func() {
 			defer close(freezeDone)
 			_, _, _ = r.qg.stageAndCommitControlOp(freezeCtx, ckptGapB, 1, p2.currentLastSeq(), partControlOp{
-				op:          partOpFreeze,
-				frozenEpoch: 1,
-				frozenAtSeq: p2.currentLastSeq(),
+				Op:          partOpFreeze,
+				FrozenEpoch: 1,
+				FrozenAtSeq: p2.currentLastSeq(),
 			})
 		}()
 		require.Eventually(t, func() bool {
-			p2.mu.RLock()
-			defer p2.mu.RUnlock()
-			return p2.frozen
+			p2.Mu.RLock()
+			defer p2.Mu.RUnlock()
+			return p2.Frozen
 		}, 5*time.Second, time.Millisecond)
 
 		r.pState["p2"] = "UnappliedFreeze"
@@ -999,14 +999,14 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		go func() {
 			defer close(reclaimDone)
 			_, _, _ = r.qg.stageAndCommitControlOp(reclaimCtx, ckptGapB, 2, p2.currentLastSeq(), partControlOp{
-				op:                partOpReclaim,
-				reclaimBelowEpoch: 2,
+				Op:                partOpReclaim,
+				ReclaimBelowEpoch: 2,
 			})
 		}()
 		require.Eventually(t, func() bool {
-			p2.mu.RLock()
-			defer p2.mu.RUnlock()
-			return p2.reclaimed
+			p2.Mu.RLock()
+			defer p2.Mu.RUnlock()
+			return p2.Reclaimed
 		}, 5*time.Second, time.Millisecond)
 		r.pState["p2"] = "UnappliedReclaim"
 		r.pendingCtrlLSN["p2"] = r.realWALTipRel()

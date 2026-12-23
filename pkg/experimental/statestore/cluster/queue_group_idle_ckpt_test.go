@@ -58,7 +58,7 @@ func TestQueueGroupCrashAfterIdleCheckpoint(t *testing.T) {
 			}
 			for _, id := range c.nodeOrder {
 				qg := c.nodes[id].QueueGroup(sid)
-				if qg.FlushPendingReplicatedContext(ctx) != nil || qg.appliedGroupLSN.Load() < last {
+				if qg.FlushPendingReplicatedContext(ctx) != nil || qg.AppliedGroupLSN.Load() < last {
 					return false
 				}
 			}
@@ -211,11 +211,11 @@ func TestQueueGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 	unfreeze := func(t *testing.T, qg *QueueGroup, epoch partition.OwnershipEpoch) {
 		_, err := qg.UnfreezePartition(t.Context(), PartUnfreezeReq{PartitionID: a, ExpectedEpoch: epoch, NewEpoch: epoch + 1})
 		require.NoError(t, err)
-		qg.recordCPKnownEpoch(a, epoch+1)
+		qg.meta.RecordCPKnownEpoch(a, epoch+1)
 		p := qg.partition(a)
-		p.mu.Lock()
-		p.cpActivatedEpoch = epoch + 1
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.CPActivatedEpoch = epoch + 1
+		p.Mu.Unlock()
 	}
 	type enqueueFn func(pid partition.PartitionID, epoch partition.OwnershipEpoch, n int)
 
@@ -252,9 +252,9 @@ func TestQueueGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 					// a follower applies this record without a checkpoint.
 					seq := qg.partition(a).currentLastSeq()
 					_, _, err := qg.stageAndCommitControlOp(t.Context(), a, 2, seq, partControlOp{
-						op:          partOpFreeze,
-						frozenEpoch: 2,
-						frozenAtSeq: seq,
+						Op:          partOpFreeze,
+						FrozenEpoch: 2,
+						FrozenAtSeq: seq,
 					})
 					require.NoError(t, err)
 				}
@@ -293,9 +293,9 @@ func TestQueueGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 			}
 			qg, stop := open()
 			for pid := range ptrs {
-				qg.recordCPKnownEpoch(pid, 1)
+				qg.meta.RecordCPKnownEpoch(pid, 1)
 				require.NoError(t, qg.InitPartition(t.Context(), pid, 1))
-				qg.recordCPActivatedEpoch(pid, 1)
+				qg.meta.RecordCPActivatedEpoch(pid, 1)
 				_, err := qg.ensurePartition(t.Context(), pid, 1, true, 1)
 				require.NoError(t, err)
 			}
@@ -363,9 +363,9 @@ func TestKVGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 			}
 			g, stop := open()
 			for _, pid := range []partition.PartitionID{a, b} {
-				g.recordCPKnownEpoch(pid, 1)
+				g.meta.RecordCPKnownEpoch(pid, 1)
 				require.NoError(t, g.InitPartition(ctx, pid, 1))
-				g.recordCPActivatedEpoch(pid, 1)
+				g.meta.RecordCPActivatedEpoch(pid, 1)
 				_, err := g.ensurePartition(ctx, pid, 1, true, 1)
 				require.NoError(t, err)
 			}
@@ -394,11 +394,11 @@ func TestKVGroupCrashAfterIdlePartitionCheckpoint(t *testing.T) {
 			if frozen {
 				_, err := g.UnfreezePartition(ctx, PartUnfreezeReq{PartitionID: a, ExpectedEpoch: 1, NewEpoch: 2})
 				require.NoError(t, err)
-				g.recordCPKnownEpoch(a, 2)
+				g.meta.RecordCPKnownEpoch(a, 2)
 				p := g.partition(a)
-				p.mu.Lock()
-				p.cpActivatedEpoch = 2
-				p.mu.Unlock()
+				p.Mu.Lock()
+				p.CPActivatedEpoch = 2
+				p.Mu.Unlock()
 			}
 			set(a, 1)
 			require.NoError(t, g.PersistAndApplyCommitted())

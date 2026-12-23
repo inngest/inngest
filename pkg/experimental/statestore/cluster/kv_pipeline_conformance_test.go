@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -830,7 +831,7 @@ func readKVGroupConformPinnedSnap(
 	}
 	manBlob, ok := blobs[kvGroupSnapManifestName]
 	require.True(t, ok, "missing %s in pinned KVGroup snapshot", kvGroupSnapManifestName)
-	man, err := decodeKVGroupManifest(manBlob)
+	man, err := partgroup.DecodeGroupManifest(manBlob)
 	require.NoError(t, err)
 
 	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
@@ -838,7 +839,7 @@ func readKVGroupConformPinnedSnap(
 	defer func() { _ = mp.Close() }()
 	db := mp.DBForGroup(g.GroupID())
 	for _, pr := range man.Parts {
-		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 		_, err := pebblepool.ImportMemPartition(context.Background(), db, g.GroupID(), pr.PartID, pr.Meta, it)
 		require.NoError(t, err)
 	}

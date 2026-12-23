@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -841,14 +842,14 @@ func readKVDurableCheckpoint(t *testing.T, h *kvGroupConformHarness) (uint64, ma
 		if !found {
 			return 0, m
 		}
-		man, blobs, err := decodeKVGroupMemSnap(blob)
+		man, blobs, err := partgroup.DecodeGroupMemSnap(blob)
 		require.NoError(t, err)
 		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
 		require.NoError(t, err)
 		defer func() { _ = mp.Close() }()
 		db := mp.DBForGroup(h.groupID)
 		for _, pr := range man.Parts {
-			it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+			it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 			_, err := pebblepool.ImportMemPartition(context.Background(), db, h.groupID, pr.PartID, pr.Meta, it)
 			require.NoError(t, err)
 		}
@@ -935,7 +936,7 @@ func readKVPinnedSnapshotMap(
 	}
 	manBlob, ok := blobs[kvGroupSnapManifestName]
 	require.True(t, ok, "missing %s in pinned KVGroup snapshot", kvGroupSnapManifestName)
-	man, err := decodeKVGroupManifest(manBlob)
+	man, err := partgroup.DecodeGroupManifest(manBlob)
 	require.NoError(t, err)
 	require.Equal(t, snapLSN, man.SnapLSN)
 
@@ -944,7 +945,7 @@ func readKVPinnedSnapshotMap(
 	defer func() { _ = mp.Close() }()
 	db := mp.DBForGroup(src.GroupID())
 	for _, pr := range man.Parts {
-		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 		_, err := pebblepool.ImportMemPartition(context.Background(), db, src.GroupID(), pr.PartID, pr.Meta, it)
 		require.NoError(t, err)
 	}
@@ -1079,7 +1080,7 @@ func readQueueEngineMap(t *testing.T, qh *queueTraceHarness, items []queueConfor
 
 	_ = qh.qs.rt.WithEngine(func(shard.Engine) error {
 		part := qh.qs.partition(testQueueDefaultPartID)
-		if part == nil || part.retired.Load() || part.qv2 == nil {
+		if part == nil || part.Retired.Load() || part.qv2 == nil {
 			return nil
 		}
 		for _, it := range sorted {
@@ -1118,7 +1119,7 @@ func readQueueDurableCheckpoint(t *testing.T, qh *queueTraceHarness, items []que
 		if !ok {
 			return 0, m
 		}
-		man, _, decErr := decodeKVGroupMemSnap(rawMemSnap)
+		man, _, decErr := partgroup.DecodeGroupMemSnap(rawMemSnap)
 		require.NoError(t, decErr)
 		if man.SnapLSN == 0 {
 			return 0, m
@@ -1231,7 +1232,7 @@ func readQueueDurableCheckpoint(t *testing.T, qh *queueTraceHarness, items []que
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].LSN < sorted[j].LSN })
 	_ = tmpQG.rt.WithEngine(func(shard.Engine) error {
 		part := tmpQG.partition(testQueueDefaultPartID)
-		if part == nil || part.retired.Load() || part.qv2 == nil {
+		if part == nil || part.Retired.Load() || part.qv2 == nil {
 			return nil
 		}
 		for _, it := range sorted {

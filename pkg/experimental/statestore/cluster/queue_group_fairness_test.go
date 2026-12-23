@@ -60,8 +60,8 @@ func openFairnessTestQueueGroup(
 	}
 	epoch := partition.OwnershipEpoch(1)
 	for _, pid := range partIDs {
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err = qg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 	}

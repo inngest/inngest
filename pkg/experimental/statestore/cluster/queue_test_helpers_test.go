@@ -189,7 +189,7 @@ func queueGroupAggStats(qg *QueueGroup) queueengine.Stats {
 		return total
 	}
 	for _, p := range qg.sortedPartitionsSnapshot() {
-		if p.retired.Load() || p.qv2 == nil {
+		if p.Retired.Load() || p.qv2 == nil {
 			continue
 		}
 		st := p.qv2.Stats()
@@ -219,14 +219,14 @@ func queueGroupSnapshotLogical(ctx context.Context, qg *QueueGroup) (queueGroupL
 		return out, nil
 	}
 	for _, p := range qg.sortedPartitionsSnapshot() {
-		if p.retired.Load() || p.qv2 == nil {
+		if p.Retired.Load() || p.qv2 == nil {
 			continue
 		}
-		snap, err := qg.SnapshotLogicalState(ctx, p.partID, queueengine.LogicalSnapshotOpts{})
+		snap, err := qg.SnapshotLogicalState(ctx, p.PartID, queueengine.LogicalSnapshotOpts{})
 		if err != nil {
 			return queueGroupLogicalState{}, err
 		}
-		out.Digests[p.partID] = snap.Digest()
+		out.Digests[p.PartID] = snap.Digest()
 		out.Runs = append(out.Runs, snap.Runs...)
 		for _, r := range snap.Runs {
 			if r.HasSingleton {

@@ -46,7 +46,7 @@ func TestClusterExpiredParksDoNotStarveUnderBusyReadyHub(t *testing.T) {
 	priQG := priNode.QueueGroup(sid)
 	parts := priQG.sortedPartitionsSnapshot()
 	require.Len(t, parts, 1)
-	partID := parts[0].partID
+	partID := parts[0].PartID
 	ep, active := parts[0].activePrimaryEpoch()
 	require.True(t, active)
 
@@ -333,7 +333,7 @@ func TestClusterParkExpiryShardBudgetAndRoundRobin(t *testing.T) {
 		require.True(t, active)
 		for start := 0; start < len(ops); start += 512 {
 			end := min(start+512, len(ops))
-			_, err := priQG.stagePrimaryBatchForTest(ctx, p.partID, ep, ops[start:end])
+			_, err := priQG.stagePrimaryBatchForTest(ctx, p.PartID, ep, ops[start:end])
 			require.NoError(t, err)
 		}
 	}
@@ -371,7 +371,7 @@ func (g *QueueGroup) stagePrimaryBatchForTest(
 	if err != nil {
 		return 0, err
 	}
-	defer part.endWrite()
+	defer part.EndWrite()
 	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return 0, err
 	}
@@ -405,7 +405,7 @@ func TestClusterParkExpiryAfterFailoverPromotionAndEmptyRelease(t *testing.T) {
 	oldPriID := findQueueV2PrimaryNode(t, tc, sid)
 	oldQG := tc.nodes[oldPriID].QueueGroup(sid)
 	parts := oldQG.sortedPartitionsSnapshot()
-	partID := parts[0].partID
+	partID := parts[0].PartID
 	ep, active := parts[0].activePrimaryEpoch()
 	require.True(t, active)
 

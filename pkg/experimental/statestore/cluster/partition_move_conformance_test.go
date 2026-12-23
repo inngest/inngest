@@ -190,24 +190,24 @@ func (r *partitionMoveTraceRecorder) readGroupLocked(tbl *Table, gid uint32, nam
 	snap := groupSnapCache{freezeState: "none"}
 	p := kvg.partition(r.partID)
 	if p == nil {
-		snap.reclaimed = kvg.reclaimedBelowFor(r.partID) > 0
-		snap.ackedEpoch = int(kvg.cpActivatedEpochFor(r.partID))
+		snap.reclaimed = kvg.meta.ReclaimedBelowFor(r.partID) > 0
+		snap.ackedEpoch = int(kvg.meta.CPActivatedEpochFor(r.partID))
 	} else {
-		p.mu.RLock()
-		snap.active = p.active
-		snap.reclaimed = p.reclaimed
-		if p.frozen {
+		p.Mu.RLock()
+		snap.active = p.Active
+		snap.reclaimed = p.Reclaimed
+		if p.Frozen {
 			snap.freezeState = "committed"
-			snap.frozenAt = int(p.frozenAtSeq)
-			snap.frozenEpoch = int(p.frozenEpoch)
+			snap.frozenAt = int(p.FrozenAtSeq)
+			snap.frozenEpoch = int(p.FrozenEpoch)
 		}
-		snap.localEpoch = int(p.localEpoch)
-		snap.ackedEpoch = int(p.cpActivatedEpoch)
-		snap.snapInstalled = p.snapInstalled
-		snap.snapEpoch = int(p.snapEpoch)
-		snapSeq := int(p.snapSeq)
-		committedSeq := int(p.committedSeq)
-		p.mu.RUnlock()
+		snap.localEpoch = int(p.LocalEpoch)
+		snap.ackedEpoch = int(p.CPActivatedEpoch)
+		snap.snapInstalled = p.SnapInstalled
+		snap.snapEpoch = int(p.SnapEpoch)
+		snapSeq := int(p.SnapSeq)
+		committedSeq := int(p.CommittedSeq)
+		p.Mu.RUnlock()
 
 		var appliedPartSeq int
 		if p.tbl != nil {
@@ -730,9 +730,9 @@ func TestPartitionMoveTraceConform(t *testing.T) {
 			row, _ := h.tc.coord.Table().Partition(h.partID)
 			if row.Migration != nil && row.Migration.FreezeSent {
 				p := h.tc.nodes[h.tc.coord.Table().Shards[h.g1].Primary].KVGroup(h.g1).partition(h.partID)
-				p.mu.RLock()
-				frozen := p.frozen
-				p.mu.RUnlock()
+				p.Mu.RLock()
+				frozen := p.Frozen
+				p.Mu.RUnlock()
 				if frozen {
 					break
 				}

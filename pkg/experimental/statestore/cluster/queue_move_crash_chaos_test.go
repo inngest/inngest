@@ -1029,7 +1029,7 @@ func runQV2MoveCrashChaos(t *testing.T, seed uint64, dur time.Duration, legacyTo
 		for _, id := range c.nodeOrder {
 			g := c.nodes[id].QueueGroup(s)
 			for _, p := range g.sortedPartitionsSnapshot() {
-				if pr, _ := c.coord.Table().Partition(p.partID); pr.OwnerGroupID != s {
+				if pr, _ := c.coord.Table().Partition(p.PartID); pr.OwnerGroupID != s {
 					continue
 				}
 				st := p.qv2.Stats()
@@ -1050,7 +1050,7 @@ func runQV2MoveCrashChaos(t *testing.T, seed uint64, dur time.Duration, legacyTo
 						}
 					}
 				}
-				t.Logf("g%d %s primary=%v p%d applied=%d live(peek)=%d hot=%d cold=%d inprog=%d missing=%d applyErrs=%d", s, id, row.Primary == id, p.partID, st.AppliedSeq, live, st.HotItems, st.ColdItems, st.InProgItems, st.ColdSegmentMissing, g.ApplyErrors())
+				t.Logf("g%d %s primary=%v p%d applied=%d live(peek)=%d hot=%d cold=%d inprog=%d missing=%d applyErrs=%d", s, id, row.Primary == id, p.PartID, st.AppliedSeq, live, st.HotItems, st.ColdItems, st.InProgItems, st.ColdSegmentMissing, g.ApplyErrors())
 				if (st.ColdItems > 0 || st.InProgItems > 0 || lost > 0) && p.pebbleHandle != nil {
 					snap, serr := p.pebbleHandle.NewSnapshot()
 					if serr == nil {
@@ -1068,14 +1068,14 @@ func runQV2MoveCrashChaos(t *testing.T, seed uint64, dur time.Duration, legacyTo
 								qid := ev.QueueID
 								for _, it := range m.list {
 									if it.key == stqueue.ItemKey(ik) {
-										t.Logf("COLDROW g%d %s p%d qid=%d seq=%d seg=%d flags=%x item=%s hist=[%s]", s, id, p.partID, qid, sq, ev.Ref.SegmentID, ev.Flags, it.id, strings.Join(it.hist, "; "))
+										t.Logf("COLDROW g%d %s p%d qid=%d seq=%d seg=%d flags=%x item=%s hist=[%s]", s, id, p.PartID, qid, sq, ev.Ref.SegmentID, ev.Flags, it.id, strings.Join(it.hist, "; "))
 									}
 								}
 							}
 						}
 						_ = iter.Close()
 						_ = snap.Close()
-						t.Logf("COLDDUMP g%d %s p%d exactRows=%d families=%v", s, id, p.partID, rows, fam)
+						t.Logf("COLDDUMP g%d %s p%d exactRows=%d families=%v", s, id, p.PartID, rows, fam)
 					}
 				}
 				if st.ColdItems > 0 && live == 0 && st.HotItems == 0 && st.InProgItems == 0 {
@@ -1095,14 +1095,14 @@ func runQV2MoveCrashChaos(t *testing.T, seed uint64, dur time.Duration, legacyTo
 							}
 						}
 					}
-					t.Logf("CKPTFIX g%d %s p%d cold before=%d after=%d ghostDeliveries=%d", s, id, p.partID, before, st.ColdItems, back)
+					t.Logf("CKPTFIX g%d %s p%d cold before=%d after=%d ghostDeliveries=%d", s, id, p.PartID, before, st.ColdItems, back)
 					if back > 0 {
 						m.viol = append(m.viol, "GHOST AFTER CHECKPOINT")
 					}
 				}
 				t.Logf("FOLLOWERIO g%d %s primary=%v coldReads=%d exactProbes=%d", s, id, row.Primary == id, st.FollowerColdPayloadReads, st.FollowerExactIndexProbes)
 				if live > 0 || st.HotItems > 0 || st.ColdItems > 0 || st.InProgItems > 0 || st.ColdSegmentMissing > 0 {
-					m.viol = append(m.viol, fmt.Sprintf("NOT EMPTY g%d %s p%d live=%d hot=%d cold=%d inprog=%d missing=%d", s, id, p.partID, live, st.HotItems, st.ColdItems, st.InProgItems, st.ColdSegmentMissing))
+					m.viol = append(m.viol, fmt.Sprintf("NOT EMPTY g%d %s p%d live=%d hot=%d cold=%d inprog=%d missing=%d", s, id, p.PartID, live, st.HotItems, st.ColdItems, st.InProgItems, st.ColdSegmentMissing))
 				}
 			}
 		}

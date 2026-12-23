@@ -173,7 +173,7 @@ func TestKVNodeHardeningStalledApplyNoCkptStorm(t *testing.T) {
 		enterOnce.Do(func() { close(applyEntered) })
 		<-releaseApply
 	}
-	kv.beforeApplyHook.Store(&hook)
+	kv.SetBeforeApplyHook(hook)
 
 	// Write enough bytes to cross the 8 KiB overlay pressure threshold and kick
 	// off one apply attempt (which then blocks on releaseApply).
@@ -226,7 +226,7 @@ func TestKVNodeHardeningStalledApplyNoCkptStorm(t *testing.T) {
 	require.Positive(t, metricsSnap.MaxApplyLagLSN)
 
 	// Unblock apply and verify all pending writes drain cleanly.
-	kv.beforeApplyHook.Store(nil)
+	kv.SetBeforeApplyHook(nil)
 	close(releaseApply)
 	require.NoError(t, node.PersistKVCommitsNow())
 	hardeningWaitUntil(t, 5*time.Second, "kv apply drains after unblock", func() bool {
@@ -354,8 +354,8 @@ func TestKVNodeHardeningBulkLaneIsolation300StalledReads(t *testing.T) {
 	require.NotNil(t, kvA)
 
 	// leave a write uncommitted on keyA so KVGet(keyA) blocks in ReadCommitWaiter.
-	origHook := kvA.getReplicationHook()
-	origWaiter := kvA.getReadCommitWaiter()
+	origHook := kvA.GetReplicationHook()
+	origWaiter := kvA.GetReadCommitWaiter()
 	writeStaged := make(chan struct{})
 	var stageOnce sync.Once
 	unblockCh := make(chan struct{})
@@ -1278,8 +1278,8 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 		// lease while KVGet is blocked inside ReadCommitWaiter so the read
 		// completes AFTER lease loss and recheckRead catches it.
 		kvP := n1.KVShard(kvPrimarySID)
-		origHook := kvP.getReplicationHook()
-		origWaiter := kvP.getReadCommitWaiter()
+		origHook := kvP.GetReplicationHook()
+		origWaiter := kvP.GetReadCommitWaiter()
 		writeStaged := make(chan struct{})
 		releaseWrite := make(chan struct{})
 		var stageOnce sync.Once

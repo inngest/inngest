@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
@@ -256,7 +257,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		if !found {
 			return kvEmptyEng(), true
 		}
-		man, blobs, err := decodeKVGroupMemSnap(blob)
+		man, blobs, err := partgroup.DecodeGroupMemSnap(blob)
 		if err != nil {
 			return kvEmptyEng(), false
 		}
@@ -267,7 +268,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		defer func() { _ = mp.Close() }()
 		db := mp.DBForGroup(r.shardID)
 		for _, pr := range man.Parts {
-			it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+			it := &kvStreamEntryIterator{Data: blobs[pr.FileName]}
 			if _, err := pebblepool.ImportMemPartition(context.Background(), db, r.shardID, pr.PartID, pr.Meta, it); err != nil {
 				return kvEmptyEng(), false
 			}
@@ -452,7 +453,7 @@ func decodeKVWALRecordPayload(rec wal.Record) ([]byte, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		if isPartControlPayload(env.Payload) {
+		if partgroup.IsControlPayload(env.Payload) {
 			return nil, false, nil
 		}
 		return env.Payload, true, nil

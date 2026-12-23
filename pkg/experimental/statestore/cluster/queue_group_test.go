@@ -2677,9 +2677,9 @@ func TestQueueGroupRegression_ConcurrentWriterReclaimNoDeadlock(t *testing.T) {
 	require.NotNil(t, part)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		part.mu.RLock()
-		inFlight := part.inFlightWrites
-		part.mu.RUnlock()
+		part.Mu.RLock()
+		inFlight := part.InFlightWrites
+		part.Mu.RUnlock()
 		if inFlight > 0 {
 			break
 		}
@@ -2709,9 +2709,9 @@ func TestQueueGroupRegression_ConcurrentWriterReclaimNoDeadlock(t *testing.T) {
 	// are rejected immediately with ErrPartReclaimed rather than starving drain.
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		part.mu.RLock()
-		fencing := part.reclaimFencing
-		part.mu.RUnlock()
+		part.Mu.RLock()
+		fencing := part.ReclaimFencing
+		part.Mu.RUnlock()
 		if fencing {
 			break
 		}
@@ -2985,11 +2985,11 @@ func TestQueueGroupCheckpointSidecarNeverAheadOfQv2(t *testing.T) {
 	// ahead of qv2's CheckpointSeq. Checkpoint must write qv2's durable
 	// CheckpointSeq into qgroup_ckpt.bin and keep WALReclaimFloor pinned.
 	qv2Applied := part.qv2.AppliedSeq()
-	part.mu.Lock()
+	part.Mu.Lock()
 	part.appliedPartSeq = qv2Applied + 5
 	part.lastAppliedGroupLSN = node.group.AppliedLSN() + 5
 	part.minUncheckpointedGroupLSN = node.group.AppliedLSN() + 1
-	part.mu.Unlock()
+	part.Mu.Unlock()
 
 	_, err = node.group.Checkpoint(ctx)
 	require.NoError(t, err)
@@ -3587,7 +3587,7 @@ func TestQueueGroupScrubColdSegmentsDetectsCorruptionAndNodeSharedResources(t *t
 }
 
 func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) {
-	p := &queueGroupPartition{partLifecycleState: partLifecycleState{partID: 701}}
+	p := &queueGroupPartition{LifecycleState: partLifecycleState{PartID: 701}}
 	ptr := makeTestPtr(201, 1)
 	ikSurvive := stqueue.HashItemID([]byte("survive-lsn-5"))
 	ikTrunc := stqueue.HashItemID([]byte("trunc-lsn-9"))
@@ -3689,7 +3689,7 @@ func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) 
 }
 
 func TestReviewTruncationAfterReusedLSN(t *testing.T) {
-	p := &queueGroupPartition{partLifecycleState: partLifecycleState{partID: 701}}
+	p := &queueGroupPartition{LifecycleState: partLifecycleState{PartID: 701}}
 	ptr := makeTestPtr(201, 1)
 	key := stqueue.HashItemID([]byte("surviving"))
 	p.truncateStagedItemKeysAfter(10)
@@ -3765,11 +3765,11 @@ func TestQueueGroupEnsureEngineEpochReadyFailsClosed(t *testing.T) {
 
 	// Simulate localEpoch ahead of qv2.OwnershipEpoch() with no pending
 	// committed WAL records (appliedGroupLSN == CommittedLSN).
-	part.mu.Lock()
-	part.localEpoch = 2
-	part.cpActivatedEpoch = 2
-	part.epochControlLSN = 0
-	part.mu.Unlock()
+	part.Mu.Lock()
+	part.LocalEpoch = 2
+	part.CPActivatedEpoch = 2
+	part.EpochControlLSN = 0
+	part.Mu.Unlock()
 
 	err := node.group.ensureEngineEpochReady(ctx, part)
 	require.ErrorIs(t, err, ErrPartFutureEpoch)
@@ -3802,16 +3802,16 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		node.group.MarkCPActivated(partID, ep1)
 		require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
 
-		baseLSN := node.group.appliedGroupLSN.Load()
+		baseLSN := node.group.AppliedGroupLSN.Load()
 		targetLSN := baseLSN + 3
-		node.group.stagingInFlightLSN.Store(baseLSN + 2)
+		node.group.stageCoord.StagingInFlightLSN.Store(baseLSN + 2)
 
 		res := node.group.staging.Apply(targetLSN)
 		require.NoError(t, res.Err)
 		require.True(t, res.WaitingOnStage, "clamped applyUpTo must report WaitingOnStage=true")
 		require.Equal(t, baseLSN+1, res.AppliedThrough)
 
-		node.group.stagingInFlightLSN.Store(0)
+		node.group.stageCoord.StagingInFlightLSN.Store(0)
 		res = node.group.staging.Apply(targetLSN)
 		require.NoError(t, res.Err)
 		require.False(t, res.WaitingOnStage, "unclamped applyUpTo must report WaitingOnStage=false")
@@ -3846,7 +3846,7 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		_, err = node.group.Enqueue(ctx, p2, ep1, makeTestEnqueueReq(makeTestPtr(212, 1), "par-p2", clk.NowMS(), []byte("v2")))
 		require.NoError(t, err)
 
-		beforeApplied := node.group.appliedGroupLSN.Load()
+		beforeApplied := node.group.AppliedGroupLSN.Load()
 		node.group.applyQ.Lock()
 		entries := node.group.applyQ.EntriesLocked()
 		require.Len(t, entries, 2)
@@ -3867,7 +3867,7 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		node.group.memDB = origDB
 
 		require.ErrorIs(t, err, pebblepool.ErrClosed)
-		require.Equal(t, beforeApplied, node.group.appliedGroupLSN.Load(), "appliedGroupLSN must not advance on setDBGroupAppliedLSN error")
+		require.Equal(t, beforeApplied, node.group.AppliedGroupLSN.Load(), "appliedGroupLSN must not advance on setDBGroupAppliedLSN error")
 
 		node.group.applyQ.Lock()
 		entries = node.group.applyQ.EntriesLocked()
@@ -3881,7 +3881,7 @@ func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
 		// Subsequent applyUpTo retry on the healthy DB drains the skip=true entries
 		// cleanly without re-applying them.
 		require.NoError(t, node.group.applyUpTo(window[len(window)-1].lsn))
-		require.Equal(t, window[len(window)-1].lsn, node.group.appliedGroupLSN.Load())
+		require.Equal(t, window[len(window)-1].lsn, node.group.AppliedGroupLSN.Load())
 	})
 }
 
@@ -3954,7 +3954,7 @@ func TestNodeDormantQueueGroupScrubWakeup(t *testing.T) {
 	qg.OnBecamePrimary()
 	parts := qg.sortedPartitionsSnapshot()
 	require.NotEmpty(t, parts)
-	partID := parts[0].partID
+	partID := parts[0].PartID
 	ep, ok := parts[0].activePrimaryEpoch()
 	require.True(t, ok)
 
@@ -4079,10 +4079,7 @@ func TestQueueGroupPersistCommitCoalescesConcurrentWaiters(t *testing.T) {
 
 	// Verify context cancellation unblocks a waiter waiting on an in-flight leader
 	// without disturbing the leader's flight.
-	g.persistCommitMu.Lock()
-	blocker := &partPersistFlight{done: make(chan struct{})}
-	g.persistCommitFlight = blocker
-	g.persistCommitMu.Unlock()
+	releaseBlocker := g.BlockPersistFlightForTest()
 
 	waitCtx, waitCancel := context.WithCancel(ctx)
 	waitErr := make(chan error, 1)
@@ -4097,12 +4094,7 @@ func TestQueueGroupPersistCommitCoalescesConcurrentWaiters(t *testing.T) {
 		t.Fatal("cancelled waiter did not unblock from persistCommitCoalesced")
 	}
 
-	g.persistCommitMu.Lock()
-	if g.persistCommitFlight == blocker {
-		g.persistCommitFlight = nil
-	}
-	g.persistCommitMu.Unlock()
-	close(blocker.done)
+	releaseBlocker()
 }
 
 // TestQueueGroupScavengeMissingColdRowLatchesNeedsCatchupAndFences is the
@@ -4370,7 +4362,7 @@ func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *t
 						Payload: payload,
 					})
 				}
-				_, err := qg.EnqueueBatch(ctx, part.partID, ep, reqs)
+				_, err := qg.EnqueueBatch(ctx, part.PartID, ep, reqs)
 				require.NoError(t, err)
 			}
 		}
@@ -4407,7 +4399,7 @@ func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *t
 
 	// Issue a windowed BulkCancel covering all 15,000 rows, then checkpoint it
 	// through reclaimShardWAL + verify HasUnsweptWindowedBulkCancels & HasMaintenanceWork.
-	require.NoError(t, qg.BulkCancel(ctx, part.partID, ep, stqueue.BulkCancelReq{
+	require.NoError(t, qg.BulkCancel(ctx, part.PartID, ep, stqueue.BulkCancelReq{
 		GroupScope: ptr.Scope.L4,
 		StartMS:    winStartMS,
 		EndMS:      winEndMS,
@@ -4555,7 +4547,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 		for i := range reqs {
 			reqs[i] = makeTestEnqueueReq(ptr, fmt.Sprintf("sparse-%03d", i), baseNow+10_000+int64(i), payload)
 		}
-		_, err = qg.EnqueueBatch(ctx, part.partID, ep, reqs)
+		_, err = qg.EnqueueBatch(ctx, part.PartID, ep, reqs)
 		require.NoError(t, err)
 		require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
 		_, err = qg.Checkpoint(ctx)
@@ -4571,7 +4563,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 		acked := 0
 		for acked < toAck {
 			batch := min(32, toAck-acked)
-			cb, cerr := qg.ClaimBatch(ctx, part.partID, ep, queueengine.ClaimBatchReq{
+			cb, cerr := qg.ClaimBatch(ctx, part.PartID, ep, queueengine.ClaimBatchReq{
 				Pointer:    ptr,
 				MaxItems:   batch,
 				LeaseTTLMS: 30_000,
@@ -4580,7 +4572,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 			require.NoError(t, cerr)
 			require.NotEmpty(t, cb.Items)
 			for _, it := range cb.Items {
-				require.NoError(t, qg.AckLease(ctx, part.partID, ep, queueengine.AckLeaseReq{
+				require.NoError(t, qg.AckLease(ctx, part.PartID, ep, queueengine.AckLeaseReq{
 					ItemKey:  it.ItemKey,
 					Token:    it.Token,
 					ClientID: "sparse-worker",
@@ -4664,7 +4656,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 
 		ackOne := func() {
 			t.Helper()
-			cb, err := env.qg.ClaimBatch(env.ctx, env.part.partID, env.ep, queueengine.ClaimBatchReq{
+			cb, err := env.qg.ClaimBatch(env.ctx, env.part.PartID, env.ep, queueengine.ClaimBatchReq{
 				Pointer:    env.ptr,
 				MaxItems:   1,
 				LeaseTTLMS: 30_000,
@@ -4672,7 +4664,7 @@ func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *test
 			})
 			require.NoError(t, err)
 			require.Len(t, cb.Items, 1)
-			require.NoError(t, env.qg.AckLease(env.ctx, env.part.partID, env.ep, queueengine.AckLeaseReq{
+			require.NoError(t, env.qg.AckLease(env.ctx, env.part.PartID, env.ep, queueengine.AckLeaseReq{
 				ItemKey:  cb.Items[0].ItemKey,
 				Token:    cb.Items[0].Token,
 				ClientID: "sparse-drain",

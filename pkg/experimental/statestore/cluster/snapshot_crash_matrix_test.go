@@ -1105,7 +1105,7 @@ func (n *snapMatrixNode) read(ctx context.Context, idx int) (bool, string, error
 		var it stqueue.StoredItem
 		gErr := n.queueSh.rt.WithEngine(func(shard.Engine) error {
 			part := n.queueSh.partition(testQueueDefaultPartID)
-			if part == nil || part.retired.Load() || part.qv2 == nil {
+			if part == nil || part.Retired.Load() || part.qv2 == nil {
 				return stqueue.ErrNotFound
 			}
 			var err error

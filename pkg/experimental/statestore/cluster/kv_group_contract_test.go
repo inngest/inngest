@@ -1426,14 +1426,14 @@ func TestKVGroupContractInFlightApplyDrainedBeforeResetAndClose(t *testing.T) {
 					<-release
 				})
 			}
-			sh.beforeApplyHook.Store(&hook)
+			sh.SetBeforeApplyHook(hook)
 
 			applyDone := make(chan error, 1)
 			go func() {
 				applyDone <- sh.ApplyPersisted(1)
 			}()
 			<-entered
-			sh.beforeApplyHook.Store(nil)
+			sh.SetBeforeApplyHook(nil)
 
 			installEmptyKVGroupSnapshot(t, clk, kind, 932, sh, nil)
 
@@ -3656,7 +3656,7 @@ func TestKVGroupContractApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T
 					<-afterUnlockRelease
 				})
 			}
-			sh.afterApplyHook.Store(&afterHook)
+			sh.SetAfterApplyHook(afterHook)
 
 			applyDone := make(chan error, 1)
 			go func() {
@@ -3677,7 +3677,7 @@ func TestKVGroupContractApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T
 
 			close(postApplyRelease)
 			<-afterUnlockEntered
-			sh.afterApplyHook.Store(nil)
+			sh.SetAfterApplyHook(nil)
 
 			select {
 			case err := <-wipeDone:
@@ -3729,14 +3729,14 @@ func TestKVGroupContractApplyPersistedDoesNotClobberResetAppliedLSN(t *testing.T
 					<-afterUnlockRelease
 				})
 			}
-			sh.afterApplyHook.Store(&afterHook)
+			sh.SetAfterApplyHook(afterHook)
 
 			applyDone := make(chan error, 1)
 			go func() {
 				applyDone <- sh.ApplyPersisted(3)
 			}()
 			<-afterUnlockEntered
-			sh.afterApplyHook.Store(nil)
+			sh.SetAfterApplyHook(nil)
 
 			require.NoError(t, sh.WipeForInstall())
 			buf := make([]byte, 4096)

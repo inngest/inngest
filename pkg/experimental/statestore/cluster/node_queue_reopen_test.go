@@ -704,10 +704,10 @@ func TestQueueGroupReopenMoveWaitAndPebbleFlushRetry(t *testing.T) {
 
 		// Pin an active partition move read session before triggering full disk.
 		fakeSess := &qPartSnapReadSession{
-			partSnapReadBase: partSnapReadBase{
-				partID:     1,
-				epoch:      1,
-				lastAccess: c.clk.MonoNow(),
+			SnapReadBase: partSnapReadBase{
+				PartID:     1,
+				Epoch:      1,
+				LastAccess: c.clk.MonoNow(),
 			},
 		}
 		fakeSnapID, regErr := qg.partMig.RegisterRead(fakeSess, qg.Term(), c.clk.MonoNow(), nil)

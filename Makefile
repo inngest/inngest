@@ -400,6 +400,6 @@ statestore-queue-oracles-long: ## Run the randomized queue crash/differential/fu
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV, queue, idem & run tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank
-	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/shard/... ./pkg/experimental/statestore/kvstore/engine/
+	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/internal/lockrank/ ./pkg/experimental/statestore/shard/... ./pkg/experimental/statestore/kvstore/engine/ ./pkg/experimental/statestore/cluster/partgroup/
 	go test -count=1 -race -tags lockrank -run 'TestKVShard|TestKVPrereq|TestKVPipelineEverystateConform|TestKVPipelineClusterEverystateConform|TestQueueGroup|TestQueuePrereq|TestIdem|TestRun' ./pkg/experimental/statestore/cluster/
 	go test -count=1 -race -tags lockrank ./pkg/experimental/statestore/queue/engine/ ./pkg/experimental/statestore/record/engine/ ./pkg/experimental/statestore/record/engine/cold/ ./pkg/experimental/statestore/coldlog/ ./pkg/experimental/statestore/queue/coldstore/

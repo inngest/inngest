@@ -9,6 +9,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -92,7 +93,7 @@ func (g *KVGroup) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int64)
 		var flushErr error
 		flushedLSN, flushErr = g.flushDBContext(ctx)
 		if flushErr != nil {
-			g.recordFlushStats(flushErr)
+			g.RecordFlushStats(flushErr)
 			g.rt.RecordEngineOpError(flushErr)
 			return flushErr
 		}
@@ -150,7 +151,7 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 			}
 		}()
 		if err := g.rt.WithReclaim(func() error {
-			actualSnapLSN = g.appliedGroupLSN.Load()
+			actualSnapLSN = g.AppliedGroupLSN.Load()
 			if actualSnapLSN < minSnapLSN {
 				return fmt.Errorf("%w: kvgroup applied lsn %d < min snap lsn %d", ErrCatchupAborted, actualSnapLSN, minSnapLSN)
 			}
@@ -170,13 +171,13 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 		// P1-2: Serialize group snapshot export against live partition
 		// ImportPartition + reopenPartitionAfterImport, and pause apply so all
 		// partitions are exported at the exact same AppliedGroupLSN cut.
-		g.snapImportMu.RLock()
-		defer g.snapImportMu.RUnlock()
+		g.meta.SnapImportMu.RLock()
+		defer g.meta.SnapImportMu.RUnlock()
 
 		g.rt.PauseAndDrainApply()
 		defer g.rt.ResumeApply()
 
-		pinnedLSN = g.appliedGroupLSN.Load()
+		pinnedLSN = g.AppliedGroupLSN.Load()
 		if pinnedLSN < minSnapLSN {
 			return fmt.Errorf("%w: kvgroup pinned lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
 		}
@@ -197,7 +198,7 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 			// read authoritative applied-at-engine state directly from meta.
 			var streamBuf []byte
 			meta, err := p.rawEng.ExportSnapshot(context.Background(), func(key, val []byte) error {
-				streamBuf = appendKVStreamEntry(streamBuf, key, val)
+				streamBuf = partgroup.AppendKVStreamEntry(streamBuf, key, val)
 				return nil
 			})
 			if errors.Is(err, pebblepool.ErrPartitionDeleted) {
@@ -225,9 +226,9 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 				// local imports are still skipped.
 				installed := meta.AppliedGroupLSN > 0
 				if !installed {
-					p.mu.RLock()
-					installed = p.snapInstalled
-					p.mu.RUnlock()
+					p.Mu.RLock()
+					installed = p.SnapInstalled
+					p.Mu.RUnlock()
 				}
 				if !installed {
 					continue
@@ -237,13 +238,13 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 				snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
 			}
 
-			fileName := fmt.Sprintf("part-%d.bin", p.partID)
+			fileName := fmt.Sprintf("part-%d.bin", p.PartID)
 			if streamBuf == nil {
 				streamBuf = []byte{}
 			}
 			fileBlobs[fileName] = streamBuf
 			manifest.Parts = append(manifest.Parts, kvGroupSnapPartRecord{
-				PartID:        p.partID,
+				PartID:        p.PartID,
 				Meta:          meta,
 				Active:        meta.State == pebblepool.StateActive || meta.State == pebblepool.StateFrozen,
 				SnapInstalled: snapInstalled,
@@ -277,7 +278,7 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 			}
 		}
 
-		manifestBlob := encodeKVGroupManifest(manifest)
+		manifestBlob := partgroup.EncodeGroupManifest(manifest)
 		fileBlobs[kvGroupSnapManifestName] = manifestBlob
 
 		// Deterministic file order: manifest.bin first, then sorted part-*.bin.
@@ -390,7 +391,7 @@ func (g *KVGroup) WriteSnapshotChunk(family SnapshotFileFamily, name string, off
 	if family != SnapshotFamilyBlock {
 		return fmt.Errorf("cluster: kvgroup snapshot has no family %d", family)
 	}
-	if err := validateBlockSnapWriteArgs(name, off, len(data)); err != nil {
+	if err := partgroup.ValidateBlockSnapWriteArgs(name, off, len(data)); err != nil {
 		return err
 	}
 
@@ -399,7 +400,7 @@ func (g *KVGroup) WriteSnapshotChunk(family SnapshotFileFamily, name string, off
 	if !g.snap.installing {
 		return errors.New("cluster: kvgroup snapshot install staging is not active")
 	}
-	return writeIncomingBlockChunkLocked(g.snap.incoming, g.snap.finalized, name, off, data)
+	return partgroup.WriteIncomingBlockChunkLocked(g.snap.incoming, g.snap.finalized, name, off, data)
 }
 
 // FinalizeSnapshotFile verifies the Castagnoli CRC32C of one staged group
@@ -423,7 +424,7 @@ func (g *KVGroup) FinalizeSnapshotFile(family SnapshotFileFamily, name string, e
 	if !g.snap.installing {
 		return errors.New("cluster: kvgroup snapshot install staging is not active")
 	}
-	return finalizeIncomingBlockFileLocked("kvgroup", g.snap.incoming, g.snap.finalized, name, expectedChecksum)
+	return partgroup.FinalizeIncomingBlockFileLocked("kvgroup", g.snap.incoming, g.snap.finalized, name, expectedChecksum)
 }
 
 // ResetFromSnapshot imports all partitions from the staged group catchup
@@ -436,7 +437,7 @@ func (g *KVGroup) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 }
 
 func (g *KVGroup) stageEmptySnapshotForReset() error {
-	raw := encodeKVGroupManifest(kvGroupSnapManifest{
+	raw := partgroup.EncodeGroupManifest(kvGroupSnapManifest{
 		SnapLSN: 0,
 	})
 	if err := g.WriteSnapshotChunk(SnapshotFamilyBlock, kvGroupSnapManifestName, 0, raw); err != nil {
@@ -482,7 +483,7 @@ func (g *KVGroup) openStagedGroupSnapshot() (*openedGroupSnapshot, error) {
 		return nil, fmt.Errorf("cluster: kvgroup snapshot missing finalized %q", kvGroupSnapManifestName)
 	}
 	manifestBlob := bytes.Clone(g.snap.incoming[kvGroupSnapManifestName])
-	manifest, err := decodeKVGroupManifest(manifestBlob)
+	manifest, err := partgroup.DecodeGroupManifest(manifestBlob)
 	if err != nil {
 		g.snap.mu.Unlock()
 		return nil, err
@@ -517,7 +518,7 @@ func (g *KVGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN ui
 	}
 
 	for _, pr := range opened.manifest.Parts {
-		it := &kvStreamEntryIterator{data: opened.blobs[pr.FileName]}
+		it := &kvStreamEntryIterator{Data: opened.blobs[pr.FileName]}
 		if g.pebbleDB != nil {
 			if _, err := pebblepool.ImportPartition(ctx, g.pebbleDB, g.groupID, pr.PartID, pr.Meta, it); err != nil {
 				return 0, err
@@ -546,13 +547,13 @@ func (g *KVGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN ui
 				return 0, err
 			}
 		}
-		g.recordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
+		g.meta.RecordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
 	}
 
 	if err := g.setDBGroupAppliedLSN(expectedLSN); err != nil {
 		return 0, err
 	}
-	g.appliedGroupLSN.Store(expectedLSN)
+	g.AppliedGroupLSN.Store(expectedLSN)
 	if _, err := g.flushDBContext(ctx); err != nil {
 		return 0, err
 	}
@@ -566,7 +567,7 @@ func (g *KVGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN ui
 		return 0, err
 	}
 	for _, ts := range opened.manifest.Tombstones {
-		g.recordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
+		g.meta.RecordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
 	}
 
 	g.clearInstallStaging()
@@ -574,7 +575,7 @@ func (g *KVGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN ui
 }
 
 func (g *KVGroup) sortedPartitionsSnapshot() []*kvGroupPartition {
-	return g.sortedSnapshot()
+	return g.meta.SortedSnapshot()
 }
 
 const (
@@ -583,7 +584,7 @@ const (
 )
 
 func loadKVGroupMemSnapFile(fs sys.FileStore) ([]byte, bool, error) {
-	return loadPartMemGroupSnapFile(fs, kvGroupMemSnapName, kvGroupMemSnapTmpName)
+	return partgroup.LoadMemGroupSnapFile(fs, kvGroupMemSnapName, kvGroupMemSnapTmpName)
 }
 
 func (g *KVGroup) persistMemGroupSnap(ctx context.Context, snapLSN uint64) error {
@@ -596,7 +597,7 @@ func (g *KVGroup) loadMemGroupSnap(ctx context.Context) error {
 		return err
 	}
 	for _, ts := range tombstones {
-		g.recordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
+		g.meta.RecordReclaimedBelow(ts.PartID, ts.ReclaimedBelowEpoch)
 	}
 	return nil
 }

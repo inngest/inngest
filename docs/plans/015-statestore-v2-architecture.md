@@ -443,7 +443,7 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
   `-stutter`), high-signal stateful fuzzers, and an independent read-only
   adversarial review before commit.
 
-- [ ] **6.0 Extract shared partition-group base (`cluster/part_group*.go`) & peel bottom leaf packages**:
+- [x] **6.0 Extract shared partition-group base (`cluster/part_group*.go`) & peel bottom leaf packages**:
   - Factor out ~2,650 LOC of duplicated multi-partition control/lifecycle
     machinery from Spot-proven `KVGroup` (~7.8k LOC) and `QueueGroup` (~20.7k
     LOC) *before* writing `RunGroup` (avoiding a third ~2,650 LOC copy-paste
@@ -554,7 +554,7 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
         `TestShardKindsKeepDataUntilInstall`, `TestQueueKeepData`,
         `TestShardEverystateConform`, `cluster/shardconform/...`,
         `TestRestartSafety`, `TestAcceptanceTinyLimits`.
-  - [ ] **6.0e — Peel bottom leaf packages (`cluster/topology`, `cluster/wire`, `cluster/partgroup`)**:
+  - [x] **6.0e — Peel bottom leaf packages (`cluster/topology`, `cluster/wire`, `cluster/partgroup`)**:
     - Extract the 3 acyclic bottom leaves from root `cluster/` in true DAG
       order, keeping thin Go type aliases (`type Table = topology.Table`,
       `type X = wire.X`, etc.) in root `cluster/` so existing tests,

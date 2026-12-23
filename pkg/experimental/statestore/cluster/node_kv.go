@@ -1286,11 +1286,11 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				// Advance the round-robin cursor past this partition so the next
 				// pass or sweep tick starts at the following PartitionID even if
 				// this partition exhausts remaining budget or the 200ms time cap.
-				ms.kvGroup.SetNextSweepPartitionID(part.partID + 1)
+				ms.kvGroup.SetNextSweepPartitionID(part.PartID + 1)
 				useExternal := len(parts) == 1 && pass == 0 && preInitialized
-				seed := kvSweepSeed(ms.shardID^uint32(part.partID), n.cfg.BootID, clk.Now().UnixNano())
+				seed := kvSweepSeed(ms.shardID^uint32(part.PartID), n.cfg.BootID, clk.Now().UnixNano())
 				next := part.getSweepCursor(seed, cursors[ms.shardID], useExternal)
-				partEpoch := part.ownershipEpoch()
+				partEpoch := part.OwnershipEpoch()
 				for remaining > 0 {
 					var scanned, count int
 					err = ms.kvGroup.withPartitionMutation(ctx, part, partEpoch, func(ctx context.Context, tbl *kvengine.Table) error {
@@ -1565,7 +1565,7 @@ func (n *Node) recheckKVRead(
 	}
 	if part != nil {
 		if checkErr := part.CheckReadStillValid(readTok); checkErr != nil {
-			return n.maybePartitionMovedError(ms.shardID, part.partID, readTok.epoch, checkErr)
+			return n.maybePartitionMovedError(ms.shardID, part.PartID, readTok.Epoch, checkErr)
 		}
 	}
 	return err
@@ -1708,7 +1708,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			})
 			return setErr
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVSetResp(KVSetResp{
 			Err:  EncodeWireError(err),
@@ -1738,7 +1738,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 				ExpectedExpiresAtMS: req.ExpectedExpiresAtMS,
 			})
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVDeleteResp(KVDeleteResp{
 			Err: EncodeWireError(err),
@@ -1763,7 +1763,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVExtendResp(KVExtendResp{
 			Err: EncodeWireError(err),
@@ -1799,7 +1799,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			})
 			return pushErr
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListPushResp(KVListPushResp{
 			Err:    EncodeWireError(err),
@@ -1892,7 +1892,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 				ExpiresAtMS: req.ExpiresAtMS,
 			})
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{
 			Err: EncodeWireError(err),
@@ -1917,7 +1917,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Clear(ctx, req.Key)
 		})
-		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.PartID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListClearResp(KVListClearResp{
 			Err: EncodeWireError(err),

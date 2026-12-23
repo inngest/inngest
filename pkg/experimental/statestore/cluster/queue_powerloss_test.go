@@ -620,9 +620,9 @@ func runSimultaneousPowerLossSeed(t *testing.T, seed uint64, mode sim.PowerLossM
 			cold += st.ColdItems
 			inProg += st.InProgItems
 			prov += st.ProvisionalItems
-			require.Zero(t, p.qv2.PendingCutSize(), "replica %s part %d leaked PendingCutSize after drain", id, p.partID)
+			require.Zero(t, p.qv2.PendingCutSize(), "replica %s part %d leaked PendingCutSize after drain", id, p.PartID)
 			if p.coldLog != nil {
-				require.Empty(t, p.coldLog.ListSegments(), "replica %s part %d leaked coldlog segments after drain", id, p.partID)
+				require.Empty(t, p.coldLog.ListSegments(), "replica %s part %d leaked coldlog segments after drain", id, p.PartID)
 			}
 		}
 		require.Zero(t, hot, "replica %s leaked hot items after drain", id)

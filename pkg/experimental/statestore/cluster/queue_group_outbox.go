@@ -470,7 +470,7 @@ func (g *QueueGroup) DeliverOutbox(
 	if err != nil {
 		return outbox.DeliveryResult{}, err
 	}
-	defer part.endWrite()
+	defer part.EndWrite()
 
 	part.stageMu.Lock()
 	stageHeld := true
@@ -487,9 +487,9 @@ func (g *QueueGroup) DeliverOutbox(
 		res         outbox.DeliveryResult
 	)
 	for {
-		part.mu.RLock()
+		part.Mu.RLock()
 		destPartSeq = part.lastStagedPartSeq + 1
-		part.mu.RUnlock()
+		part.Mu.RUnlock()
 
 		// Snapshot outboxStaging via O(1) COW copy and release outboxMu before any
 		// Pebble I/O or DestHandler execution.
@@ -591,10 +591,10 @@ func (g *QueueGroup) DeliverOutbox(
 				part.endStagedRecord(truncGen)
 			}
 		}()
-		if part.retired.Load() {
+		if part.Retired.Load() {
 			return engine.ErrFenced
 		}
-		g.stageOrderMu.Lock()
+		g.meta.StageOrderMu.Lock()
 
 		var (
 			sErr     error
@@ -623,11 +623,11 @@ func (g *QueueGroup) DeliverOutbox(
 			}
 			part.outboxMu.Unlock()
 
-			part.mu.Lock()
+			part.Mu.Lock()
 			if lastSeq > part.lastStagedPartSeq {
 				part.lastStagedPartSeq = lastSeq
 			}
-			part.mu.Unlock()
+			part.Mu.Unlock()
 
 			// Always enqueue into applyQueue once WAL Stage has succeeded so
 			// applyQueue stays contiguous with WAL LSNs.
@@ -641,7 +641,7 @@ func (g *QueueGroup) DeliverOutbox(
 			})
 			return nil
 		})
-		g.stageOrderMu.Unlock()
+		g.meta.StageOrderMu.Unlock()
 		if sErr != nil {
 			return sErr
 		}
@@ -685,7 +685,7 @@ func (g *QueueGroup) RetireOutbox(
 	if err != nil {
 		return OutboxRetireResult{}, err
 	}
-	defer part.endWrite()
+	defer part.EndWrite()
 
 	part.stageMu.Lock()
 	stageHeld := true
@@ -695,9 +695,9 @@ func (g *QueueGroup) RetireOutbox(
 		}
 	}()
 
-	part.mu.RLock()
+	part.Mu.RLock()
 	destPartSeq := part.lastStagedPartSeq + 1
-	part.mu.RUnlock()
+	part.Mu.RUnlock()
 
 	part.outboxMu.Lock()
 	if part.outboxStaging == nil {
@@ -756,11 +756,11 @@ func (g *QueueGroup) RetireOutbox(
 
 	var st shard.Staged
 	stageErr := g.rt.WithEngine(func(shard.Engine) error {
-		if part.retired.Load() {
+		if part.Retired.Load() {
 			return engine.ErrFenced
 		}
-		g.stageOrderMu.Lock()
-		defer g.stageOrderMu.Unlock()
+		g.meta.StageOrderMu.Lock()
+		defer g.meta.StageOrderMu.Unlock()
 
 		var (
 			sErr     error
@@ -785,11 +785,11 @@ func (g *QueueGroup) RetireOutbox(
 			}
 			part.outboxMu.Unlock()
 
-			part.mu.Lock()
+			part.Mu.Lock()
 			if lastSeq > part.lastStagedPartSeq {
 				part.lastStagedPartSeq = lastSeq
 			}
-			part.mu.Unlock()
+			part.Mu.Unlock()
 
 			g.enqueueApplyEntry(queueGroupApplyEntry{
 				lsn:          id.LSN,
@@ -887,9 +887,9 @@ func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGrou
 	}
 
 	curMeta := part.poolMeta()
-	part.mu.RLock()
+	part.Mu.RLock()
 	recovering := part.recovering
-	part.mu.RUnlock()
+	part.Mu.RUnlock()
 
 	if curMeta.State == pebblepool.StateDeleted ||
 		(curMeta.OwnershipEpoch > uint64(ent.env.OwnershipEpoch) && !(recovering && uint64(ent.lastPartSeq) <= curMeta.AppliedPartitionSeq)) {
@@ -970,12 +970,12 @@ func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGrou
 	}
 	part.outboxMu.Unlock()
 
-	part.mu.Lock()
+	part.Mu.Lock()
 	if ent.lastPartSeq > part.appliedPartSeq {
 		part.appliedPartSeq = ent.lastPartSeq
 	}
-	if ent.lastPartSeq > part.committedSeq {
-		part.committedSeq = ent.lastPartSeq
+	if ent.lastPartSeq > part.CommittedSeq {
+		part.CommittedSeq = ent.lastPartSeq
 	}
 	if len(batch.queueBytes) > 0 && ent.lastPartSeq > part.qv2SeqFloor {
 		part.qv2SeqFloor = ent.lastPartSeq
@@ -984,7 +984,7 @@ func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGrou
 		part.recovering = false
 	}
 	needBaseCkpt := part.partFS != nil && part.ckptGroupLSN == 0 && ent.lsn > 1
-	part.mu.Unlock()
+	part.Mu.Unlock()
 	if needBaseCkpt {
 		baseLSN := ent.lsn - 1
 		written, err := part.writeCkptMeta(baseLSN, 0, 0, true, false)
@@ -992,11 +992,11 @@ func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGrou
 			return err
 		}
 		if written {
-			part.mu.Lock()
+			part.Mu.Lock()
 			if part.ckptGroupLSN == 0 {
 				part.ckptGroupLSN = baseLSN
 			}
-			part.mu.Unlock()
+			part.Mu.Unlock()
 		}
 	}
 	part.noteUncheckpointedGroupLSN(ent.lsn)

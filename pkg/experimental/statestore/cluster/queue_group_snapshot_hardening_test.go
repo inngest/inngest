@@ -289,8 +289,8 @@ func TestQueueGroupSyncPartitionsFromTableNeedsCatchupGuard(t *testing.T) {
 	}, true)
 	require.NoError(t, g.SyncPartitionsFromTable(explicitTbl))
 	require.Empty(t, g.sortedPartitionsSnapshot(), "SyncPartitionsFromTable(explicit) must not create partitions while NeedsCatchup")
-	require.Zero(t, g.cpKnownEpochFor(11))
-	require.Zero(t, g.cpActivatedEpochFor(11))
+	require.Zero(t, g.meta.CPKnownEpochFor(11))
+	require.Zero(t, g.meta.CPActivatedEpochFor(11))
 
 	// Legacy table without PartitionRows must also be a no-op while NeedsCatchup == true.
 	legacyTbl := makeQueueGroupTestTable(groupID, "q-a15", []string{"q-a15"}, nil, true)
@@ -1754,13 +1754,13 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 
 			oldPart := dst.group.partition(partID)
 			require.NotNil(t, oldPart)
-			oldPart.mu.RLock()
-			wantEpoch := oldPart.localEpoch
-			wantSnapSeq := oldPart.snapSeq
-			wantGen := oldPart.stagingTargetGen
-			wantSnapDigest := oldPart.snapDigest
-			wantColdDigest := oldPart.coldLogDigest
-			oldPart.mu.RUnlock()
+			oldPart.Mu.RLock()
+			wantEpoch := oldPart.LocalEpoch
+			wantSnapSeq := oldPart.SnapSeq
+			wantGen := oldPart.StagingTargetGen
+			wantSnapDigest := oldPart.SnapDigest
+			wantColdDigest := oldPart.ColdLogDigest
+			oldPart.Mu.RUnlock()
 			require.Equal(t, epoch, wantEpoch)
 			require.Equal(t, uint64(1), wantGen)
 			requireRawPebbleColdBijection(t, oldPart)
@@ -1801,13 +1801,13 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 			require.NoError(t, dst.group.rt.UnhealthyError())
 			restored := dst.group.partition(partID)
 			require.NotNil(t, restored, "oldPart must remain mounted after rollback, not vanish")
-			restored.mu.RLock()
-			require.Equal(t, wantEpoch, restored.localEpoch)
-			require.Equal(t, wantSnapSeq, restored.snapSeq)
-			require.Equal(t, wantGen, restored.stagingTargetGen)
-			require.Equal(t, wantSnapDigest, restored.snapDigest)
-			require.Equal(t, wantColdDigest, restored.coldLogDigest)
-			restored.mu.RUnlock()
+			restored.Mu.RLock()
+			require.Equal(t, wantEpoch, restored.LocalEpoch)
+			require.Equal(t, wantSnapSeq, restored.SnapSeq)
+			require.Equal(t, wantGen, restored.StagingTargetGen)
+			require.Equal(t, wantSnapDigest, restored.SnapDigest)
+			require.Equal(t, wantColdDigest, restored.ColdLogDigest)
+			restored.Mu.RUnlock()
 
 			// Verify raw Pebble bijection & physical coldlog payload readability of gen-1!
 			stats := requireRawPebbleColdBijection(t, restored)
@@ -2033,19 +2033,19 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 
 		// Deterministic ordering 2: openingParts[partID] > 0 prevents
 		// finalizeDeferredReclaimedColdLog(removePart=true) from removing part-P!
-		node.group.mu.Lock()
+		node.group.meta.Mu.Lock()
 		if node.group.openingParts == nil {
 			node.group.openingParts = make(map[partition.PartitionID]int)
 		}
 		node.group.openingParts[partID]++
-		node.group.mu.Unlock()
+		node.group.meta.Mu.Unlock()
 		node.group.finalizeDeferredReclaimedColdLog(qGroupDeferredColdLogClose{
 			partID:     partID,
 			removePart: true,
 		})
-		node.group.mu.Lock()
+		node.group.meta.Mu.Lock()
 		node.group.decOpeningPartLocked(partID)
-		node.group.mu.Unlock()
+		node.group.meta.Mu.Unlock()
 		_, statErr = os.Stat(staleDir)
 		require.NoError(t, statErr)
 
@@ -2823,9 +2823,9 @@ func TestQueueGroupSnapshotAndA15SecondPassReAuditFixes(t *testing.T) {
 			appliedPartSeq: 99,
 		}
 		rolledBack.closeHandles()
-		dst.group.mu.Lock()
-		delete(dst.group.partitions, partID)
-		dst.group.mu.Unlock()
+		dst.group.meta.Mu.Lock()
+		delete(dst.group.meta.Partitions, partID)
+		dst.group.meta.Mu.Unlock()
 		_, mismatchErr := dst.group.reopenPartitionAfterRollback(ctx, partID, savedTooHigh, nil, nil)
 		require.Error(t, mismatchErr)
 		require.Contains(t, mismatchErr.Error(), "applied seq")
@@ -2876,12 +2876,12 @@ func TestQueueGroupSnapshotAndA15SecondPassReAuditFixes(t *testing.T) {
 		// Ordering 1: openingParts[partID] > 0 causes StagePartitionSnapshotChunk
 		// to fail closed with ErrNeedCatchup without aborting the install buffer,
 		// so retrying immediately once openingParts clears succeeds cleanly.
-		dst.group.mu.Lock()
+		dst.group.meta.Mu.Lock()
 		if dst.group.openingParts == nil {
 			dst.group.openingParts = make(map[partition.PartitionID]int)
 		}
 		dst.group.openingParts[partID]++
-		dst.group.mu.Unlock()
+		dst.group.meta.Mu.Unlock()
 
 		_, err = dst.group.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
 			PartitionID:   partID,
@@ -2894,9 +2894,9 @@ func TestQueueGroupSnapshotAndA15SecondPassReAuditFixes(t *testing.T) {
 		})
 		require.ErrorIs(t, err, ErrNeedCatchup)
 
-		dst.group.mu.Lock()
+		dst.group.meta.Mu.Lock()
 		dst.group.decOpeningPartLocked(partID)
-		dst.group.mu.Unlock()
+		dst.group.meta.Mu.Unlock()
 
 		// Ordering 2: Pause StagePartitionSnapshotChunk right after swapStagedPartColdLogFS
 		// (inside beforePartImportFinishHook) and launch SyncPartitionsFromTable +

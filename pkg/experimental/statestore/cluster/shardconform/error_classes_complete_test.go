@@ -60,6 +60,7 @@ var engineErrorPackages = []string{
 	"cluster",
 	"cluster/topology",
 	"cluster/wire",
+	"cluster/partgroup",
 }
 
 // classifiedEngineErrors maps "<relative-pkg>.<ErrName>" to its error class.

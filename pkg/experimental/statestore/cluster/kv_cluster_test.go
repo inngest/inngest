@@ -2577,8 +2577,8 @@ func TestKVClusterStalledShardBulkIsolation(t *testing.T) {
 
 	// Block replication of one write to keyA so keyA has an uncommitted overlay
 	// record, causing KVGet(keyA) handlers to stall in WaitCommitted.
-	origHook := kvA.getReplicationHook()
-	origWaiter := kvA.getReadCommitWaiter()
+	origHook := kvA.GetReplicationHook()
+	origWaiter := kvA.GetReadCommitWaiter()
 	writeStaged := make(chan struct{})
 	var stageOnce sync.Once
 	unblockCh := make(chan struct{})

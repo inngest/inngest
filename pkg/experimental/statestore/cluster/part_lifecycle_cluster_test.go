@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/partgroup"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -47,10 +48,10 @@ func TestSeam60aRegression_KVGroupSameEpochReplayNoDowngrade(t *testing.T) {
 		name string
 		op   partControlOp
 	}{
-		{"Unfreeze_1_to_2", partControlOp{op: partOpUnfreeze, expectedEpoch: 1, newEpoch: 2}},
-		{"Activate_2", partControlOp{op: partOpActivate, epoch: 2, expectedSeq: 0}},
-		{"Init_2", partControlOp{op: partOpInit, epoch: 2}},
-		{"SnapInstall_2", partControlOp{op: partOpSnapInstall, snapEpoch: 2, snapSeq: 0}},
+		{"Unfreeze_1_to_2", partControlOp{Op: partOpUnfreeze, ExpectedEpoch: 1, NewEpoch: 2}},
+		{"Activate_2", partControlOp{Op: partOpActivate, Epoch: 2, ExpectedSeq: 0}},
+		{"Init_2", partControlOp{Op: partOpInit, Epoch: 2}},
+		{"SnapInstall_2", partControlOp{Op: partOpSnapInstall, SnapEpoch: 2, SnapSeq: 0}},
 	}
 	for _, tc := range sameEpochOps {
 		t.Run(tc.name+"_against_StateFrozen", func(t *testing.T) {
@@ -59,7 +60,7 @@ func TestSeam60aRegression_KVGroupSameEpochReplayNoDowngrade(t *testing.T) {
 
 			// Even if applyControlEntryToEngine is invoked directly (e.g. deferred
 			// apply race), StateFrozen MUST NOT be downgraded in memory or Pebble!
-			lsn := g.appliedGroupLSN.Load() + 1
+			lsn := g.AppliedGroupLSN.Load() + 1
 			err := g.applyControlEntryToEngine(kvGroupApplyEntry{
 				lsn:       lsn,
 				partID:    partID,
@@ -80,10 +81,10 @@ func TestSeam60aRegression_KVGroupSameEpochReplayNoDowngrade(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pebblepool.StateActive, p.rawEng.Meta().State)
 
-	snapAt3 := partControlOp{op: partOpSnapInstall, snapEpoch: 3, snapSeq: 0}
+	snapAt3 := partControlOp{Op: partOpSnapInstall, SnapEpoch: 3, SnapSeq: 0}
 	require.True(t, g.isStaleControlRecord(partID, snapAt3))
 	err = g.applyControlEntryToEngine(kvGroupApplyEntry{
-		lsn:       g.appliedGroupLSN.Load() + 1,
+		lsn:       g.AppliedGroupLSN.Load() + 1,
 		partID:    partID,
 		isControl: true,
 		ctrl:      snapAt3,
@@ -125,27 +126,27 @@ func TestSeam60aRegression_KVGroupOpInitRespectsReclaimedAndHigherEpoch(t *testi
 
 	p := g.partition(partID)
 	require.NotNil(t, p)
-	p.mu.RLock()
-	require.True(t, p.reclaimed)
-	p.mu.RUnlock()
+	p.Mu.RLock()
+	require.True(t, p.Reclaimed)
+	p.Mu.RUnlock()
 
-	g.clearCPActivatedEpoch(partID)
+	g.meta.ClearCPActivatedEpoch(partID)
 
 	// Replaying stale partOpInit(epoch=1) into applyControlToMemory MUST be a no-op.
-	g.controlApplyMu.Lock()
+	g.meta.ControlApplyMu.Lock()
 	g.applyControlToMemory(kvGroupApplyEntry{
 		lsn:       g.rt.CommittedLSN() + 1,
 		partID:    partID,
 		isControl: true,
-		ctrl:      partControlOp{op: partOpInit, epoch: 1},
+		ctrl:      partControlOp{Op: partOpInit, Epoch: 1},
 	})
-	g.controlApplyMu.Unlock()
+	g.meta.ControlApplyMu.Unlock()
 
-	p.mu.RLock()
-	require.True(t, p.reclaimed, "stale OpInit(1) must not resurrect reclaimed partition")
-	require.False(t, p.active, "stale OpInit(1) must not activate reclaimed partition")
-	p.mu.RUnlock()
-	require.Equal(t, partition.OwnershipEpoch(0), g.cpActivatedEpochFor(partID),
+	p.Mu.RLock()
+	require.True(t, p.Reclaimed, "stale OpInit(1) must not resurrect reclaimed partition")
+	require.False(t, p.Active, "stale OpInit(1) must not activate reclaimed partition")
+	p.Mu.RUnlock()
+	require.Equal(t, partition.OwnershipEpoch(0), g.meta.CPActivatedEpochFor(partID),
 		"stale OpInit(1) must not pollute cpActivatedEpochs")
 }
 
@@ -185,7 +186,7 @@ func TestSeam60aRegression_KVGroupUnfreezeReclaimTailAndMixedTable(t *testing.T)
 
 		part := g.partition(partID)
 		require.NotNil(t, part)
-		require.NoError(t, part.beginWrite(1))
+		require.NoError(t, part.BeginWrite(1))
 
 		reclaimDone := make(chan error, 1)
 		go func() {
@@ -210,7 +211,7 @@ func TestSeam60aRegression_KVGroupUnfreezeReclaimTailAndMixedTable(t *testing.T)
 		}
 
 		// Finish the in-flight writer; ReclaimPartition must now complete cleanly.
-		part.endWrite()
+		part.EndWrite()
 		select {
 		case err := <-reclaimDone:
 			require.NoError(t, err)
@@ -340,18 +341,18 @@ func TestSeam60aRegression_QueueGroupReclaimWhenAlreadyReclaimedUnderDeferApply(
 
 	part := qg.partition(partID)
 	require.NotNil(t, part)
-	part.mu.RLock()
-	require.True(t, part.reclaimed)
-	part.mu.RUnlock()
-	require.Equal(t, partition.OwnershipEpoch(2), qg.reclaimedBelowFor(partID))
+	part.Mu.RLock()
+	require.True(t, part.Reclaimed)
+	part.Mu.RUnlock()
+	require.Equal(t, partition.OwnershipEpoch(2), qg.meta.ReclaimedBelowFor(partID))
 
 	// Register a stagingTargetGen=5 and a stale epoch-2 staging buffer.
 	qg.advanceStagingGen(partID, part, 5, false)
-	staleKey := partSnapInstallKey{partID: partID, snapID: 99}
+	staleKey := partSnapInstallKey{PartID: partID, SnapID: 99}
 	staleBuf := &qPartSnapInstallBuffer{
-		partSnapInstallBase: partSnapInstallBase{
-			epoch:     2,
-			targetGen: 5,
+		SnapInstallBase: partSnapInstallBase{
+			Epoch:     2,
+			TargetGen: 5,
 		},
 		partID: partID,
 	}
@@ -375,7 +376,7 @@ func TestSeam60aRegression_QueueGroupReclaimWhenAlreadyReclaimedUnderDeferApply(
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Reclaimed)
-	require.Equal(t, partition.OwnershipEpoch(3), qg.reclaimedBelowFor(partID))
+	require.Equal(t, partition.OwnershipEpoch(3), qg.meta.ReclaimedBelowFor(partID))
 
 	_, installs, _ := qg.partMig.Counts()
 	require.Zero(t, installs, "epoch-2 staging buffer must be cleared by ReclaimBelowEpoch=3")
@@ -387,11 +388,11 @@ func TestSeam60aRegression_QueueGroupReclaimWhenAlreadyReclaimedUnderDeferApply(
 			return nil
 		}
 		env, derr := partition.DecodeEnvelope(rec.Payload, true)
-		if derr != nil || env.PartitionID != partID || !isPartControlPayload(env.Payload) {
+		if derr != nil || env.PartitionID != partID || !partgroup.IsControlPayload(env.Payload) {
 			return nil
 		}
-		ctrl, cerr := decodePartControlPayload(env.Payload)
-		if cerr == nil && ctrl.op == partOpReclaim && ctrl.reclaimBelowEpoch == 3 {
+		ctrl, cerr := partgroup.DecodeControlPayload(env.Payload)
+		if cerr == nil && ctrl.Op == partOpReclaim && ctrl.ReclaimBelowEpoch == 3 {
 			foundReclaim3 = true
 		}
 		return nil
@@ -433,7 +434,7 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 			release := make(chan struct{})
 			g.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
 						close(entered)
 						<-release
 						return context.DeadlineExceeded
@@ -461,13 +462,13 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 
 			part := g.partition(partID)
 			require.NotNil(t, part)
-			part.mu.RLock()
+			part.Mu.RLock()
 			if opKind == "Freeze" {
-				require.True(t, part.freezeInProgress, "expected freezeInProgress=true while blocked in hook")
+				require.True(t, part.FreezeInProgress, "expected freezeInProgress=true while blocked in hook")
 			} else {
-				require.True(t, part.reclaimInProgress, "expected reclaimInProgress=true while blocked in hook")
+				require.True(t, part.ReclaimInProgress, "expected reclaimInProgress=true while blocked in hook")
 			}
-			part.mu.RUnlock()
+			part.Mu.RUnlock()
 
 			// Fence + TruncateWAL discards the uncommitted Freeze/Reclaim record
 			// WHILE *InProgress is still true!
@@ -491,14 +492,14 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 			_, err = g.AppendTermBarrier(2)
 			require.NoError(t, err)
 
-			part.mu.RLock()
-			require.False(t, part.freezeFencing, "freezeFencing must be cleared after TruncateWAL")
-			require.False(t, part.freezeFenceLatched, "freezeFenceLatched must be cleared after TruncateWAL")
-			require.False(t, part.freezeInProgress, "freezeInProgress must be false")
-			require.False(t, part.reclaimFencing, "reclaimFencing must be cleared after TruncateWAL")
-			require.False(t, part.reclaimFenceLatched, "reclaimFenceLatched must be cleared after TruncateWAL")
-			require.False(t, part.reclaimInProgress, "reclaimInProgress must be false")
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.False(t, part.FreezeFencing, "freezeFencing must be cleared after TruncateWAL")
+			require.False(t, part.FreezeFenceLatched, "freezeFenceLatched must be cleared after TruncateWAL")
+			require.False(t, part.FreezeInProgress, "freezeInProgress must be false")
+			require.False(t, part.ReclaimFencing, "reclaimFencing must be cleared after TruncateWAL")
+			require.False(t, part.ReclaimFenceLatched, "reclaimFenceLatched must be cleared after TruncateWAL")
+			require.False(t, part.ReclaimInProgress, "reclaimInProgress must be false")
+			part.Mu.RUnlock()
 
 			_, _, err = g.PartitionForAccess(partID, 1, true)
 			require.NoError(t, err, "KVGroup partition must remain writable after aborted %s + TruncateWAL", opKind)
@@ -530,7 +531,7 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 			release := make(chan struct{})
 			qg.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
 						close(entered)
 						<-release
 						return context.DeadlineExceeded
@@ -558,13 +559,13 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 
 			part := qg.partition(partID)
 			require.NotNil(t, part)
-			part.mu.RLock()
+			part.Mu.RLock()
 			if opKind == "Freeze" {
-				require.True(t, part.freezeInProgress)
+				require.True(t, part.FreezeInProgress)
 			} else {
-				require.True(t, part.reclaimInProgress)
+				require.True(t, part.ReclaimInProgress)
 			}
-			part.mu.RUnlock()
+			part.Mu.RUnlock()
 
 			_, _, _, err = qg.Fence()
 			require.NoError(t, err)
@@ -584,14 +585,14 @@ func TestSeam60aRegression_TruncateWhileFreezeOrReclaimInProgressDoesNotBrick(t 
 			_, err = qg.AppendTermBarrier(2)
 			require.NoError(t, err)
 
-			part.mu.RLock()
-			require.False(t, part.freezeFencing)
-			require.False(t, part.freezeFenceLatched)
-			require.False(t, part.freezeInProgress)
-			require.False(t, part.reclaimFencing)
-			require.False(t, part.reclaimFenceLatched)
-			require.False(t, part.reclaimInProgress)
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.False(t, part.FreezeFencing)
+			require.False(t, part.FreezeFenceLatched)
+			require.False(t, part.FreezeInProgress)
+			require.False(t, part.ReclaimFencing)
+			require.False(t, part.ReclaimFenceLatched)
+			require.False(t, part.ReclaimInProgress)
+			part.Mu.RUnlock()
 
 			_, _, err = qg.PartitionForAccess(partID, 1, true)
 			require.NoError(t, err, "QueueGroup partition must remain writable after aborted %s + TruncateWAL", opKind)
@@ -621,24 +622,24 @@ func TestSeam60aRegression_QueueGroupResetClearsLatchedFreezeAndReclaimFencing(t
 
 	part := qg.partition(partID)
 	require.NotNil(t, part)
-	part.mu.Lock()
-	part.freezeFencing = true
-	part.freezeFenceLatched = true
-	part.reclaimFencing = true
-	part.reclaimFenceLatched = true
-	part.mu.Unlock()
+	part.Mu.Lock()
+	part.FreezeFencing = true
+	part.FreezeFenceLatched = true
+	part.ReclaimFencing = true
+	part.ReclaimFenceLatched = true
+	part.Mu.Unlock()
 
 	_, _, err = qg.PartitionForAccess(partID, 1, true)
 	require.Error(t, err)
 
-	(&queueGroupStaging{group: qg}).Reset(qg.appliedGroupLSN.Load())
+	(&queueGroupStaging{group: qg}).Reset(qg.AppliedGroupLSN.Load())
 
-	part.mu.RLock()
-	require.False(t, part.freezeFencing)
-	require.False(t, part.freezeFenceLatched)
-	require.False(t, part.reclaimFencing)
-	require.False(t, part.reclaimFenceLatched)
-	part.mu.RUnlock()
+	part.Mu.RLock()
+	require.False(t, part.FreezeFencing)
+	require.False(t, part.FreezeFenceLatched)
+	require.False(t, part.ReclaimFencing)
+	require.False(t, part.ReclaimFenceLatched)
+	part.Mu.RUnlock()
 
 	_, _, err = qg.PartitionForAccess(partID, 1, true)
 	require.NoError(t, err)
@@ -676,12 +677,12 @@ func TestSeam60aRegression_CommittedNoOpFreezeAndReclaimDoNotBrickNewEpoch(t *te
 			// as a no-op.
 			g.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
-						part.applyControlToMemory(partControlOp{op: partOpInit, epoch: 2}, g.appliedGroupLSN.Load(), 0, 2)
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
+						part.ApplyControlToMemory(partControlOp{Op: partOpInit, Epoch: 2}, g.AppliedGroupLSN.Load(), 0, 2)
 						meta := part.rawEng.Meta()
 						meta.OwnershipEpoch = 2
 						meta.State = pebblepool.StateActive
-						_ = part.rawEng.ApplyControlMeta(meta, g.appliedGroupLSN.Load())
+						_ = part.rawEng.ApplyControlMeta(meta, g.AppliedGroupLSN.Load())
 						g.MarkCPActivated(partID, 2)
 					}
 				}
@@ -701,13 +702,13 @@ func TestSeam60aRegression_CommittedNoOpFreezeAndReclaimDoNotBrickNewEpoch(t *te
 			g.rt.ResumeApply()
 			require.NoError(t, g.FlushPendingReplicatedContext(ctx))
 
-			part.mu.RLock()
-			require.Equal(t, partition.OwnershipEpoch(2), part.localEpoch)
-			require.False(t, part.freezeFencing)
-			require.False(t, part.freezeFenceLatched)
-			require.False(t, part.reclaimFencing)
-			require.False(t, part.reclaimFenceLatched)
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.Equal(t, partition.OwnershipEpoch(2), part.LocalEpoch)
+			require.False(t, part.FreezeFencing)
+			require.False(t, part.FreezeFenceLatched)
+			require.False(t, part.ReclaimFencing)
+			require.False(t, part.ReclaimFenceLatched)
+			part.Mu.RUnlock()
 
 			_, _, err = g.PartitionForAccess(partID, 2, true)
 			require.NoError(t, err, "KVGroup epoch 2 must not be bricked by committed no-op %s", opKind)
@@ -737,12 +738,12 @@ func TestSeam60aRegression_CommittedNoOpFreezeAndReclaimDoNotBrickNewEpoch(t *te
 
 			qg.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
-						part.applyControlToMemory(partControlOp{op: partOpInit, epoch: 2}, qg.appliedGroupLSN.Load(), 0, 2)
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
+						part.ApplyControlToMemory(partControlOp{Op: partOpInit, Epoch: 2}, qg.AppliedGroupLSN.Load(), 0, 2)
 						meta := part.poolMeta()
 						meta.OwnershipEpoch = 2
 						meta.State = pebblepool.StateActive
-						_ = part.applyPoolMeta(meta, qg.appliedGroupLSN.Load())
+						_ = part.applyPoolMeta(meta, qg.AppliedGroupLSN.Load())
 						if part.qv2 != nil {
 							_ = part.qv2.SetOwnershipEpoch(2)
 						}
@@ -765,13 +766,13 @@ func TestSeam60aRegression_CommittedNoOpFreezeAndReclaimDoNotBrickNewEpoch(t *te
 			qg.rt.ResumeApply()
 			require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
 
-			part.mu.RLock()
-			require.Equal(t, partition.OwnershipEpoch(2), part.localEpoch)
-			require.False(t, part.freezeFencing)
-			require.False(t, part.freezeFenceLatched)
-			require.False(t, part.reclaimFencing)
-			require.False(t, part.reclaimFenceLatched)
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.Equal(t, partition.OwnershipEpoch(2), part.LocalEpoch)
+			require.False(t, part.FreezeFencing)
+			require.False(t, part.FreezeFenceLatched)
+			require.False(t, part.ReclaimFencing)
+			require.False(t, part.ReclaimFenceLatched)
+			part.Mu.RUnlock()
 
 			_, _, err = qg.PartitionForAccess(partID, 2, true)
 			require.NoError(t, err, "QueueGroup epoch 2 must not be bricked by committed no-op %s", opKind)
@@ -800,16 +801,16 @@ func TestSeam60aRegression_StaleSnapInstallWithNonZeroDigestSkipsCleanly(t *test
 		require.Equal(t, pebblepool.StateActive, p.rawEng.Meta().State)
 
 		for _, ep := range []partition.OwnershipEpoch{1, 2} {
-			lsn := g.appliedGroupLSN.Load() + 1
+			lsn := g.AppliedGroupLSN.Load() + 1
 			err := g.applyControlEntryToEngine(kvGroupApplyEntry{
 				lsn:       lsn,
 				partID:    partID,
 				isControl: true,
 				ctrl: partControlOp{
-					op:         partOpSnapInstall,
-					snapEpoch:  ep,
-					snapSeq:    7,
-					snapDigest: 0xdeadbeef,
+					Op:         partOpSnapInstall,
+					SnapEpoch:  ep,
+					SnapSeq:    7,
+					SnapDigest: 0xdeadbeef,
 				},
 			})
 			require.NoError(t, err, "stale KV partOpSnapInstall(ep=%d) must not fail with ErrNeedsCatchup", ep)
@@ -822,10 +823,10 @@ func TestSeam60aRegression_StaleSnapInstallWithNonZeroDigestSkipsCleanly(t *test
 		_, err = g.ReclaimPartition(ctx, PartReclaimReq{PartitionID: partID, ReclaimBelowEpoch: 3})
 		require.NoError(t, err)
 		err = g.applyControlEntryToEngine(kvGroupApplyEntry{
-			lsn:       g.appliedGroupLSN.Load() + 1,
+			lsn:       g.AppliedGroupLSN.Load() + 1,
 			partID:    partID,
 			isControl: true,
-			ctrl:      partControlOp{op: partOpActivate, epoch: 1, expectedSeq: 9},
+			ctrl:      partControlOp{Op: partOpActivate, Epoch: 1, ExpectedSeq: 9},
 		})
 		require.NoError(t, err, "stale KV partOpActivate(ep=1, expectedSeq=9) after reclaim must not fail with ErrNeedsCatchup")
 	})
@@ -848,17 +849,17 @@ func TestSeam60aRegression_StaleSnapInstallWithNonZeroDigestSkipsCleanly(t *test
 		require.Equal(t, pebblepool.StateActive, p.poolMeta().State)
 
 		for _, ep := range []partition.OwnershipEpoch{1, 2} {
-			lsn := qg.appliedGroupLSN.Load() + 1
+			lsn := qg.AppliedGroupLSN.Load() + 1
 			err := qg.applyControlEntryToEngine(queueGroupApplyEntry{
 				lsn:    lsn,
 				partID: partID,
 				kind:   qApplyKindControl,
 				ctrl: partControlOp{
-					op:            partOpSnapInstall,
-					snapEpoch:     ep,
-					snapSeq:       7,
-					snapDigest:    0xdeadbeef,
-					coldLogDigest: 0xcafebabe,
+					Op:            partOpSnapInstall,
+					SnapEpoch:     ep,
+					SnapSeq:       7,
+					SnapDigest:    0xdeadbeef,
+					ColdLogDigest: 0xcafebabe,
 				},
 			})
 			require.NoError(t, err, "stale Queue partOpSnapInstall(ep=%d) must not fail with ErrNeedsCatchup", ep)
@@ -871,10 +872,10 @@ func TestSeam60aRegression_StaleSnapInstallWithNonZeroDigestSkipsCleanly(t *test
 		_, err = qg.ReclaimPartition(ctx, PartReclaimReq{PartitionID: partID, ReclaimBelowEpoch: 3})
 		require.NoError(t, err)
 		err = qg.applyControlEntryToEngine(queueGroupApplyEntry{
-			lsn:    qg.appliedGroupLSN.Load() + 1,
+			lsn:    qg.AppliedGroupLSN.Load() + 1,
 			partID: partID,
 			kind:   qApplyKindControl,
-			ctrl:   partControlOp{op: partOpActivate, epoch: 1, expectedSeq: 9},
+			ctrl:   partControlOp{Op: partOpActivate, Epoch: 1, ExpectedSeq: 9},
 		})
 		require.NoError(t, err, "stale Queue partOpActivate(ep=1, expectedSeq=9) after reclaim must not fail with ErrNeedsCatchup")
 	})
@@ -897,8 +898,8 @@ func TestSeam60aRegression_ReclaimFencingRejectsTailAndSnapshotOps(t *testing.T)
 
 		part := g.partition(partID)
 		require.NotNil(t, part)
-		require.False(t, part.beginReclaim())
-		defer part.rollbackReclaim(false, 2)
+		require.False(t, part.BeginReclaim())
+		defer part.RollbackReclaim(false, 2)
 
 		_, err = g.InstallPartitionTail(ctx, PartTailInstallReq{
 			PartitionID:   partID,
@@ -935,8 +936,8 @@ func TestSeam60aRegression_ReclaimFencingRejectsTailAndSnapshotOps(t *testing.T)
 
 		part := qg.partition(partID)
 		require.NotNil(t, part)
-		require.False(t, part.beginReclaim())
-		defer part.rollbackReclaim(false, 2)
+		require.False(t, part.BeginReclaim())
+		defer part.RollbackReclaim(false, 2)
 
 		_, err = qg.InstallPartitionTail(ctx, PartTailInstallReq{
 			PartitionID:   partID,
@@ -995,7 +996,7 @@ func TestSeam60aRegression_FenceWakeThenTruncateBeforeRollbackDoesNotBrick(t *te
 			releaseHook := make(chan struct{})
 			g.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
 						close(enteredHook)
 						<-releaseHook
 						return context.DeadlineExceeded
@@ -1064,14 +1065,14 @@ func TestSeam60aRegression_FenceWakeThenTruncateBeforeRollbackDoesNotBrick(t *te
 
 			part := g.partition(partID)
 			require.NotNil(t, part)
-			part.mu.RLock()
-			require.False(t, part.freezeFencing)
-			require.False(t, part.freezeFenceLatched)
-			require.False(t, part.freezeInProgress)
-			require.False(t, part.reclaimFencing)
-			require.False(t, part.reclaimFenceLatched)
-			require.False(t, part.reclaimInProgress)
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.False(t, part.FreezeFencing)
+			require.False(t, part.FreezeFenceLatched)
+			require.False(t, part.FreezeInProgress)
+			require.False(t, part.ReclaimFencing)
+			require.False(t, part.ReclaimFenceLatched)
+			require.False(t, part.ReclaimInProgress)
+			part.Mu.RUnlock()
 
 			_, _, err = g.PartitionForAccess(partID, 1, true)
 			require.NoError(t, err, "KVGroup partition must remain writable after F2<T2<T3<F3 %s", opKind)
@@ -1103,7 +1104,7 @@ func TestSeam60aRegression_FenceWakeThenTruncateBeforeRollbackDoesNotBrick(t *te
 			releaseHook := make(chan struct{})
 			qg.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
 				if rec.Type == wal.RecPartitionBatch {
-					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && isPartControlPayload(env.Payload) {
+					if env, derr := partition.DecodeEnvelope(rec.Payload, true); derr == nil && env.PartitionID == partID && partgroup.IsControlPayload(env.Payload) {
 						close(enteredHook)
 						<-releaseHook
 						return context.DeadlineExceeded
@@ -1166,14 +1167,14 @@ func TestSeam60aRegression_FenceWakeThenTruncateBeforeRollbackDoesNotBrick(t *te
 
 			part := qg.partition(partID)
 			require.NotNil(t, part)
-			part.mu.RLock()
-			require.False(t, part.freezeFencing)
-			require.False(t, part.freezeFenceLatched)
-			require.False(t, part.freezeInProgress)
-			require.False(t, part.reclaimFencing)
-			require.False(t, part.reclaimFenceLatched)
-			require.False(t, part.reclaimInProgress)
-			part.mu.RUnlock()
+			part.Mu.RLock()
+			require.False(t, part.FreezeFencing)
+			require.False(t, part.FreezeFenceLatched)
+			require.False(t, part.FreezeInProgress)
+			require.False(t, part.ReclaimFencing)
+			require.False(t, part.ReclaimFenceLatched)
+			require.False(t, part.ReclaimInProgress)
+			part.Mu.RUnlock()
 
 			_, _, err = qg.PartitionForAccess(partID, 1, true)
 			require.NoError(t, err, "QueueGroup partition must remain writable after F2<T2<T3<F3 %s", opKind)

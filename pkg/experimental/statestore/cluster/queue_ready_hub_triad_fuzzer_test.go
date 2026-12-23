@@ -2131,7 +2131,7 @@ func (d *triadFuzzDriver) assertParkedAndReadyHubInvariants(qg *QueueGroup, step
 	var totalParked int64
 	for _, pid := range d.partIDs {
 		part := qg.partition(pid)
-		if part == nil || part.retired.Load() || part.qv2 == nil {
+		if part == nil || part.Retired.Load() || part.qv2 == nil {
 			continue
 		}
 		snap := part.qv2.ParkedPointersSnapshot()

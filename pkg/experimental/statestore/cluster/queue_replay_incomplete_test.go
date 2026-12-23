@@ -91,7 +91,7 @@ func TestQueueGroupSingleCutCrashRecoveryAndEarlyCheckpoint(t *testing.T) {
 	rt := node.group.Runtime()
 	require.NoError(t, node.group.ReclaimWALContext(ctx))
 	require.NoError(t, rt.UnhealthyError())
-	require.Equal(t, node.group.appliedGroupLSN.Load(), rt.CheckpointLSN())
+	require.Equal(t, node.group.AppliedGroupLSN.Load(), rt.CheckpointLSN())
 	require.Equal(t, 0, p.qv2.PendingCutSize())
 	require.Equal(t, uint64(p.qv2.CheckpointSeq()), p.coldStore.AppliedCutSeq())
 

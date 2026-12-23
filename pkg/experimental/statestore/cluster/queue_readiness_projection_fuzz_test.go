@@ -113,8 +113,8 @@ func openProjectionTestQueueGroup(
 	}
 	epoch := partition.OwnershipEpoch(1)
 	for _, pid := range partIDs {
-		qg.recordCPKnownEpoch(pid, epoch)
-		qg.recordCPActivatedEpoch(pid, epoch)
+		qg.meta.RecordCPKnownEpoch(pid, epoch)
+		qg.meta.RecordCPActivatedEpoch(pid, epoch)
 		_, err = qg.ensurePartition(ctx, pid, epoch, true, epoch)
 		require.NoError(t, err)
 	}
@@ -309,7 +309,7 @@ func runQueueGroupReadinessProjectionSeed(t *testing.T, seed uint64, steps int, 
 		anyAuthoritativeDue := false
 		for _, ps := range ptrs {
 			part := qg.partition(ps.partID)
-			if part == nil || part.retired.Load() || part.qv2 == nil || !part.isActiveForReady() {
+			if part == nil || part.Retired.Load() || part.qv2 == nil || !part.isActiveForReady() {
 				continue
 			}
 			ev, ok := part.qv2.PointerReadinessEvent(ps.ptr)
@@ -368,7 +368,7 @@ func runQueueGroupReadinessProjectionSeed(t *testing.T, seed uint64, steps int, 
 			nonParkDue := false
 			for _, ps := range ptrs {
 				part := qg.partition(ps.partID)
-				if part == nil || part.retired.Load() || part.qv2 == nil || !part.isActiveForReady() {
+				if part == nil || part.Retired.Load() || part.qv2 == nil || !part.isActiveForReady() {
 					continue
 				}
 				if ev, ok := part.qv2.PointerReadinessEvent(ps.ptr); ok && ev.Kind == stqueue.ReadyEventReady && !ev.AwaitingConfirm && ev.Count > 0 && ev.ProvisionalCount == 0 && ev.MinAtMS <= nowMS {

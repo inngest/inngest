@@ -1980,9 +1980,9 @@ func TestLiveKVPartitionMoveServeAfterAckReadsAndWrites(t *testing.T) {
 		if p == nil {
 			return false
 		}
-		p.mu.RLock()
-		synced := p.cpActivatedEpoch >= 2
-		p.mu.RUnlock()
+		p.Mu.RLock()
+		synced := p.CPActivatedEpoch >= 2
+		p.Mu.RUnlock()
 		return synced
 	})
 

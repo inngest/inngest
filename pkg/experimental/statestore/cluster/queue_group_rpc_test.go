@@ -1859,25 +1859,25 @@ func TestQueueGroupReadFencingSyncHubScopedAndSiblingBusy(t *testing.T) {
 	part1Obj := pri.partition(part1)
 	require.NotNil(t, part1Obj)
 	err = pri.withLinearizableRead(ctx, part1, ep1, func(p *queueGroupPartition) error {
-		p.mu.Lock()
-		p.freezeFencing = true
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.FreezeFencing = true
+		p.Mu.Unlock()
 		return stqueue.ErrNotFound
 	})
-	part1Obj.mu.Lock()
-	part1Obj.freezeFencing = false
-	part1Obj.mu.Unlock()
+	part1Obj.Mu.Lock()
+	part1Obj.FreezeFencing = false
+	part1Obj.Mu.Unlock()
 	require.ErrorIs(t, err, ErrPartFrozen, "mid-read freeze must take precedence over fn ErrNotFound")
 
 	err = pri.withLinearizableRead(ctx, part1, ep1, func(p *queueGroupPartition) error {
-		p.mu.Lock()
-		p.reclaimFencing = true
-		p.mu.Unlock()
+		p.Mu.Lock()
+		p.ReclaimFencing = true
+		p.Mu.Unlock()
 		return stqueue.ErrNotFound
 	})
-	part1Obj.mu.Lock()
-	part1Obj.reclaimFencing = false
-	part1Obj.mu.Unlock()
+	part1Obj.Mu.Lock()
+	part1Obj.ReclaimFencing = false
+	part1Obj.Mu.Unlock()
 	require.ErrorIs(t, err, ErrPartReclaimed, "mid-read reclaim must take precedence over fn ErrNotFound")
 
 	// Stale epoch (request ep1 when unfreeze bumps to ep2):
@@ -2015,11 +2015,11 @@ func TestQueueGroupGroupStatsIgnoresUnCPActivatedPartition(t *testing.T) {
 	// active=true, cpActivatedEpoch=0).
 	p2 := pri.partition(part2)
 	require.NotNil(t, p2)
-	p2.mu.Lock()
-	p2.localEpoch = 2
-	p2.active = true
-	p2.cpActivatedEpoch = 0
-	p2.mu.Unlock()
+	p2.Mu.Lock()
+	p2.LocalEpoch = 2
+	p2.Active = true
+	p2.CPActivatedEpoch = 0
+	p2.Mu.Unlock()
 
 	gsOrphanExcluded := pri.GroupStats()
 	require.Equal(t, st1.BacklogSize, gsOrphanExcluded.BacklogSize, "un-CP-activated partition must not double-count backlog")
@@ -2027,9 +2027,9 @@ func TestQueueGroupGroupStatsIgnoresUnCPActivatedPartition(t *testing.T) {
 	require.Equal(t, st1.InProgCount, gsOrphanExcluded.InProgCount, "un-CP-activated partition must not double-count in-prog items")
 
 	// Once CP confirms OwnerActivated at epoch 2, part2 is counted again.
-	p2.mu.Lock()
-	p2.cpActivatedEpoch = 2
-	p2.mu.Unlock()
+	p2.Mu.Lock()
+	p2.CPActivatedEpoch = 2
+	p2.Mu.Unlock()
 	gsRestored := pri.GroupStats()
 	require.Equal(t, st1.BacklogSize+st2.BacklogSize, gsRestored.BacklogSize)
 	require.Equal(t, st1.ColdItemCount+st2.ColdItemCount, gsRestored.ColdItemCount)

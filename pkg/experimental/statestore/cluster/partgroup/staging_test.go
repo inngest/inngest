@@ -1,4 +1,4 @@
-package cluster
+package partgroup
 
 import (
 	"context"
@@ -33,14 +33,14 @@ type testApplyQEntry struct {
 	ready        chan struct{}
 }
 
-func (e *testApplyQEntry) entryLSN() uint64                   { return e.lsn }
-func (e *testApplyQEntry) entryPartID() partition.PartitionID { return e.partID }
-func (e *testApplyQEntry) entryPayloadBytes() int32           { return e.payloadBytes }
-func (e *testApplyQEntry) entrySkip() bool                    { return e.skip }
-func (e *testApplyQEntry) setEntrySkip(v bool)                { e.skip = v }
-func (e *testApplyQEntry) entryControlOp() (byte, bool)       { return e.ctrlOp, e.isControl }
-func (e *testApplyQEntry) entryMemCommitted() bool            { return e.memCommitted }
-func (e *testApplyQEntry) setEntryMemCommitted(v bool)        { e.memCommitted = v }
+func (e *testApplyQEntry) EntryLSN() uint64                   { return e.lsn }
+func (e *testApplyQEntry) EntryPartID() partition.PartitionID { return e.partID }
+func (e *testApplyQEntry) EntryPayloadBytes() int32           { return e.payloadBytes }
+func (e *testApplyQEntry) EntrySkip() bool                    { return e.skip }
+func (e *testApplyQEntry) SetEntrySkip(v bool)                { e.skip = v }
+func (e *testApplyQEntry) EntryControlOp() (byte, bool)       { return e.ctrlOp, e.isControl }
+func (e *testApplyQEntry) EntryMemCommitted() bool            { return e.memCommitted }
+func (e *testApplyQEntry) SetEntryMemCommitted(v bool)        { e.memCommitted = v }
 
 func partApplyQFuzzEnvInt(name string, def int) int {
 	raw := os.Getenv(name)
@@ -64,13 +64,13 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 	steps := partApplyQFuzzEnvInt("PART_APPLYQ_FUZZ_STEPS", 400)
 	trace := os.Getenv("PART_APPLYQ_FUZZ_TRACE") == "1"
 
-	ctrlOps := []byte{partOpInit, partOpSnapInstall, partOpFreeze, partOpUnfreeze, partOpActivate, partOpReclaim}
+	ctrlOps := []byte{OpInit, OpSnapInstall, OpFreeze, OpUnfreeze, OpActivate, OpReclaim}
 
 	for seed := 1; seed <= seeds; seed++ {
 		seed := seed
 		t.Run(fmt.Sprintf("seed-%02d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(uint64(seed)*0x9e3779b97f4a7c15, uint64(seed)^0xd1b54a32d192ed03))
-			var q partApplyQueue[testApplyQEntry, *testApplyQEntry]
+			var q ApplyQueue[testApplyQEntry, *testApplyQEntry]
 
 			var (
 				ref           []testApplyQEntry
@@ -136,9 +136,9 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 						}
 						if e.isControl {
 							switch e.ctrlOp {
-							case partOpFreeze:
+							case OpFreeze:
 								wantFreeze[e.partID] = true
-							case partOpReclaim:
+							case OpReclaim:
 								wantReclaim[e.partID] = true
 							}
 						}
@@ -200,8 +200,8 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 					require.GreaterOrEqual(t, q.headDrops, 0, "%s: headDrops non-negative", label)
 				}
 				for pid := partition.PartitionID(1); pid <= 6; pid++ {
-					require.Equal(t, wantFreeze[pid], q.HasPendingControlOpLocked(pid, partOpFreeze), "%s: HasPendingControlOpLocked freeze pid=%d", label, pid)
-					require.Equal(t, wantReclaim[pid], q.HasPendingControlOpLocked(pid, partOpReclaim), "%s: HasPendingControlOpLocked reclaim pid=%d", label, pid)
+					require.Equal(t, wantFreeze[pid], q.HasPendingControlOpLocked(pid, OpFreeze), "%s: HasPendingControlOpLocked freeze pid=%d", label, pid)
+					require.Equal(t, wantReclaim[pid], q.HasPendingControlOpLocked(pid, OpReclaim), "%s: HasPendingControlOpLocked reclaim pid=%d", label, pid)
 				}
 				q.Unlock()
 			}
@@ -306,9 +306,9 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 							kept = append(kept, e)
 							if !e.skip && e.isControl {
 								switch e.ctrlOp {
-								case partOpFreeze:
+								case OpFreeze:
 									wantFreeze[e.partID] = true
-								case partOpReclaim:
+								case OpReclaim:
 									wantReclaim[e.partID] = true
 								}
 							}
@@ -406,8 +406,8 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 			}
 			checkInvariants(fmt.Sprintf("seed=%d post-drain-to-8", seed))
 			q.Lock()
-			require.Less(t, cap(q.entries), partApplyQueueCompactMinCap, "backing slice cap must compact below 256 after burst+drain")
-			require.Less(t, cap(q.entries)+q.headDrops, partApplyQueueCompactMinCap, "total backing array capacity must stay < 256 after burst+drain")
+			require.Less(t, cap(q.entries), ApplyQueueCompactMinCap, "backing slice cap must compact below 256 after burst+drain")
+			require.Less(t, cap(q.entries)+q.headDrops, ApplyQueueCompactMinCap, "total backing array capacity must stay < 256 after burst+drain")
 			q.Unlock()
 
 			// 2,000 steady stream enqueue+pop ops keeping len == 8.
@@ -427,7 +427,7 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 			}
 			checkInvariants(fmt.Sprintf("seed=%d post-2000-steady", seed))
 			q.Lock()
-			require.Less(t, cap(q.entries), partApplyQueueCompactMinCap, "steady stream cap must stay < 256")
+			require.Less(t, cap(q.entries), ApplyQueueCompactMinCap, "steady stream cap must stay < 256")
 			q.Unlock()
 
 			// End-of-seed drain & resource-return gate.
@@ -450,7 +450,7 @@ func TestPartApplyQueueFuzzer(t *testing.T) {
 // popped/dropped slots in the underlying backing array so referenced payloads
 // and ready channels become immediately GC-eligible.
 func TestPartApplyQueueSlotZeroing(t *testing.T) {
-	var q partApplyQueue[testApplyQEntry, *testApplyQEntry]
+	var q ApplyQueue[testApplyQEntry, *testApplyQEntry]
 	for i := uint64(1); i <= 10; i++ {
 		q.Enqueue(testApplyQEntry{
 			lsn:          i,
@@ -483,16 +483,16 @@ func TestPartApplyQueueSlotZeroing(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Concurrent stress test for partApplyQueue + partGroupStageCoord + partApplyNotify
+// Concurrent stress test for ApplyQueue + StageCoord + ApplyNotify
 // -----------------------------------------------------------------------------
 
 type stressPartHarness struct {
 	rt           *shard.Runtime
 	stageOrderMu lockrank.Mutex[lockrank.PartGroupStageOrder]
 	ctrlApplyMu  lockrank.Mutex[lockrank.PartGroupControlApply]
-	applyQ       partApplyQueue[testApplyQEntry, *testApplyQEntry]
-	partGroupStageCoord
-	partApplyNotify
+	applyQ       ApplyQueue[testApplyQEntry, *testApplyQEntry]
+	StageCoord
+	ApplyNotify
 
 	// Track every LSN successfully enqueued in applyQ vs applied by Apply,
 	// verifying zero skipped un-enqueued LSNs!
@@ -509,16 +509,16 @@ type stressPartEngine struct {
 	staging *stressPartStaging
 }
 
-func (e *stressPartEngine) Staging() shard.Staging                            { return e.staging }
-func (e *stressPartEngine) SpillForHeadroom(context.Context, uint64) error    { return nil }
+func (e *stressPartEngine) Staging() shard.Staging                         { return e.staging }
+func (e *stressPartEngine) SpillForHeadroom(context.Context, uint64) error { return nil }
 func (e *stressPartEngine) Checkpoint(context.Context, uint64, func(uint64) (uint64, error)) shard.CheckpointResult {
-	return shard.CheckpointResult{CoveredLSN: e.h.appliedGroupLSN.Load()}
+	return shard.CheckpointResult{CoveredLSN: e.h.AppliedGroupLSN.Load()}
 }
 func (e *stressPartEngine) Recover(context.Context) (uint64, error) { return 0, nil }
 func (e *stressPartEngine) WipeLocal() error {
 	e.h.applyQ.Reset(0)
-	e.h.resetStageCoord()
-	e.h.resetAllWatermarks()
+	e.h.ResetStageCoord()
+	e.h.ResetAllWatermarks()
 	return nil
 }
 func (e *stressPartEngine) Close() error { return nil }
@@ -546,7 +546,7 @@ func (s *stressPartStaging) SetLastLSN(lsn uint64)            { s.h.applyQ.SetLa
 func (s *stressPartStaging) SetPersistedCommitLSN(lsn uint64) { s.h.SetPersistedCommitLSN(lsn) }
 func (s *stressPartStaging) MinNonTruncatableLSN() uint64     { return s.h.MinNonTruncatableLSN() }
 func (s *stressPartStaging) AdvanceCommit(lsn uint64) {
-	s.h.advanceCommittedLSN(lsn)
+	s.h.AdvanceCommittedLSN(lsn)
 	s.h.ctrlApplyMu.Lock()
 	_ = s.h.applyQ.TakeUncommittedEntries(lsn, nil)
 	s.h.ctrlApplyMu.Unlock()
@@ -554,25 +554,25 @@ func (s *stressPartStaging) AdvanceCommit(lsn uint64) {
 func (s *stressPartStaging) Bytes() int64 { return s.h.applyQ.Bytes() }
 
 func (s *stressPartStaging) Truncate(lsn uint64) {
-	_, _ = s.h.applyQ.Truncate(lsn, s.h.appliedGroupLSN.Load())
-	s.h.truncateCommittedLSN(lsn)
-	s.h.notifyApplied()
+	_, _ = s.h.applyQ.Truncate(lsn, s.h.AppliedGroupLSN.Load())
+	s.h.TruncateCommittedLSN(lsn)
+	s.h.NotifyApplied()
 }
 
 func (s *stressPartStaging) Reset(baseLSN uint64) {
 	s.h.applyQ.Reset(baseLSN)
-	s.h.resetStageCoord()
-	s.h.resetAppliedAndWatermarks(baseLSN)
+	s.h.ResetStageCoord()
+	s.h.ResetAppliedAndWatermarks(baseLSN)
 }
 
 func (s *stressPartStaging) Apply(upTo uint64) shard.ApplyResult {
 	h := s.h
 	reqUpTo := upTo
-	upTo, waiting := h.clampUpToByInFlight(upTo)
-	if upTo <= h.appliedGroupLSN.Load() {
+	upTo, waiting := h.ClampUpToByInFlight(upTo)
+	if upTo <= h.AppliedGroupLSN.Load() {
 		return shard.ApplyResult{
-			AppliedThrough: h.appliedGroupLSN.Load(),
-			WaitingOnStage: waiting && h.appliedGroupLSN.Load() < reqUpTo,
+			AppliedThrough: h.AppliedGroupLSN.Load(),
+			WaitingOnStage: waiting && h.AppliedGroupLSN.Load() < reqUpTo,
 		}
 	}
 
@@ -582,7 +582,7 @@ func (s *stressPartStaging) Apply(upTo uint64) shard.ApplyResult {
 
 	for {
 		h.applyQ.Lock()
-		if clamped, w := h.clampUpToByInFlight(upTo); w {
+		if clamped, w := h.ClampUpToByInFlight(upTo); w {
 			upTo = clamped
 			waiting = true
 		}
@@ -601,15 +601,15 @@ func (s *stressPartStaging) Apply(upTo uint64) shard.ApplyResult {
 		h.observedByLSN[head.lsn] = head.partID
 		h.checkMu.Unlock()
 
-		h.advanceAppliedGroupLSN(head.lsn)
+		h.AdvanceAppliedGroupLSN(head.lsn)
 		h.applyQ.PopHeads(1)
 	}
 
-	if clamped, w := h.clampUpToByInFlight(upTo); w {
+	if clamped, w := h.ClampUpToByInFlight(upTo); w {
 		upTo = clamped
 		waiting = true
 	}
-	if prev := h.appliedGroupLSN.Load(); prev < upTo {
+	if prev := h.AppliedGroupLSN.Load(); prev < upTo {
 		// Verify no expected staged LSN in (prev, upTo] was skipped!
 		h.checkMu.Lock()
 		for lsn := prev + 1; lsn <= upTo; lsn++ {
@@ -620,27 +620,27 @@ func (s *stressPartStaging) Apply(upTo uint64) shard.ApplyResult {
 			}
 		}
 		h.checkMu.Unlock()
-		h.advanceAppliedGroupLSN(upTo)
+		h.AdvanceAppliedGroupLSN(upTo)
 	}
 	return shard.ApplyResult{
-		AppliedThrough: h.appliedGroupLSN.Load(),
-		WaitingOnStage: waiting && h.appliedGroupLSN.Load() < reqUpTo,
+		AppliedThrough: h.AppliedGroupLSN.Load(),
+		WaitingOnStage: waiting && h.AppliedGroupLSN.Load() < reqUpTo,
 	}
 }
 
-// TestPartStageAndApplyConcurrencyStress races 4 stageWithApplyHook writers
+// TestPartStageAndApplyConcurrencyStress races 4 StageWithApplyHook writers
 // (including injected onStaged errors and recovered panics), the background
-// applier (clampUpToByInFlight -> TakeUncommittedEntries -> PopHeads ->
-// advanceAppliedGroupLSN), periodic Truncate + flushPendingReplicatedContext
-// (plus post-drain Reset verification), and 4 waitApplied /
-// flushPendingUpToContext waiters under -race, -tags=lockrank, and
+// applier (ClampUpToByInFlight -> TakeUncommittedEntries -> PopHeads ->
+// AdvanceAppliedGroupLSN), periodic Truncate + FlushReplicated
+// (plus post-drain Reset verification), and 4 WaitApplied /
+// FlushUpTo waiters under -race, -tags=lockrank, and
 // -tags=invariants.
 func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Phase 1: Injected onStaged error & panic-recovery unit pin proving
-	// stagingInFlightLSN is ALWAYS cleared and WakeApplier is ALWAYS called
+	// StagingInFlightLSN is ALWAYS cleared and WakeApplier is ALWAYS called
 	// so runApplier never stalls in applyWaitingOnStage.
 	t.Run("StageWithApplyHookErrorAndPanicSafe", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_767_600_000, 0))
@@ -665,7 +665,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 
 		// Stage one healthy record first.
 		h.stageOrderMu.Lock()
-		st1, err := h.stageWithApplyHook(rt, []byte("ok-1"), false, func(id shard.RecordID, _ uint64) error {
+		st1, err := h.StageWithApplyHook(rt, []byte("ok-1"), false, func(id shard.RecordID, _ uint64) error {
 			h.checkMu.Lock()
 			h.expectedByLSN[id.LSN] = 1
 			h.checkMu.Unlock()
@@ -675,19 +675,19 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 		h.stageOrderMu.Unlock()
 		require.NoError(t, err)
 		require.NoError(t, rt.Finish(ctx, st1))
-		require.NoError(t, h.waitApplied(ctx, rt, false, true, st1, nil, nil))
-		require.Equal(t, uint64(0), h.stagingInFlightLSN.Load())
+		require.NoError(t, h.WaitApplied(ctx, rt, false, true, st1, nil, nil))
+		require.Equal(t, uint64(0), h.StagingInFlightLSN.Load())
 
 		// Inject an onStaged error (WAL == nil so Runtime doesn't latch fatal health).
 		wantErr := errors.New("injected onStaged failure")
 		h.stageOrderMu.Lock()
-		_, err = h.stageWithApplyHook(rt, []byte("err-2"), false, func(id shard.RecordID, _ uint64) error {
-			require.Equal(t, id.LSN, h.stagingInFlightLSN.Load(), "stagingInFlightLSN must be pinned inside onStaged")
+		_, err = h.StageWithApplyHook(rt, []byte("err-2"), false, func(id shard.RecordID, _ uint64) error {
+			require.Equal(t, id.LSN, h.StagingInFlightLSN.Load(), "StagingInFlightLSN must be pinned inside onStaged")
 			return wantErr
 		})
 		h.stageOrderMu.Unlock()
 		require.ErrorIs(t, err, wantErr)
-		require.Equal(t, uint64(0), h.stagingInFlightLSN.Load(), "stagingInFlightLSN must clear on onStaged error")
+		require.Equal(t, uint64(0), h.StagingInFlightLSN.Load(), "StagingInFlightLSN must clear on onStaged error")
 
 		// Inject a panic inside onStaged while an applier could observe pinned LSN.
 		panicked := false
@@ -699,17 +699,17 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 			}()
 			h.stageOrderMu.Lock()
 			defer h.stageOrderMu.Unlock()
-			_, _ = h.stageWithApplyHook(rt, []byte("panic-3"), false, func(id shard.RecordID, _ uint64) error {
-				require.Equal(t, id.LSN, h.stagingInFlightLSN.Load())
+			_, _ = h.StageWithApplyHook(rt, []byte("panic-3"), false, func(id shard.RecordID, _ uint64) error {
+				require.Equal(t, id.LSN, h.StagingInFlightLSN.Load())
 				panic("injected onStaged panic")
 			})
 		}()
 		require.True(t, panicked)
-		require.Equal(t, uint64(0), h.stagingInFlightLSN.Load(), "stagingInFlightLSN must clear on panic")
+		require.Equal(t, uint64(0), h.StagingInFlightLSN.Load(), "StagingInFlightLSN must clear on panic")
 
-		// Subsequent normal stage + waitApplied must succeed without stalling.
+		// Subsequent normal stage + WaitApplied must succeed without stalling.
 		h.stageOrderMu.Lock()
-		stNext, err := h.stageWithApplyHook(rt, []byte("ok-after-panic"), false, func(id shard.RecordID, _ uint64) error {
+		stNext, err := h.StageWithApplyHook(rt, []byte("ok-after-panic"), false, func(id shard.RecordID, _ uint64) error {
 			h.checkMu.Lock()
 			h.expectedByLSN[id.LSN] = 1
 			h.checkMu.Unlock()
@@ -719,8 +719,8 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 		h.stageOrderMu.Unlock()
 		require.NoError(t, err)
 		require.NoError(t, rt.Finish(ctx, stNext))
-		require.NoError(t, h.waitApplied(ctx, rt, false, true, stNext, nil, nil))
-		require.Equal(t, stNext.ID.LSN, h.appliedGroupLSN.Load())
+		require.NoError(t, h.WaitApplied(ctx, rt, false, true, stNext, nil, nil))
+		require.Equal(t, stNext.ID.LSN, h.AppliedGroupLSN.Load())
 		require.Equal(t, 0, h.applyQ.Len())
 	})
 
@@ -747,9 +747,9 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 		rt.SetTerm(1)
 
 		const (
-			numWriters       = 4
-			writesPerWriter  = 40
-			numWaiters       = 4
+			numWriters      = 4
+			writesPerWriter = 40
+			numWaiters      = 4
 		)
 
 		var (
@@ -771,7 +771,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 			errMu.Unlock()
 		}
 
-		// Launch 4 concurrent waiters racing waitApplied & flushPendingUpToContext.
+		// Launch 4 concurrent waiters racing WaitApplied & FlushUpTo.
 		for w := 0; w < numWaiters; w++ {
 			waiterID := w
 			waiterWG.Add(1)
@@ -785,9 +785,9 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 						}
 						var werr error
 						if waiterID%2 == 0 {
-							werr = h.waitApplied(ctx, rt, false, true, st, nil, nil)
+							werr = h.WaitApplied(ctx, rt, false, true, st, nil, nil)
 						} else {
-							werr = h.flushPendingUpToContext(ctx, rt, false, true, st.ID.LSN, nil, nil)
+							werr = h.FlushUpTo(ctx, rt, false, true, st.ID.LSN, nil, nil)
 						}
 						if werr != nil &&
 							!errors.Is(werr, shard.ErrFenced) &&
@@ -804,7 +804,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 			}()
 		}
 
-		// Launch 4 concurrent stageWithApplyHook writers (including injected
+		// Launch 4 concurrent StageWithApplyHook writers (including injected
 		// onStaged errors and recovered panics).
 		for w := 0; w < numWriters; w++ {
 			wid := w
@@ -816,7 +816,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 					// Inject an onStaged error on every 17th write and a recovered panic on every 23rd.
 					if (wid*writesPerWriter+i)%17 == 16 {
 						h.stageOrderMu.Lock()
-						_, _ = h.stageWithApplyHook(rt, []byte("err"), false, func(shard.RecordID, uint64) error {
+						_, _ = h.StageWithApplyHook(rt, []byte("err"), false, func(shard.RecordID, uint64) error {
 							return errors.New("transient hook err")
 						})
 						h.stageOrderMu.Unlock()
@@ -827,7 +827,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 							defer func() { _ = recover() }()
 							h.stageOrderMu.Lock()
 							defer h.stageOrderMu.Unlock()
-							_, _ = h.stageWithApplyHook(rt, []byte("panic"), false, func(shard.RecordID, uint64) error {
+							_, _ = h.StageWithApplyHook(rt, []byte("panic"), false, func(shard.RecordID, uint64) error {
 								panic("transient hook panic")
 							})
 						}()
@@ -836,7 +836,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 
 					payload := []byte(fmt.Sprintf("w%d-i%d", wid, i))
 					h.stageOrderMu.Lock()
-					st, serr := h.stageWithApplyHook(rt, payload, false, func(id shard.RecordID, _ uint64) error {
+					st, serr := h.StageWithApplyHook(rt, payload, false, func(id shard.RecordID, _ uint64) error {
 						h.checkMu.Lock()
 						h.expectedByLSN[id.LSN] = pid
 						h.checkMu.Unlock()
@@ -866,7 +866,7 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 			}()
 		}
 
-		// Periodically exercise Truncate and flushPendingReplicatedContext while
+		// Periodically exercise Truncate and FlushReplicated while
 		// writers/waiters are active.
 		maintDone := make(chan struct{})
 		go func() {
@@ -880,14 +880,14 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 					// cleanly without touching live staged records.
 					rt.PauseAndDrainApply()
 					h.stageOrderMu.Lock()
-					safeCut := max(h.appliedGroupLSN.Load(), max(rt.CommittedLSN(), h.applyQ.LastStagedLSN()))
+					safeCut := max(h.AppliedGroupLSN.Load(), max(rt.CommittedLSN(), h.applyQ.LastStagedLSN()))
 					h.applyQ.Enqueue(testApplyQEntry{lsn: safeCut + 1000, partID: 99, payloadBytes: 16})
 					eng.staging.Truncate(safeCut)
 					h.stageOrderMu.Unlock()
 					rt.ResumeApply()
 				} else {
-					// Exercise flushPendingReplicatedContext concurrently.
-					_ = h.flushPendingReplicatedContext(ctx, rt, func() error {
+					// Exercise FlushReplicated concurrently.
+					_ = h.FlushReplicated(ctx, rt, func() error {
 						return rt.PersistCommitAndApply(ctx, rt.CommittedLSN())
 					}, nil)
 				}
@@ -901,11 +901,11 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 		waiterWG.Wait()
 
 		require.NoError(t, firstErr)
-		require.Equal(t, uint64(0), h.stagingInFlightLSN.Load(), "stagingInFlightLSN must be 0 after all writers exit")
+		require.Equal(t, uint64(0), h.StagingInFlightLSN.Load(), "StagingInFlightLSN must be 0 after all writers exit")
 
 		// Final drain to committed and assert zero skipped LSNs and empty applyQ.
-		require.NoError(t, h.flushPendingUpToContext(ctx, rt, false, true, rt.CommittedLSN(), nil, nil))
-		require.Equal(t, rt.CommittedLSN(), h.appliedGroupLSN.Load())
+		require.NoError(t, h.FlushUpTo(ctx, rt, false, true, rt.CommittedLSN(), nil, nil))
+		require.Equal(t, rt.CommittedLSN(), h.AppliedGroupLSN.Load())
 
 		h.checkMu.Lock()
 		skipErr := h.skippedErr
@@ -913,23 +913,23 @@ func TestPartStageAndApplyConcurrencyStress(t *testing.T) {
 		require.NoError(t, skipErr, "applier must NEVER skip an un-enqueued staged LSN")
 
 		// Exercise StagingResetter.Reset at the drained boundary and verify
-		// subsequent stage + waitApplied completes cleanly.
+		// subsequent stage + WaitApplied completes cleanly.
 		rt.PauseAndDrainApply()
-		baseAfterDrain := h.appliedGroupLSN.Load()
+		baseAfterDrain := h.AppliedGroupLSN.Load()
 		eng.staging.Reset(baseAfterDrain)
 		require.Equal(t, baseAfterDrain, h.MinNonTruncatableLSN())
 		rt.ResumeApply()
 
 		h.stageOrderMu.Lock()
-		stPostReset, err := h.stageWithApplyHook(rt, []byte("post-reset"), false, func(id shard.RecordID, _ uint64) error {
+		stPostReset, err := h.StageWithApplyHook(rt, []byte("post-reset"), false, func(id shard.RecordID, _ uint64) error {
 			h.applyQ.Enqueue(testApplyQEntry{lsn: id.LSN, partID: 1, payloadBytes: 10})
 			return nil
 		})
 		h.stageOrderMu.Unlock()
 		require.NoError(t, err)
 		require.NoError(t, rt.Finish(ctx, stPostReset))
-		require.NoError(t, h.waitApplied(ctx, rt, false, true, stPostReset, nil, nil))
-		require.Equal(t, stPostReset.ID.LSN, h.appliedGroupLSN.Load())
+		require.NoError(t, h.WaitApplied(ctx, rt, false, true, stPostReset, nil, nil))
+		require.Equal(t, stPostReset.ID.LSN, h.AppliedGroupLSN.Load())
 
 		// Resource-return check.
 		h.applyQ.Lock()

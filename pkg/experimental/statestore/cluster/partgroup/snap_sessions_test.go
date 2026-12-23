@@ -1,4 +1,4 @@
-package cluster
+package partgroup
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/wire"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -19,15 +20,15 @@ import (
 )
 
 type fakeSnapReadHandle struct {
-	partSnapReadBase
+	SnapReadBase
 	closeCount atomic.Int64
 	onClose    func(*fakeSnapReadHandle)
 }
 
-func (h *fakeSnapReadHandle) closeReadSession() {
+func (h *fakeSnapReadHandle) CloseReadSession() {
 	n := h.closeCount.Add(1)
 	if n != 1 {
-		panic(fmt.Sprintf("fakeSnapReadHandle id=%d closed %d times", h.id, n))
+		panic(fmt.Sprintf("fakeSnapReadHandle id=%d closed %d times", h.ID, n))
 	}
 	if h.onClose != nil {
 		h.onClose(h)
@@ -35,19 +36,19 @@ func (h *fakeSnapReadHandle) closeReadSession() {
 }
 
 type fakeSnapInstallHandle struct {
-	partSnapInstallBase
+	SnapInstallBase
 	id           uint64
 	abortCount   atomic.Int64
 	ownerInUse   atomic.Bool
 	ownerDone    atomic.Bool
-	payloadMut   uint64 // non-atomic field mutated while inUse == true to catch races under -race
+	payloadMut   uint64 // non-atomic field mutated while InUse == true to catch races under -race
 	onAbort      func(*fakeSnapInstallHandle)
 	extraLastKey []byte
 }
 
-func (h *fakeSnapInstallHandle) abortInstall() {
+func (h *fakeSnapInstallHandle) AbortInstall() {
 	if h.ownerInUse.Load() {
-		panic(fmt.Sprintf("fakeSnapInstallHandle id=%d aborted while inUse", h.id))
+		panic(fmt.Sprintf("fakeSnapInstallHandle id=%d aborted while InUse", h.id))
 	}
 	if h.ownerDone.Load() {
 		panic(fmt.Sprintf("fakeSnapInstallHandle id=%d aborted after CompleteInstall", h.id))
@@ -56,19 +57,19 @@ func (h *fakeSnapInstallHandle) abortInstall() {
 	if n != 1 {
 		panic(fmt.Sprintf("fakeSnapInstallHandle id=%d aborted %d times", h.id, n))
 	}
-	// Mutate non-atomic field inside abortInstall so any concurrent mutation
-	// while inUse triggers the Go race detector immediately.
+	// Mutate non-atomic field inside AbortInstall so any concurrent mutation
+	// while InUse triggers the Go race detector immediately.
 	h.payloadMut ^= 0xDEAD
 	if h.onAbort != nil {
 		h.onAbort(h)
 	}
 }
 
-func fuzzMakeEntries(partID partition.PartitionID, chunkSeq uint64, variant uint64, count int) []PartSnapEntry {
+func fuzzMakeEntries(partID partition.PartitionID, chunkSeq uint64, variant uint64, count int) []wire.PartSnapEntry {
 	if count <= 0 {
 		return nil
 	}
-	out := make([]PartSnapEntry, count)
+	out := make([]wire.PartSnapEntry, count)
 	for i := range count {
 		var k [24]byte
 		binary.BigEndian.PutUint64(k[0:8], uint64(partID))
@@ -77,7 +78,7 @@ func fuzzMakeEntries(partID partition.PartitionID, chunkSeq uint64, variant uint
 		var v [16]byte
 		binary.BigEndian.PutUint64(v[0:8], variant)
 		binary.BigEndian.PutUint64(v[8:16], uint64(i))
-		out[i] = PartSnapEntry{Key: bytes.Clone(k[:]), Value: bytes.Clone(v[:])}
+		out[i] = wire.PartSnapEntry{Key: bytes.Clone(k[:]), Value: bytes.Clone(v[:])}
 	}
 	return out
 }
@@ -95,7 +96,7 @@ func fuzzEnvInt(name string, def int) int {
 }
 
 // TestPartSnapSessionTableFuzzer runs an always-on 24-seed deterministic
-// stateful fuzzer over partSnapSessionTable exercising 3 partitions, epochs
+// stateful fuzzer over SnapSessionTable exercising 3 partitions, epochs
 // 1..4, targetGens 0..4, indexed and unindexed chunk streams, duplicate
 // retries, mismatches, out-of-order rejection, cap saturation, CloseOnly,
 // AdvanceStagingGen, ClearInstalls*, CloseReads*, EvictExpired, CloseAll, and
@@ -118,15 +119,15 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 	rng := rand.New(rand.NewSource(seed))
 
 	var activityCount atomic.Int64
-	var tbl partSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
-	tbl = newPartSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](uint64(seed), func() {
+	var tbl SnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
+	tbl = NewSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](uint64(seed), func() {
 		// Prove onActivity is strictly called off tbl.mu.
 		_, _, _ = tbl.Counts()
 		activityCount.Add(1)
 	})
 
 	type inUseEntry struct {
-		key partSnapInstallKey
+		key SnapInstallKey
 		buf *fakeSnapInstallHandle
 	}
 
@@ -139,13 +140,13 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 		inUseList         []inUseEntry
 		lastStagingGen    = make(map[partition.PartitionID]uint64)
 		knownReadIDs      []uint64
-		knownInstallKeys  []partSnapInstallKey
-		lastReqByKey      = make(map[partSnapInstallKey]PartSnapInstallReq)
-		lastChunkSeqByKey = make(map[partSnapInstallKey]uint64)
+		knownInstallKeys  []SnapInstallKey
+		lastReqByKey      = make(map[SnapInstallKey]wire.PartSnapInstallReq)
+		lastChunkSeqByKey = make(map[SnapInstallKey]uint64)
 	)
 
 	assertOffLock := func() {
-		// Acquiring tbl.Counts() inside closeReadSession/abortInstall proves
+		// Acquiring tbl.Counts() inside CloseReadSession/AbortInstall proves
 		// tbl.mu (PartGroupPartMig) is NOT held during teardown.
 		_, _, _ = tbl.Counts()
 	}
@@ -173,7 +174,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 		wantActive := int64(rCount + iCount + cCount)
 		require.Equal(t, wantActive, tbl.activeCount.Load(), "seed=%d step=%d op=%s activeCount drift", seed, step, op)
 		require.Equal(t, wantActive > 0, tbl.HasActive(), "seed=%d step=%d op=%s HasActive drift", seed, step, op)
-		require.LessOrEqual(t, rCount, maxPartSnapReadSessions, "seed=%d step=%d op=%s read cap exceeded", seed, step, op)
+		require.LessOrEqual(t, rCount, MaxSnapReadSessions, "seed=%d step=%d op=%s read cap exceeded", seed, step, op)
 
 		for p := partition.PartitionID(1); p <= 3; p++ {
 			require.GreaterOrEqual(t, genSnap[p], lastStagingGen[p],
@@ -199,7 +200,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 			ac := b.abortCount.Load()
 			require.LessOrEqual(t, ac, int64(1), "seed=%d step=%d op=%s install double-aborted", seed, step, op)
 			if inUseSet[b] {
-				require.Equal(t, int64(0), ac, "seed=%d step=%d op=%s inUse install aborted", seed, step, op)
+				require.Equal(t, int64(0), ac, "seed=%d step=%d op=%s InUse install aborted", seed, step, op)
 			}
 			if b.ownerDone.Load() {
 				require.Equal(t, int64(0), ac, "seed=%d step=%d op=%s completed install aborted", seed, step, op)
@@ -225,7 +226,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 		// Advance clock occasionally, including jumps past idle TTL.
 		switch rng.Intn(10) {
 		case 0:
-			now += partSnapSessionIdleTTL + time.Second
+			now += SnapSessionIdleTTL + time.Second
 		case 1, 2:
 			now += 15 * time.Second
 		default:
@@ -243,19 +244,19 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				_ = tbl.PrepareNewRead(p, now)
 			}
 			h := &fakeSnapReadHandle{
-				partSnapReadBase: partSnapReadBase{partID: p, epoch: ep, lastAccess: now},
-				onClose:          func(*fakeSnapReadHandle) { assertOffLock() },
+				SnapReadBase: SnapReadBase{PartID: p, Epoch: ep, LastAccess: now},
+				onClose:      func(*fakeSnapReadHandle) { assertOffLock() },
 			}
 			allReads = append(allReads, h)
 			failVal := rng.Intn(6) == 0
 			id, err := tbl.RegisterRead(h, uint64(rng.Intn(4)+1), now, func() error {
 				if failVal {
-					return ErrPartStaleEpoch
+					return wire.ErrPartStaleEpoch
 				}
 				return nil
 			})
 			if err != nil {
-				h.closeReadSession()
+				h.CloseReadSession()
 			} else {
 				registeredReads[h] = true
 				knownReadIDs = append(knownReadIDs, id)
@@ -282,10 +283,10 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 			case 1:
 				if len(allReads) > 0 {
 					r := allReads[rng.Intn(len(allReads))]
-					tbl.DetachAndCloseReadIfMatch(r.id, r)
+					tbl.DetachAndCloseReadIfMatch(r.ID, r)
 				}
 			case 2:
-				req := PartSnapReadReq{
+				req := wire.PartSnapReadReq{
 					PartitionID: randPart(),
 					CloseOnly:   true,
 				}
@@ -311,15 +312,15 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 
 		case 5, 6, 7, 8: // Install chunk step (PreValidate -> CheckoutOrPrepare -> Register -> Record/Complete/Release)
 			opName = "InstallChunk"
-			var key partSnapInstallKey
+			var key SnapInstallKey
 			if len(knownInstallKeys) > 0 && rng.Intn(3) != 0 {
 				key = knownInstallKeys[rng.Intn(len(knownInstallKeys))]
 			} else {
-				key = partSnapInstallKey{partID: randPart(), snapID: uint64(rng.Intn(8) + 1)}
+				key = SnapInstallKey{PartID: randPart(), SnapID: uint64(rng.Intn(8) + 1)}
 				knownInstallKeys = append(knownInstallKeys, key)
 			}
 
-			var req PartSnapInstallReq
+			var req wire.PartSnapInstallReq
 			prevReq, hasPrev := lastReqByKey[key]
 			mode := rng.Intn(7)
 			switch {
@@ -327,33 +328,33 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				req = prevReq
 			case mode == 1 && hasPrev: // Retry with payload mismatch
 				req = prevReq
-				req.Entries = fuzzMakeEntries(key.partID, lastChunkSeqByKey[key], 99999+uint64(step), 2)
+				req.Entries = fuzzMakeEntries(key.PartID, lastChunkSeqByKey[key], 99999+uint64(step), 2)
 			case mode == 2 && hasPrev: // Out-of-order chunk skip
 				req = prevReq
 				req.ChunkIndex = prevReq.ChunkIndex + 2
-				req.Entries = fuzzMakeEntries(key.partID, lastChunkSeqByKey[key]+2, uint64(step), 2)
+				req.Entries = fuzzMakeEntries(key.PartID, lastChunkSeqByKey[key]+2, uint64(step), 2)
 			case mode == 3 && hasPrev: // Next contiguous indexed chunk
 				nextSeq := lastChunkSeqByKey[key] + 1
-				req = PartSnapInstallReq{
-					PartitionID:   key.partID,
+				req = wire.PartSnapInstallReq{
+					PartitionID:   key.PartID,
 					ExpectedEpoch: prevReq.ExpectedEpoch,
-					SnapID:        key.snapID,
+					SnapID:        key.SnapID,
 					SnapSeq:       prevReq.SnapSeq,
 					TargetGen:     prevReq.TargetGen,
 					ChunkIndex:    prevReq.ChunkIndex + 1,
-					Entries:       fuzzMakeEntries(key.partID, nextSeq, uint64(step), rng.Intn(3)),
+					Entries:       fuzzMakeEntries(key.PartID, nextSeq, uint64(step), rng.Intn(3)),
 					Final:         rng.Intn(3) == 0,
 				}
 			case mode == 4 && hasPrev && prevReq.ChunkIndex == 0: // Unindexed next chunk (ChunkIndex == 0)
 				nextSeq := lastChunkSeqByKey[key] + 1
-				req = PartSnapInstallReq{
-					PartitionID:   key.partID,
+				req = wire.PartSnapInstallReq{
+					PartitionID:   key.PartID,
 					ExpectedEpoch: prevReq.ExpectedEpoch,
-					SnapID:        key.snapID,
+					SnapID:        key.SnapID,
 					SnapSeq:       prevReq.SnapSeq,
 					TargetGen:     prevReq.TargetGen,
 					ChunkIndex:    0,
-					Entries:       fuzzMakeEntries(key.partID, nextSeq, uint64(step), rng.Intn(3)+1),
+					Entries:       fuzzMakeEntries(key.PartID, nextSeq, uint64(step), rng.Intn(3)+1),
 					Final:         rng.Intn(3) == 0,
 				}
 			default: // Fresh chunk 0 (or occasional non-zero chunk 0 test)
@@ -361,14 +362,14 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				if rng.Intn(8) == 0 {
 					ci = uint64(rng.Intn(3) + 1)
 				}
-				req = PartSnapInstallReq{
-					PartitionID:   key.partID,
+				req = wire.PartSnapInstallReq{
+					PartitionID:   key.PartID,
 					ExpectedEpoch: randEpoch(),
-					SnapID:        key.snapID,
+					SnapID:        key.SnapID,
 					SnapSeq:       partition.PartitionSeq(rng.Intn(10) + 1),
 					TargetGen:     randGen(),
 					ChunkIndex:    ci,
-					Entries:       fuzzMakeEntries(key.partID, 1, uint64(step), rng.Intn(3)),
+					Entries:       fuzzMakeEntries(key.PartID, 1, uint64(step), rng.Intn(3)),
 					Final:         rng.Intn(4) == 0,
 				}
 			}
@@ -376,7 +377,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 			existingGen := uint64(rng.Intn(4))
 			_, hasPreComp, _, preErr := tbl.PreValidateInstall(req, existingGen, now, func(buf *fakeSnapInstallHandle, isDup bool) error {
 				if !isDup && len(req.Entries) > 0 && len(buf.extraLastKey) > 0 && bytes.Compare(buf.extraLastKey, req.Entries[0].Key) >= 0 {
-					return ErrInvalidMessage
+					return wire.ErrInvalidMessage
 				}
 				return nil
 			})
@@ -391,11 +392,11 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 			if !found {
 				nextHandleID++
 				cand := &fakeSnapInstallHandle{
-					partSnapInstallBase: partSnapInstallBase{
-						epoch:      req.ExpectedEpoch,
-						targetGen:  req.TargetGen,
-						lastAccess: now,
-						inUse:      true,
+					SnapInstallBase: SnapInstallBase{
+						Epoch:      req.ExpectedEpoch,
+						TargetGen:  req.TargetGen,
+						LastAccess: now,
+						InUse:      true,
 					},
 					id:      nextHandleID,
 					onAbort: func(*fakeSnapInstallHandle) { assertOffLock() },
@@ -404,7 +405,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				failReg := rng.Intn(8) == 0
 				if rErr := tbl.RegisterInstall(key, cand, now, func() error {
 					if failReg {
-						return ErrNeedCatchup
+						return wire.ErrNeedCatchup
 					}
 					return nil
 				}); rErr != nil {
@@ -415,7 +416,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 
 			buf.ownerInUse.Store(true)
 			buf.payloadMut++
-			lastMeta := makePartSnapChunkMeta(req.Entries)
+			lastMeta := MakeSnapChunkMeta(req.Entries)
 			if !isDup {
 				buf.RecordLastChunk(req, lastMeta)
 				if len(req.Entries) > 0 {
@@ -425,28 +426,28 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				lastReqByKey[key] = req
 			}
 
-			// Either keep inUse across subsequent fuzz steps (to test concurrent
-			// disruptors against inUse buffers!), complete it, abort it, or
+			// Either keep InUse across subsequent fuzz steps (to test concurrent
+			// disruptors against InUse buffers!), complete it, abort it, or
 			// release it idle.
 			action := rng.Intn(5)
 			switch {
 			case req.Final && action != 0:
 				buf.ownerDone.Store(true)
-				tbl.CompleteInstall(key, buf, partSnapCompletedMeta{
-					epoch:           req.ExpectedEpoch,
-					snapSeq:         req.SnapSeq,
-					targetGen:       effGen,
-					incarnation:     1,
-					digest:          123,
-					lastChunk:       lastMeta,
-					finalChunkIndex: req.ChunkIndex,
-					lastAccess:      now,
+				tbl.CompleteInstall(key, buf, SnapCompletedMeta{
+					Epoch:           req.ExpectedEpoch,
+					SnapSeq:         req.SnapSeq,
+					TargetGen:       effGen,
+					Incarnation:     1,
+					Digest:          123,
+					LastChunk:       lastMeta,
+					FinalChunkIndex: req.ChunkIndex,
+					LastAccess:      now,
 				})
 				buf.ownerInUse.Store(false)
 				tbl.ReleaseInstall(key, buf, now, false)
 			case action == 0 && len(inUseList) < 4:
-				// Hold inUse across future steps so Clear/AdvanceStagingGen/CloseAll
-				// and PreValidate/CheckoutOrPrepare hit an active inUse buffer!
+				// Hold InUse across future steps so Clear/AdvanceStagingGen/CloseAll
+				// and PreValidate/CheckoutOrPrepare hit an active InUse buffer!
 				inUseList = append(inUseList, inUseEntry{key: key, buf: buf})
 			case action == 1:
 				buf.ownerInUse.Store(false)
@@ -461,7 +462,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 				tbl.ReleaseInstall(key, buf, now, false)
 			}
 
-		case 9, 10: // Release an inUse install buffer (normal, CompleteInstall, or forceAbort)
+		case 9, 10: // Release an InUse install buffer (normal, CompleteInstall, or forceAbort)
 			opName = "ReleaseInUse"
 			if len(inUseList) > 0 {
 				idx := rng.Intn(len(inUseList))
@@ -505,20 +506,20 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 			if step%50 == 0 {
 				// Register up to cap on unique synthetic partitions > 100 then close them.
 				var capIDs []uint64
-				for k := range maxPartSnapReadSessions + 2 {
+				for k := range MaxSnapReadSessions + 2 {
 					h := &fakeSnapReadHandle{
-						partSnapReadBase: partSnapReadBase{
-							partID:     partition.PartitionID(1000 + k),
-							epoch:      1,
-							lastAccess: now,
+						SnapReadBase: SnapReadBase{
+							PartID:     partition.PartitionID(1000 + k),
+							Epoch:      1,
+							LastAccess: now,
 						},
 						onClose: func(*fakeSnapReadHandle) { assertOffLock() },
 					}
 					allReads = append(allReads, h)
 					id, err := tbl.RegisterRead(h, 1, now, nil)
 					if err != nil {
-						require.ErrorIs(t, err, ErrCatchupAborted)
-						h.closeReadSession()
+						require.ErrorIs(t, err, wire.ErrCatchupAborted)
+						h.CloseReadSession()
 						break
 					}
 					registeredReads[h] = true
@@ -547,7 +548,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 	for len(inUseList) > 0 {
 		releaseOneInUse(len(inUseList)-1, false)
 	}
-	now += partSnapSessionIdleTTL + time.Second
+	now += SnapSessionIdleTTL + time.Second
 	tbl.EvictExpired(now)
 
 	r, i, c := tbl.Counts()
@@ -570,7 +571,7 @@ func runPartSnapSessionTableFuzzSeed(t *testing.T, seed int64, steps int, trace 
 	}
 }
 
-// TestPartSnapSessionTableConcurrentRaceStress hammers partSnapSessionTable
+// TestPartSnapSessionTableConcurrentRaceStress hammers SnapSessionTable
 // with 12 concurrent goroutines (4 installers mutating non-atomic fields +
 // panics/aborts/completes, 4 readers acquiring simulated PartGroupMu ->
 // PartGroupPartMu inside RegisterRead validateLocked, and 4 disruptors calling
@@ -590,8 +591,8 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 		return time.Duration(clockNS.Add(int64(250 * time.Millisecond)))
 	}
 
-	var tbl partSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
-	tbl = newPartSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](4242, func() {
+	var tbl SnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
+	tbl = NewSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](4242, func() {
 		// Verify onActivity is never invoked while holding tbl.mu and mirror
 		// production Node.partMigDirty.MarkDirty wiring.
 		_, _, _ = tbl.Counts()
@@ -628,9 +629,9 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 			for range itersPerWorker {
 				p := partition.PartitionID(rng.Intn(3) + 1)
 				snapID := uint64(rng.Intn(6) + 1)
-				key := partSnapInstallKey{partID: p, snapID: snapID}
+				key := SnapInstallKey{PartID: p, SnapID: snapID}
 				now := monoNow()
-				req := PartSnapInstallReq{
+				req := wire.PartSnapInstallReq{
 					PartitionID:   p,
 					ExpectedEpoch: partition.OwnershipEpoch(rng.Intn(3) + 1),
 					SnapID:        snapID,
@@ -650,11 +651,11 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 				}
 				if !found {
 					cand := &fakeSnapInstallHandle{
-						partSnapInstallBase: partSnapInstallBase{
-							epoch:      req.ExpectedEpoch,
-							targetGen:  req.TargetGen,
-							lastAccess: now,
-							inUse:      true,
+						SnapInstallBase: SnapInstallBase{
+							Epoch:      req.ExpectedEpoch,
+							TargetGen:  req.TargetGen,
+							LastAccess: now,
+							InUse:      true,
 						},
 						id: nextID.Add(1),
 						onAbort: func(*fakeSnapInstallHandle) {
@@ -679,10 +680,10 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 						tbl.ReleaseInstall(key, buf, monoNow(), forceAbort)
 					}()
 
-					// Mutate non-atomic fields while inUse == true; any concurrent
-					// abortInstall() would trigger -race AND panic!
+					// Mutate non-atomic fields while InUse == true; any concurrent
+					// AbortInstall() would trigger -race AND panic!
 					buf.payloadMut++
-					lastMeta := makePartSnapChunkMeta(req.Entries)
+					lastMeta := MakeSnapChunkMeta(req.Entries)
 					if !isDup {
 						buf.RecordLastChunk(req, lastMeta)
 					}
@@ -696,15 +697,15 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 						tbl.DetachAndAbortInstall(key, buf)
 					case 2: // CompleteInstall
 						buf.ownerDone.Store(true)
-						tbl.CompleteInstall(key, buf, partSnapCompletedMeta{
-							epoch:           req.ExpectedEpoch,
-							snapSeq:         req.SnapSeq,
-							targetGen:       effGen,
-							incarnation:     1,
-							digest:          77,
-							lastChunk:       lastMeta,
-							finalChunkIndex: req.ChunkIndex,
-							lastAccess:      monoNow(),
+						tbl.CompleteInstall(key, buf, SnapCompletedMeta{
+							Epoch:           req.ExpectedEpoch,
+							SnapSeq:         req.SnapSeq,
+							TargetGen:       effGen,
+							Incarnation:     1,
+							Digest:          77,
+							LastChunk:       lastMeta,
+							FinalChunkIndex: req.ChunkIndex,
+							LastAccess:      monoNow(),
 						})
 					default:
 						// Leave idle in table for next chunk or disruptor.
@@ -727,7 +728,7 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 				now := monoNow()
 				_ = tbl.PrepareNewRead(p, now)
 				h := &fakeSnapReadHandle{
-					partSnapReadBase: partSnapReadBase{partID: p, epoch: ep, lastAccess: now},
+					SnapReadBase: SnapReadBase{PartID: p, Epoch: ep, LastAccess: now},
 					onClose: func(*fakeSnapReadHandle) {
 						_, _, _ = tbl.Counts()
 					},
@@ -740,12 +741,12 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 					partMu.RUnlock()
 					groupMu.RUnlock()
 					if rng.Intn(7) == 0 {
-						return ErrPartStaleEpoch
+						return wire.ErrPartStaleEpoch
 					}
 					return nil
 				})
 				if err != nil {
-					h.closeReadSession()
+					h.CloseReadSession()
 					continue
 				}
 				if got, ok := tbl.LookupAndTouchRead(id, monoNow()); ok {
@@ -757,7 +758,7 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 				case 1:
 					tbl.CloseRead(id)
 				case 2:
-					tbl.CloseReadsForReq(PartSnapReadReq{
+					tbl.CloseReadsForReq(wire.PartSnapReadReq{
 						PartitionID:    p,
 						OwnershipEpoch: ep,
 						SnapID:         id,
@@ -798,7 +799,7 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 					tbl.CloseReadsBelowEpoch(p, ep)
 				case 7:
 					if rng.Intn(4) == 0 {
-						clockNS.Add(int64(partSnapSessionIdleTTL + time.Second))
+						clockNS.Add(int64(SnapSessionIdleTTL + time.Second))
 					}
 					tbl.EvictExpired(monoNow())
 				case 8:
@@ -854,13 +855,13 @@ func TestPartSnapSessionTableConcurrentRaceStress(t *testing.T) {
 // or RegisterInstall.validateLocked never leaves partMigMu locked, keeps
 // activeCount exact, and aborts any evicted/candidate install handles off-lock.
 func TestPartSnapSessionTableCallbackPanicRecovery(t *testing.T) {
-	var tbl partSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
-	tbl = newPartSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](99, nil)
+	var tbl SnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle]
+	tbl = NewSnapSessionTable[*fakeSnapReadHandle, *fakeSnapInstallHandle](99, nil)
 	now := 10 * time.Second
 
 	// 1. RegisterRead validateLocked panic leaves mu unlocked and activeCount == 0.
 	readH := &fakeSnapReadHandle{
-		partSnapReadBase: partSnapReadBase{partID: 1, epoch: 1, lastAccess: now},
+		SnapReadBase: SnapReadBase{PartID: 1, Epoch: 1, LastAccess: now},
 	}
 	require.Panics(t, func() {
 		_, _ = tbl.RegisterRead(readH, 1, now, func() error {
@@ -873,15 +874,15 @@ func TestPartSnapSessionTableCallbackPanicRecovery(t *testing.T) {
 
 	// 2. RegisterInstall validateLocked panic leaves mu unlocked and aborts cand off-lock.
 	cand := &fakeSnapInstallHandle{
-		partSnapInstallBase: partSnapInstallBase{epoch: 1, targetGen: 1, lastAccess: now, inUse: true},
-		id:                  1,
+		SnapInstallBase: SnapInstallBase{Epoch: 1, TargetGen: 1, LastAccess: now, InUse: true},
+		id:              1,
 		onAbort: func(*fakeSnapInstallHandle) {
 			// Proves mu is NOT held during panic-path abort.
 			_, _, _ = tbl.Counts()
 		},
 	}
 	require.Panics(t, func() {
-		_ = tbl.RegisterInstall(partSnapInstallKey{partID: 1, snapID: 10}, cand, now, func() error {
+		_ = tbl.RegisterInstall(SnapInstallKey{PartID: 1, SnapID: 10}, cand, now, func() error {
 			panic("boom-register-install")
 		})
 	})
@@ -892,27 +893,27 @@ func TestPartSnapSessionTableCallbackPanicRecovery(t *testing.T) {
 
 	// 3. PreValidateInstall extraValidateLocked panic unlocks mu, syncs activeCount,
 	//    and aborts expired buffers collected in toAbort before the panic.
-	expiredKey := partSnapInstallKey{partID: 2, snapID: 20}
+	expiredKey := SnapInstallKey{PartID: 2, SnapID: 20}
 	expiredBuf := &fakeSnapInstallHandle{
-		partSnapInstallBase: partSnapInstallBase{epoch: 1, targetGen: 1, lastAccess: now},
-		id:                  2,
-		onAbort:             func(*fakeSnapInstallHandle) { _, _, _ = tbl.Counts() },
+		SnapInstallBase: SnapInstallBase{Epoch: 1, TargetGen: 1, LastAccess: now},
+		id:              2,
+		onAbort:         func(*fakeSnapInstallHandle) { _, _, _ = tbl.Counts() },
 	}
 	require.NoError(t, tbl.RegisterInstall(expiredKey, expiredBuf, now, nil))
 	tbl.ReleaseInstall(expiredKey, expiredBuf, now, false)
 
-	freshNow := now + partSnapSessionIdleTTL + time.Second
-	liveKey := partSnapInstallKey{partID: 1, snapID: 30}
+	freshNow := now + SnapSessionIdleTTL + time.Second
+	liveKey := SnapInstallKey{PartID: 1, SnapID: 30}
 	liveBuf := &fakeSnapInstallHandle{
-		partSnapInstallBase: partSnapInstallBase{epoch: 1, targetGen: 1, lastAccess: freshNow},
-		id:                  3,
-		onAbort:             func(*fakeSnapInstallHandle) { _, _, _ = tbl.Counts() },
+		SnapInstallBase: SnapInstallBase{Epoch: 1, TargetGen: 1, LastAccess: freshNow},
+		id:              3,
+		onAbort:         func(*fakeSnapInstallHandle) { _, _, _ = tbl.Counts() },
 	}
 	require.NoError(t, tbl.RegisterInstall(liveKey, liveBuf, freshNow, nil))
 	tbl.ReleaseInstall(liveKey, liveBuf, freshNow, false)
 
 	require.Panics(t, func() {
-		_, _, _, _ = tbl.PreValidateInstall(PartSnapInstallReq{
+		_, _, _, _ = tbl.PreValidateInstall(wire.PartSnapInstallReq{
 			PartitionID:   1,
 			ExpectedEpoch: 1,
 			SnapID:        30,
