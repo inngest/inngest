@@ -1,13 +1,12 @@
 import { useState } from 'react';
-import { Time } from '@inngest/components/Time';
 import { cn } from '@inngest/components/utils/classNames';
 import { Link } from '@tanstack/react-router';
 
 import { AgentIcon } from './AgentIcon';
-import { CodeArea, panelBorder, type CodeTab } from './DetailsCode';
+import { CodeArea, type CodeTab } from './DetailsCode';
 import { messageText } from './buildThread';
-import { duration } from './primitives';
-import { StatusLabel, runWorkMs, splitError, turnsOf } from './threadShared';
+import { duration, focusRing, hairline, linkClass } from './primitives';
+import { StatusLabel, ago, runWorkMs, splitError, turnsOf } from './threadShared';
 import type { Thread, ThreadItem, ThreadRun, ThreadToolCall, ThreadTurn } from './threadTypes';
 
 // A retry of a tool call, or a turn's parallel calls taken together. Both are
@@ -83,11 +82,13 @@ const Two = ({ children }: { children: React.ReactNode }) => (
   <div className="flex gap-4 [&>*]:flex-1 [&>*]:basis-0">{children}</div>
 );
 
-const Rule = () => <div className="h-px shrink-0 bg-[rgb(var(--color-background-canvas-muted))]" />;
+const Rule = () => <div className={cn('shrink-0 border-t', hairline)} />;
 
-const linkClass = 'text-link self-start text-sm font-medium hover:underline';
+const fieldLink = cn('hover:text-link block truncate hover:underline', focusRing);
 
-const ago = (at: number) => <Time value={new Date(at)} format="relative" />;
+const When = ({ at }: { at: number }) => (
+  <span title={new Date(at).toLocaleString()}>{ago(at)}</span>
+);
 
 type Hrefs = {
   getRunHref: (runId: string) => string;
@@ -108,28 +109,32 @@ function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
         <Pair label="Status">
           <StatusLabel status={thread.status} />
         </Pair>
-        <Pair label="Started">{ago(thread.startedAt)}</Pair>
+        <span />
       </Two>
       <Two>
-        <Pair label="Last activity">
-          {thread.status === 'RUNNING' ? 'Now' : ago(thread.lastActivityAt)}
+        <Pair label="Started">
+          <When at={thread.startedAt} />
         </Pair>
-        <Pair label="Runs">{thread.runs.length}</Pair>
+        <Pair label="Last activity">
+          {thread.status === 'RUNNING' ? 'Now' : <When at={thread.lastActivityAt} />}
+        </Pair>
       </Two>
       <Two>
+        <Pair label="Runs">{thread.runs.length}</Pair>
         <Pair label="Turns">{thread.turns}</Pair>
+      </Two>
+      <Two>
         <Pair label="Run time" mono>
           {duration(thread.runMs)}
         </Pair>
-      </Two>
-      {cost !== undefined && (
-        <Two>
+        {cost !== undefined ? (
           <Pair label="Cost" mono>
             {money(cost)}
           </Pair>
+        ) : (
           <span />
-        </Two>
-      )}
+        )}
+      </Two>
       <Rule />
       <div className="flex flex-col gap-2">
         <span className="text-muted text-xs">Agents</span>
@@ -137,12 +142,12 @@ function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
           <Link
             key={run.functionSlug}
             to={getAgentHref(run.functionSlug) as never}
-            className="flex min-w-0 items-center gap-2.5"
+            className={cn('flex min-w-0 items-center gap-2.5 rounded-md', focusRing)}
           >
             <span
               className={cn(
                 'bg-canvasBase flex h-6 w-6 shrink-0 items-center justify-center rounded-md border shadow-[0_1px_2px_#0000000f]',
-                panelBorder
+                hairline
               )}
             >
               <AgentIcon name="agent" className="h-3 w-3" />
@@ -169,7 +174,7 @@ function Trigger({ run, getEventHref }: { run: ThreadRun } & Pick<Hrefs, 'getEve
           target="_blank"
           rel="noreferrer"
           title={id}
-          className="hover:text-link block truncate hover:underline"
+          className={fieldLink}
         >
           {id}
         </a>
@@ -195,7 +200,7 @@ function RunDetailsView({ run, getRunHref, getEventHref }: { run: ThreadRun } & 
         </Pair>
       </Two>
       <Two>
-        <Pair label="Started">{run.queued ? '-' : ago(run.startedAt)}</Pair>
+        <Pair label="Started">{run.queued ? '-' : <When at={run.startedAt} />}</Pair>
         <Pair label="Turns">{turnsOf(run).length}</Pair>
       </Two>
       <Two>
@@ -212,7 +217,12 @@ function RunDetailsView({ run, getRunHref, getEventHref }: { run: ThreadRun } & 
           </Pair>
         </>
       )}
-      <a href={getRunHref(run.id)} target="_blank" rel="noreferrer" className={linkClass}>
+      <a
+        href={getRunHref(run.id)}
+        target="_blank"
+        rel="noreferrer"
+        className={cn('self-start text-sm', linkClass)}
+      >
         Open run
       </a>
     </>
@@ -226,7 +236,7 @@ function RunLink({ runId, getRunHref }: { runId: string } & Pick<Hrefs, 'getRunH
       target="_blank"
       rel="noreferrer"
       title={runId}
-      className="hover:text-link block truncate hover:underline"
+      className={fieldLink}
     >
       {runId}
     </a>
@@ -419,25 +429,39 @@ function ToolDetails({
   );
 }
 
-function GroupDetails({ turn, run }: { turn: ThreadTurn; run?: ThreadRun }) {
-  const calls = turn.toolCalls;
-  const agents = calls.filter((call) => call.agentAddress);
-  const status = (['RUNNING', 'FAILED', 'CANCELLED'] as const).find((s) =>
+// The agents one turn started together, which the conversation shows as a row.
+function GroupDetails({
+  turn,
+  run,
+  thread,
+}: {
+  turn: ThreadTurn;
+  run?: ThreadRun;
+  thread: Thread;
+}) {
+  const calls = turn.toolCalls.filter((call) => call.agentAddress);
+  const status = (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) =>
     calls.some((call) => call.status === s)
   );
-  const start = Math.min(...calls.map((call) => call.startedAt));
-  const end = Math.max(...calls.map((call) => call.endedAt));
+  // They run side by side, so the longest is how long the turn waited.
+  const ms = Math.max(
+    0,
+    ...calls.map((call) => {
+      const children = thread.runs.filter((r) => call.childRunIds.includes(r.id));
+      return children.length > 0
+        ? children.reduce((total, r) => total + runWorkMs(r), 0)
+        : call.workMs;
+    })
+  );
   return (
     <>
-      <Pair label="Step">
-        {calls.length} {agents.length === calls.length ? 'agents' : 'calls'} in parallel
-      </Pair>
+      <Pair label="Step">Asked {calls.length} agents</Pair>
       <Two>
         <Pair label="Status">
           <StatusLabel status={status ?? 'COMPLETED'} />
         </Pair>
         <Pair label="Duration" mono>
-          {duration(end - start)}
+          {duration(ms)}
         </Pair>
       </Two>
       <Two>
@@ -446,11 +470,9 @@ function GroupDetails({ turn, run }: { turn: ThreadTurn; run?: ThreadRun }) {
         </Pair>
         <Pair label="Turn">{turn.n}</Pair>
       </Two>
-      {agents.length > 0 && (
-        <Pair label="Agents" mono>
-          {agents.map((call) => call.agentAddress?.split('/').pop()).join(', ')}
-        </Pair>
-      )}
+      <Pair label="Agents" mono>
+        {calls.map((call) => call.agentAddress?.split('/').pop()).join(', ')}
+      </Pair>
     </>
   );
 }
@@ -490,7 +512,7 @@ function ItemFields({
   const run = item.kind === 'run' ? item : thread.runs.find((r) => r.id === item.runId);
   if (item.kind === 'run') return <RunDetailsView run={item} {...hrefs} />;
   if (item.kind === 'turn') {
-    if (item.group) return <GroupDetails turn={item} run={run} />;
+    if (item.group) return <GroupDetails turn={item} run={run} thread={thread} />;
     return <TurnDetails turn={item} run={run} {...hrefs} />;
   }
   if (item.kind === 'message') {
@@ -500,7 +522,9 @@ function ItemFields({
           {item.from}
         </Pair>
         <Two>
-          <Pair label="Received">{ago(item.at)}</Pair>
+          <Pair label="Received">
+            <When at={item.at} />
+          </Pair>
           <Pair label="Run" mono>
             <RunLink runId={item.runId} {...hrefs} />
           </Pair>
@@ -542,7 +566,7 @@ export function Details({
       {open && (
         <aside
           aria-label="Details"
-          className={cn('flex w-80 shrink-0 flex-col border-l', panelBorder)}
+          className={cn('flex w-80 shrink-0 flex-col border-l', hairline)}
         >
           <div key={item?.key ?? 'thread'} className="flex min-h-0 flex-1 flex-col overflow-auto">
             <div className="flex shrink-0 flex-col gap-5 px-5 pb-5 pt-4">
@@ -557,12 +581,15 @@ export function Details({
           </div>
         </aside>
       )}
-      <div className={cn('w-16 shrink-0 border-l px-0.5 py-3', panelBorder)}>
+      <div className={cn('w-16 shrink-0 border-l px-0.5 py-3', hairline)}>
         <button
           type="button"
           aria-pressed={open}
           onClick={() => onOpenChange(!open)}
-          className="text-subtle hover:bg-canvasSubtle aria-pressed:bg-canvasSubtle flex w-full flex-col items-center gap-1 rounded-md py-2 text-xs"
+          className={cn(
+            'text-subtle hover:bg-canvasSubtle aria-pressed:bg-canvasSubtle flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-xs',
+            focusRing
+          )}
         >
           <AgentIcon name="info" className="h-[18px] w-[18px]" />
           Details

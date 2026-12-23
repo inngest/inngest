@@ -3,8 +3,7 @@ import { cn } from '@inngest/components/utils/classNames';
 import { toast } from 'sonner';
 
 import { AgentIcon } from './AgentIcon';
-
-export const panelBorder = 'border-[rgb(var(--color-background-canvas-muted))]';
+import { Button, focusRing, hairline } from './primitives';
 
 export type CodeTab = { id: string; value: unknown };
 
@@ -73,12 +72,6 @@ function Line({ line }: { line: string }) {
   return <>{parts}</>;
 }
 
-const button = cn(
-  'border-muted bg-canvasBase hover:bg-canvasSubtle text-basis inline-flex h-8 items-center justify-center rounded-md border text-sm font-medium',
-  'disabled:hover:bg-canvasBase disabled:cursor-default disabled:opacity-40',
-  'aria-pressed:bg-canvasSubtle'
-);
-
 // The tabbed code area at the foot of the panel. Key it by the selected item so
 // the tab and fold start over.
 export function CodeArea({
@@ -112,11 +105,11 @@ export function CodeArea({
   };
 
   return (
-    <div className={cn('bg-canvasSubtle flex min-h-[160px] flex-1 flex-col border-t', panelBorder)}>
+    <div className={cn('bg-canvasSubtle flex min-h-[160px] flex-1 flex-col border-t', hairline)}>
       <div
         className={cn(
           'bg-canvasBase flex h-11 shrink-0 items-end gap-3.5 border-b pl-4 pr-3',
-          panelBorder
+          hairline
         )}
       >
         {tabs.map((t) => (
@@ -127,6 +120,7 @@ export function CodeArea({
             onClick={() => setTab(t.id)}
             className={cn(
               'flex h-[38px] items-center border-b-2 px-0.5 text-sm',
+              focusRing,
               t.id === current.id
                 ? 'text-basis border-[rgb(var(--color-foreground-base))]'
                 : 'text-muted border-transparent'
@@ -136,30 +130,30 @@ export function CodeArea({
           </button>
         ))}
         <div className="ml-auto flex gap-2 self-center">
-          <button type="button" disabled={!full} onClick={copy} className={cn(button, 'px-3')}>
+          <Button disabled={!full} onClick={copy}>
             Copy
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            iconOnly
             aria-label="Wrap lines"
             title="Wrap lines"
             aria-pressed={wrap}
             onClick={() => onWrap(!wrap)}
-            className={cn(button, 'w-8')}
+            className="aria-pressed:bg-canvasSubtle"
           >
             <AgentIcon name="wrap" />
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            iconOnly
             aria-label="Fold"
             title="Fold"
             aria-pressed={fold && foldable}
             disabled={!foldable}
             onClick={() => setFold(!fold)}
-            className={cn(button, 'w-8')}
+            className="aria-pressed:bg-canvasSubtle"
           >
             <AgentIcon name="fold" />
-          </button>
+          </Button>
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-auto p-4 font-mono text-[13px] leading-6">
