@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/tests/testutil"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/redis/rueidis"
@@ -305,7 +306,7 @@ type valkeyConfig struct {
 	// maxMemory in bytes
 	maxMemory int64
 
-	// Custom Docker image (defaults to valkey/valkey:8.0.1)
+	// Custom Docker image (defaults to testutil.ValkeyDefaultImage)
 	image string
 
 	// cluster mode (defaults to false for standalone mode)
@@ -379,7 +380,7 @@ func formatValkeyConfig(config *ValkeyConfiguration) string {
 func StartValkey(t *testing.T, opts ...ValkeyOption) (*ValkeyContainer, error) {
 	// Apply options
 	config := &valkeyConfig{
-		image: "valkey/valkey:8.0.3", // Default image
+		image: testutil.ValkeyDefaultImage,
 	}
 	for _, opt := range opts {
 		opt(config)
