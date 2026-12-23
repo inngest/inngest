@@ -84,6 +84,7 @@ function AgentThreads({
   return (
     <ThreadsTable
       threads={data?.threads ?? []}
+      view={data?.view}
       totals={loadError ? undefined : data?.totals}
       loadError={loadError}
       filters={filters}
@@ -203,7 +204,7 @@ function AgentPage() {
       />
       <ClientOnly>
         <div ref={attach} className="bg-canvasBase flex-1 overflow-y-auto">
-          {agentsError ??
+          {(agentsError && <div className="px-8 pt-8">{agentsError}</div>) ??
             (isPending ? null : agent ? (
               <AgentConfiguration
                 agent={agent}

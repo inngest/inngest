@@ -70,6 +70,7 @@ function ThreadsPage() {
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
           <ThreadsTable
             threads={data?.threads ?? []}
+            view={data?.view}
             totals={loadError ? undefined : data?.totals}
             loadError={loadError}
             filters={filters}
