@@ -226,6 +226,22 @@ export function ThreadView({
     setScrollTo(key);
   };
 
+  // A page that gets shorter would pull the timeline from under the pointer that
+  // has just zoomed it. So it keeps room for where it is scrolled to, no further,
+  // and gives that up as it is scrolled back.
+  const page = useRef<HTMLDivElement>(null);
+  const slack = useRef<HTMLDivElement>(null);
+  const takeUpSlack = () => {
+    if (!scroller.current || !page.current || !slack.current) return;
+    const spare = scrollTop.current + scroller.current.clientHeight - page.current.offsetHeight;
+    slack.current.style.height = `${Math.max(spare, 0)}px`;
+  };
+  useLayoutEffect(() => {
+    const at = scrollTop.current;
+    takeUpSlack();
+    if (scroller.current && scroller.current.scrollTop !== at) scroller.current.scrollTop = at;
+  });
+
   const matching = useMemo(
     () => matchingKeys(thread, filters, scope?.keys),
     [thread, filters, scope]
@@ -286,10 +302,14 @@ export function ThreadView({
           scrollTop.current = event.currentTarget.scrollTop;
           const view = entry ? views.get(entry) : undefined;
           if (view) view.scrollTop = scrollTop.current;
+          takeUpSlack();
         }}
         className="min-w-0 flex-1 overflow-y-auto"
       >
-        <div className="mx-auto flex w-full max-w-[1084px] flex-col gap-4 px-4 pb-14 pt-8 xl:px-8">
+        <div
+          ref={page}
+          className="mx-auto flex w-full max-w-[1084px] flex-col gap-4 px-4 pb-14 pt-8 xl:px-8"
+        >
           <div className="flex min-w-0 flex-col items-start gap-0.5">
             <StatusLabel status={thread.status} />
             <h1 className="text-basis break-all font-mono text-base">{thread.key}</h1>
@@ -393,9 +413,6 @@ export function ThreadView({
                 )}
               </span>
             }
-            // Held open, or a short conversation would pull the timeline from
-            // under the pointer that has just zoomed it.
-            className={cn(scope && 'min-h-screen')}
             flush
             action={
               <button
@@ -452,6 +469,7 @@ export function ThreadView({
               })}
           </Panel>
         </div>
+        <div ref={slack} />
       </div>
       <Details
         thread={thread}
