@@ -338,6 +338,12 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+function scrollerOf(element: Element): Element | null {
+  let at = element.parentElement;
+  while (at && !/auto|scroll/.test(getComputedStyle(at).overflowY)) at = at.parentElement;
+  return at;
+}
+
 // The tiles that have just left, kept long enough to fade out.
 function useLeaving(tiles: Tile[], still: boolean): Tile[] {
   const last = useRef(new Map<string, Tile>());
@@ -577,15 +583,26 @@ export function AgentMap({
           const half = sizes[tile.role] / 2;
           const tall = element.offsetHeight;
           let x: number;
+          // The designed side first, and the other should that be off screen.
           let y: number;
+          let other: number;
           if (tile.role === 'centre') {
             x = tile.x - popWidth / 2;
             y = tile.y - half - 10 - tall;
-            if (y < 0) y = tile.y + half + 12 + 38 + 10;
+            other = tile.y + half + 12 + 38 + 10;
+            if (y < 0) [y, other] = [other, y];
           } else {
             x = tile.role === 'helper' ? tile.x + half - popWidth : tile.x - half;
             y = tile.y + half + 8;
-            if (y + tall > layout.height + 24) y = tile.y - half - 8 - tall;
+            other = tile.y - half - 8 - tall;
+            if (y + tall > layout.height + 24) [y, other] = [other, y];
+          }
+          const view = scrollerOf(element)?.getBoundingClientRect();
+          const origin = element.offsetParent?.getBoundingClientRect().top;
+          if (view && origin !== undefined) {
+            const fits = (at: number) =>
+              origin + at >= view.top && origin + at + tall <= view.bottom;
+            if (!fits(y) && fits(other)) y = other;
           }
           element.style.left = `${Math.max(-16, Math.min(width - popWidth + 16, x))}px`;
           element.style.top = `${y}px`;
