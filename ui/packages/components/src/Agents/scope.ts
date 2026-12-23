@@ -34,11 +34,17 @@ export function scopeOf(
       ? runScope(thread, plan, view.item.id, now)
       : blockScope(thread, plan, view.item.id, now);
   }
-  // Once slid away from the dragged range, what is on screen is what counts.
+  const range = rangeShown(view);
+  return range && rangeScope(thread, plan, range, now);
+}
+
+// The stretch a view is about. Once slid away from the dragged range, what is on
+// screen is what counts.
+export function rangeShown(view: Exclude<TimelineView, { mode: 'item' }>): AxisWindow | undefined {
   const { band } = view;
-  if (view.mode === 'all') return band && rangeScope(thread, plan, band, now);
+  if (view.mode === 'all') return band;
   const inside = band && band[0] >= view.window[0] - 1 && band[1] <= view.window[1] + 1;
-  return rangeScope(thread, plan, inside ? band : view.window, now);
+  return inside ? band : view.window;
 }
 
 function blockScope(
