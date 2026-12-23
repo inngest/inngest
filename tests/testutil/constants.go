@@ -11,6 +11,9 @@ const (
 	// ValkeyV9Image is the Valkey 9 image version for tests
 	ValkeyV9Image = "valkey/valkey:9.0.6"
 
+	// ValkeyV92Image is the Valkey 9.2 image version for tests
+	ValkeyV92Image = "valkey/valkey:9.2.2"
+
 	// PostgresDefaultImage is the default PostgreSQL image version for tests
 	PostgresDefaultImage = "postgres:17"
 )

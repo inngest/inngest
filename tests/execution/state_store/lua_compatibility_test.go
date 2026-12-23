@@ -36,6 +36,12 @@ func TestUpdateMetadataIsFieldEmpty(t *testing.T) {
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
 			},
 		},
+		{
+			Name: "Valkey 9.2",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV92Image),
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -322,6 +328,12 @@ func TestSavePauseLuaCompatibility(t *testing.T) {
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
 			},
 		},
+		{
+			Name: "Valkey 9.2",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV92Image),
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -515,6 +527,12 @@ func TestDeletePauseLuaCompatibility(t *testing.T) {
 			Name: "Valkey",
 			ValkeyOpts: []helper.ValkeyOption{
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
+			},
+		},
+		{
+			Name: "Valkey 9.2",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV92Image),
 			},
 		},
 	}
