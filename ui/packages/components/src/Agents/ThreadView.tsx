@@ -89,6 +89,7 @@ export function ThreadView({
   const [zoomed, setZoomed] = useState<{ id: string; rows: Record<string, boolean> }>();
   const zoomedRows = zoomed && zoomed.id === scope?.id ? zoomed.rows : {};
   const scroller = useRef<HTMLDivElement>(null);
+  const toggleAllButton = useRef<HTMLButtonElement>(null);
   const scrollTop = useRef(saved?.scrollTop ?? 0);
   // Where something on screen was before the panel changed the column's width.
   const anchor = useRef<{ element: Element; top: number }>();
@@ -252,6 +253,8 @@ export function ThreadView({
       return { ...entry, endedAt: entry.startedAt + turnOutcome(thread, entry).ms };
     });
     controller.zoomRange(rangeOf(plan, spans, Date.now(), scope.range));
+    // The button may go with the gap, so focus moves to what it brought back.
+    if (items[0]) setScrollTo(items[0].key);
   };
   const gaps = { passing, onReach: reach, onClearFilters: () => setFilters(noFilters) };
   const showAll = () => {
@@ -377,7 +380,11 @@ export function ThreadView({
                     </span>
                     <button
                       type="button"
-                      onClick={() => controller.reset()}
+                      onClick={() => {
+                        controller.reset();
+                        // This goes with the zoom.
+                        toggleAllButton.current?.focus({ preventScroll: true });
+                      }}
                       className={cn('shrink-0', linkClass, focusRing)}
                     >
                       Show all
@@ -392,6 +399,7 @@ export function ThreadView({
             flush
             action={
               <button
+                ref={toggleAllButton}
                 type="button"
                 className={cn('text-basis rounded font-medium', focusRing)}
                 onClick={toggleAll}
@@ -410,7 +418,7 @@ export function ThreadView({
                       gap={entry}
                       unit="run"
                       rows={gaps}
-                      className="ml-4"
+                      className="ml-[19px]"
                     />
                   );
                 }

@@ -108,10 +108,7 @@ export function GapRow<T extends Reachable>({
     >
       <AgentIcon
         name="down"
-        className={cn(
-          'h-3 w-3',
-          (where === 'before' || together) && zoomed && !together && 'rotate-180'
-        )}
+        className={cn('h-3 w-3', where === 'before' && zoomed && !together && 'rotate-180')}
       />
       {label}
     </button>
