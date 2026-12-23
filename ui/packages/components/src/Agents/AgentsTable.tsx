@@ -112,6 +112,8 @@ const columns: ListColumn<Agent>[] = [
 type Props = {
   agents: Agent[];
   isLoading: boolean;
+  // Takes the content's place below the filters, which stay usable.
+  loadError?: React.ReactNode;
   // Counts over top-level threads. An agent's own count includes threads it
   // joined as a helper, so the per-agent counts do not add up to these.
   threadTotals?: ThreadTotals;
@@ -127,6 +129,7 @@ type Props = {
 export function AgentsTable({
   agents,
   isLoading,
+  loadError,
   threadTotals,
   onViewFailed,
   time,
@@ -158,11 +161,12 @@ export function AgentsTable({
   ];
   // The column and card appear only once a model call has recorded a cost.
   const totalCost = agents.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
-  const hasCost = isLoading ? seenCost : totalCost > 0;
-  if (!isLoading) seenCost = hasCost;
+  const unknown = isLoading || Boolean(loadError);
+  const hasCost = unknown ? seenCost : totalCost > 0;
+  if (!unknown) seenCost = hasCost;
   const shownColumns = hasCost ? columns : columns.filter((c) => c.id !== 'cost');
 
-  if (!isLoading && agents.length === 0) return <NoAgents />;
+  if (!unknown && agents.length === 0) return <NoAgents />;
 
   const clear = () => {
     setSearch('');
@@ -173,7 +177,7 @@ export function AgentsTable({
   return (
     <div className="flex flex-col gap-4 px-8 pb-14 pt-8 text-sm">
       <StatCards>
-        <StatCard label="Agents" value={isLoading ? '-' : agents.length} />
+        <StatCard label="Agents" value={unknown ? '-' : agents.length} />
         <StatCard
           label="Threads"
           value={threadTotals ? threadTotals.threads.toLocaleString() : '-'}
@@ -193,7 +197,7 @@ export function AgentsTable({
               : undefined
           }
         />
-        {hasCost && <StatCard label="Est. cost" value={isLoading ? '-' : cost(totalCost)} />}
+        {hasCost && <StatCard label="Est. cost" value={unknown ? '-' : cost(totalCost)} />}
       </StatCards>
       <FilterBar onClear={clear}>
         <FilterSelect
@@ -206,23 +210,25 @@ export function AgentsTable({
         <FilterSelect label="Tool" value={tool} options={toolOptions} onChange={setTool} />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
-      <ListTable
-        columns={shownColumns}
-        rows={rows}
-        rowKey={(a) => a.slug}
-        rowHref={getAgentHref}
-        onOpen={onOpen}
-        isLoading={isLoading}
-        defaultSort={{ id: 'lastActivity', desc: true }}
-        empty={
-          <>
-            No agents match these filters.
-            <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
-              Clear filters
-            </button>
-          </>
-        }
-      />
+      {loadError ?? (
+        <ListTable
+          columns={shownColumns}
+          rows={rows}
+          rowKey={(a) => a.slug}
+          rowHref={getAgentHref}
+          onOpen={onOpen}
+          isLoading={isLoading}
+          defaultSort={{ id: 'lastActivity', desc: true }}
+          empty={
+            <>
+              No agents match these filters.
+              <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
+                Clear filters
+              </button>
+            </>
+          }
+        />
+      )}
     </div>
   );
 }

@@ -207,6 +207,8 @@ type Props = {
   // Given when no thread has ever started: where the agents are, or are added.
   setup?: { href: string; onOpen: () => void; hasAgents?: boolean };
   isLoading: boolean;
+  // Takes the content's place below the filters, which stay usable.
+  loadError?: React.ReactNode;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
 };
@@ -227,6 +229,7 @@ export function ThreadsTable({
   embedded = false,
   setup,
   isLoading,
+  loadError,
   getThreadHref,
   onOpen,
 }: Props) {
@@ -266,7 +269,7 @@ export function ThreadsTable({
     .filter((c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent'));
   const hidden = totals ? totals.matching - threads.length : 0;
 
-  if (setup && !isLoading && !narrowed && threads.length === 0) {
+  if (setup && !loadError && !isLoading && !narrowed && threads.length === 0) {
     return <NoThreads setupHref={setup.href} onSetup={setup.onOpen} hasAgents={setup.hasAgents} />;
   }
 
@@ -339,46 +342,48 @@ export function ThreadsTable({
         )}
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by thread ID" />
       </FilterBar>
-      <ListTable
-        columns={shownColumns}
-        rows={threads}
-        rowKey={(t) => t.thread}
-        rowHref={getThreadHref}
-        onOpen={onOpen}
-        isLoading={isLoading}
-        sort={sort}
-        onSortChange={(next: ListSort) => onSortChange(next as ThreadSort)}
-        footer={
-          hidden > 0
-            ? `Showing the first ${threads.length.toLocaleString()} of ${(
-                totals?.matching ?? 0
-              ).toLocaleString()} threads in this order. Filter or search to reach the rest.`
-            : undefined
-        }
-        empty={
-          !narrowed && !filters.time ? (
-            'No threads yet. A thread appears here when one of your agents takes its first message.'
-          ) : !narrowed ? (
-            <>
-              No threads in this time range.
-              <button
-                type="button"
-                className={cn('ml-2', linkClass)}
-                onClick={() => set({ time: '' })}
-              >
-                Show all time
-              </button>
-            </>
-          ) : (
-            <>
-              No threads match these filters.
-              <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
-                Clear filters
-              </button>
-            </>
-          )
-        }
-      />
+      {loadError ?? (
+        <ListTable
+          columns={shownColumns}
+          rows={threads}
+          rowKey={(t) => t.thread}
+          rowHref={getThreadHref}
+          onOpen={onOpen}
+          isLoading={isLoading}
+          sort={sort}
+          onSortChange={(next: ListSort) => onSortChange(next as ThreadSort)}
+          footer={
+            hidden > 0
+              ? `Showing the first ${threads.length.toLocaleString()} of ${(
+                  totals?.matching ?? 0
+                ).toLocaleString()} threads in this order. Filter or search to reach the rest.`
+              : undefined
+          }
+          empty={
+            !narrowed && !filters.time ? (
+              'No threads yet. A thread appears here when one of your agents takes its first message.'
+            ) : !narrowed ? (
+              <>
+                No threads in this time range.
+                <button
+                  type="button"
+                  className={cn('ml-2', linkClass)}
+                  onClick={() => set({ time: '' })}
+                >
+                  Show all time
+                </button>
+              </>
+            ) : (
+              <>
+                No threads match these filters.
+                <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
+                  Clear filters
+                </button>
+              </>
+            )
+          }
+        />
+      )}
     </div>
   );
 }

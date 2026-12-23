@@ -41,6 +41,8 @@ type Props = {
   // Absent until the first answer.
   data: AgentOverviewData | undefined;
   isLoading: boolean;
+  // Takes the content's place below the filters, which stay usable.
+  loadError?: React.ReactNode;
   // Where a helper's page is, for those that are agents.
   getHelper: (slug: string) => { name: string; href: string } | undefined;
   getThreadHref: (thread: ThreadSummary) => string;
@@ -124,6 +126,7 @@ export function AgentOverview({
   onFiltersChange,
   data,
   isLoading,
+  loadError,
   getHelper,
   getThreadHref,
   onOpen,
@@ -208,85 +211,89 @@ export function AgentOverview({
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by thread ID" />
       </FilterBar>
 
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-        <div className="flex min-w-0 flex-1 flex-col gap-4">
-          <StatCards>
-            <StatCard
-              label="Threads"
-              value={threads === undefined ? '-' : threads.toLocaleString()}
-              detail={counts ? `/ ${counts.Failed.toLocaleString()} failed` : undefined}
-            />
-            {(data?.costUsd !== undefined || (!threads && seenCost)) && (
-              <StatCard
-                label="Est. cost"
-                value={data?.costUsd === undefined ? '-' : cost(data.costUsd)}
-                detail={
-                  data?.costUsd !== undefined && threads
-                    ? `/ ${cost(data.costUsd / threads)} per thread`
-                    : undefined
-                }
+      {loadError ?? (
+        <>
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+            <div className="flex min-w-0 flex-1 flex-col gap-4">
+              <StatCards>
+                <StatCard
+                  label="Threads"
+                  value={threads === undefined ? '-' : threads.toLocaleString()}
+                  detail={counts ? `/ ${counts.Failed.toLocaleString()} failed` : undefined}
+                />
+                {(data?.costUsd !== undefined || (!threads && seenCost)) && (
+                  <StatCard
+                    label="Est. cost"
+                    value={data?.costUsd === undefined ? '-' : cost(data.costUsd)}
+                    detail={
+                      data?.costUsd !== undefined && threads
+                        ? `/ ${cost(data.costUsd / threads)} per thread`
+                        : undefined
+                    }
+                  />
+                )}
+              </StatCards>
+              <ThreadsChart
+                buckets={data?.buckets ?? []}
+                step={data?.step ?? { count: 1, unit: 'hour' }}
+                empty={data ? empty : undefined}
+                loading={!data}
               />
-            )}
-          </StatCards>
-          <ThreadsChart
-            buckets={data?.buckets ?? []}
-            step={data?.step ?? { count: 1, unit: 'hour' }}
-            empty={data ? empty : undefined}
-            loading={!data}
-          />
-        </div>
-        <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
-          <AboutCard agent={agent} helpers={helpers} full>
-            <ViewLink href={configurationHref} onClick={onViewConfiguration}>
-              View full definition
-            </ViewLink>
-          </AboutCard>
-        </div>
-      </div>
+            </div>
+            <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
+              <AboutCard agent={agent} helpers={helpers} full>
+                <ViewLink href={configurationHref} onClick={onViewConfiguration}>
+                  View full definition
+                </ViewLink>
+              </AboutCard>
+            </div>
+          </div>
 
-      {map}
+          {map}
 
-      {data && data.attention.length > 0 && (
-        <Section
-          title="Needs attention"
-          link={
-            <ViewLink
-              href={threadsHref(attentionStatus)}
-              onClick={() => onViewThreads(attentionStatus)}
+          {data && data.attention.length > 0 && (
+            <Section
+              title="Needs attention"
+              link={
+                <ViewLink
+                  href={threadsHref(attentionStatus)}
+                  onClick={() => onViewThreads(attentionStatus)}
+                >
+                  View all {attention.toLocaleString()}
+                </ViewLink>
+              }
             >
-              View all {attention.toLocaleString()}
-            </ViewLink>
-          }
-        >
-          <ListTable
-            columns={columnsFor(data.attention)}
-            rows={data.attention}
-            rowKey={(t) => t.thread}
-            rowHref={getThreadHref}
-            onOpen={onOpen}
-            empty={null}
-          />
-        </Section>
-      )}
+              <ListTable
+                columns={columnsFor(data.attention)}
+                rows={data.attention}
+                rowKey={(t) => t.thread}
+                rowHref={getThreadHref}
+                onOpen={onOpen}
+                empty={null}
+              />
+            </Section>
+          )}
 
-      <Section
-        title="Recent threads"
-        link={
-          <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
-            View all threads
-          </ViewLink>
-        }
-      >
-        <ListTable
-          columns={columnsFor(data?.recent ?? [])}
-          rows={data?.recent ?? []}
-          rowKey={(t) => t.thread}
-          rowHref={getThreadHref}
-          onOpen={onOpen}
-          isLoading={isLoading}
-          empty={empty}
-        />
-      </Section>
+          <Section
+            title="Recent threads"
+            link={
+              <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
+                View all threads
+              </ViewLink>
+            }
+          >
+            <ListTable
+              columns={columnsFor(data?.recent ?? [])}
+              rows={data?.recent ?? []}
+              rowKey={(t) => t.thread}
+              rowHref={getThreadHref}
+              onOpen={onOpen}
+              isLoading={isLoading}
+              empty={empty}
+            />
+          </Section>
+        </>
+      )}
     </>
   );
 }
