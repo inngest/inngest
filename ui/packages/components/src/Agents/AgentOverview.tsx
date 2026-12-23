@@ -50,6 +50,8 @@ type Props = {
   onViewThreads: (status?: string) => void;
   configurationHref: string;
   onViewConfiguration: () => void;
+  // The agent map, over the same time.
+  map?: React.ReactNode;
 };
 
 // Whether the environment records cost, so loading holds the card's place.
@@ -129,6 +131,7 @@ export function AgentOverview({
   onViewThreads,
   configurationHref,
   onViewConfiguration,
+  map,
 }: Props) {
   const [search, setSearch] = useSearchDraft(filters, onFiltersChange);
   const set = (patch: Partial<ThreadFilters>) => onFiltersChange({ ...filters, ...patch });
@@ -241,7 +244,7 @@ export function AgentOverview({
         </div>
       </div>
 
-      {/* AGENT MAP goes here: full width, between the chart row and Needs attention. */}
+      {map}
 
       {data && data.attention.length > 0 && (
         <Section

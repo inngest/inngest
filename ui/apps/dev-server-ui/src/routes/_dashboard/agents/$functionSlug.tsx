@@ -3,8 +3,10 @@ import {
   AgentConfiguration,
   type AgentTab,
 } from '@inngest/components/Agents/AgentConfiguration';
+import { AgentMap } from '@inngest/components/Agents/AgentMap';
 import { AgentOverview } from '@inngest/components/Agents/AgentOverview';
 import { ThreadsTable } from '@inngest/components/Agents/ThreadsTable';
+import { hasAgentMap } from '@inngest/components/Agents/threadAgentMap';
 import { shortThreadKey } from '@inngest/components/Agents/threadShared';
 import {
   defaultThreadSort,
@@ -22,6 +24,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 
+import { useAgentMap } from '@/components/Agents/useAgentMap';
 import { useAgentOverview } from '@/components/Agents/useAgentOverview';
 import { useAgents } from '@/components/Agents/useAgents';
 import {
@@ -100,6 +103,15 @@ function AgentThreads({
       }
     />
   );
+}
+
+function OverviewMap(props: {
+  functionSlug: string;
+  name: string;
+  time: string;
+}) {
+  const { data } = useAgentMap(props, props.time);
+  return hasAgentMap(data) ? <AgentMap id="overview-map" data={data} /> : null;
 }
 
 function AgentPage() {
@@ -225,6 +237,13 @@ function AgentPage() {
                       }
                       data={overview.data}
                       isLoading={overview.isPending}
+                      map={
+                        <OverviewMap
+                          functionSlug={functionSlug}
+                          name={agent.name}
+                          time={filters.time}
+                        />
+                      }
                       getHelper={getHelper}
                       getThreadHref={({ thread }) =>
                         pathCreator.thread({ thread })
