@@ -1,4 +1,8 @@
-import type { VerificationState } from './types';
+import type { AccountContext, VerificationState } from './types';
+
+export function verificationStartKey({ accountID, profileID }: AccountContext) {
+  return `computeVerification.started:${accountID}:${profileID}`;
+}
 
 export function getVerificationScreen(state: VerificationState) {
   if (state.status === 'loading') return 'loading';

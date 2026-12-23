@@ -33,16 +33,17 @@ export const completionCopy: Record<
   { description: string; label: string | null }
 > = {
   cli: {
-    description: 'Return to your terminal to continue your deploy.',
+    description:
+      'You can now use features like Compute and Sandboxes. Return to your terminal to continue your deployment.',
     label: null,
   },
   dashboard: {
-    description: 'You can now use Compute and Sandboxes for this account.',
+    description: 'You can now use features like Compute and Sandboxes.',
     label: 'Back to dashboard',
   },
   api: {
     description:
-      'You can now use Compute and Sandboxes. Retry your original request.',
+      'You can now use features like Compute and Sandboxes. Retry your original request.',
     label: 'Go to dashboard',
   },
 };

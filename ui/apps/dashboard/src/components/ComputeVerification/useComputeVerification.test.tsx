@@ -190,7 +190,7 @@ describe('live verification controller', () => {
       Status.Verified,
     );
   });
-  it('records each verification step once, only when it succeeds', async () => {
+  it('records each verification step and distinguishes incorrect codes', async () => {
     const summary = (passed: Kind[], status = Status.Required) => ({
       status,
       canVerify: true,
@@ -212,25 +212,28 @@ describe('live verification controller', () => {
           document === SendVerificationCodeDocument
             ? { sendComputeVerificationCode: reply(summary([Kind.Email])) }
             : document === CheckVerificationCodeDocument
-            ? {
-                checkComputeVerificationCode:
-                  codes++ === 0
-                    ? reply(summary([Kind.Email]), Failure.CodeIncorrect)
-                    : reply(summary([Kind.Email, Kind.Phone])),
-              }
-            : document === AddVerificationCardDocument
-            ? {
-                addComputeVerificationCard: reply(
-                  summary([Kind.Email, Kind.Phone]),
-                  null,
-                  'seti_secret',
-                ),
-              }
-            : {
-                checkComputeVerificationCard: reply(
-                  summary([Kind.Email, Kind.Phone, Kind.Card], Status.Verified),
-                ),
-              },
+              ? {
+                  checkComputeVerificationCode:
+                    codes++ === 0
+                      ? reply(summary([Kind.Email]), Failure.CodeIncorrect)
+                      : reply(summary([Kind.Email, Kind.Phone])),
+                }
+              : document === AddVerificationCardDocument
+                ? {
+                    addComputeVerificationCard: reply(
+                      summary([Kind.Email, Kind.Phone]),
+                      null,
+                      'seti_secret',
+                    ),
+                  }
+                : {
+                    checkComputeVerificationCard: reply(
+                      summary(
+                        [Kind.Email, Kind.Phone, Kind.Card],
+                        Status.Verified,
+                      ),
+                    ),
+                  },
       }),
     );
     const onStep = vi.fn();
@@ -256,6 +259,7 @@ describe('live verification controller', () => {
     expect(onStep.mock.calls).toEqual([
       ['opened', { verification_status: Status.Required }],
       ['code_sent'],
+      ['phone_failed', { stage: 'code', reason: Failure.CodeIncorrect }],
       ['phone_verified'],
       ['card_submitted', { result: '3D_SECURE' }],
       ['verified'],
