@@ -2939,3 +2939,269 @@ func TestQueueReadyHubTriadConcurrentRaceStress(t *testing.T) {
 	}
 	require.Zero(t, g.QueueIDPointerCacheLen())
 }
+
+// TestQueueReadyHubMidClaimConcurrentMutationFuzzer closes the blind spot that
+// sequential single-goroutine triad fuzzers and end-only-drain concurrent tests
+// miss: mid-RPC concurrent mutations arriving between ClaimBatch and
+// reconcileHubAfterClaim (both normal snapVer > 0 ReadyHub selection AND real
+// 2-partition siblingBusy snapVer == 0 direct selection), checked immediately
+// against a strict busy-ReadyHub ordering oracle (32 newer competing jobs).
+func TestQueueReadyHubMidClaimConcurrentMutationFuzzer(t *testing.T) {
+	seeds := triadFuzzEnvInt("STATESTORE_MIDCLAIM_FUZZ_SEEDS", 16)
+	stepsPerSeed := triadFuzzEnvInt("STATESTORE_MIDCLAIM_FUZZ_STEPS", 16)
+
+	for s := range seeds {
+		seed := uint64(68001 + s)
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			rng := rand.New(rand.NewPCG(seed, seed^0x5a5a5a5a))
+			clk := sim.NewSimClock(time.Unix(1766390000+int64(s*1000), 0))
+			const (
+				part1 = partition.PartitionID(1)
+				part2 = partition.PartitionID(2)
+				epoch = partition.OwnershipEpoch(1)
+			)
+			h := newTriadSingleHarness(t, seed, clk, &queueengine.ReadyHubOptions{
+				Clock:              clk,
+				MaxEntries:         128,
+				MaxEntriesPerScope: 128,
+			}, part1, part2)
+			g := h.group
+
+			var itemSeq uint64
+			var pauseVer uint64
+
+			for step := range stepsPerSeed {
+				t0 := clk.NowMS()
+				useDirectPick := rng.IntN(2) == 0
+				provisional := rng.IntN(2) == 0
+				addFuture := rng.IntN(2) == 0
+				sequential := rng.IntN(4) == 0 // 25% FIFO, 75% non-FIFO
+				midMut := rng.IntN(6)          // 0=EnqueueDue, 1=ParkBucket, 2=PauseScope, 3=CancelPointer, 4=None, 5=Pause+StaleEvict+Unpause+EnqueueDue
+
+				ptrA := triadMakePtr(1, 1, uint64(step+1), uint64(step+1), 1)
+				ptrSib := triadMakePtr(99, 99, uint64(step+1), 99, 1)
+
+				// Keep 32 newer competing pointers resident in ReadyHub on part1.
+				compPtrs := make([]stqueue.PointerKey, 32)
+				for i := range 32 {
+					cp := triadMakePtr(50, uint64(step+1), 50, uint64(i+1), 1)
+					compPtrs[i] = cp
+					itemSeq++
+					_, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+						Pointer: cp,
+						ItemID:  []byte(fmt.Sprintf("comp-%d-%d-%d", seed, step, itemSeq)),
+						GroupID: triadScope16(0x6800, itemSeq),
+						AtMS:    t0 + 500 + int64(i),
+						Payload: triadMakePayload(seed, itemSeq, 48),
+					})
+					require.NoError(t, err)
+				}
+
+				if useDirectPick {
+					// Earlier item on part2 forces siblingBusy -> real directPick (snapVer == 0).
+					itemSeq++
+					_, err := g.Enqueue(ctx, part2, epoch, stqueue.EnqueueReq{
+						Pointer: ptrSib,
+						ItemID:  []byte(fmt.Sprintf("sib-%d-%d-%d", seed, step, itemSeq)),
+						GroupID: triadScope16(0x6899, itemSeq),
+						AtMS:    t0 - 1_000,
+						Payload: triadMakePayload(seed, itemSeq, 48),
+					})
+					require.NoError(t, err)
+				}
+
+				itemSeq++
+				e1, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+					Pointer:    ptrA,
+					ItemID:     []byte(fmt.Sprintf("a1-%d-%d-%d", seed, step, itemSeq)),
+					GroupID:    triadScope16(0x6810, itemSeq),
+					AtMS:       t0,
+					Sequential: sequential,
+					Payload:    triadMakePayload(seed, itemSeq, 48),
+				})
+				require.NoError(t, err)
+
+				if addFuture {
+					itemSeq++
+					_, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+						Pointer:    ptrA,
+						ItemID:     []byte(fmt.Sprintf("af-%d-%d-%d", seed, step, itemSeq)),
+						GroupID:    triadScope16(0x6810, itemSeq),
+						AtMS:       t0 + 60_000,
+						Sequential: sequential,
+						Payload:    triadMakePayload(seed, itemSeq, 48),
+					})
+					require.NoError(t, err)
+				}
+
+				var (
+					e2           queueengine.EnqueueResp
+					injectedDue  bool
+					blockedAfter bool
+					staleSnap    []stqueue.ReadyEvent
+					staleEvict   stqueue.ReadyEvent
+					hasStaleEv   bool
+				)
+				// Occasionally capture a pre-mutation ReadyPointers snapshot to
+				// replay AFTER ClaimWorkVerified + mid-claim Enqueue (exercising
+				// SyncReadyHub / UnpauseScope / SetScopePriority snapshot races).
+				if rng.IntN(2) == 0 {
+					staleSnap = g.partition(part1).qv2.ReadyPointers()
+				}
+				cl1, err := g.ClaimWorkVerified(ctx, part1, epoch, stqueue.ClaimWorkReq{
+					MaxItems:    1,
+					Provisional: provisional,
+					LeaseTTLMS:  10_000,
+					ClientID:    "w-midfuzz-1",
+				}, func() error {
+					switch midMut {
+					case 0: // Concurrent Enqueue of immediate due item A-2 at t0+1
+						itemSeq++
+						var eErr error
+						e2, eErr = g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+							Pointer:    ptrA,
+							ItemID:     []byte(fmt.Sprintf("a2-%d-%d-%d", seed, step, itemSeq)),
+							GroupID:    triadScope16(0x6810, itemSeq),
+							AtMS:       t0 + 1,
+							Sequential: sequential,
+							Payload:    triadMakePayload(seed, itemSeq, 48),
+						})
+						if eErr == nil {
+							injectedDue = true
+						}
+						return eErr
+					case 1: // Concurrent ParkBucket
+						blockedAfter = true
+						return g.ParkBucket(ctx, part1, epoch, stqueue.ParkBucketReq{Pointer: ptrA, TTLMS: 30_000})
+					case 2: // Concurrent PauseScope
+						blockedAfter = true
+						pauseVer++
+						return g.PauseScope(ctx, part1, epoch, stqueue.PauseScopeReq{
+							Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: pauseVer,
+						})
+					case 3: // Concurrent CancelPointer
+						blockedAfter = true
+						return g.CancelPointer(ctx, part1, epoch, ptrA)
+					case 5: // Pause -> capture stale evict -> Unpause + Enqueue due item
+						pauseVer++
+						if err := g.PauseScope(ctx, part1, epoch, stqueue.PauseScopeReq{
+							Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: pauseVer,
+						}); err != nil {
+							return err
+						}
+						staleEvict, hasStaleEv = g.partition(part1).qv2.PointerReadinessEvent(ptrA)
+						pauseVer++
+						if err := g.UnpauseScope(ctx, part1, epoch, stqueue.PauseScopeReq{
+							Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: pauseVer,
+						}); err != nil {
+							return err
+						}
+						itemSeq++
+						var eErr error
+						e2, eErr = g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+							Pointer:    ptrA,
+							ItemID:     []byte(fmt.Sprintf("a2-%d-%d-%d", seed, step, itemSeq)),
+							GroupID:    triadScope16(0x6810, itemSeq),
+							AtMS:       t0 + 1,
+							Sequential: sequential,
+							Payload:    triadMakePayload(seed, itemSeq, 48),
+						})
+						if eErr == nil {
+							injectedDue = true
+						}
+						return eErr
+					default:
+						return nil
+					}
+				})
+				require.NoError(t, err, "seed=%d step=%d direct=%v prov=%v future=%v seq=%v midMut=%d",
+					seed, step, useDirectPick, provisional, addFuture, sequential, midMut)
+				require.Len(t, cl1.Items, 1)
+				require.Equal(t, e1.ItemKey, cl1.Items[0].ItemIDHash)
+				// Replay any delayed stale snapshots after the concurrent mutation
+				// across ALL paths (OnReadyEvent, SeedColdReady, and delayed Pause
+				// eviction) to prove neither stale readiness nor pre-deletion
+				// snapshots can starve newly enqueued work or resurrect removed pointers.
+				if injectedDue && !sequential {
+					if hasStaleEv {
+						g.ReadyHub().OnReadyEvent(staleEvict)
+					}
+					for _, ev := range staleSnap {
+						if ev.Pointer == ptrA {
+							g.ReadyHub().OnReadyEvent(ev)
+							g.ReadyHub().SeedColdReady([]stqueue.ReadyEvent{ev})
+						}
+					}
+				} else if blockedAfter && len(staleSnap) > 0 {
+					for _, ev := range staleSnap {
+						if ev.Pointer == ptrA {
+							g.ReadyHub().OnReadyEvent(ev)
+							g.ReadyHub().SeedColdReady([]stqueue.ReadyEvent{ev})
+						}
+					}
+				}
+				require.NoError(t, g.ReadyHub().VerifyInvariants())
+
+				// Remove sibling trigger so next ClaimWork(part1) tests ReadyHub ordering directly.
+				if useDirectPick {
+					require.NoError(t, g.CancelPointer(ctx, part2, epoch, ptrSib))
+				}
+
+				clk.Advance(10 * time.Millisecond)
+
+				// Immediate busy-ReadyHub ordering oracle:
+				// - If a due Enqueue raced on a non-FIFO pointer, A-2 MUST be delivered
+				//   IMMEDIATELY ahead of all 32 newer competing jobs!
+				// - If FIFO and A-1 is still leased (provisional or confirmed), A-2 must
+				//   stay head-locked until A-1 finishes (never delivered early).
+				// - If Park/Pause/Cancel raced, ptrA must NOT be delivered ahead of competing jobs.
+				if injectedDue && !sequential {
+					require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrA),
+						"seed=%d step=%d direct=%v prov=%v future=%v: non-FIFO ptrA must not be AwaitingConfirm after concurrent Enqueue",
+						seed, step, useDirectPick, provisional, addFuture)
+					cl2, err := g.ClaimWork(ctx, part1, epoch, stqueue.ClaimWorkReq{
+						MaxItems:   1,
+						LeaseTTLMS: 10_000,
+						ClientID:   "w-midfuzz-2",
+					})
+					require.NoError(t, err)
+					require.Len(t, cl2.Items, 1)
+					require.Equal(t, e2.ItemKey, cl2.Items[0].ItemIDHash,
+						"seed=%d step=%d direct=%v prov=%v future=%v: newly enqueued A-2 was passed by competing newer jobs!",
+						seed, step, useDirectPick, provisional, addFuture)
+				} else if blockedAfter {
+					cl2, err := g.ClaimWork(ctx, part1, epoch, stqueue.ClaimWorkReq{
+						MaxItems:   1,
+						LeaseTTLMS: 10_000,
+						ClientID:   "w-midfuzz-2",
+					})
+					require.NoError(t, err)
+					if len(cl2.Items) > 0 {
+						require.NotEqual(t, ptrA, cl2.Pointer,
+							"seed=%d step=%d midMut=%d: blocked ptrA must not be resurrected as claimable", seed, step, midMut)
+					}
+				}
+
+				// Clean up step pointers and advance clock cleanly for next iteration.
+				if midMut == 2 {
+					pauseVer++
+					require.NoError(t, g.UnpauseScope(ctx, part1, epoch, stqueue.PauseScopeReq{
+						Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: pauseVer,
+					}))
+				}
+				require.NoError(t, g.CancelPointer(ctx, part1, epoch, ptrA))
+				for _, cp := range compPtrs {
+					require.NoError(t, g.CancelPointer(ctx, part1, epoch, cp))
+				}
+				clk.Advance(15 * time.Second)
+				_, _, _, _ = g.RunPartitionLeaderMaint(ctx, part1, epoch, clk.NowMS(), stqueue.ScavengeReq{MaxItems: 256}, 256)
+				g.ReadyHub().ReleaseExpiredDeferrals(clk.NowMS())
+			}
+
+			require.Equal(t, 0, g.ReadyHub().Len())
+			require.NoError(t, g.ReadyHub().VerifyInvariants())
+		})
+	}
+}

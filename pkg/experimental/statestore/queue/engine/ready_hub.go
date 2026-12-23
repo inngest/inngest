@@ -767,6 +767,67 @@ type ReadyHub struct {
 	nextExternalProbeAtMS   atomic.Int64
 	nextExternalConfirmAtMS atomic.Int64
 	extProbeExecs           atomic.Uint64 // non-rotating ProbeOverflowIntoHub executions
+
+	// Strictly bounded FIFO ring recording the latest authoritative EventSeq
+	// of recently deleted/parked pointers (len(removedSeq) <= readyHubRemovedSeqCap)
+	// so delayed stale ReadyEventReady snapshots arriving after deletion cannot
+	// resurrect removed pointers without introducing an unbounded tombstone map.
+	removedSeq     map[queue.PointerKey]uint64
+	removedSeqRing []removedAuthEntry
+	removedSeqHead int
+}
+
+const readyHubRemovedSeqCap = 4096
+
+type removedAuthEntry struct {
+	ptr queue.PointerKey
+	seq uint64
+}
+
+func (h *ReadyHub) recordRemovedAuthSeqLocked(ptr queue.PointerKey, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	if cur, ok := h.removedSeq[ptr]; ok && seq <= cur {
+		return
+	}
+	if h.removedSeq == nil {
+		h.removedSeq = make(map[queue.PointerKey]uint64, 64)
+	}
+	if len(h.removedSeqRing) < readyHubRemovedSeqCap {
+		h.removedSeqRing = append(h.removedSeqRing, removedAuthEntry{ptr: ptr, seq: seq})
+	} else {
+		old := h.removedSeqRing[h.removedSeqHead]
+		if cur, ok := h.removedSeq[old.ptr]; ok && cur == old.seq {
+			delete(h.removedSeq, old.ptr)
+		}
+		h.removedSeqRing[h.removedSeqHead] = removedAuthEntry{ptr: ptr, seq: seq}
+		h.removedSeqHead++
+		if h.removedSeqHead >= readyHubRemovedSeqCap {
+			h.removedSeqHead = 0
+		}
+	}
+	h.removedSeq[ptr] = seq
+}
+
+func (h *ReadyHub) isStaleAfterRemovalLocked(ptr queue.PointerKey, eventSeq uint64) bool {
+	if eventSeq == 0 || len(h.removedSeq) == 0 {
+		return false
+	}
+	remSeq, ok := h.removedSeq[ptr]
+	return ok && eventSeq <= remSeq
+}
+
+func (h *ReadyHub) clearRemovedAuthSeqLocked(ptr queue.PointerKey) {
+	if len(h.removedSeq) > 0 {
+		delete(h.removedSeq, ptr)
+	}
+}
+
+func (h *ReadyHub) clearAllRemovedAuthSeqLocked() {
+	h.removedSeq = nil
+	h.removedSeqRing = nil
+	h.removedSeqHead = 0
 }
 
 var (
@@ -1348,6 +1409,7 @@ func (h *ReadyHub) detachBudget(b ReadyHubBudget) int64 {
 	h.clearNeedsFairLocked()
 	h.clearBudgetActiveLocked()
 	h.releaseAllNodeL1Locked()
+	h.clearAllRemovedAuthSeqLocked()
 	drained := h.budgetGranted.Swap(0)
 	h.budget = nil
 	return drained
@@ -3256,6 +3318,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if len(h.removedSeq) > readyHubRemovedSeqCap || len(h.removedSeqRing) > readyHubRemovedSeqCap {
+		return fmt.Errorf("readyHub: removedSeq exceeded cap (map=%d ring=%d cap=%d)", len(h.removedSeq), len(h.removedSeqRing), readyHubRemovedSeqCap)
+	}
 	if len(h.deferred) != len(h.deferredHeap) {
 		return fmt.Errorf("readyHub: deferred map len (%d) != deferredHeap len (%d)", len(h.deferred), len(h.deferredHeap))
 	}
@@ -3995,6 +4060,33 @@ func (h *ReadyHub) syncReadyBounded(
 		h.resolvePriority = ptrFn
 		h.resolveScopePriority = scopeFn
 	}
+	// Preserve any strictly newer authoritative entry already in h.ready for a
+	// pointer present in events so SyncReady never rolls back a concurrent
+	// Enqueue/Wake/Unpause that raced with the snapshot pass.
+	var overrides map[int]queue.ReadyEvent
+	if len(h.ready) > 0 && len(events) > 0 {
+		for i, ev := range events {
+			if ev.Kind != queue.ReadyEventReady || ev.EventSeq == 0 {
+				continue
+			}
+			if old, ok := h.ready[ev.Pointer]; ok && old.authSeq > ev.EventSeq {
+				if overrides == nil {
+					overrides = make(map[int]queue.ReadyEvent)
+				}
+				ov := ev
+				ov.MinAtMS = old.minAtMS
+				ov.Count = old.count
+				ov.Priority = old.priority
+				ov.AwaitingConfirm = old.awaitingConfirm
+				ov.ProvisionalLeaseUntilMS = old.confirmDeadlineMS
+				ov.EventSeq = old.authSeq
+				overrides[i] = ov
+			}
+		}
+	}
+	if len(events) == 0 {
+		h.clearAllRemovedAuthSeqLocked()
+	}
 	h.clearRotationQueueLocked()
 	h.releaseAllNodeL1Locked()
 	clear(h.ready)
@@ -4055,8 +4147,16 @@ func (h *ReadyHub) syncReadyBounded(
 	h.coldOverflowed.Store(false)
 
 	resyncing := h.resyncing.Load()
-	for _, ev := range events {
+	for i, ev := range events {
+		if overrides != nil {
+			if ov, ok := overrides[i]; ok {
+				ev = ov
+			}
+		}
 		if ev.Kind != queue.ReadyEventReady {
+			continue
+		}
+		if h.isStaleAfterRemovalLocked(ev.Pointer, ev.EventSeq) {
 			continue
 		}
 		prio := ev.Priority
@@ -4064,6 +4164,9 @@ func (h *ReadyHub) syncReadyBounded(
 			prio = queue.DefaultScopePriority
 		}
 		if e, exists := h.ready[ev.Pointer]; exists {
+			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
+				continue
+			}
 			h.nextVer++
 			e.minAtMS = ev.MinAtMS
 			e.count = ev.Count
@@ -4090,8 +4193,13 @@ func (h *ReadyHub) syncReadyBounded(
 			continue
 		}
 		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, false)
-		if admitted && !e.awaitingConfirm && !resyncing {
-			h.wakeForPointerLocked(e.ptr)
+		if admitted {
+			if ev.EventSeq > 0 {
+				h.clearRemovedAuthSeqLocked(ev.Pointer)
+			}
+			if !e.awaitingConfirm && !resyncing {
+				h.wakeForPointerLocked(e.ptr)
+			}
 		}
 	}
 	if len(h.ready) == 0 {
@@ -4226,23 +4334,59 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 	h.onReadyEvent(ev, true)
 }
 
+// OnReadyEventApplied applies ev to ReadyHub and reports whether it was
+// accepted (not dropped as stale or closed). Callers that also maintain
+// secondary routing caches (e.g. ptrToPart) can skip caching rejected events.
+func (h *ReadyHub) OnReadyEventApplied(ev queue.ReadyEvent) bool {
+	return h.onReadyEvent(ev, true)
+}
+
+// OnReadyEventAndDeferIfDue atomically applies an authoritative ReadyEvent and,
+// when the resulting entry is selectable and due at cutoffMS (and not
+// AwaitingConfirm), places it directly into transient deferral until
+// deferDeadlineMS under the same h.mu acquisition without waking parked
+// workers in between. Returns whether ev was accepted.
+func (h *ReadyHub) OnReadyEventAndDeferIfDue(ev queue.ReadyEvent, cutoffMS, deferDeadlineMS int64) bool {
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() {
+		return false
+	}
+	shouldDefer := ev.Kind == queue.ReadyEventReady && !ev.AwaitingConfirm && ev.MinAtMS <= cutoffMS
+	applied := h.onReadyEventLocked(ev, !shouldDefer)
+	if !applied || !shouldDefer {
+		return applied
+	}
+	e, ok := h.ready[ev.Pointer]
+	if !ok {
+		return applied
+	}
+	e.confirmDeadlineMS = deferDeadlineMS
+	h.removeSelectableLocked(e)
+	h.addOrUpdateDeferredLocked(e)
+	return applied
+}
+
 // OnReadyEventQuiet applies ev to ReadyHub without waking parked waiters
 // (used when a deferred-apply enqueue already woke a waiter prior to Apply).
 func (h *ReadyHub) OnReadyEventQuiet(ev queue.ReadyEvent) {
 	h.onReadyEvent(ev, false)
 }
 
-func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
+func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) bool {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() {
-		return
+		return false
 	}
+	return h.onReadyEventLocked(ev, allowWake)
+}
 
+func (h *ReadyHub) onReadyEventLocked(ev queue.ReadyEvent, allowWake bool) bool {
 	switch ev.Kind {
 	case queue.ReadyEventReady:
 		if h.isPointerPausedAtSeqLocked(ev.Pointer, ev.EventSeq) {
-			return
+			return false
 		}
 		prio := ev.Priority
 		if prio == 0 {
@@ -4250,7 +4394,7 @@ func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 		}
 		if e, ok := h.ready[ev.Pointer]; ok {
 			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
-				return
+				return false
 			}
 			h.nextVer++
 			if ev.IsDelta {
@@ -4277,7 +4421,7 @@ func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 				e.confirmDeadlineMS = ev.ProvisionalLeaseUntilMS
 				h.removeSelectableLocked(e)
 				h.addOrUpdateDeferredLocked(e)
-				return
+				return true
 			}
 
 			h.removeDeferredLocked(e)
@@ -4291,30 +4435,47 @@ func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 			if allowWake && !h.resyncing.Load() {
 				h.wakeForPointerLocked(e.ptr)
 			}
-			return
+			return true
 		}
 
+		if h.isStaleAfterRemovalLocked(ev.Pointer, ev.EventSeq) {
+			return false
+		}
 		if ev.IsDelta && ev.MinAtMS == math.MaxInt64 {
 			// Metadata-only unhydrated delta (e.g., awaitingConfirm transition
 			// on a pointer whose ready items live in evicted cold storage):
 			// never admit a phantom entry if it is not currently in ReadyHub.
-			return
+			return false
 		}
 		e, admitted := h.admitNewEntryLocked(ev, prio, false, 0, allowWake)
-		if allowWake && admitted && !e.awaitingConfirm && !h.resyncing.Load() {
-			h.wakeForPointerLocked(e.ptr)
+		if admitted {
+			if ev.EventSeq > 0 {
+				h.clearRemovedAuthSeqLocked(ev.Pointer)
+			}
+			if allowWake && !e.awaitingConfirm && !h.resyncing.Load() {
+				h.wakeForPointerLocked(e.ptr)
+			}
 		}
+		return admitted
 
 	case queue.ReadyEventEmpty, queue.ReadyEventParked:
 		if e, ok := h.ready[ev.Pointer]; ok {
 			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
-				return
+				return false
 			}
 			h.deleteEntryLocked(e)
 			h.maybeReturnBudgetCreditsLocked()
 		} else {
 			h.removeDeferredByPtrLocked(ev.Pointer)
 		}
+		if ev.EventSeq > 0 {
+			h.recordRemovedAuthSeqLocked(ev.Pointer, ev.EventSeq)
+		} else {
+			// Unconditional removal (e.g., partition retirement / move out)
+			// clears any prior removal watermark for ptr.
+			h.clearRemovedAuthSeqLocked(ev.Pointer)
+		}
+		return true
 
 	case queue.ReadyEventScopePaused:
 		if ev.EventSeq > h.lastScopePauseSeq {
@@ -4341,6 +4502,7 @@ func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 			}
 			h.maybeReturnBudgetCreditsLocked()
 		}
+		return true
 
 	case queue.ReadyEventScopeUnpaused:
 		delete(h.pausedScopes, readyHubScopeKey{level: ev.ScopeLevel, id: ev.ScopeID})
@@ -4353,7 +4515,9 @@ func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) {
 		if !h.resyncing.Load() {
 			h.wakeAllLocked()
 		}
+		return true
 	}
+	return false
 }
 
 // evictPausedScopeLocked removes all non-finalize entries matching
@@ -4469,6 +4633,7 @@ func (h *ReadyHub) OnPointerEmpty(ptr queue.PointerKey) {
 	} else {
 		h.removeDeferredByPtrLocked(ptr)
 	}
+	h.clearRemovedAuthSeqLocked(ptr)
 }
 
 // OnPointerParked implements ReadyObserver.
@@ -4481,6 +4646,7 @@ func (h *ReadyHub) OnPointerParked(ptr queue.PointerKey, _ int64) {
 	} else {
 		h.removeDeferredByPtrLocked(ptr)
 	}
+	h.clearRemovedAuthSeqLocked(ptr)
 }
 
 // EvictIfVersion removes ptr from the ready set only if its current version
@@ -4519,6 +4685,8 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 	if minAtMS > e.minAtMS {
 		h.entryLossGen++
 	}
+	h.nextVer++
+	e.ver = h.nextVer
 	e.minAtMS = minAtMS
 	e.count = count
 	if _, isDeferred := h.deferred[ptr]; !isDeferred {
@@ -4545,6 +4713,19 @@ func (h *ReadyHub) AwaitingConfirmIfVersion(
 	confirmDeadlineMS int64,
 	snapVer uint64,
 ) bool {
+	return h.AwaitingConfirmIfVersionWithSeq(ptr, minAtMS, confirmDeadlineMS, snapVer, 0)
+}
+
+// AwaitingConfirmIfVersionWithSeq behaves like AwaitingConfirmIfVersion and,
+// when authSeq > e.authSeq, advances e.authSeq so stale off-lock snapshots
+// taken prior to the provisional reservation cannot clobber AwaitingConfirm.
+func (h *ReadyHub) AwaitingConfirmIfVersionWithSeq(
+	ptr queue.PointerKey,
+	minAtMS int64,
+	confirmDeadlineMS int64,
+	snapVer uint64,
+	authSeq uint64,
+) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed.Load() {
@@ -4554,11 +4735,17 @@ func (h *ReadyHub) AwaitingConfirmIfVersion(
 	if !ok || e.ver != snapVer {
 		return false
 	}
+	if authSeq > 0 && e.authSeq > 0 && authSeq < e.authSeq {
+		return false
+	}
 	if minAtMS > e.minAtMS {
 		h.entryLossGen++
 	}
 	h.nextVer++
 	e.ver = h.nextVer
+	if authSeq > e.authSeq {
+		e.authSeq = authSeq
+	}
 	e.minAtMS = minAtMS
 	e.count = 0
 	e.awaitingConfirm = true
@@ -4579,11 +4766,40 @@ func (h *ReadyHub) AwaitingConfirmIfVersion(
 func (h *ReadyHub) DeferTransientIfVersion(ptr queue.PointerKey, deadlineMS int64, snapVer uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return false
+	}
 	e, ok := h.ready[ptr]
 	if !ok || e.ver != snapVer {
 		return false
 	}
-	if existing, isDeferred := h.deferred[ptr]; isDeferred && existing.awaitingConfirm {
+	if existing, isDeferred := h.deferred[ptr]; isDeferred {
+		if deadlineMS > existing.confirmDeadlineMS {
+			existing.confirmDeadlineMS = deadlineMS
+			h.addOrUpdateDeferredLocked(existing)
+		}
+		return true
+	}
+	e.confirmDeadlineMS = deadlineMS
+	h.removeSelectableLocked(e)
+	h.addOrUpdateDeferredLocked(e)
+	return true
+}
+
+// DeferTransientIfAuthSeq places a brief transient deferral on ptr only if
+// authSeq > 0 and ptr's current authSeq still equals authSeq so a concurrent
+// Enqueue or wake with a strictly higher EventSeq is never deferred.
+func (h *ReadyHub) DeferTransientIfAuthSeq(ptr queue.PointerKey, deadlineMS int64, authSeq uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return false
+	}
+	e, ok := h.ready[ptr]
+	if !ok || authSeq == 0 || e.authSeq != authSeq {
+		return false
+	}
+	if existing, isDeferred := h.deferred[ptr]; isDeferred {
 		if deadlineMS > existing.confirmDeadlineMS {
 			existing.confirmDeadlineMS = deadlineMS
 			h.addOrUpdateDeferredLocked(existing)
@@ -4602,11 +4818,14 @@ func (h *ReadyHub) DeferTransientIfVersion(ptr queue.PointerKey, deadlineMS int6
 func (h *ReadyHub) DeferTransient(ptr queue.PointerKey, deadlineMS int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return
+	}
 	e, ok := h.ready[ptr]
 	if !ok {
 		return
 	}
-	if existing, isDeferred := h.deferred[ptr]; isDeferred && existing.awaitingConfirm {
+	if existing, isDeferred := h.deferred[ptr]; isDeferred {
 		if deadlineMS > existing.confirmDeadlineMS {
 			existing.confirmDeadlineMS = deadlineMS
 			h.addOrUpdateDeferredLocked(existing)
@@ -5049,27 +5268,8 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 				continue
 			}
 			if e.awaitingConfirm {
-				if ev.EventSeq > 0 && ev.EventSeq > e.authSeq {
-					// Authoritative Table transition cleared provisional state
-					// (for example ConfirmLease on an unhydrated delta).
-					h.removeDeferredLocked(e)
-					e.awaitingConfirm = false
-					e.confirmDeadlineMS = 0
-					e.authSeq = ev.EventSeq
-					if ev.MinAtMS < e.minAtMS {
-						e.minAtMS = ev.MinAtMS
-					}
-					if ev.Count > e.count {
-						e.count = ev.Count
-					}
-					e.priority = prio
-					h.nextVer++
-					e.ver = h.nextVer
-					h.pushSelectableLocked(e)
-					h.wakeScopedForPointerLocked(e.ptr)
-					seeded++
-					continue
-				}
+				// Discovery probes are hints: preserve Table/claim-owned
+				// AwaitingConfirm while folding any earlier minAtMS or larger count.
 				if ev.MinAtMS < e.minAtMS {
 					e.minAtMS = ev.MinAtMS
 				}
@@ -5114,6 +5314,9 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 			continue
 		}
 
+		if h.isStaleAfterRemovalLocked(ev.Pointer, ev.EventSeq) {
+			continue
+		}
 		if ev.AwaitingConfirm && intervenedEvict {
 			// Skip inserting a potentially stale deferred probe snapshot after
 			// an intervening cap eviction; keep overflowed set for a fresh probe.
@@ -5125,6 +5328,9 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 		e, admitted := h.admitNewEntryLocked(ev, prio, canRotate, opts.cutoffMS, false)
 		if !admitted {
 			continue
+		}
+		if ev.EventSeq > 0 {
+			h.clearRemovedAuthSeqLocked(ev.Pointer)
 		}
 		if !e.awaitingConfirm {
 			if canRotate && !e.inRotationQueue {
@@ -5476,6 +5682,7 @@ func (h *ReadyHub) Close() {
 	h.clearNeedsFairLocked()
 	h.clearBudgetActiveLocked()
 	h.releaseAllNodeL1Locked()
+	h.clearAllRemovedAuthSeqLocked()
 	b := h.budget
 	drained := h.budgetGranted.Swap(0)
 	h.budget = nil

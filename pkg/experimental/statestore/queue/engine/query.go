@@ -1459,6 +1459,10 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 		nextStripe = (stripeIdx + 1) % numStripes
 		st := &p.stripes[stripeIdx]
 		st.mu.Lock()
+		if p.closedAtomic.Load() {
+			st.mu.Unlock()
+			return nil, nextStripe, examined
+		}
 		for qid := range st.liveQIDs {
 			examined++
 			h, d, ok := st.store.LookupByID(qid)
@@ -1466,6 +1470,7 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 				if ptr, okPtr := st.store.PointerKeyFor(d); okPtr {
 					ev, state := p.pointerReadinessLocked(st, h, d, ptr)
 					if state == pointerReadinessEligible || state == pointerReadinessAwaitingConfirm {
+						ev.EventSeq = p.nextReadyEventSeq()
 						out = append(out, ev)
 					}
 				}
@@ -1489,6 +1494,10 @@ func (p *Partition) ReadyPointers() []queue.ReadyEvent {
 	for i := range p.stripes {
 		st := &p.stripes[i]
 		st.mu.Lock()
+		if p.closedAtomic.Load() {
+			st.mu.Unlock()
+			return nil
+		}
 		for qid := range st.liveQIDs {
 			h, d, ok := st.store.LookupByID(qid)
 			if !ok {
@@ -1500,6 +1509,7 @@ func (p *Partition) ReadyPointers() []queue.ReadyEvent {
 			}
 			ev, state := p.pointerReadinessLocked(st, h, d, ptr)
 			if state == pointerReadinessEligible || state == pointerReadinessAwaitingConfirm {
+				ev.EventSeq = p.nextReadyEventSeq()
 				out = append(out, ev)
 			}
 		}
@@ -1524,6 +1534,10 @@ func (p *Partition) ExpiredParkedReadyEvents(nowMS int64) (events []queue.ReadyE
 		ptr := info.Pointer
 		st := &p.stripes[ptr.StripeIndex()]
 		st.mu.Lock()
+		if p.closedAtomic.Load() {
+			st.mu.Unlock()
+			return nil, false
+		}
 		h, d, found := st.store.LookupByPointer(ptr)
 		if !found || !d.HasFlag(desc.FlagParked) {
 			st.mu.Unlock()
@@ -1548,6 +1562,7 @@ func (p *Partition) ExpiredParkedReadyEvents(nowMS int64) (events []queue.ReadyE
 		if ps.WakeAtMS > ev.MinAtMS {
 			ev.MinAtMS = ps.WakeAtMS
 		}
+		ev.EventSeq = p.nextReadyEventSeq()
 		st.mu.Unlock()
 		events = append(events, ev)
 	}

@@ -2712,3 +2712,104 @@ func BenchmarkReadyHubSelectNextBurst(b *testing.B) {
 		})
 	}
 }
+
+func TestReadyHub_BoundedRemovedSeqRingAndReopenEpoch(t *testing.T) {
+	baseTime := time.Date(2026, 12, 22, 19, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	// 1. Bounded removal-ordering ring: deleting >2x readyHubRemovedSeqCap
+	// distinct pointers never grows removedSeq beyond readyHubRemovedSeqCap,
+	// blocks stale post-deletion re-insertion for recent removals, and allows
+	// strictly newer EventSeq re-admission.
+	total := readyHubRemovedSeqCap*2 + 257
+	for i := range total {
+		ptr := testReadyHubPtrID(uint32(i+1), 1)
+		seqReady := uint64(i*2 + 1)
+		seqEmpty := uint64(i*2 + 2)
+		if !hub.OnReadyEventApplied(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  ptr,
+			MinAtMS:  nowMS,
+			Count:    1,
+			EventSeq: seqReady,
+		}) {
+			t.Fatalf("expected initial ReadyEventReady to be admitted for i=%d", i)
+		}
+		if !hub.OnReadyEventApplied(queue.ReadyEvent{
+			Kind:     queue.ReadyEventEmpty,
+			Pointer:  ptr,
+			EventSeq: seqEmpty,
+		}) {
+			t.Fatalf("expected ReadyEventEmpty to be applied for i=%d", i)
+		}
+		// Stale ReadyEventReady with seq <= seqEmpty must be rejected.
+		if hub.OnReadyEventApplied(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  ptr,
+			MinAtMS:  nowMS,
+			Count:    1,
+			EventSeq: seqReady,
+		}) {
+			t.Fatalf("stale ReadyEventReady resurrected removed pointer i=%d", i)
+		}
+	}
+	hub.mu.Lock()
+	mapLen := len(hub.removedSeq)
+	ringLen := len(hub.removedSeqRing)
+	hub.mu.Unlock()
+	if mapLen > readyHubRemovedSeqCap || ringLen > readyHubRemovedSeqCap {
+		t.Fatalf("removedSeq unbounded: mapLen=%d ringLen=%d cap=%d", mapLen, ringLen, readyHubRemovedSeqCap)
+	}
+	if hub.Len() != 0 {
+		t.Fatalf("hub.Len() = %d, want 0", hub.Len())
+	}
+
+	// Strictly newer EventSeq re-admits the most recently deleted pointer and
+	// clears its removal watermark.
+	lastPtr := testReadyHubPtrID(uint32(total), 1)
+	newerSeq := uint64(total*2 + 100)
+	if !hub.OnReadyEventApplied(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  lastPtr,
+		MinAtMS:  nowMS,
+		Count:    1,
+		EventSeq: newerSeq,
+	}) {
+		t.Fatal("strictly newer EventSeq must re-admit pointer after removal")
+	}
+	if hub.Len() != 1 {
+		t.Fatalf("hub.Len() = %d, want 1", hub.Len())
+	}
+
+	// 2. Process-monotonic Partition.nextReadyEventSeq across reopens/wipes:
+	// a newly opened Partition instance produces EventSeq strictly greater than
+	// any EventSeq emitted by an earlier Partition instance.
+	p1 := &Partition{}
+	p1.readySeqEpoch.Store(globalReadyEventEpoch.Add(1))
+	var maxP1 uint64
+	for range 500 {
+		maxP1 = p1.nextReadyEventSeq()
+	}
+	p2 := &Partition{}
+	p2.readySeqEpoch.Store(globalReadyEventEpoch.Add(1))
+	firstP2 := p2.nextReadyEventSeq()
+	if firstP2 <= maxP1 {
+		t.Fatalf("reopened partition EventSeq regressed: firstP2=%d <= maxP1=%d", firstP2, maxP1)
+	}
+
+	// SyncReady(nil) clears removedSeq cleanly.
+	hub.SyncReady(nil)
+	hub.mu.Lock()
+	mapLenAfter := len(hub.removedSeq)
+	ringLenAfter := len(hub.removedSeqRing)
+	hub.mu.Unlock()
+	if mapLenAfter != 0 || ringLenAfter != 0 {
+		t.Fatalf("SyncReady(nil) leaked removedSeq: mapLen=%d ringLen=%d", mapLenAfter, ringLenAfter)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}

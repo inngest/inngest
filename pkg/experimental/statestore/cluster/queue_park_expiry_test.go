@@ -694,3 +694,649 @@ func TestClaimWorkVerifiedProvisionalConcurrentEnqueueNotStarvedByAwaitingConfir
 		require.NoError(t, g.ReadyHub().VerifyInvariants())
 	})
 }
+
+// TestClaimWorkVerifiedDirectSelectionTwoPartitionConcurrentEnqueueMatrix forces
+// real direct selection (snapVer == 0 via siblingBusy across two partitions)
+// through the public ClaimWorkVerified API and verifies all three claim shapes
+// (provisional emptied, confirmed emptied, confirmed with future item remaining)
+// deliver a concurrently enqueued due item immediately ahead of 32 newer jobs.
+func TestClaimWorkVerifiedDirectSelectionTwoPartitionConcurrentEnqueueMatrix(t *testing.T) {
+	type scenario struct {
+		name        string
+		provisional bool
+		addFuture   bool
+	}
+	cases := []scenario{
+		{name: "Provisional_Emptied", provisional: true, addFuture: false},
+		{name: "Confirmed_Emptied", provisional: false, addFuture: false},
+		{name: "Confirmed_FutureRemaining", provisional: false, addFuture: true},
+	}
+
+	for ci, sc := range cases {
+		t.Run(sc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1766370000+int64(ci*100), 0))
+			const (
+				part1 = partition.PartitionID(1)
+				part2 = partition.PartitionID(2)
+				epoch = partition.OwnershipEpoch(1)
+			)
+			h := newTriadSingleHarness(t, uint64(9400+ci), clk, &queueengine.ReadyHubOptions{
+				Clock:              clk,
+				MaxEntries:         128,
+				MaxEntriesPerScope: 128,
+			}, part1, part2)
+			g := h.group
+			t0 := clk.NowMS()
+
+			// Seed part2 with an earlier pointer so SelectNext returns part2's
+			// pointer -> siblingBusy=true -> ClaimWorkVerified(part1) takes the
+			// real directPick (snapVer == 0) path!
+			ptrSib := triadMakePtr(99, 99, 99, 99, 1)
+			_, err := g.Enqueue(ctx, part2, epoch, stqueue.EnqueueReq{
+				Pointer: ptrSib,
+				ItemID:  []byte("sib-earliest"),
+				GroupID: triadScope16(0x9499, 1),
+				AtMS:    t0 - 1_000,
+				Payload: triadMakePayload(9499, 1, 64),
+			})
+			require.NoError(t, err)
+
+			ptrA := triadMakePtr(1, 1, 1, 1, 1)
+			eA1, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+				Pointer: ptrA,
+				ItemID:  []byte("a-1"),
+				GroupID: triadScope16(0x9410, 1),
+				AtMS:    t0,
+				Payload: triadMakePayload(9410, 1, 64),
+			})
+			require.NoError(t, err)
+			if sc.addFuture {
+				_, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA,
+					ItemID:  []byte("a-future"),
+					GroupID: triadScope16(0x9410, 2),
+					AtMS:    t0 + 60_000,
+					Payload: triadMakePayload(9410, 2, 64),
+				})
+				require.NoError(t, err)
+			}
+
+			// Seed 32 newer competing jobs on part1 at t0 + 500..531.
+			for i := range 32 {
+				ptrB := triadMakePtr(2, 2, 2, uint64(i+1), 1)
+				_, err := g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+					Pointer: ptrB,
+					ItemID:  []byte(fmt.Sprintf("b-%d", i)),
+					GroupID: triadScope16(0x9420, uint64(i+1)),
+					AtMS:    t0 + 500 + int64(i),
+					Payload: triadMakePayload(9420, uint64(i+1), 64),
+				})
+				require.NoError(t, err)
+			}
+
+			// ClaimWorkVerified on part1 takes directPick (snapVer == 0).
+			// Inside verifyBeforeRecord (after ClaimBatch, before reconcileHubAfterClaim),
+			// enqueue A-2 at t0+1 onto ptrA.
+			var eA2 queueengine.EnqueueResp
+			cl1, err := g.ClaimWorkVerified(ctx, part1, epoch, stqueue.ClaimWorkReq{
+				MaxItems:    1,
+				Provisional: sc.provisional,
+				LeaseTTLMS:  10_000,
+				ClientID:    "w-direct-mat-1",
+			}, func() error {
+				var eErr error
+				eA2, eErr = g.Enqueue(ctx, part1, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA,
+					ItemID:  []byte("a-2"),
+					GroupID: triadScope16(0x9410, 3),
+					AtMS:    t0 + 1,
+					Payload: triadMakePayload(9410, 3, 64),
+				})
+				return eErr
+			})
+			require.NoError(t, err)
+			require.Len(t, cl1.Items, 1)
+			require.Equal(t, eA1.ItemKey, cl1.Items[0].ItemIDHash)
+			require.NoError(t, g.ReadyHub().VerifyInvariants())
+
+			// Remove the sibling trigger on part2 so subsequent ClaimWork(part1)
+			// selects directly from ReadyHub (proving ptrA is present, selectable,
+			// and ordered at t0+1 ahead of all 32 newer competing jobs at t0+500).
+			require.NoError(t, g.CancelPointer(ctx, part2, epoch, ptrSib))
+			clk.Advance(10 * time.Millisecond)
+
+			cl2, err := g.ClaimWork(ctx, part1, epoch, stqueue.ClaimWorkReq{
+				MaxItems:   1,
+				LeaseTTLMS: 10_000,
+				ClientID:   "w-direct-mat-2",
+			})
+			require.NoError(t, err)
+			require.Len(t, cl2.Items, 1)
+			require.Equal(t, eA2.ItemKey, cl2.Items[0].ItemIDHash,
+				"%s: concurrently enqueued A-2 must be delivered first ahead of all 32 newer competing jobs", sc.name)
+		})
+	}
+}
+
+// TestReconcileHubAfterEmptyClaimDirectSelectionConcurrentMutations verifies
+// that all snapVer == 0 branches in reconcileHubAfterEmptyClaim use authoritative
+// PointerReadinessEvent and never clobber concurrent WakeGroup, Enqueue, or
+// UnpauseScope transitions with stale Parked/Empty/Future/Paused responses.
+func TestReconcileHubAfterEmptyClaimDirectSelectionConcurrentMutations(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1766380000, 0))
+	const (
+		partID = partition.PartitionID(1)
+		epoch  = partition.OwnershipEpoch(1)
+	)
+	h := newTriadSingleHarness(t, 9450, clk, &queueengine.ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         64,
+		MaxEntriesPerScope: 64,
+	}, partID)
+	g := h.group
+	part := g.partition(partID)
+	t0 := clk.NowMS()
+
+	// Seed 16 newer competing jobs at t0 + 500.
+	for i := range 16 {
+		ptrB := triadMakePtr(9, 9, 9, uint64(i+1), 1)
+		_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrB,
+			ItemID:  []byte(fmt.Sprintf("comp-%d", i)),
+			GroupID: triadScope16(0x9459, uint64(i+1)),
+			AtMS:    t0 + 500 + int64(i),
+			Payload: triadMakePayload(9459, uint64(i+1), 64),
+		})
+		require.NoError(t, err)
+	}
+
+	assertDeliveredFirst := func(label string, wantKey stqueue.ItemKey) {
+		t.Helper()
+		require.NoError(t, g.ReadyHub().VerifyInvariants())
+		cl, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			ClientID:   "w-empty-reconcile",
+		})
+		require.NoError(t, err)
+		require.Len(t, cl.Items, 1)
+		require.Equal(t, wantKey, cl.Items[0].ItemIDHash, "%s: item must be delivered ahead of all newer jobs", label)
+		_, err = g.AckLeaseBatch(ctx, partID, epoch, stqueue.AckLeaseBatchReq{
+			Items: []stqueue.AckLeaseReq{{
+				ItemIDHash: cl.Items[0].ItemIDHash,
+				LeaseToken: cl.Items[0].LeaseToken,
+				ClientID:   "w-empty-reconcile",
+			}},
+		})
+		require.NoError(t, err)
+	}
+
+	// 1. Stale Parked empty response after concurrent WakeGroup.
+	ptr1 := triadMakePtr(1, 1, 1, 1, 1)
+	e1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr1, ItemID: []byte("ec-1"), GroupID: triadScope16(0x9451, 1),
+		AtMS: t0, Payload: triadMakePayload(9451, 1, 64),
+	})
+	require.NoError(t, err)
+	g.reconcileHubAfterEmptyClaim(part, ptr1, 0, t0, 0, queueengine.ClaimBatchResp{Parked: true, WakeAtMS: t0 + 5_000})
+	assertDeliveredFirst("stale Parked vs live unparked", e1.ItemKey)
+
+	// 2. Stale RemainingCount==0 empty response after concurrent Enqueue.
+	ptr2 := triadMakePtr(1, 1, 1, 2, 1)
+	e2, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr2, ItemID: []byte("ec-2"), GroupID: triadScope16(0x9452, 1),
+		AtMS: t0, Payload: triadMakePayload(9452, 1, 64),
+	})
+	require.NoError(t, err)
+	g.reconcileHubAfterEmptyClaim(part, ptr2, 0, t0, 0, queueengine.ClaimBatchResp{RemainingCount: 0, NextAtMS: 0})
+	assertDeliveredFirst("stale Empty vs concurrent Enqueue", e2.ItemKey)
+
+	// 3. Stale future NextAtMS empty response after concurrent earlier Enqueue.
+	ptr3 := triadMakePtr(1, 1, 1, 3, 1)
+	e3, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr3, ItemID: []byte("ec-3"), GroupID: triadScope16(0x9453, 1),
+		AtMS: t0, Payload: triadMakePayload(9453, 1, 64),
+	})
+	require.NoError(t, err)
+	g.reconcileHubAfterEmptyClaim(part, ptr3, 0, t0, 0, queueengine.ClaimBatchResp{RemainingCount: 1, NextAtMS: t0 + 60_000})
+	assertDeliveredFirst("stale Future NextAtMS vs concurrent earlier Enqueue", e3.ItemKey)
+}
+
+// TestPromoteDueColdPointersPreservesEarlierHotMinAtMS verifies that
+// PromoteDueColdPointers (non-overflowed hub) uses SeedColdReady instead of
+// unconditional OnReadyEvent so a later due cold item on ptrA never raises
+// ptrA's earlier hot minAtMS behind competing pointers.
+func TestPromoteDueColdPointersPreservesEarlierHotMinAtMS(t *testing.T) {
+	ctx := context.Background()
+	clk := newOffsetWallClock()
+	partID := defaultQueuePartitionIDForGroup(1)
+	epoch := partition.OwnershipEpoch(1)
+
+	g := openFairnessTestQueueGroup(t, clk, 7411, &queueengine.ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         1024,
+		MaxEntriesPerScope: 1024,
+		MaxEntriesPerL1:    1024,
+	}, false, partID)
+	t0 := clk.NowMS()
+
+	ptrA := triadMakePtr(1, 1, 1, 1, 1)
+	// Enqueue a cold item due at t0 + 100s on ptrA.
+	_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptrA,
+		ItemID:  []byte("a-cold-later"),
+		GroupID: triadScope16(0x9501, 1),
+		AtMS:    t0 + 100_000,
+		Payload: triadMakePayload(9501, 1, 128),
+	})
+	require.NoError(t, err)
+	_, err = g.FlushColdPendingSST(ctx)
+	require.NoError(t, err)
+
+	// Advance clock so both the cold item (t0+100s) and a hot item (t0+10s) are due.
+	clk.AdvanceWall(110 * time.Second)
+
+	// Enqueue an earlier hot item on ptrA at t0+10s (MinAtMS = t0+10s).
+	hotEarly, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptrA,
+		ItemID:  []byte("a-hot-earlier"),
+		GroupID: triadScope16(0x9501, 2),
+		AtMS:    t0 + 10_000,
+		Payload: triadMakePayload(9501, 2, 128),
+	})
+	require.NoError(t, err)
+
+	// Enqueue 16 competing pointers at t0+50s (AFTER ptrA's hot item t0+10s,
+	// BEFORE ptrA's cold item t0+100s). If PromoteDueColdPointers overwrote
+	// ptrA's minAtMS from t0+10s to t0+100s, all 16 competitors would cut
+	// ahead of ptrA.
+	for i := range 16 {
+		ptrB := triadMakePtr(2, 2, 2, uint64(i+1), 1)
+		_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrB,
+			ItemID:  []byte(fmt.Sprintf("comp-%d", i)),
+			GroupID: triadScope16(0x9502, uint64(i+1)),
+			AtMS:    t0 + 50_000 + int64(i),
+			Payload: triadMakePayload(9502, uint64(i+1), 64),
+		})
+		require.NoError(t, err)
+	}
+
+	promoted, err := g.PromoteDueColdPointers(ctx, clk.NowMS())
+	require.NoError(t, err)
+	require.Equal(t, 1, promoted)
+	require.NoError(t, g.ReadyHub().VerifyInvariants())
+
+	cl, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+		MaxItems:   1,
+		LeaseTTLMS: 10_000,
+		ClientID:   "w-cold-promote",
+	})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+	require.Equal(t, ptrA, cl.Pointer, "PromoteDueColdPointers must not overwrite earlier hot MinAtMS with later cold AtMS")
+	require.Equal(t, hotEarly.ItemKey, cl.Items[0].ItemIDHash)
+}
+
+// TestReadyHubSnapshotResyncConcurrentMutationNoStarvation deterministically
+// reproduces and verifies all five snapshot/resync starvation races across both
+// inline apply and DeferEngineApply=true:
+//  1. PauseScope eviction completing after UnpauseScope
+//  2. UnpauseScope syncPartitionReadyIntoHub snapshot racing with concurrent Enqueue
+//  3. SetScopePriority rescan racing with concurrent Enqueue (future -> due)
+//  4. SetScopePriority rescan with provisional lease racing with concurrent Enqueue (AwaitingConfirm -> selectable)
+//  5. SyncReadyHub first scan (SyncReady) & second reconciliation scan racing with concurrent Enqueue
+func TestReadyHubSnapshotResyncConcurrentMutationNoStarvation(t *testing.T) {
+	for _, deferApply := range []bool{false, true} {
+		mode := "InlineApply"
+		if deferApply {
+			mode = "DeferEngineApply"
+		}
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			clk := newOffsetWallClock()
+			partID := defaultQueuePartitionIDForGroup(1)
+			epoch := partition.OwnershipEpoch(1)
+
+			g := openFairnessTestQueueGroup(t, clk, 7501, &queueengine.ReadyHubOptions{
+				Clock:              clk,
+				MaxEntries:         1024,
+				MaxEntriesPerScope: 1024,
+				MaxEntriesPerL1:    1024,
+			}, deferApply, partID)
+			part := g.partition(partID)
+			require.NotNil(t, part)
+
+			flushIfDeferred := func() {
+				if deferApply {
+					require.NoError(t, g.flushPartitionIfNeeded(ctx, part))
+				}
+			}
+
+			seedCompetitors := func(t0 int64, tag uint64) []stqueue.PointerKey {
+				ptrs := make([]stqueue.PointerKey, 32)
+				for i := range 32 {
+					cp := triadMakePtr(80, tag, 80, uint64(i+1), 1)
+					ptrs[i] = cp
+					_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+						Pointer: cp,
+						ItemID:  []byte(fmt.Sprintf("comp-%d-%d", tag, i)),
+						GroupID: triadScope16(uint32(0x9600+tag), uint64(i+1)),
+						AtMS:    t0 + 500 + int64(i),
+						Payload: triadMakePayload(9600+tag, uint64(i+1), 64),
+					})
+					require.NoError(t, err)
+				}
+				flushIfDeferred()
+				return ptrs
+			}
+
+			cleanup := func(ptrs ...stqueue.PointerKey) {
+				for _, p := range ptrs {
+					require.NoError(t, g.CancelPointer(ctx, partID, epoch, p))
+				}
+				flushIfDeferred()
+			}
+
+			assertDeliveredFirst := func(label string, wantPtr stqueue.PointerKey, wantKey stqueue.ItemKey) {
+				t.Helper()
+				require.NoError(t, g.ReadyHub().VerifyInvariants())
+				cl, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+					MaxItems:   1,
+					LeaseTTLMS: 10_000,
+					ClientID:   "w-resync-oracle",
+				})
+				require.NoError(t, err)
+				require.Len(t, cl.Items, 1)
+				require.Equal(t, wantPtr, cl.Pointer, "%s: expected ptrA ahead of 32 newer competing jobs", label)
+				require.Equal(t, wantKey, cl.Items[0].ItemIDHash, "%s: expected newly eligible item ahead of 32 newer competing jobs", label)
+				_, err = g.AckLeaseBatch(ctx, partID, epoch, stqueue.AckLeaseBatchReq{
+					Items: []stqueue.AckLeaseReq{{
+						ItemIDHash: cl.Items[0].ItemIDHash,
+						LeaseToken: cl.Items[0].LeaseToken,
+						ClientID:   "w-resync-oracle",
+					}},
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+			}
+
+			// Case 1: PauseScope eviction completes after UnpauseScope.
+			t.Run("PauseScope_EvictAfterUnpause", func(t *testing.T) {
+				t0 := clk.NowMS()
+				comps := seedCompetitors(t0, 1)
+				ptrA := triadMakePtr(1, 1, 1, 1, 1)
+				e1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c1-a"), GroupID: triadScope16(0x9611, 1),
+					AtMS: t0, Payload: triadMakePayload(9611, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// Pause L4, snapshot stale paused eviction BEFORE UnpauseScope.
+				require.NoError(t, g.PauseScope(ctx, partID, epoch, stqueue.PauseScopeReq{
+					Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: 1,
+				}))
+				staleEvictEv, ok := part.qv2.PointerReadinessEvent(ptrA)
+				require.True(t, ok)
+				require.Equal(t, stqueue.ReadyEventEmpty, staleEvictEv.Kind)
+				require.Greater(t, staleEvictEv.EventSeq, uint64(0))
+
+				// Unpause L4 (publishes EventSeq > staleEvictEv.EventSeq via ReadyPointers).
+				require.NoError(t, g.UnpauseScope(ctx, partID, epoch, stqueue.PauseScopeReq{
+					Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: 2,
+				}))
+
+				// Now delayed stale PauseScope eviction arrives at ReadyHub (and also
+				// exercise evictPausedPointersFromHub running post-unpause).
+				g.ReadyHub().OnReadyEvent(staleEvictEv)
+				g.evictPausedPointersFromHub(part)
+
+				assertDeliveredFirst("PauseScope stale eviction after UnpauseScope", ptrA, e1.ItemKey)
+				cleanup(append(comps, ptrA)...)
+			})
+
+			// Case 2: UnpauseScope snapshot races with concurrent Enqueue (future -> due).
+			t.Run("UnpauseScope_ConcurrentEnqueueAfterSnapshot", func(t *testing.T) {
+				t0 := clk.NowMS()
+				comps := seedCompetitors(t0, 2)
+				ptrA := triadMakePtr(1, 1, 1, 2, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c2-future"), GroupID: triadScope16(0x9612, 1),
+					AtMS: t0 + 60_000, Payload: triadMakePayload(9612, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				require.NoError(t, g.PauseScope(ctx, partID, epoch, stqueue.PauseScopeReq{
+					Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: 1,
+				}))
+				require.NoError(t, part.qv2.UnpauseScope(ctx, stqueue.PauseScopeReq{
+					Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Version: 2,
+				}))
+				// Capture ReadyPointers snapshot while only future item exists.
+				staleSnap := part.qv2.ReadyPointers()
+				require.NotEmpty(t, staleSnap)
+
+				// Concurrent due Enqueue lands and updates ReadyHub.
+				eDue, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c2-due"), GroupID: triadScope16(0x9612, 2),
+					AtMS: t0, Payload: triadMakePayload(9612, 2, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// Stale UnpauseScope snapshot replays into ReadyHub.
+				for _, ev := range staleSnap {
+					g.ReadyHub().OnReadyEvent(ev)
+				}
+
+				assertDeliveredFirst("UnpauseScope stale snapshot vs concurrent due Enqueue", ptrA, eDue.ItemKey)
+				cleanup(append(comps, ptrA)...)
+			})
+
+			// Case 3: SetScopePriority rescan races with concurrent Enqueue (future -> due).
+			t.Run("SetScopePriority_ConcurrentEnqueueDuringRescan", func(t *testing.T) {
+				t0 := clk.NowMS()
+				comps := seedCompetitors(t0, 3)
+				ptrA := triadMakePtr(1, 1, 1, 3, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c3-future"), GroupID: triadScope16(0x9613, 1),
+					AtMS: t0 + 60_000, Payload: triadMakePayload(9613, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				require.NoError(t, part.qv2.SetScopePriority(ctx, stqueue.SetScopePriorityReq{
+					Level: stqueue.ScopeLevelL4, ScopeID: ptrA.Scope.L4, Priority: 50, Version: 1, Explicit: true,
+				}))
+				g.ReadyHub().OnScopePriorityChanged(stqueue.ScopeLevelL4, ptrA.Scope.L4, stqueue.PointerKey{})
+				staleSnap := part.qv2.ReadyPointers()
+
+				eDue, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c3-due"), GroupID: triadScope16(0x9613, 2),
+					AtMS: t0, Payload: triadMakePayload(9613, 2, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				for _, ev := range staleSnap {
+					g.ReadyHub().OnReadyEvent(ev)
+				}
+
+				assertDeliveredFirst("SetScopePriority stale rescan vs concurrent due Enqueue", ptrA, eDue.ItemKey)
+				cleanup(append(comps, ptrA)...)
+			})
+
+			// Case 4: SetScopePriority rescan with outstanding provisional lease races with Enqueue.
+			t.Run("SetScopePriority_ProvisionalAwaitingConfirmDuringEnqueue", func(t *testing.T) {
+				t0 := clk.NowMS()
+				comps := seedCompetitors(t0, 4)
+				ptrA := triadMakePtr(1, 1, 1, 4, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c4-prov"), GroupID: triadScope16(0x9614, 1),
+					AtMS: t0, Payload: triadMakePayload(9614, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				clProv, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+					MaxItems: 1, Provisional: true, LeaseTTLMS: 10_000, ClientID: "w-c4-prov",
+				})
+				require.NoError(t, err)
+				require.Equal(t, ptrA, clProv.Pointer)
+				require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrA))
+
+				// Snapshot during SetScopePriority sees AwaitingConfirm=true.
+				staleSnap := part.qv2.ReadyPointers()
+				var foundAwaiting bool
+				for _, ev := range staleSnap {
+					if ev.Pointer == ptrA && ev.AwaitingConfirm {
+						foundAwaiting = true
+					}
+				}
+				require.True(t, foundAwaiting, "snapshot must capture AwaitingConfirm=true before Enqueue")
+
+				// Concurrent due Enqueue makes ptrA selectable again.
+				eDue, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c4-due"), GroupID: triadScope16(0x9614, 2),
+					AtMS: t0 + 1, Payload: triadMakePayload(9614, 2, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+				require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrA))
+
+				// Stale SetScopePriority snapshot delivers AwaitingConfirm=true.
+				for _, ev := range staleSnap {
+					g.ReadyHub().OnReadyEvent(ev)
+				}
+				require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrA), "stale snapshot must not restore AwaitingConfirm")
+
+				assertDeliveredFirst("SetScopePriority stale AwaitingConfirm vs concurrent Enqueue", ptrA, eDue.ItemKey)
+				cleanup(append(comps, ptrA)...)
+			})
+
+			// Case 5: SyncReadyHub first scan (SyncReady) & second delta scan racing with Enqueue.
+			t.Run("SyncReadyHub_FirstAndSecondScanConcurrentEnqueue", func(t *testing.T) {
+				t0 := clk.NowMS()
+				comps := seedCompetitors(t0, 5)
+				ptrA := triadMakePtr(1, 1, 1, 5, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c5-future"), GroupID: triadScope16(0x9615, 1),
+					AtMS: t0 + 60_000, Payload: triadMakePayload(9615, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// Capture both first-scan and second-scan snapshots while future only.
+				firstScanSnap := part.qv2.ReadyPointers()
+				secondScanSnap := part.qv2.ReadyPointers()
+
+				// Concurrent due Enqueue lands and updates ReadyHub.
+				eDue, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c5-due"), GroupID: triadScope16(0x9615, 2),
+					AtMS: t0, Payload: triadMakePayload(9615, 2, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// First scan's SyncReady must preserve strictly newer authSeq.
+				g.ReadyHub().SyncReady(firstScanSnap)
+				// Second (delta) scan's OnReadyEvent loop must reject stale EventSeq.
+				for _, ev := range secondScanSnap {
+					g.ReadyHub().OnReadyEvent(ev)
+				}
+
+				assertDeliveredFirst("SyncReadyHub stale first & second scan vs concurrent due Enqueue", ptrA, eDue.ItemKey)
+				cleanup(append(comps, ptrA)...)
+			})
+
+			// Case 6: Stale ReadyEventReady / SeedColdReady / SyncReady after
+			// deletion (CancelPointer / ParkBucket) must NOT resurrect removed
+			// pointer, and bounded removal ring never grows unboundedly.
+			t.Run("PostDeletionStalePublicationBlockedWithoutResurrection", func(t *testing.T) {
+				t0 := clk.NowMS()
+				ptrA := triadMakePtr(1, 1, 1, 6, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c6-a"), GroupID: triadScope16(0x9616, 1),
+					AtMS: t0, Payload: triadMakePayload(9616, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// Capture snapshot BEFORE deletion.
+				staleReadyEv, ok := part.qv2.PointerReadinessEvent(ptrA)
+				require.True(t, ok)
+				require.Equal(t, stqueue.ReadyEventReady, staleReadyEv.Kind)
+				staleSnap := part.qv2.ReadyPointers()
+
+				// Delete via CancelPointer (emits ReadyEventEmpty with newer EventSeq).
+				require.NoError(t, g.CancelPointer(ctx, partID, epoch, ptrA))
+				flushIfDeferred()
+				require.Equal(t, 0, g.ReadyHub().Len())
+
+				// Delayed OnReadyEvent, SeedColdReady, and SyncReady must all reject
+				// the pre-deletion snapshot and never resurrect ptrA.
+				require.False(t, g.ReadyHub().OnReadyEventApplied(staleReadyEv))
+				require.Equal(t, 0, g.ReadyHub().SeedColdReady([]stqueue.ReadyEvent{staleReadyEv}))
+				g.ReadyHub().SyncReady(staleSnap)
+				require.Equal(t, 0, g.ReadyHub().Len(), "stale pre-deletion snapshots must not resurrect canceled pointer")
+
+				// A genuinely newer Enqueue on ptrA MUST succeed and be deliverable!
+				eFresh, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c6-fresh"), GroupID: triadScope16(0x9616, 2),
+					AtMS: t0 + 1, Payload: triadMakePayload(9616, 2, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+				assertDeliveredFirst("fresh enqueue after post-deletion rejection", ptrA, eFresh.ItemKey)
+				cleanup(ptrA)
+			})
+
+			// Case 7: Provisional ClaimBatch advances authSeq so a pre-claim
+			// PointerReadinessEvent snapshot cannot clobber AwaitingConfirm, and
+			// a racing empty ClaimBatch preserves AwaitingConfirm instead of evicting.
+			t.Run("ProvisionalClaimAuthSeqAndEmptyClaimPreserveAwaitingConfirm", func(t *testing.T) {
+				t0 := clk.NowMS()
+				ptrA := triadMakePtr(1, 1, 1, 7, 1)
+				_, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+					Pointer: ptrA, ItemID: []byte("c7-prov"), GroupID: triadScope16(0x9617, 1),
+					AtMS: t0, Payload: triadMakePayload(9617, 1, 64),
+				})
+				require.NoError(t, err)
+				flushIfDeferred()
+
+				// Capture pre-claim readiness snapshot (selectable, AwaitingConfirm=false).
+				preClaimEv, ok := part.qv2.PointerReadinessEvent(ptrA)
+				require.True(t, ok)
+				require.False(t, preClaimEv.AwaitingConfirm)
+
+				// Provisional claim moves ptrA to AwaitingConfirm with ReadinessSeq > preClaimEv.EventSeq.
+				clProv, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+					MaxItems: 1, Provisional: true, LeaseTTLMS: 10_000, ClientID: "w-c7-prov",
+				})
+				require.NoError(t, err)
+				require.Equal(t, ptrA, clProv.Pointer)
+				require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrA))
+
+				// Delayed pre-claim snapshot and discovery hint MUST NOT clobber AwaitingConfirm.
+				require.False(t, g.ReadyHub().OnReadyEventApplied(preClaimEv))
+				require.Equal(t, 0, g.ReadyHub().SeedColdReady([]stqueue.ReadyEvent{preClaimEv}))
+				require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrA))
+
+				// Empty ClaimBatch on provisionally-leased pointer reports AwaitingConfirm=true.
+				emptyResp, err := g.ClaimBatch(ctx, partID, epoch, queueengine.ClaimBatchReq{
+					Pointer: ptrA, MaxItems: 1, Provisional: true, LeaseTTLMS: 10_000, ClientID: "w-c7-other",
+				})
+				require.NoError(t, err)
+				require.Empty(t, emptyResp.Items)
+				require.True(t, emptyResp.AwaitingConfirm)
+				require.Greater(t, emptyResp.ReadinessSeq, preClaimEv.EventSeq)
+
+				cleanup(ptrA)
+			})
+		})
+	}
+}

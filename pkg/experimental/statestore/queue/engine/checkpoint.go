@@ -873,7 +873,7 @@ func (p *Partition) releaseStrandedEmptyPointersLocked(notifications *[]readyNot
 							event: queue.ReadyEvent{
 								Kind:     queue.ReadyEventEmpty,
 								Pointer:  ptr,
-								EventSeq: p.readyEventSeq.Add(1),
+								EventSeq: p.nextReadyEventSeq(),
 							},
 						})
 					}

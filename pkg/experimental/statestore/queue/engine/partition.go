@@ -204,11 +204,14 @@ type ClaimedItem struct {
 
 // ClaimBatchResp is returned by ClaimBatch.
 type ClaimBatchResp struct {
-	Items          []ClaimedItem
-	RemainingCount int64
-	NextAtMS       int64
-	Parked         bool
-	WakeAtMS       int64
+	Items                   []ClaimedItem
+	RemainingCount          int64
+	NextAtMS                int64
+	AwaitingConfirm         bool
+	ProvisionalLeaseUntilMS int64
+	ReadinessSeq            uint64
+	Parked                  bool
+	WakeAtMS                int64
 	// RetrySelection keeps the pointer ready after a read collision or
 	// a change to sequential order.  neither requires a new ready event.
 	RetrySelection bool
@@ -454,9 +457,12 @@ type Partition struct {
 	liveParkedPtrs     atomic.Int64
 	earliestParkWakeMS atomic.Int64
 
-	// readyEventSeq stamps monotonic EventSeq numbers under st.mu on pointer
-	// readiness notifications so off-lock dispatch races between commitMu paths
-	// and volatile provisional release paths cannot install stale ReadyHub state.
+	// readyEventSeq + readySeqEpoch stamp globally process-monotonic EventSeq
+	// numbers under st.mu (high 24 bits = per-Open epoch, low 40 bits = local
+	// counter) so off-lock dispatch, snapshot resyncs, partition reopens,
+	// WipeForInstall/ResetFromSnapshot, and G1->G2->G1 bounce-backs never
+	// regress EventSeq or install stale ReadyHub state.
+	readySeqEpoch atomic.Uint64
 	readyEventSeq atomic.Uint64
 
 	// Derived per-partition park expiry min-heap, guarded by commitMu.
@@ -503,6 +509,35 @@ type Partition struct {
 	transitioningCount atomic.Int32
 	transitioningMu    sync.Mutex
 	transitioningKeys  []queue.ItemKey
+}
+
+const (
+	readyEventSeqLocalBits = 40
+	readyEventSeqLocalMask = (uint64(1) << readyEventSeqLocalBits) - 1
+)
+
+// globalReadyEventEpoch assigns a strictly increasing epoch to every opened
+// Partition instance so EventSeq values remain globally monotonic across
+// Partition reopens, WipeForInstall/ResetFromSnapshot, and G1->G2->G1 moves
+// without per-event cross-partition atomic contention.
+var globalReadyEventEpoch atomic.Uint64
+
+func (p *Partition) nextReadyEventSeq() uint64 {
+	ep := p.readySeqEpoch.Load()
+	if ep == 0 {
+		ep = globalReadyEventEpoch.Add(1)
+		if !p.readySeqEpoch.CompareAndSwap(0, ep) {
+			ep = p.readySeqEpoch.Load()
+		}
+	}
+	n := p.readyEventSeq.Add(1)
+	if n == 0 || n >= (uint64(1)<<readyEventSeqLocalBits) {
+		ep = globalReadyEventEpoch.Add(1)
+		p.readySeqEpoch.Store(ep)
+		p.readyEventSeq.Store(1)
+		n = 1
+	}
+	return (ep << readyEventSeqLocalBits) | (n & readyEventSeqLocalMask)
 }
 
 func (p *Partition) beginTierTransitionLocked() {
@@ -598,6 +633,7 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 	p.role.Store(uint32(cfg.Role))
 	p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
+	p.readySeqEpoch.Store(globalReadyEventEpoch.Add(1))
 	p.earliestParkWakeMS.Store(math.MaxInt64)
 	for i := range p.stripes {
 		p.stripes[i].store = desc.NewStore()
@@ -2500,8 +2536,15 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 	}
 	if len(live) == 0 {
-		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
-		return ClaimBatchResp{RemainingCount: rem, NextAtMS: nextAt, RetrySelection: readBusy}, nil
+		rem, nextAt, awaitingConfirm, provUntil, readSeq := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+		return ClaimBatchResp{
+			RemainingCount:          rem,
+			NextAtMS:                nextAt,
+			AwaitingConfirm:         awaitingConfirm,
+			ProvisionalLeaseUntilMS: provUntil,
+			ReadinessSeq:            readSeq,
+			RetrySelection:          readBusy,
+		}, nil
 	}
 
 	// Step 3a: Volatile provisional reservation path (0 WAL, 0 hot Arena for cold).
@@ -2749,12 +2792,15 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			p.telemetry.recordClaim(nowMS, req.Pointer, claimed[i].AtMS, req.ClientID, true)
 		}
 
-		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+		rem, nextAt, awaitingConfirm, provUntil, readSeq := p.pointerRemainingAndNextAt(ctx, req.Pointer)
 		return ClaimBatchResp{
-			Items:          claimed,
-			RemainingCount: rem,
-			NextAtMS:       nextAt,
-			RetrySelection: becameSequential || droppedByCancel || (dropped && len(claimed) == 0),
+			Items:                   claimed,
+			RemainingCount:          rem,
+			NextAtMS:                nextAt,
+			AwaitingConfirm:         awaitingConfirm,
+			ProvisionalLeaseUntilMS: provUntil,
+			ReadinessSeq:            readSeq,
+			RetrySelection:          becameSequential || droppedByCancel || (dropped && len(claimed) == 0),
 		}, nil
 	}
 
@@ -2827,38 +2873,57 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		})
 	}
 
-	rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+	rem, nextAt, awaitingConfirm, provUntil, readSeq := p.pointerRemainingAndNextAt(ctx, req.Pointer)
 	return ClaimBatchResp{
-		Items:          claimed,
-		RemainingCount: rem,
-		NextAtMS:       nextAt,
-		RetrySelection: out.prevalidatedReject || selection.droppedByCancel,
+		Items:                   claimed,
+		RemainingCount:          rem,
+		NextAtMS:                nextAt,
+		AwaitingConfirm:         awaitingConfirm,
+		ProvisionalLeaseUntilMS: provUntil,
+		ReadinessSeq:            readSeq,
+		RetrySelection:          out.prevalidatedReject || selection.droppedByCancel,
 	}, nil
 }
 
-func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.PointerKey) (int64, int64) {
+func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.PointerKey) (rem int64, nextAt int64, awaitingConfirm bool, provUntilMS int64, readSeq uint64) {
 	st := &p.stripes[ptr.StripeIndex()]
 	st.mu.Lock()
+	if p.closedAtomic.Load() {
+		st.mu.Unlock()
+		return 0, 0, false, 0, 0
+	}
 	h, d, found := st.store.LookupByPointer(ptr)
 	if !found {
+		readSeq = p.nextReadyEventSeq()
 		st.mu.Unlock()
-		return 0, 0
+		return 0, 0, false, 0, readSeq
 	}
 	hotLen := int64(d.HotLen())
 	coldCnt := int64(d.ColdCount())
 	provCnt := int64(d.ProvisionalCount())
-	seqBlocked := (d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))) &&
-		(d.InProgCount() > 0 || provCnt > 0)
+	seq := d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))
+	inProgCnt := d.InProgCount()
+	seqBlocked := seq && (inProgCnt > 0 || provCnt > 0)
 	qid := d.QueueID()
 	hotMin, hasHot := d.HotMinAtMS()
 	coldMin, _, hasCold := st.store.ColdMeta(h)
+	total := hotLen + coldCnt
+	if !d.HasFlag(desc.FlagParked) && !p.tracker.isPointerPaused(ptr) {
+		if seq && provCnt > 0 && inProgCnt == 0 && total > 0 {
+			awaitingConfirm = true
+			provUntilMS = p.prov.MaxExpiryForPointer(ptr)
+		} else if !seq && total > 0 && total-provCnt <= 0 && provCnt > 0 {
+			awaitingConfirm = true
+			provUntilMS = p.prov.MaxExpiryForPointer(ptr)
+		}
+	}
+	readSeq = p.nextReadyEventSeq()
 	st.mu.Unlock()
 
-	rem := hotLen + coldCnt - provCnt
+	rem = total - provCnt
 	if seqBlocked || rem < 0 {
 		rem = 0
 	}
-	var nextAt int64
 	hasNext := false
 	if hasHot {
 		nextAt = hotMin
@@ -2874,7 +2939,7 @@ func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.Poi
 			nextAt = items[0].AtMS
 		}
 	}
-	return rem, nextAt
+	return rem, nextAt, awaitingConfirm, provUntilMS, readSeq
 }
 
 // ConfirmLease promotes a volatile provisional reservation into a replicated

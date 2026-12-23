@@ -576,7 +576,7 @@ func (o *readyHubOracle) deferTransient(ptr queue.PointerKey, deadlineMS int64) 
 	if !ok {
 		return
 	}
-	if e.deferred && e.awaitingConfirm {
+	if e.deferred {
 		if deadlineMS > e.confirmDeadlineMS {
 			e.confirmDeadlineMS = deadlineMS
 		}

@@ -4040,7 +4040,7 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 	if err == nil {
 		packed = packQID(int(op.Pointer.StripeIndex()), d.QueueID())
 		p.setParkedLocked(st, h, d, op.ParkWakeAtMS)
-		seq := p.readyEventSeq.Add(1)
+		seq := p.nextReadyEventSeq()
 		*notifications = append(*notifications, readyNotification{
 			kind:     notifyParked,
 			ptr:      op.Pointer,
@@ -4309,9 +4309,13 @@ func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEven
 	}
 	st := &p.stripes[ptr.StripeIndex()]
 	st.mu.Lock()
+	if p.closedAtomic.Load() {
+		st.mu.Unlock()
+		return queue.ReadyEvent{}, false
+	}
 	h, d, found := st.store.LookupByPointer(ptr)
 	if !found {
-		seq := p.readyEventSeq.Add(1)
+		seq := p.nextReadyEventSeq()
 		st.mu.Unlock()
 		return queue.ReadyEvent{
 			Kind:     queue.ReadyEventEmpty,
@@ -4320,7 +4324,7 @@ func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEven
 		}, true
 	}
 	ev, state := p.pointerReadinessLocked(st, h, d, ptr)
-	seq := p.readyEventSeq.Add(1)
+	seq := p.nextReadyEventSeq()
 	st.mu.Unlock()
 	if state == pointerReadinessParked {
 		return queue.ReadyEvent{
@@ -4369,21 +4373,21 @@ func (p *Partition) recordReadinessNotificationLocked(
 	case pointerReadinessParked:
 		return
 	case pointerReadinessRemove:
-		ev.EventSeq = p.readyEventSeq.Add(1)
+		ev.EventSeq = p.nextReadyEventSeq()
 		*notifications = append(*notifications, readyNotification{
 			kind:  notifyEmpty,
 			ptr:   ptr,
 			event: ev,
 		})
 	case pointerReadinessAwaitingConfirm:
-		ev.EventSeq = p.readyEventSeq.Add(1)
+		ev.EventSeq = p.nextReadyEventSeq()
 		*notifications = append(*notifications, readyNotification{
 			kind:  notifyAwaitingConfirm,
 			ptr:   ptr,
 			event: ev,
 		})
 	case pointerReadinessEligible:
-		ev.EventSeq = p.readyEventSeq.Add(1)
+		ev.EventSeq = p.nextReadyEventSeq()
 		kind := notifyReady
 		if unparked {
 			kind = notifyUnparked

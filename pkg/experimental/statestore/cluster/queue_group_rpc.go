@@ -1010,7 +1010,7 @@ func (g *QueueGroup) evictPausedPointersFromHub(part *queueGroupPartition) {
 		return
 	}
 	for _, ptr := range pausedPtrs {
-		g.readyHub.OnPointerEmpty(ptr)
+		g.reconcileDirectPointerAuthoritative(part, ptr)
 	}
 }
 
@@ -1518,39 +1518,33 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 					if !ok {
 						continue
 					}
-					hotLen, coldCount, inProg, provCnt, parked, sequential, exists := p.qv2.PointerCountsWithFIFO(ptr)
-					if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
-						p.deleteQueueIDPointer(ptr)
+					ev, okEv := p.qv2.PointerReadinessEvent(ptr)
+					if !okEv {
+						continue
+					}
+					if ev.Kind == stqueue.ReadyEventEmpty {
+						if _, exists := p.qv2.LookupQueueID(ptr); !exists {
+							p.deleteQueueIDPointer(ptr)
+							continue
+						}
+						if lookedUpFresh {
+							p.noteQueueIDPointer(e.QueueID, ptr)
+						}
 						continue
 					}
 					if lookedUpFresh {
 						p.noteQueueIDPointer(e.QueueID, ptr)
 					}
-					if parked || isQueuePointerPaused(p.qv2, ptr) {
+					if ev.Kind != stqueue.ReadyEventReady || ev.AwaitingConfirm || ev.Count <= 0 {
 						continue
 					}
-					if sequential && (inProg > 0 || provCnt > 0) {
-						continue
-					}
-					total := int64(hotLen) + int64(coldCount)
-					if total <= 0 {
-						continue
-					}
-					unreserved := max(int64(0), total-int64(provCnt))
-					if unreserved <= 0 {
-						continue
+					if ev.MinAtMS == 0 || (e.AtMS > 0 && e.AtMS < ev.MinAtMS) {
+						ev.MinAtMS = e.AtMS
 					}
 					pushes = append(pushes, duePush{
 						partID: p.partID,
 						part:   p,
-						ev: stqueue.ReadyEvent{
-							Kind:             stqueue.ReadyEventReady,
-							Pointer:          ptr,
-							MinAtMS:          e.AtMS,
-							Count:            unreserved,
-							Priority:         p.qv2.ResolvePriority(ptr),
-							ProvisionalCount: int64(provCnt),
-						},
+						ev:     ev,
 					})
 					partUnique++
 					if partUnique >= promoteDueColdBatchLimit {
@@ -1606,6 +1600,7 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 		return seeded, firstErr
 	}
 	promoted := 0
+	var single [1]stqueue.ReadyEvent
 	for i, push := range pushes {
 		if g.readyHub.IsOverflowed() {
 			rem := make([]stqueue.ReadyEvent, len(pushes)-i)
@@ -1620,7 +1615,14 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 		}
 		g.notePointerPartition(push.ev.Pointer, push.partID)
 		g.readyNotifyGen.Add(1)
-		g.readyHub.OnReadyEvent(push.ev)
+		// Use SeedColdReady instead of unconditional OnReadyEvent so a cold
+		// eligibility scan (carrying only cold AtMS and EventSeq==0) never
+		// raises an earlier hot minAtMS or clears AwaitingConfirm / transient
+		// deferrals set by a concurrent claim.
+		single[0] = push.ev
+		if g.readyHub.SeedColdReady(single[:]) > 0 {
+			g.readyHub.WakeOneIfDue(nowMS, 0, true)
+		}
 		wakePart(push.part)
 		promoted++
 	}
@@ -2475,8 +2477,6 @@ func (g *QueueGroup) claimWorkLoop(
 						// Stale pointer not owned by any active partition: prune it and retry.
 						if snapVer > 0 {
 							g.readyHub.EvictIfVersion(ptr, snapVer)
-						} else {
-							g.readyHub.OnPointerEmpty(ptr)
 						}
 						stalePruneSpins++
 						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
@@ -2497,8 +2497,6 @@ func (g *QueueGroup) claimWorkLoop(
 				if !found {
 					if snapVer > 0 {
 						g.readyHub.EvictIfVersion(ptr, snapVer)
-					} else {
-						g.readyHub.OnPointerEmpty(ptr)
 					}
 					stalePruneSpins++
 					if stalePruneSpins < queueGroupClaimMaxPruneSpins {
@@ -2574,12 +2572,8 @@ func (g *QueueGroup) claimWorkLoop(
 				winPart, winTok, perr = g.partitionForAccessContext(ctx, winPartID, winEpoch, true)
 				if perr != nil {
 					if isPartitionUnavailableErr(perr) {
-						if !directPick {
-							if snapVer > 0 {
-								g.readyHub.EvictIfVersion(ptr, snapVer)
-							} else {
-								g.readyHub.OnPointerEmpty(ptr)
-							}
+						if !directPick && snapVer > 0 {
+							g.readyHub.EvictIfVersion(ptr, snapVer)
 						}
 						stalePruneSpins++
 						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
@@ -2606,12 +2600,8 @@ func (g *QueueGroup) claimWorkLoop(
 				})
 				if cerr != nil {
 					if !targetPartID.Valid() && isPartitionUnavailableErr(cerr) {
-						if !directPick {
-							if snapVer > 0 {
-								g.readyHub.EvictIfVersion(ptr, snapVer)
-							} else {
-								g.readyHub.OnPointerEmpty(ptr)
-							}
+						if !directPick && snapVer > 0 {
+							g.readyHub.EvictIfVersion(ptr, snapVer)
 						}
 						stalePruneSpins++
 						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
@@ -2621,12 +2611,8 @@ func (g *QueueGroup) claimWorkLoop(
 					} else if errors.Is(cerr, queueengine.ErrColdSegmentMissing) {
 						// no due job of this pointer has its payload on this replica.
 						// an error here would also fail claims for healthy pointers.
-						if !directPick {
-							if snapVer > 0 {
-								g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimMissingSegDeferMS, snapVer)
-							} else {
-								g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimMissingSegDeferMS)
-							}
+						if !directPick && snapVer > 0 {
+							g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimMissingSegDeferMS, snapVer)
 						}
 						markSkipped(ptr, iterNotifyGen, extGen)
 						stalePruneSpins++
@@ -2679,12 +2665,8 @@ func (g *QueueGroup) claimWorkLoop(
 					// Briefly defer the read-busy pointer in ReadyHub without evicting
 					// it so healthy sibling pointers can be claimed immediately on this
 					// pass while the busy pointer returns once the deferral expires.
-					if !directPick {
-						if snapVer > 0 {
-							g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimTransientDeferMS, snapVer)
-						} else {
-							g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimTransientDeferMS)
-						}
+					if !directPick && snapVer > 0 {
+						g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimTransientDeferMS, snapVer)
 					}
 					markSkipped(ptr, iterNotifyGen, extGen)
 					if !directPick {
@@ -2777,6 +2759,56 @@ func (g *QueueGroup) selectNextFromHub(
 	return g.readyHub.SelectNext(nowMS, lookaheadMS)
 }
 
+func (g *QueueGroup) snapshotDirectPointerReadiness(
+	part *queueGroupPartition,
+	ptr stqueue.PointerKey,
+) (stqueue.ReadyEvent, bool) {
+	if g == nil || g.readyHub == nil || g.rt == nil || part == nil {
+		return stqueue.ReadyEvent{}, false
+	}
+	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queueengine.RolePrimary || part.retired.Load() || !part.isActiveForReady() {
+		return stqueue.ReadyEvent{}, false
+	}
+	var (
+		ev stqueue.ReadyEvent
+		ok bool
+	)
+	if err := g.rt.WithEngine(func(shard.Engine) error {
+		if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queueengine.RolePrimary || part.retired.Load() || !part.isActiveForReady() || part.qv2 == nil {
+			return nil
+		}
+		ev, ok = part.qv2.PointerReadinessEvent(ptr)
+		return nil
+	}); err != nil || !ok {
+		return stqueue.ReadyEvent{}, false
+	}
+	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queueengine.RolePrimary || part.retired.Load() || !part.isActiveForReady() {
+		return stqueue.ReadyEvent{}, false
+	}
+	return ev, true
+}
+
+// reconcileDirectPointerAuthoritative reconciles ptr in ReadyHub when
+// ClaimWork selected ptr directly (snapVer == 0) or pause eviction runs off-lock.
+// It snapshots ptr's authoritative live 3-way readiness under st.mu pinned via
+// WithEngine and stamped with process-monotonic EventSeq so concurrent Enqueue,
+// Park, Wake, Pause, Unpause, or Cancel transitions are never overwritten,
+// evicted, resurrected, or pushed into the future by stale responses.
+func (g *QueueGroup) reconcileDirectPointerAuthoritative(
+	part *queueGroupPartition,
+	ptr stqueue.PointerKey,
+) (stqueue.ReadyEvent, bool) {
+	ev, ok := g.snapshotDirectPointerReadiness(part, ptr)
+	if !ok {
+		return stqueue.ReadyEvent{}, false
+	}
+	applied := g.readyHub.OnReadyEventApplied(ev)
+	if applied && ev.Kind == stqueue.ReadyEventReady {
+		g.notePointerPartition(ptr, part.partID)
+	}
+	return ev, applied
+}
+
 func (g *QueueGroup) reconcileHubAfterClaim(
 	part *queueGroupPartition,
 	ptr stqueue.PointerKey,
@@ -2789,43 +2821,38 @@ func (g *QueueGroup) reconcileHubAfterClaim(
 	if g.isPointerPausedPinned(part, ptr) {
 		if snapVer > 0 {
 			g.readyHub.EvictIfVersion(ptr, snapVer)
+		} else {
+			g.reconcileDirectPointerAuthoritative(part, ptr)
 		}
 		g.readyHub.WakeOneIfDue(nowMS, req.LookaheadMS, false)
 		return
 	}
 	cutoffMS := claimWorkCutoffMS(nowMS, req.LookaheadMS)
 	if batchResp.RemainingCount == 0 {
-		if req.Provisional {
+		if req.Provisional || batchResp.AwaitingConfirm {
 			var maxExp int64
 			for i := range batchResp.Items {
 				if batchResp.Items[i].LeaseExpiresAtMS > maxExp {
 					maxExp = batchResp.Items[i].LeaseExpiresAtMS
 				}
 			}
+			if batchResp.ProvisionalLeaseUntilMS > maxExp {
+				maxExp = batchResp.ProvisionalLeaseUntilMS
+			}
 			minAt := batchResp.NextAtMS
 			if minAt == 0 {
 				minAt = nowMS
 			}
 			if snapVer > 0 {
-				g.readyHub.AwaitingConfirmIfVersion(ptr, minAt, maxExp, snapVer)
-			} else if part != nil && part.qv2 != nil {
-				// Direct selection (snapVer == 0) has no ReadyHub version to
-				// compare against; re-read ptr's authoritative readiness under
-				// st.mu (stamped with monotonic EventSeq) so a concurrent
-				// Enqueue, Park, or Cancel is never overwritten by a stale
-				// AwaitingConfirm.
-				if ev, ok := part.qv2.PointerReadinessEvent(ptr); ok {
-					if ev.Kind == stqueue.ReadyEventReady {
-						g.notePointerPartition(ptr, part.partID)
-					}
-					g.readyHub.OnReadyEvent(ev)
-				}
+				g.readyHub.AwaitingConfirmIfVersionWithSeq(ptr, minAt, maxExp, snapVer, batchResp.ReadinessSeq)
+			} else {
+				g.reconcileDirectPointerAuthoritative(part, ptr)
 			}
 		} else {
 			if snapVer > 0 {
 				g.readyHub.EvictIfVersion(ptr, snapVer)
 			} else {
-				g.readyHub.OnPointerEmpty(ptr)
+				g.reconcileDirectPointerAuthoritative(part, ptr)
 			}
 		}
 		g.readyHub.WakeOneIfDue(nowMS, req.LookaheadMS, false)
@@ -2836,13 +2863,7 @@ func (g *QueueGroup) reconcileHubAfterClaim(
 		if snapVer > 0 {
 			g.readyHub.UpdateMinAtIfVersion(ptr, batchResp.NextAtMS, batchResp.RemainingCount, snapVer)
 		} else {
-			g.readyHub.OnReadyEvent(stqueue.ReadyEvent{
-				Kind:     stqueue.ReadyEventReady,
-				Pointer:  ptr,
-				MinAtMS:  batchResp.NextAtMS,
-				Count:    batchResp.RemainingCount,
-				Priority: prio,
-			})
+			g.reconcileDirectPointerAuthoritative(part, ptr)
 		}
 		g.readyHub.WakeOneIfDue(nowMS, req.LookaheadMS, false)
 		return
@@ -2861,51 +2882,48 @@ func (g *QueueGroup) reconcileHubAfterEmptyClaim(
 	batchResp queueengine.ClaimBatchResp,
 ) {
 	cutoffMS := claimWorkCutoffMS(nowMS, lookaheadMS)
-	if batchResp.Parked {
-		if snapVer > 0 {
-			g.readyHub.ParkIfVersion(ptr, batchResp.WakeAtMS, snapVer)
-		} else {
-			g.readyHub.OnPointerParked(ptr, batchResp.WakeAtMS)
+	if snapVer == 0 {
+		ev, ok := g.snapshotDirectPointerReadiness(part, ptr)
+		if !ok {
+			return
+		}
+		applied := g.readyHub.OnReadyEventAndDeferIfDue(ev, cutoffMS, nowMS+queueGroupClaimTransientDeferMS)
+		if !applied {
+			return
+		}
+		if ev.Kind == stqueue.ReadyEventEmpty {
+			g.pruneEmptyPointerCachesPinned(part, ptr)
+		} else if ev.Kind == stqueue.ReadyEventReady {
+			g.notePointerPartition(ptr, part.partID)
 		}
 		return
 	}
-	if batchResp.RemainingCount == 0 || batchResp.NextAtMS == 0 {
-		if snapVer > 0 {
-			g.readyHub.EvictIfVersion(ptr, snapVer)
-		} else {
-			g.readyHub.OnPointerEmpty(ptr)
+	if batchResp.Parked {
+		g.readyHub.ParkIfVersion(ptr, batchResp.WakeAtMS, snapVer)
+		return
+	}
+	if batchResp.AwaitingConfirm {
+		minAt := batchResp.NextAtMS
+		if minAt == 0 {
+			minAt = nowMS
 		}
+		g.readyHub.AwaitingConfirmIfVersionWithSeq(ptr, minAt, batchResp.ProvisionalLeaseUntilMS, snapVer, batchResp.ReadinessSeq)
+		return
+	}
+	if batchResp.RemainingCount == 0 || batchResp.NextAtMS == 0 {
+		g.readyHub.EvictIfVersion(ptr, snapVer)
 		g.pruneEmptyPointerCachesPinned(part, ptr)
 		return
 	}
 	if batchResp.NextAtMS > cutoffMS {
-		if snapVer > 0 {
-			g.readyHub.UpdateMinAtIfVersion(ptr, batchResp.NextAtMS, batchResp.RemainingCount, snapVer)
-		} else {
-			prio := g.resolvePointerPriorityPinned(part, ptr)
-			g.readyHub.OnReadyEvent(stqueue.ReadyEvent{
-				Kind:     stqueue.ReadyEventReady,
-				Pointer:  ptr,
-				MinAtMS:  batchResp.NextAtMS,
-				Count:    batchResp.RemainingCount,
-				Priority: prio,
-			})
-		}
+		g.readyHub.UpdateMinAtIfVersion(ptr, batchResp.NextAtMS, batchResp.RemainingCount, snapVer)
 		return
 	}
 	if g.isPointerPausedPinned(part, ptr) {
-		if snapVer > 0 {
-			g.readyHub.ParkIfVersion(ptr, 0, snapVer)
-		} else {
-			g.readyHub.OnPointerEmpty(ptr)
-		}
+		g.readyHub.ParkIfVersion(ptr, 0, snapVer)
 		return
 	}
-	if snapVer > 0 {
-		g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimTransientDeferMS, snapVer)
-	} else {
-		g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimTransientDeferMS)
-	}
+	g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimTransientDeferMS, snapVer)
 }
 
 type readyProbeResult struct {
@@ -3140,37 +3158,31 @@ func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadM
 						if _, dupPtr := seenPtrs[ptr]; dupPtr {
 							continue
 						}
-						hotLen, coldCount, inProg, provCnt, parked, sequential, exists := p.qv2.PointerCountsWithFIFO(ptr)
-						if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
-							p.deleteQueueIDPointer(ptr)
+						ev, okEv := p.qv2.PointerReadinessEvent(ptr)
+						if !okEv {
+							continue
+						}
+						if ev.Kind == stqueue.ReadyEventEmpty {
+							if _, exists := p.qv2.LookupQueueID(ptr); !exists {
+								p.deleteQueueIDPointer(ptr)
+								continue
+							}
+							if lookedUpFresh {
+								p.noteQueueIDPointer(e.QueueID, ptr)
+							}
 							continue
 						}
 						if lookedUpFresh {
 							p.noteQueueIDPointer(e.QueueID, ptr)
 						}
-						if parked || isQueuePointerPaused(p.qv2, ptr) {
+						if ev.Kind != stqueue.ReadyEventReady || ev.AwaitingConfirm || ev.Count <= 0 {
 							continue
 						}
-						if sequential && (inProg > 0 || provCnt > 0) {
-							continue
-						}
-						total := int64(hotLen) + int64(coldCount)
-						if total <= 0 {
-							continue
-						}
-						unreserved := max(int64(0), total-int64(provCnt))
-						if unreserved <= 0 {
-							continue
+						if ev.MinAtMS == 0 || (e.AtMS > 0 && e.AtMS < ev.MinAtMS) {
+							ev.MinAtMS = e.AtMS
 						}
 						seenPtrs[ptr] = struct{}{}
-						coldBucket.add(p.partID, stqueue.ReadyEvent{
-							Kind:             stqueue.ReadyEventReady,
-							Pointer:          ptr,
-							MinAtMS:          e.AtMS,
-							Count:            unreserved,
-							Priority:         p.qv2.ResolvePriority(ptr),
-							ProvisionalCount: int64(provCnt),
-						})
+						coldBucket.add(p.partID, ev)
 					}
 					if (hitColdCap || len(eligs) == queueGroupRotateProbeColdLimit) && processedAny {
 						partCur.coldHasCursor = true

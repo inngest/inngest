@@ -116,7 +116,7 @@ func TestClaimBatchDeliversJobsBehindMissingSegment(t *testing.T) {
 			if r.part.ColdSegmentMissingCount() <= before {
 				t.Fatal("a claim that skipped jobs did not count them")
 			}
-			rem, _ := r.part.pointerRemainingAndNextAt(ctx, ptr)
+			rem, _, _, _, _ := r.part.pointerRemainingAndNextAt(ctx, ptr)
 			if rem < lost {
 				t.Fatalf("remaining = %d, want at least the %d lost jobs", rem, lost)
 			}
