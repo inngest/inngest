@@ -1260,3 +1260,61 @@ func TestQueueGroupSharedHubCloseEvictsAfterRuntimeClose(t *testing.T) {
 	require.Zero(t, p2pLen, "Close() left non-empty ptrToPart")
 	require.NoError(t, sharedHub.VerifyInvariants())
 }
+
+// TestQueueGroupMarkCPActivatedRefreshesPriorityParts verifies that when a
+// destination partition activates via ActivatePartition (qPartOpActivate with
+// cpActivatedEpoch == 0) and later receives MarkCPActivated, priorityParts is
+// refreshed BEFORE syncPartitionReadyIntoHub so ReadyHub indexes the migrated
+// partition's scope/pointer priorities instead of falling back to default.
+func TestQueueGroupMarkCPActivatedRefreshesPriorityParts(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC))
+	qg := openProjectionTestQueueGroup(t, clk, 0xA107, nil, &queueengine.ReadyHubOptions{Clock: clk, MaxEntries: 64}, true, 1)
+
+	const dstPartID = partition.PartitionID(2)
+	const dstEpoch = partition.OwnershipEpoch(2)
+
+	// Step 1: Activate destination partition via qPartOpActivate while CP has not
+	// yet committed OwnerActivated (cpActivatedEpoch == 0).
+	_, err := qg.ActivatePartition(ctx, PartActivateReq{
+		PartitionID: dstPartID,
+		Epoch:       dstEpoch,
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+
+	dstPart := qg.partition(dstPartID)
+	require.NotNil(t, dstPart)
+	require.False(t, dstPart.isActiveForReady(), "partition must remain inactive for ReadyHub before MarkCPActivated")
+
+	// Seed migrated priority + due work on dstPart (as imported by snapshot prior
+	// to CP activation).
+	l1 := testBytes16(0x81)
+	l4 := testBytes16(0x82)
+	ptr := stqueue.PointerKey{Scope: stqueue.ScopePath{L1: l1, L4: l4}, BucketID: 1}
+	require.NoError(t, dstPart.qv2.SetScopePriority(ctx, stqueue.SetScopePriorityReq{
+		Level: stqueue.ScopeLevelL4, ScopeID: l4, Priority: 222, Version: 1,
+	}))
+	_, err = dstPart.qv2.Enqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("mig-1"), GroupID: testBytes16(1), AtMS: clk.NowMS() - 1, Payload: []byte("x"),
+	})
+	require.NoError(t, err)
+
+	// Before MarkCPActivated, dstPart is excluded from priorityParts and ReadyHub.
+	require.Equal(t, uint16(stqueue.DefaultScopePriority), qg.resolvePriorityLockFree(ptr))
+	require.False(t, qg.ReadyHub().HasPointer(ptr))
+
+	// Step 2: CP commits OwnerActivated=true -> MarkCPActivated must refresh
+	// priorityParts BEFORE syncPartitionReadyIntoHub populates ReadyHub.
+	qg.MarkCPActivated(dstPartID, dstEpoch)
+
+	require.True(t, dstPart.isActiveForReady())
+	require.Equal(t, uint16(222), qg.resolvePriorityLockFree(ptr),
+		"MarkCPActivated must refresh priorityParts so lock-free resolver sees migrated partition priorities")
+	require.Equal(t, uint16(222), qg.resolveScopePriorityLockFree(stqueue.ScopeLevelL4, ptr.Scope),
+		"MarkCPActivated must refresh priorityParts so scope resolver sees migrated partition priorities")
+	gotPrio, resident := qg.ReadyHub().IndexedPriority(ptr)
+	require.True(t, resident, "MarkCPActivated must sync active partition pointers into ReadyHub")
+	require.Equal(t, uint16(222), gotPrio, "ReadyHub must index migrated partition priority weight, not default")
+	require.NoError(t, qg.ReadyHub().VerifyInvariants())
+}

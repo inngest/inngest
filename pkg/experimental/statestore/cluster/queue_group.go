@@ -3306,6 +3306,7 @@ func (g *QueueGroup) MarkCPActivated(partID partition.PartitionID, epoch partiti
 		}
 		p.mu.Unlock()
 		if activatedNow {
+			g.refreshPriorityParts()
 			p.signalWake()
 			if g.Role() == queueengine.RolePrimary && g.rt != nil && !g.rt.Fenced() {
 				g.syncPartitionReadyIntoHub(p)
