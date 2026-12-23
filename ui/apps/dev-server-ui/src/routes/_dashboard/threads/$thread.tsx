@@ -26,7 +26,7 @@ function ThreadPage() {
       />
       <ClientOnly>
         <div className="bg-canvasBase min-h-0 flex-1 overflow-hidden">
-          {error ? (
+          {error && !data ? (
             <ErrorCard error={error} reset={() => refetch()} />
           ) : data ? (
             <ThreadView
