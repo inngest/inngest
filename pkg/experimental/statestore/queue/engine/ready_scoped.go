@@ -137,6 +137,29 @@ func (h *ReadyHub) wakeForPointerLocked(ptr queue.PointerKey) {
 	h.wakeScopedForPointerLocked(ptr)
 }
 
+// WakeOneForPointer wakes one unscoped waiter (and signals any registered
+// wakeSink) plus at most one parked scoped waiter at each matching hierarchy
+// level of ptr, all under a single h.mu acquisition.
+func (h *ReadyHub) WakeOneForPointer(ptr queue.PointerKey) {
+	h.mu.Lock()
+	h.wakeForPointerLocked(ptr)
+	h.unlockAndNotify()
+}
+
+// WakeOneForPointers wakes one unscoped waiter (and signals any registered
+// wakeSink) plus matching parked scoped waiters for each pointer in ptrs,
+// all under a single h.mu acquisition.
+func (h *ReadyHub) WakeOneForPointers(ptrs []queue.PointerKey) {
+	h.mu.Lock()
+	h.wakeOneLocked()
+	if h.scopedWaiterCount.Load() > 0 {
+		for i := range ptrs {
+			h.wakeScopedForPointerLocked(ptrs[i])
+		}
+	}
+	h.unlockAndNotify()
+}
+
 func (h *ReadyHub) wakeAllScopedLocked() {
 	if len(h.scopedWaiters) == 0 {
 		return
@@ -501,8 +524,37 @@ func (h *ReadyHub) WaitForReadyForScope(
 	nowMS, lookaheadMS, wakeAtMS int64,
 	timeout time.Duration,
 ) error {
+	return h.waitForReadyForScope(ctx, filter, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, false, 0, nil)
+}
+
+// WaitForReadyForScopeAtGenCheck behaves like WaitForReadyForScope and
+// atomically checks both externalGen and readyGenChanged under h.mu before
+// registering the scoped waiter so concurrent overflow/external transitions or
+// deferred WAL commits racing the pre-park scan never cause a lost wakeup.
+func (h *ReadyHub) WaitForReadyForScopeAtGenCheck(
+	ctx context.Context,
+	filter queue.ScopeFilter,
+	abortCh <-chan struct{},
+	nowMS, lookaheadMS, wakeAtMS int64,
+	timeout time.Duration,
+	seenExternalGen uint64,
+	readyGenChanged func() bool,
+) error {
+	return h.waitForReadyForScope(ctx, filter, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, true, seenExternalGen, readyGenChanged)
+}
+
+func (h *ReadyHub) waitForReadyForScope(
+	ctx context.Context,
+	filter queue.ScopeFilter,
+	abortCh <-chan struct{},
+	nowMS, lookaheadMS, wakeAtMS int64,
+	timeout time.Duration,
+	checkExtGen bool,
+	seenExternalGen uint64,
+	readyGenChanged func() bool,
+) error {
 	if filter.IsZero() {
-		return h.WaitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout)
+		return h.waitForReadyWithAbortAt(ctx, abortCh, nowMS, lookaheadMS, wakeAtMS, timeout, checkExtGen, seenExternalGen, readyGenChanged)
 	}
 	if !filter.Valid() {
 		return ErrWaitTimeout
@@ -524,6 +576,14 @@ func (h *ReadyHub) WaitForReadyForScope(
 	if h.closed.Load() {
 		h.mu.Unlock()
 		return queue.ErrClosed
+	}
+	if checkExtGen && h.externalGen.Load() != seenExternalGen {
+		h.mu.Unlock()
+		return nil
+	}
+	if readyGenChanged != nil && readyGenChanged() {
+		h.mu.Unlock()
+		return nil
 	}
 	if cur := h.clock.NowMS(); cur > nowMS {
 		nowMS = cur

@@ -387,10 +387,13 @@ func TestClaimWorkNode_100ConcurrentWaiters_BoundedGoroutinesAndNoWakeStorm(t *t
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			// keep reservations live through the burst.  an expired lease
+			// can return the same item to another waiter during this test.
 			r, err := h.client.QueueClaimWorkNode(ctx, h.nodeID, stqueue.ClaimWorkNodeReq{
-				ClientID: fmt.Sprintf("w-%03d", idx),
-				MaxItems: 1,
-				MaxWait:  10 * time.Second,
+				ClientID:   fmt.Sprintf("w-%03d", idx),
+				MaxItems:   1,
+				MaxWait:    10 * time.Second,
+				LeaseTTLMS: 30_000,
 			})
 			resCh <- claimOut{idx: idx, resp: r, err: err}
 		}(i)

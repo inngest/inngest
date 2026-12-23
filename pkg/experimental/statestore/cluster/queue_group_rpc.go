@@ -2434,7 +2434,10 @@ func (g *QueueGroup) claimWorkLoop(
 		extGen := g.readyHub.ExternalGen()
 		var scanLSN uint64
 		if !noPark && !targetPartID.Valid() && g.deferEngineApply {
-			scanLSN = g.rt.CommittedLSN()
+			// Record AppliedLSN (what this scan can actually observe), not
+			// CommittedLSN, so unapplied commits skipped via emptySpinBreak
+			// are never slept over.
+			scanLSN = g.rt.AppliedLSN()
 		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
@@ -2446,6 +2449,9 @@ func (g *QueueGroup) claimWorkLoop(
 			cutoffMS = claimWorkCutoffMS(nowMS, req.LookaheadMS)
 			iterNotifyGen = g.readyNotifyGen.Load()
 			extGen = g.readyHub.ExternalGen()
+			if !noPark {
+				scanLSN = g.rt.AppliedLSN()
+			}
 			ptr, prio, nextWakeMS, snapVer, ok = g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
 		}
 
@@ -2718,7 +2724,13 @@ func (g *QueueGroup) claimWorkLoop(
 			sleepDur := min(rem, queueGroupClaimBusyBackoff)
 			werr = waitClockWithAbortAndWake(ctx, clk, abortCh, partWakeCh, sleepDur)
 		} else if !filter.IsZero() {
-			werr = g.readyHub.WaitForReadyForScope(ctx, filter, abortCh, nowMS, req.LookaheadMS, nextWakeMS, rem)
+			var walChanged func() bool
+			if !targetPartID.Valid() && g.deferEngineApply {
+				walChanged = func() bool {
+					return g.rt.CommittedLSN() != scanLSN
+				}
+			}
+			werr = g.readyHub.WaitForReadyForScopeAtGenCheck(ctx, filter, abortCh, nowMS, req.LookaheadMS, nextWakeMS, rem, extGen, walChanged)
 		} else if !targetPartID.Valid() && g.deferEngineApply {
 			// a group waiter has no partition wake channel.  check the WAL
 			// under the hub lock so a commit during the scan cannot miss it.

@@ -4943,8 +4943,10 @@ func TestQueueGroupDeferredFarFutureDoesNotSuppressDueWake(t *testing.T) {
 		resCh <- claimRes{resp: resp.Resp, err: cerr}
 	}()
 
-	// Wait briefly so the waiter parks in nodeQueueWakeHub.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the waiter is actually parked in nodeQueueWakeHub.
+	waitCondReal(t, 2*time.Second, "ClaimWorkNode waiter parked", func() bool {
+		return node.ClaimWorkNodeWaiters() == 1
+	})
 
 	// Requeue the leased item on ptrDue to be due immediately; the parked
 	// ClaimWorkNode waiter MUST wake up promptly (well before the 5s MaxWait).

@@ -5313,7 +5313,22 @@ func (g *QueueGroup) stageDeferredQueueOps(
 		// wake a worker so it can flush the committed WAL records.  apply
 		// must also signal readiness because no worker may be waiting yet.
 		if g.readyHub != nil {
-			g.readyHub.WakeOne()
+			switch len(prevalidateReqs) {
+			case 0:
+				g.readyHub.WakeOne()
+			case 1:
+				g.readyHub.WakeOneForPointer(prevalidateReqs[0].Pointer)
+			default:
+				var ptrsBuf [16]stqueue.PointerKey
+				ptrs := ptrsBuf[:0]
+				if len(prevalidateReqs) > len(ptrsBuf) {
+					ptrs = make([]stqueue.PointerKey, 0, len(prevalidateReqs))
+				}
+				for i := range prevalidateReqs {
+					ptrs = append(ptrs, prevalidateReqs[i].Pointer)
+				}
+				g.readyHub.WakeOneForPointers(ptrs)
+			}
 		}
 		part.signalWake()
 	}
