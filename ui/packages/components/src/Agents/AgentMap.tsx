@@ -706,7 +706,9 @@ export function AgentMap({
           tile.role === 'more' ? cn('text-muted text-xs font-medium', stacked) : tileShadow,
           tile.role !== 'centre' && hairline,
           tile.role !== 'centre' && hovered && 'border-[#636363] dark:border-[#b0b0b0]',
-          tile.role === 'tool' && picked(tile) && 'border-contrast ring-contrast ring-1',
+          tile.role === 'tool' &&
+            picked(tile) &&
+            'border-contrast ring-1 ring-[rgb(var(--color-border-contrast))]',
           tile.hot && 'border-[1.5px] border-[#e5574d] dark:border-[#cb2a1d]'
         )}
         style={{
