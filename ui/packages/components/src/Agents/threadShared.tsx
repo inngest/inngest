@@ -261,8 +261,12 @@ function matches(text: string, search: string): boolean {
   return text.toLowerCase().includes(search.toLowerCase());
 }
 
+// What a call's row is called: the agent it started, else its tool.
+export const callName = (call: ThreadToolCall) =>
+  call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
+
 function callMatches(call: ThreadToolCall, filters: Filters): boolean {
-  if (filters.tool && call.name !== filters.tool) return false;
+  if (filters.tool && callName(call) !== filters.tool) return false;
   if (filters.status && call.status !== filters.status) return false;
   if (
     filters.search &&
@@ -287,11 +291,14 @@ export function matchingKeys(
   const byId = new Map(thread.runs.map((run) => [run.id, run]));
   const done = new Map<string, boolean>();
 
-  const visit = (run: ThreadRun): boolean => {
-    const known = done.get(run.id);
+  const visit = (run: ThreadRun, filters: Filters): boolean => {
+    const visited = `${run.id} ${filters.tool}`;
+    const known = done.get(visited);
     if (known !== undefined) return known;
-    done.set(run.id, false);
-    let any = !filtered && scope !== undefined && scope.has(run.key);
+    done.set(visited, false);
+    const narrowed = Boolean(filters.tool || filters.status || filters.search);
+    let any = !narrowed && inScope(run.key);
+    if (any) keys.add(run.key);
     for (const item of run.items) {
       if (item.kind === 'message') {
         if (
@@ -315,9 +322,12 @@ export function matchingKeys(
         any = true;
       }
       for (const call of item.toolCalls) {
+        // Picked by the agent's name, all that the agent did is part of the call.
+        const picked = call.agentAddress && callName(call) === filters.tool;
+        const within = picked ? { ...filters, tool: '' } : filters;
         const inside = call.childRunIds.map((id) => {
           const child = byId.get(id);
-          return child ? visit(child) : false;
+          return child ? visit(child, within) : false;
         });
         if ((inScope(call.key) && callMatches(call, filters)) || inside.some(Boolean)) {
           keys.add(call.key);
@@ -326,10 +336,10 @@ export function matchingKeys(
       }
     }
     if (any) keys.add(run.key);
-    done.set(run.id, any);
+    done.set(visited, any);
     return any;
   };
-  thread.runs.forEach(visit);
+  thread.runs.forEach((run) => visit(run, filters));
   return keys;
 }
 

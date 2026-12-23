@@ -21,6 +21,7 @@ import { rangeOf, scopeOf } from './scope';
 import { hasAgentMap, threadAgentMap } from './threadAgentMap';
 import {
   StatusLabel,
+  callName,
   errorSummary,
   findFailure,
   helperName,
@@ -451,10 +452,7 @@ export function ThreadView({
               label="Tool"
               value={filters.tool}
               onChange={(tool) => set({ tool })}
-              options={options(
-                'All',
-                calls.map((c) => c.name)
-              )}
+              options={options('All', calls.map(callName))}
             />
             <FilterSearch
               value={filters.search}

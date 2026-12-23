@@ -18,6 +18,7 @@ import {
   StatusLabel,
   ago,
   attemptKey,
+  callName,
   groupKey,
   replyText,
   runWorkMs,
@@ -183,9 +184,6 @@ const indent = 27;
 const leastColumn = 175;
 
 const nameWidth = (column = leastColumn, depth: number) => Math.max(column - depth * indent, 69);
-
-const callName = (call: ThreadToolCall) =>
-  call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
 
 // Where every summary starts: past the longest name there is, at whatever depth,
 // so none is cut off to keep the column.
