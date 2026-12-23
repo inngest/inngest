@@ -36,6 +36,15 @@ function ThreadsPage() {
         .sort((a, b) => a.label.localeCompare(b.label)),
     [agents],
   );
+  const toolOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          (agents ?? []).flatMap((a) => a.tools.map((tool) => tool.name)),
+        ),
+      ].sort(),
+    [agents],
+  );
   const navigate = useNavigate();
   const update = useCallback(
     (nextFilters: ThreadFilters, nextSort: ThreadSort) =>
@@ -67,6 +76,7 @@ function ThreadsPage() {
               sort={sort}
               onSortChange={(next) => update(filters, next)}
               agents={agentOptions}
+              tools={toolOptions}
               isLoading={isPending}
               getThreadHref={({ thread }) => pathCreator.thread({ thread })}
               onOpen={({ thread }) =>

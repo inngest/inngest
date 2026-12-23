@@ -30,6 +30,8 @@ export type ThreadFilters = {
   // Function slug of the lead agent.
   agent: string;
   search: string;
+  // Name of a tool some agent in the thread called.
+  tool?: string;
 };
 
 // What the list opens with, and what "Clear filters" returns to.
@@ -95,6 +97,65 @@ function quote(value: string): string {
   return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
 
+// Each step of a thread's runs, as `s`, with the thread's key to select.
+function threadSteps(scope: ThreadsScope) {
+  return scope.cloud
+    ? {
+        thread: 'sess.id',
+        from: 'FROM step_attempts s JOIN runs r ON r.id = s.run_id ARRAY JOIN sessions AS sess',
+        inSession: "sess.key = 'agent_session'",
+      }
+    : {
+        thread: "r.sessions.id[indexOf(r.sessions.key, 'agent_session')]",
+        from: 'FROM step_attempts s JOIN runs r ON r.id = s.run_id',
+        inSession: "has(r.sessions.key, 'agent_session')",
+      };
+}
+
+function threadsCalling(scope: ThreadsScope, tool: string): string {
+  const { thread, from, inSession } = threadSteps(scope);
+  return `SELECT ${thread} ${from} WHERE ${inSession} AND s.id LIKE 'agent:%' AND extract(s.id, '^agent:[0-9]+\\.[0-9]+:([^:]+)') = ${quote(
+    tool
+  )}`;
+}
+
+// What the model calls cost, as each call's step recorded it. A model with no
+// price records none.
+export const stepCostSql =
+  "sumIf(JSONExtractFloat(toString(s.output), 'usd'), s.id LIKE 'agent:model:%')";
+
+export function threadCostSql(scope: ThreadsScope, threads: string[]): string {
+  const { thread, from, inSession } = threadSteps(scope);
+  return `
+SELECT ${thread} AS thread, ${stepCostSql} AS cost_usd
+${from}
+WHERE ${inSession} AND ${thread} IN (${threads.map(quote).join(', ')}) AND s.id LIKE 'agent:model:%'
+GROUP BY thread
+`;
+}
+
+// The cost of every thread the totals count.
+export function totalCostSql(
+  scope: ThreadsScope,
+  filters: ThreadFilters,
+  now: number = Date.now()
+): string {
+  const { thread, from, inSession } = threadSteps(scope);
+  return `
+SELECT ${stepCostSql} AS cost_usd
+${from}
+WHERE ${inSession} AND s.id LIKE 'agent:model:%' AND ${thread} IN (SELECT thread FROM (${grouped(
+    scope,
+    filters,
+    false,
+    now
+  )}
+))
+`;
+}
+
+export type ThreadCostRow = { thread: string; cost_usd: number | null };
+
 // One row per top-level thread: the runs of a thread and of every agent it
 // started share the `agent_session` session. The thread-object functions,
 // whose slugs end in `-thread`, are left out.
@@ -106,6 +167,7 @@ function grouped(scope: ThreadsScope, filters: ThreadFilters, withStatus: boolea
   if (filters.agent) having.push(`lead_agent = ${quote(filters.agent)}`);
   const needle = filters.search.trim();
   if (needle) having.push(`positionCaseInsensitive(thread, ${quote(needle)}) > 0`);
+  if (filters.tool) having.push(`thread IN (${threadsCalling(scope, filters.tool)})`);
   const status = withStatus ? statusConditions[filters.status] : undefined;
   if (status) having.push(`(${status})`);
 
@@ -178,7 +240,10 @@ export type ThreadTotalsRow = {
   matching: number;
 };
 
-export type ThreadTotals = ThreadTotalsRow;
+export type ThreadTotals = ThreadTotalsRow & {
+  // Absent when no cost was recorded.
+  cost_usd?: number;
+};
 
 // Tool steps have ids `agent:<turn>.<index>:<tool>`, model steps `agent:model:<n>`.
 export function threadToolCallsSql(scope: ThreadsScope, threads: string[]): string {
@@ -210,7 +275,12 @@ function threadStatus(row: ThreadsRow): ThreadSummary['status'] {
   return 'Completed';
 }
 
-export function toThreadSummaries(rows: ThreadsRow[], tools: ThreadToolsRow[]): ThreadSummary[] {
+export function toThreadSummaries(
+  rows: ThreadsRow[],
+  tools: ThreadToolsRow[],
+  costs: ThreadCostRow[] = []
+): (ThreadSummary & { costUsd?: number })[] {
+  const costUsd = new Map(costs.map((c) => [c.thread, Number(c.cost_usd) || undefined]));
   const toolCalls = new Map(tools.map((t) => [t.thread, Number(t.tool_calls)]));
   return rows.map((row) => ({
     thread: row.thread,
@@ -223,11 +293,16 @@ export function toThreadSummaries(rows: ThreadsRow[], tools: ThreadToolsRow[]): 
     runMs: Number(row.run_ms ?? 0),
     startedAt: row.first_queued_at,
     lastActivityAt: row.last_activity_at,
+    costUsd: costUsd.get(row.thread),
   }));
 }
 
-export function toThreadTotals(row: ThreadTotalsRow | undefined): ThreadTotals {
+export function toThreadTotals(
+  row: ThreadTotalsRow | undefined,
+  costUsd?: number | null
+): ThreadTotals {
   return {
+    ...(Number(costUsd) > 0 && { cost_usd: Number(costUsd) }),
     threads: Number(row?.threads ?? 0),
     running: Number(row?.running ?? 0),
     failed: Number(row?.failed ?? 0),
@@ -242,6 +317,7 @@ export type ThreadSearch = {
   status?: string;
   agent?: string;
   q?: string;
+  tool?: string;
   sort?: string;
   dir?: string;
 };
@@ -253,6 +329,7 @@ export function validateThreadSearch(search: Record<string, unknown>): ThreadSea
     status: text(search.status),
     agent: text(search.agent),
     q: text(search.q),
+    tool: text(search.tool),
     sort: text(search.sort),
     dir: text(search.dir),
   };
@@ -269,6 +346,7 @@ export function fromThreadSearch(search: ThreadSearch): {
       status: search.status && search.status in statusConditions ? search.status : '',
       agent: search.agent ?? '',
       search: search.q ?? '',
+      ...(search.tool && { tool: search.tool }),
     },
     sort: id ? { id, desc: search.dir !== 'asc' } : defaultThreadSort,
   };
@@ -281,6 +359,7 @@ export function toThreadSearch(filters: ThreadFilters, sort: ThreadSort): Thread
     status: filters.status || undefined,
     agent: filters.agent || undefined,
     q: filters.search || undefined,
+    tool: filters.tool || undefined,
     sort: isDefault ? undefined : sort.id,
     dir: isDefault || sort.desc ? undefined : 'asc',
   };

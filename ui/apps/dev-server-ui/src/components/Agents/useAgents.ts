@@ -7,6 +7,7 @@ import {
   defaultThreadFilters,
   devServerThreadsScope,
   sinceSql,
+  stepCostSql,
   threadTotalsSql,
   toThreadTotals,
   type ThreadTotals,
@@ -25,6 +26,7 @@ const functionsQuery = `
       name
       config
       app {
+        id
         name
         externalID
       }
@@ -38,7 +40,7 @@ type FunctionsResult = {
     slug: string;
     name: string;
     config: string;
-    app: { name: string; externalID: string } | null;
+    app: { id: string; name: string; externalID: string } | null;
   }>;
 };
 
@@ -73,6 +75,13 @@ SELECT
   uniqExactIf(concat(s.run_id, extract(s.id, '^agent:([0-9]+\\.[0-9]+):')), s.id NOT LIKE 'agent:model:%') AS tool_calls
 FROM step_attempts s JOIN runs r ON r.id = s.run_id
 WHERE s.id LIKE 'agent:%'${since('s.started_at', time, now)}
+GROUP BY fn
+`;
+
+const costSql = (time: string, now: number) => `
+SELECT r.function_slug AS fn, ${stepCostSql} AS cost_usd
+FROM step_attempts s JOIN runs r ON r.id = s.run_id
+WHERE s.id LIKE 'agent:model:%'${since('s.started_at', time, now)}
 GROUP BY fn
 `;
 
@@ -124,9 +133,12 @@ function triggerNames(config: FnConfig | undefined): string[] {
   );
 }
 
-function parseAgents(fns: FunctionsResult['functions']): AgentConfig[] {
+// The app page is addressed by the app's UUID.
+type DevAgentConfig = AgentConfig & { appID?: string };
+
+function parseAgents(fns: FunctionsResult['functions']): DevAgentConfig[] {
   const bySlug = new Map(fns.map((fn) => [fn.slug, fn]));
-  const agents: AgentConfig[] = [];
+  const agents: DevAgentConfig[] = [];
   for (const fn of fns) {
     const config = parseConfig(fn.config);
     if (!config) continue;
@@ -143,6 +155,7 @@ function parseAgents(fns: FunctionsResult['functions']): AgentConfig[] {
         ? address.slice(address.indexOf('/') + 1)
         : fn.slug,
       app: fn.app?.name ?? '',
+      appID: fn.app?.id,
       model: meta.model,
       system: meta.system,
       description: card.description,
@@ -195,13 +208,22 @@ export function useThreadTotals(time: string) {
 export function useAgents(time = '') {
   return useQuery({
     queryKey: ['agents', 'list', time],
-    queryFn: async (): Promise<AgentSummary[]> => {
+    queryFn: async (): Promise<
+      (AgentSummary & DevAgentConfig & { costUsd?: number })[]
+    > => {
       const now = Date.now();
-      const [{ functions }, stats, steps] = await Promise.all([
+      const [{ functions }, stats, steps, costs] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
         queryInsights<StatsRow>(statsSql(time, now)),
         queryInsights<StepsRow>(stepsSql(time, now)),
+        // Cost reads step output as JSON; the list stands without it.
+        queryInsights<{ fn: string; cost_usd: number }>(
+          costSql(time, now),
+        ).catch(() => []),
       ]);
+      const costBySlug = new Map(
+        costs.map((row) => [row.fn, Number(row.cost_usd) || undefined]),
+      );
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(
         stats.map((row) => [
@@ -224,6 +246,7 @@ export function useAgents(time = '') {
       return parseAgents(functions).map((agent) => ({
         ...agent,
         ...(bySlug.get(agent.slug) ?? emptyStats),
+        costUsd: costBySlug.get(agent.slug),
       }));
     },
     placeholderData: keepPreviousData,

@@ -62,6 +62,13 @@ describe('threads SQL', () => {
     );
   });
 
+  it('narrows to threads that called the tool', () => {
+    const filters = { ...defaultThreadFilters, tool: "web'fetch" };
+    expect(threadsSql(devServerThreadsScope, filters, defaultThreadSort, now)).toContain(
+      "= 'web\\'fetch')"
+    );
+  });
+
   it('counts by status without letting the status filter narrow the totals', () => {
     const sql = threadTotalsSql(
       cloudThreadsScope,
@@ -73,7 +80,13 @@ describe('threads SQL', () => {
   });
 
   it('round-trips filters and sort through the URL', () => {
-    const filters = { time: '7d', status: 'Cancelled', agent: 'app-desk', search: 'x' };
+    const filters = {
+      time: '7d',
+      status: 'Cancelled',
+      agent: 'app-desk',
+      search: 'x',
+      tool: 'web_fetch',
+    };
     const sort = { id: 'runs' as const, desc: false };
     expect(fromThreadSearch(toThreadSearch(filters, sort))).toEqual({ filters, sort });
   });

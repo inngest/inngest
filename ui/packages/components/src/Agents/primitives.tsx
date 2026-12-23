@@ -19,6 +19,10 @@ function ago(value: string): string {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
+export function cost(usd: number): string {
+  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+}
+
 // "4m ago", with the exact time on hover.
 export function Ago({ value }: { value: string }) {
   // An unchanged list does not render again by itself.

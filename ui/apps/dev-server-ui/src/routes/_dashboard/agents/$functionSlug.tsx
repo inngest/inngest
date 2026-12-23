@@ -13,7 +13,6 @@ import {
 } from '@inngest/components/Agents/threadsQuery';
 import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
-import { useQuery } from '@tanstack/react-query';
 import {
   ClientOnly,
   createFileRoute,
@@ -23,7 +22,6 @@ import {
 import { useAgents } from '@/components/Agents/useAgents';
 import { useThreads } from '@/components/Agents/useThreads';
 import { InsightsGuard } from '@/components/InsightsGuard';
-import { client } from '@/store/baseApi';
 import { pathCreator } from '@/utils/pathCreator';
 
 type AgentSearch = Partial<ReturnType<typeof validateThreadSearch>> & {
@@ -39,20 +37,13 @@ export const Route = createFileRoute('/_dashboard/agents/$functionSlug')({
   }),
 });
 
-// The app page is addressed by the app's UUID, which the agent list lacks.
-function useAppID(functionSlug: string) {
-  return useQuery({
-    queryKey: ['agents', 'app-id', functionSlug],
-    queryFn: async () => {
-      const { functions } = await client.request<{
-        functions: Array<{ slug: string; app: { id: string } | null }>;
-      }>(`query AgentAppIDs { functions { slug app { id } } }`);
-      return functions.find((fn) => fn.slug === functionSlug)?.app?.id ?? null;
-    },
-  }).data;
-}
-
-function AgentThreads({ functionSlug }: { functionSlug: string }) {
+function AgentThreads({
+  functionSlug,
+  tools,
+}: {
+  functionSlug: string;
+  tools: string[];
+}) {
   const search = Route.useSearch();
   const navigate = useNavigate();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
@@ -86,6 +77,9 @@ function AgentThreads({ functionSlug }: { functionSlug: string }) {
         sort={sort}
         onSortChange={(next) => update(filters, next)}
         agents={[]}
+        tools={tools}
+        hideStats
+        hideAgent
         isLoading={isPending}
         getThreadHref={({ thread }) => pathCreator.thread({ thread })}
         onOpen={({ thread }) =>
@@ -102,7 +96,6 @@ function AgentPage() {
   const navigate = useNavigate();
   const { data, error, isPending, refetch } = useAgents();
   const agent = data?.find((a) => a.slug === functionSlug);
-  const appID = useAppID(functionSlug);
 
   const setTab = (next: AgentTab) =>
     navigate({
@@ -131,12 +124,15 @@ function AgentPage() {
               agent={agent}
               functionHref={pathCreator.function({ functionSlug })}
               threadsHref={pathCreator.threads({ agent: functionSlug })}
-              appHref={appID ? `/apps/app?id=${appID}` : undefined}
+              appHref={agent.appID ? `/apps/app?id=${agent.appID}` : undefined}
               tab={tab}
               onTabChange={setTab}
               threads={
                 <InsightsGuard>
-                  <AgentThreads functionSlug={functionSlug} />
+                  <AgentThreads
+                    functionSlug={functionSlug}
+                    tools={agent.tools.map((tool) => tool.name)}
+                  />
                 </InsightsGuard>
               }
             />

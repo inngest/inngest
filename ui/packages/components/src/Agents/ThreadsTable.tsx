@@ -10,6 +10,7 @@ import {
   StatCard,
   StatCards,
   StatusLabel,
+  cost,
   duration,
   linkClass,
   type FilterOption,
@@ -25,13 +26,15 @@ import {
 import type { ThreadSummary } from './types';
 
 // A function slug is `<app>-<agent id>`.
+type Thread = ThreadSummary & { costUsd?: number };
+
 function agentName({ app, leadAgent }: ThreadSummary): string {
   return leadAgent.startsWith(`${app}-`) ? leadAgent.slice(app.length + 1) : leadAgent;
 }
 
 const num = 'tabular-nums';
 
-const columns: ListColumn<ThreadSummary>[] = [
+const columns: ListColumn<Thread>[] = [
   {
     id: 'status',
     header: 'Status',
@@ -81,6 +84,15 @@ const columns: ListColumn<ThreadSummary>[] = [
     cell: (row) => <span className="text-muted font-mono text-xs">{duration(row.runMs)}</span>,
   },
   {
+    id: 'cost',
+    header: 'Est. cost',
+    align: 'right',
+    width: 80,
+    cell: (row) => (
+      <span className="text-muted font-mono text-xs">{row.costUsd ? cost(row.costUsd) : '-'}</span>
+    ),
+  },
+  {
     id: 'lastActivity',
     header: 'Last activity',
     align: 'right',
@@ -104,7 +116,7 @@ const statusOptions = [
 
 type Props = {
   // The page of threads the filters and sort select; the query applies both.
-  threads: ThreadSummary[];
+  threads: Thread[];
   // Counts over every matching thread, not only the ones listed.
   totals: ThreadTotals | undefined;
   filters: ThreadFilters;
@@ -113,6 +125,11 @@ type Props = {
   onSortChange: (sort: ThreadSort) => void;
   // Agents to filter by: value is the function slug, label the agent's name.
   agents: FilterOption[];
+  // Tools to filter by; the filter is not offered without them.
+  tools?: string[];
+  // For a list already scoped to one agent.
+  hideStats?: boolean;
+  hideAgent?: boolean;
   isLoading: boolean;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
@@ -126,6 +143,9 @@ export function ThreadsTable({
   sort,
   onSortChange,
   agents,
+  tools = [],
+  hideStats = false,
+  hideAgent = false,
   isLoading,
   getThreadHref,
   onOpen,
@@ -146,31 +166,44 @@ export function ThreadsTable({
     setSearch('');
     onFiltersChange(defaultThreadFilters);
   };
-  const narrowed = Boolean(filters.status || filters.agent || filters.search);
+  const narrowed = Boolean(filters.status || filters.agent || filters.tool || filters.search);
   const agentOptions = [{ value: '', label: 'All' }, ...agents];
+  const toolOptions = [
+    { value: '', label: 'All' },
+    ...tools.map((name) => ({ value: name, label: name })),
+  ];
+  const hasCost = totals?.cost_usd !== undefined;
+  const shownColumns = columns.filter(
+    (c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent')
+  );
   const hidden = totals ? totals.matching - threads.length : 0;
 
   return (
     <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
-      <StatCards>
-        <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
-        <StatCard label="Running" value={totals ? totals.running.toLocaleString() : '-'} />
-        <StatCard
-          label="Failed"
-          value={totals ? totals.failed.toLocaleString() : '-'}
-          tone={totals && totals.failed > 0 ? 'error' : 'default'}
-          action={
-            totals && totals.failed > 0 && filters.status !== 'Failed'
-              ? { label: 'View', onClick: () => set({ status: 'Failed' }) }
-              : undefined
-          }
-          detail={
-            totals && totals.threads > 0
-              ? `/ ${Math.round((totals.failed / totals.threads) * 100)}%`
-              : undefined
-          }
-        />
-      </StatCards>
+      {!hideStats && (
+        <StatCards>
+          <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
+          <StatCard label="Running" value={totals ? totals.running.toLocaleString() : '-'} />
+          <StatCard
+            label="Failed"
+            value={totals ? totals.failed.toLocaleString() : '-'}
+            tone={totals && totals.failed > 0 ? 'error' : 'default'}
+            action={
+              totals && totals.failed > 0 && filters.status !== 'Failed'
+                ? { label: 'View', onClick: () => set({ status: 'Failed' }) }
+                : undefined
+            }
+            detail={
+              totals && totals.threads > 0
+                ? `/ ${Math.round((totals.failed / totals.threads) * 100)}%`
+                : undefined
+            }
+          />
+          {totals?.cost_usd !== undefined && (
+            <StatCard label="Est. cost" value={cost(totals.cost_usd)} />
+          )}
+        </StatCards>
+      )}
       <FilterBar onClear={clear}>
         <FilterSelect
           label="Time"
@@ -185,16 +218,26 @@ export function ThreadsTable({
           options={statusOptions}
           onChange={(status) => set({ status })}
         />
-        <FilterSelect
-          label="Agent"
-          value={filters.agent}
-          options={agentOptions}
-          onChange={(agent) => set({ agent })}
-        />
+        {!hideAgent && (
+          <FilterSelect
+            label="Agent"
+            value={filters.agent}
+            options={agentOptions}
+            onChange={(agent) => set({ agent })}
+          />
+        )}
+        {tools.length > 0 && (
+          <FilterSelect
+            label="Tool"
+            value={filters.tool ?? ''}
+            options={toolOptions}
+            onChange={(tool) => set({ tool })}
+          />
+        )}
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by thread ID" />
       </FilterBar>
       <ListTable
-        columns={columns}
+        columns={shownColumns}
         rows={threads}
         rowKey={(t) => t.thread}
         rowHref={getThreadHref}

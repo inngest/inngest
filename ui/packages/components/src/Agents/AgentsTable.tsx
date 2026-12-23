@@ -11,6 +11,7 @@ import {
   IconBox,
   StatCard,
   StatCards,
+  cost,
   duration,
   linkClass,
 } from './primitives';
@@ -22,7 +23,9 @@ function errorRate(a: AgentSummary): number {
   return a.runs > 0 ? a.failedRuns / a.runs : 0;
 }
 
-const columns: ListColumn<AgentSummary>[] = [
+type Agent = AgentSummary & { costUsd?: number };
+
+const columns: ListColumn<Agent>[] = [
   {
     id: 'name',
     header: 'Agent',
@@ -75,6 +78,16 @@ const columns: ListColumn<AgentSummary>[] = [
     cell: (a) => <span className={num}>{a.toolCalls.toLocaleString()}</span>,
   },
   {
+    id: 'cost',
+    header: 'Est. cost',
+    align: 'right',
+    width: 96,
+    sortValue: (a) => a.costUsd ?? 0,
+    cell: (a) => (
+      <span className="text-muted font-mono text-xs">{a.costUsd ? cost(a.costUsd) : '-'}</span>
+    ),
+  },
+  {
     id: 'lastActivity',
     header: 'Last activity',
     align: 'right',
@@ -89,7 +102,7 @@ const columns: ListColumn<AgentSummary>[] = [
 ];
 
 type Props = {
-  agents: AgentSummary[];
+  agents: Agent[];
   isLoading: boolean;
   // Counts over top-level threads. An agent's own count includes threads it
   // joined as a helper, so the per-agent counts do not add up to these.
@@ -114,14 +127,29 @@ export function AgentsTable({
   onOpen,
 }: Props) {
   const [search, setSearch] = useState('');
+  const [tool, setTool] = useState('');
 
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return agents.filter((a) => !needle || a.name.toLowerCase().includes(needle));
-  }, [agents, search]);
+    return agents.filter(
+      (a) =>
+        (!needle || a.name.toLowerCase().includes(needle)) &&
+        (!tool || a.tools.some((t) => t.name === tool))
+    );
+  }, [agents, search, tool]);
+  const toolOptions = [
+    { value: '', label: 'All' },
+    ...[...new Set(agents.flatMap((a) => a.tools.map((t) => t.name)))]
+      .sort()
+      .map((name) => ({ value: name, label: name })),
+  ];
+  // The column and card appear only once a model call has recorded a cost.
+  const totalCost = agents.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
+  const shownColumns = totalCost > 0 ? columns : columns.filter((c) => c.id !== 'cost');
 
   const clear = () => {
     setSearch('');
+    setTool('');
     if (time !== defaultTime) onTimeChange(defaultTime);
   };
 
@@ -148,6 +176,7 @@ export function AgentsTable({
               : undefined
           }
         />
+        {totalCost > 0 && <StatCard label="Est. cost" value={cost(totalCost)} />}
       </StatCards>
       <FilterBar onClear={clear}>
         <FilterSelect
@@ -157,10 +186,11 @@ export function AgentsTable({
           options={timeOptions}
           onChange={onTimeChange}
         />
+        <FilterSelect label="Tool" value={tool} options={toolOptions} onChange={setTool} />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
       <ListTable
-        columns={columns}
+        columns={shownColumns}
         rows={rows}
         rowKey={(a) => a.slug}
         rowHref={getAgentHref}
@@ -172,9 +202,9 @@ export function AgentsTable({
             'No agents yet.'
           ) : (
             <>
-              No agents match this search.
-              <button type="button" className={cn('ml-2', linkClass)} onClick={() => setSearch('')}>
-                Clear search
+              No agents match these filters.
+              <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
+                Clear filters
               </button>
             </>
           )

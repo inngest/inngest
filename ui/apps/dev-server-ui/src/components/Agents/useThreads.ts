@@ -1,5 +1,8 @@
 import {
   devServerThreadsScope,
+  threadCostSql,
+  totalCostSql,
+  type ThreadCostRow,
   threadToolCallsSql,
   threadTotalsSql,
   threadsSql,
@@ -26,22 +29,27 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
     }> => {
       const now = Date.now();
       const scope = devServerThreadsScope;
-      const [rows, totals] = await Promise.all([
+      const [rows, totals, totalCost] = await Promise.all([
         queryInsights<ThreadsRow>(threadsSql(scope, filters, sort, now)),
         queryInsights<ThreadTotalsRow>(threadTotalsSql(scope, filters, now)),
+        // Cost reads step output as JSON; the list stands without it.
+        queryInsights<{ cost_usd: number }>(
+          totalCostSql(scope, filters, now),
+        ).catch(() => []),
       ]);
-      const tools =
-        rows.length > 0
-          ? await queryInsights<ThreadToolsRow>(
-              threadToolCallsSql(
-                scope,
-                rows.map((row) => row.thread),
+      const keys = rows.map((row) => row.thread);
+      const [tools, costs] =
+        keys.length > 0
+          ? await Promise.all([
+              queryInsights<ThreadToolsRow>(threadToolCallsSql(scope, keys)),
+              queryInsights<ThreadCostRow>(threadCostSql(scope, keys)).catch(
+                () => [],
               ),
-            )
-          : [];
+            ])
+          : [[], []];
       return {
-        threads: toThreadSummaries(rows, tools),
-        totals: toThreadTotals(totals[0]),
+        threads: toThreadSummaries(rows, tools, costs),
+        totals: toThreadTotals(totals[0], totalCost[0]?.cost_usd),
       };
     },
     placeholderData: keepPreviousData,
