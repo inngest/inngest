@@ -122,11 +122,15 @@ export function useAgentOverview(
       };
     },
     enabled,
-    // Another filter keeps the last answer up; another agent does not.
-    placeholderData: (previous, query) =>
-      (query?.queryKey[2] as ThreadFilters | undefined)?.agent === filters.agent
+    // Another filter keeps the last answer up. Another agent's does not, nor
+    // do the header's bare counts stand in for the whole page.
+    placeholderData: (previous, query) => {
+      const [, , last, , wasFull] = query?.queryKey ?? [];
+      return (last as ThreadFilters | undefined)?.agent === filters.agent &&
+        (wasFull || !full)
         ? keepPreviousData(previous)
-        : undefined,
+        : undefined;
+    },
     refetchInterval: full ? 3000 : 5000,
     retry: false,
   });

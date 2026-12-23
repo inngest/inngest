@@ -116,9 +116,7 @@ function Tabs({
           onClick={() => onChange?.(id)}
           className={cn(
             '-mb-px h-8 cursor-pointer border-b-2 px-0.5 text-sm',
-            id === active
-              ? 'text-basis border-current'
-              : 'text-muted hover:text-basis border-transparent',
+            id === active ? 'text-basis border-current' : 'text-muted border-transparent',
             focusRing
           )}
         >
