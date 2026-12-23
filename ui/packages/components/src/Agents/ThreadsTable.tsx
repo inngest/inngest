@@ -364,7 +364,9 @@ export function ThreadsTable({
           }
           empty={
             !narrowed && !filters.time ? (
-              'No threads yet. A thread appears here when one of your agents takes its first message.'
+              `No threads yet. A thread appears here when ${
+                hideAgent ? 'this agent' : 'one of your agents'
+              } takes its first message.`
             ) : !narrowed ? (
               <>
                 No threads in this time range.
