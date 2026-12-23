@@ -213,7 +213,14 @@ export function PanelCard({
 }
 
 export function StatCards({ children }: { children: React.ReactNode }) {
-  return <div className="flex flex-wrap gap-4">{children}</div>;
+  // Four cards that do not fit in a row go in pairs, not three and one.
+  return (
+    <div className="[container-type:inline-size]">
+      <div className="flex flex-wrap gap-4 [@container(max-width:559px)]:[&:has(>:nth-child(4))>*]:basis-[40%]">
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export function StatCard({
