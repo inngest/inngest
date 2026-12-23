@@ -203,6 +203,8 @@ type Props = {
   // Given when no thread has ever started: where the agents are, or are added.
   setup?: { href: string; onOpen: () => void; hasAgents?: boolean };
   isLoading: boolean;
+  // The filters and sort `threads` answer, which lag while a new one loads.
+  view?: string;
   // Takes the content's place below the filters, which stay usable.
   loadError?: React.ReactNode;
   getThreadHref: (thread: ThreadSummary) => string;
@@ -225,6 +227,7 @@ export function ThreadsTable({
   embedded = false,
   setup,
   isLoading,
+  view,
   loadError,
   getThreadHref,
   onOpen,
@@ -342,6 +345,7 @@ export function ThreadsTable({
         <ListTable
           columns={shownColumns}
           rows={threads}
+          view={view}
           rowKey={(t) => t.thread}
           rowHref={getThreadHref}
           onOpen={onOpen}

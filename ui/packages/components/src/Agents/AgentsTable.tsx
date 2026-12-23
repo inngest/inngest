@@ -214,6 +214,7 @@ export function AgentsTable({
         <ListTable
           columns={shownColumns}
           rows={rows}
+          view={`${tool} ${search}`}
           rowKey={(a) => a.slug}
           rowHref={getAgentHref}
           onOpen={onOpen}

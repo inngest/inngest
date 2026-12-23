@@ -19,6 +19,8 @@ import { defaultThreadFilters, defaultTime, timeOptions, type ThreadFilters } fr
 import type { ThreadStatus, ThreadSummary } from './types';
 
 export type AgentOverviewData = {
+  // The filters this answers.
+  view?: string;
   buckets: Bucket[];
   step: BucketStep;
   // Every thread the filters match, by status.
@@ -272,6 +274,7 @@ export function AgentOverview({
                     rowKey={(t) => t.thread}
                     rowHref={getThreadHref}
                     onOpen={onOpen}
+                    view={data.view}
                     empty={null}
                   />
                 </Section>
@@ -291,6 +294,7 @@ export function AgentOverview({
                   rowKey={(t) => t.thread}
                   rowHref={getThreadHref}
                   onOpen={onOpen}
+                  view={data.view}
                   empty={empty}
                 />
               </Section>

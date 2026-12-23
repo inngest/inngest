@@ -32,6 +32,7 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
         async (): Promise<{
           threads: ThreadSummary[];
           totals: ThreadTotals;
+          view: string;
         }> => {
           const now = Date.now();
           const scope = devServerThreadsScope;
@@ -66,6 +67,7 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
           };
           const [whole, asked] = await Promise.all([read(false), read(true)]);
           return {
+            view: JSON.stringify([filters, sort]),
             threads: toThreadSummaries(
               rows,
               [...whole[0], ...asked[0]],

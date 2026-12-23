@@ -105,12 +105,14 @@ const holdMs = 2000;
 
 // Rows trade places as runs arrive. While the mouse moves over them they stay put,
 // so a click lands on the row it was aimed at.
-function useStillRows<T>(rows: T[], rowKey: (row: T) => string) {
+function useStillRows<T>(rows: T[], rowKey: (row: T) => string, view: string) {
   const [holding, setHolding] = useState(false);
-  const snapshot = useRef<T[]>([]);
+  const snapshot = useRef({ view, rows });
   const timer = useRef<ReturnType<typeof setTimeout>>();
+  // Rows for another filter or sort are not held back.
+  const held = holding && snapshot.current.view === view && snapshot.current.rows.length > 0;
   useLayoutEffect(() => {
-    if (!holding) snapshot.current = rows;
+    if (!held) snapshot.current = { view, rows };
   });
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -124,22 +126,12 @@ function useStillRows<T>(rows: T[], rowKey: (row: T) => string) {
     timer.current = setTimeout(release, holdMs);
     setHolding(true);
   };
-  // A key may sort or filter the list, which has to show at once.
-  useEffect(() => {
-    if (!holding) return;
-    const onKey = (event: KeyboardEvent) => {
-      // Held to open a row in a new tab.
-      if (!['Meta', 'Control', 'Shift', 'Alt'].includes(event.key)) release();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [holding]);
 
   let still = rows;
-  if (holding && snapshot.current.length > 0) {
+  if (held) {
     // A row that has since left stays, or the ones below would move up.
     const now = new Map(rows.map((row) => [rowKey(row), row]));
-    still = snapshot.current.map((row) => now.get(rowKey(row)) ?? row);
+    still = snapshot.current.rows.map((row) => now.get(rowKey(row)) ?? row);
   }
   return { still, hold, release };
 }
@@ -156,6 +148,7 @@ export function ListTable<T>({
   sort: controlledSort,
   onSortChange,
   footer,
+  view,
 }: {
   columns: ListColumn<T>[];
   rows: T[];
@@ -169,6 +162,8 @@ export function ListTable<T>({
   sort?: ListSort;
   onSortChange?: (sort: ListSort) => void;
   footer?: React.ReactNode;
+  // What the rows answer, as the filters that chose them.
+  view?: string;
 }) {
   const [localSort, setSort] = useState<ListSort | undefined>(defaultSort);
   const sort = controlledSort ?? localSort;
@@ -199,7 +194,11 @@ export function ListTable<T>({
     });
   }, [rows, columns, sort, onSortChange]);
 
-  const { still, hold, release } = useStillRows(sorted, rowKey);
+  const { still, hold, release } = useStillRows(
+    sorted,
+    rowKey,
+    `${view} ${sort?.id} ${sort?.desc}`
+  );
 
   const toggle = (column: ListColumn<T>) => {
     const next =

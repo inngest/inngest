@@ -154,6 +154,7 @@ export function useAgentOverview(
           address ? helperSlugs(address, filters.time, now) : [],
         ]);
         return {
+          view: JSON.stringify(filters),
           ...totals,
           recent,
           attention: needy,
