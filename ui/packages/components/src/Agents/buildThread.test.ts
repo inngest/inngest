@@ -9,14 +9,21 @@ import {
   easeCorrection,
   fitLabel,
   measureTimeline,
+  newHistory,
   panBy,
+  panView,
   placesOf,
   planTimeline,
   playheadDelay,
-  runMoments,
+  runBlocks,
+  sameView,
   tickStep,
   timeLabel,
+  visit,
+  visitPan,
+  windowOf,
   zoomTo,
+  type TimelineView,
 } from './buildThread';
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
 
@@ -324,8 +331,9 @@ describe('timeline view', () => {
     const trail = crumbsFor(plan, thread.runs, nested?.id ?? '');
     expect(trail?.run.id).toBe(deskRun);
     expect(trail?.parents.map((b) => b.label)).toEqual(['desk']);
-    const moments = runMoments(plan, thread.runs, deskRun) as [number, number];
-    expect(moments[0]).toBe(0);
+    expect(runBlocks(plan, thread.runs, deskRun)).toEqual(
+      plan.blocks.filter((b) => !b.runId.endsWith('C1')).map((b) => b.id)
+    );
     const { work } = measureTimeline(plan, base + 5000);
     // The cut is where the next run starts: after 500ms and 300ms of turns, and
     // the 1ms a call without a step is given.
@@ -396,5 +404,52 @@ describe('playhead', () => {
 
     expect(full?.v).toBeGreaterThanOrEqual(-250);
     expect(easeCorrection({ x: -2000, v: 0 }, 1 / 60, 0).v).toBeGreaterThan(0);
+  });
+});
+
+describe('timeline view modes', () => {
+  const item: TimelineView = { mode: 'item', item: { type: 'block', id: 'tool' } };
+  // A running item: it starts at 4s and ends wherever the work has got to.
+  const running = (total: number) => () => [4000, total] as const;
+  const range: TimelineView = { mode: 'range', window: [2000, 5000], band: [2500, 4500] };
+
+  it('follows a running item as it grows, and rests on a finished one', () => {
+    expect(windowOf(item, 10_000, running(10_000))).toEqual([4000, 10_000]);
+    expect(windowOf(item, 20_000, running(20_000))).toEqual([4000, 20_000]);
+    const done = () => [4000, 6000] as const;
+    expect(windowOf(item, 10_000, done)).toEqual([4000, 6000]);
+    expect(windowOf(item, 20_000, done)).toEqual([4000, 6000]);
+  });
+
+  it('keeps a dragged range where it is, and everything as everything', () => {
+    expect(windowOf(range, 20_000, running(20_000))).toEqual([2000, 5000]);
+    expect(windowOf({ mode: 'all' }, 20_000, running(20_000))).toBeUndefined();
+  });
+
+  it('turns an item into a fixed range once panned by hand', () => {
+    const window = windowOf(item, 10_000, running(10_000));
+    const panned = panView(item, 10_000, window, -0.1);
+    expect(panned).toMatchObject({ mode: 'range', window: [expect.closeTo(3000), 9000] });
+    expect(windowOf(panned, 20_000, running(20_000))).toEqual([expect.closeTo(3000), 9000]);
+    // Nowhere to go: it goes on following.
+    expect(panView(item, 10_000, window, 0.5)).toBe(item);
+    expect(panView(range, 10_000, [2000, 5000], 0.1)).toMatchObject({ band: [2500, 4500] });
+  });
+
+  it('restores the mode on Back, so a running item is followed again', () => {
+    let history = visit(newHistory(), item);
+    history = visitPan(history, { mode: 'range', window: [3000, 9000] });
+    history = visitPan(history, { mode: 'range', window: [2000, 8000] });
+    expect(history.entries).toHaveLength(3);
+    const back = history.entries[history.at - 1] as TimelineView;
+    expect(windowOf(back, 30_000, running(30_000))).toEqual([4000, 30_000]);
+  });
+
+  it('does not record the same view twice, and drops what was ahead', () => {
+    let history = visit(visit(newHistory(), item), { ...item });
+    expect(history.entries).toHaveLength(2);
+    history = visit({ ...history, at: 0 }, range);
+    expect(history.entries).toEqual([{ mode: 'all' }, range]);
+    expect(sameView(range, { ...range, band: undefined } as TimelineView)).toBe(false);
   });
 });

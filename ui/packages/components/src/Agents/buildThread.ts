@@ -783,19 +783,10 @@ export function crumbsFor(
   return { run, parents, block };
 }
 
-// The moments spanned by a run and everything it started.
-export function runMoments(
-  plan: TimelinePlan,
-  runs: ThreadRun[],
-  runId: string
-): [number, number] | undefined {
+// The bars of a run and of everything it started.
+export function runBlocks(plan: TimelinePlan, runs: ThreadRun[], runId: string): string[] {
   const roots = rootRuns(runs);
-  const own = plan.blocks.filter((b) => roots.get(b.runId) === runId);
-  if (own.length === 0) return undefined;
-  return [
-    own.reduce((min, b) => Math.min(min, b.from), Infinity),
-    own.reduce((max, b) => Math.max(max, b.to), 0),
-  ];
+  return plan.blocks.filter((b) => roots.get(b.runId) === runId).map((b) => b.id);
 }
 
 // The timeline is drawn as the thread stood a moment ago. By then a read has
@@ -861,4 +852,71 @@ export function recordedEnds(thread: Thread): number[] {
         : [item.endedAt, ...item.toolCalls.flatMap((c) => c.attempts.map((a) => a.endedAt))]
     ),
   ]);
+}
+
+// What the timeline is showing: everything, one item for as long as it lasts
+// (found by id, so it is followed as it grows or moves), or a fixed stretch of
+// work. `band` is a dragged selection, drawn over whichever it is.
+export type TimelineItem = { type: 'block' | 'run'; id: string };
+export type TimelineView =
+  | { mode: 'all'; band?: AxisWindow }
+  | { mode: 'item'; item: TimelineItem }
+  | { mode: 'range'; window: AxisWindow; band?: AxisWindow };
+
+// The stretch of work a view shows now; none is the whole thread. `span` says
+// where an item currently starts and ends.
+export function windowOf(
+  view: TimelineView,
+  total: number,
+  span: (item: TimelineItem) => AxisWindow | undefined
+): AxisWindow | undefined {
+  if (view.mode === 'all') return undefined;
+  if (view.mode === 'range') return view.window;
+  const found = span(view.item);
+  return found && zoomTo(total, found[0] / (total || 1), found[1] / (total || 1));
+}
+
+// Sliding the window by hand lets go of an item: what is left is a fixed range.
+export function panView(
+  view: TimelineView,
+  total: number,
+  window: AxisWindow | undefined,
+  delta: number
+): TimelineView {
+  if (!window) return view;
+  const next = panBy(total, window, delta);
+  if (Math.abs(next[0] - window[0]) < 1e-3 && Math.abs(next[1] - window[1]) < 1e-3) return view;
+  return { mode: 'range', window: next, band: view.mode === 'range' ? view.band : undefined };
+}
+
+const sameSpan = (a?: AxisWindow, b?: AxisWindow) =>
+  a === b || (!!a && !!b && Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3);
+
+export function sameView(a: TimelineView, b: TimelineView): boolean {
+  if (a.mode === 'item') {
+    return b.mode === 'item' && a.item.type === b.item.type && a.item.id === b.item.id;
+  }
+  if (b.mode === 'item' || a.mode !== b.mode || !sameSpan(a.band, b.band)) return false;
+  return a.mode !== 'range' || sameSpan(a.window, (b as typeof a).window);
+}
+
+// Views gone through, for Back and Forward. An entry keeps the mode, so going
+// back to a running item follows it again.
+export type ViewHistory = { entries: TimelineView[]; at: number };
+
+export const newHistory = (): ViewHistory => ({ entries: [{ mode: 'all' }], at: 0 });
+
+export function visit({ entries, at }: ViewHistory, view: TimelineView): ViewHistory {
+  if (sameView(entries[at] as TimelineView, view)) return { entries, at };
+  return { entries: [...entries.slice(0, at + 1), view], at: at + 1 };
+}
+
+// Panning is one visit however far it goes: leaving an item or the whole thread
+// adds an entry, and further panning changes that one.
+export function visitPan(history: ViewHistory, view: TimelineView): ViewHistory {
+  const current = history.entries[history.at];
+  if (current?.mode !== 'range') return visit(history, view);
+  const entries = [...history.entries];
+  entries[history.at] = view;
+  return { entries, at: history.at };
 }

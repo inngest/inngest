@@ -8,20 +8,27 @@ import {
   easeCorrection,
   fitLabel,
   measureTimeline,
-  panBy,
+  newHistory,
+  panView,
   placesOf,
   planTimeline,
   playheadDelay,
   recordedEnds,
-  runMoments,
+  runBlocks,
+  sameView,
   startDelayMs,
   tickStep,
   timeLabel,
+  visit,
+  visitPan,
+  windowOf,
   zoomTo,
   type AxisWindow,
   type Correction,
   type PlannedBlock,
   type Playhead,
+  type TimelineItem,
+  type TimelineView,
 } from './buildThread';
 import type { Thread } from './threadTypes';
 
@@ -50,30 +57,13 @@ type Placed = {
   hidden: boolean;
 };
 
-// What the timeline is showing, beyond the window it is zoomed to.
-export type View = {
-  window?: AxisWindow;
-  // Id of the block zoomed to.
-  block?: string;
-  run?: string;
-  range?: AxisWindow;
-};
-
-export type Chrome = View & {
+export type Chrome = {
+  view: TimelineView;
   canBack: boolean;
   canForward: boolean;
   // Ids of the bars whose end the timeline has not reached yet.
   going: ReadonlySet<string>;
 };
-
-const sameWindow = (a?: AxisWindow, b?: AxisWindow) =>
-  a === b || (!!a && !!b && Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3);
-
-const sameView = (a: View, b: View) =>
-  sameWindow(a.window, b.window) &&
-  sameWindow(a.range, b.range) &&
-  a.block === b.block &&
-  a.run === b.run;
 
 type Elements = {
   root: HTMLElement | null;
@@ -110,9 +100,12 @@ function createController(onChrome: (chrome: Chrome) => void) {
   let runs: Thread['runs'] = [];
   let placed = new Map<string, Placed>();
   let cutEls: HTMLElement[] = [];
-  let view: View = {};
-  const history: View[] = [{}];
-  let at = 0;
+  let view: TimelineView = { mode: 'all' };
+  let history = newHistory();
+  // The stretch of work on screen as of the last frame; none is all of it.
+  let shown: AxisWindow | undefined;
+  // Ids of the blocks of the run being followed.
+  let runIds: string[] = [];
   let width = 1000;
   let charWidth = 7.2;
   let measured = measureTimeline(plan, 0);
@@ -145,7 +138,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
   const placeOfX = (x: number) => (x / width + transform.o) / transform.s;
 
   function publish() {
-    onChrome({ ...view, canBack: at > 0, canForward: at < history.length - 1, going });
+    const { at, entries } = history;
+    onChrome({ view, canBack: at > 0, canForward: at < entries.length - 1, going });
   }
 
   function show(el: HTMLElement | null, x?: number, text?: string) {
@@ -157,7 +151,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
 
   // How finely the pointer and the ends of the axis need telling apart.
   function resolution() {
-    const [a, b] = placesOf(total, view.window);
+    const [a, b] = placesOf(total, shown);
     return tickStep((b - a) * total);
   }
 
@@ -169,9 +163,9 @@ function createController(onChrome: (chrome: Chrome) => void) {
     if (press?.dragging) {
       from = Math.min(press.x, press.now);
       to = Math.max(press.x, press.now);
-    } else if (view.range) {
-      from = screenX(view.range[0] / (total || 1));
-      to = screenX(view.range[1] / (total || 1));
+    } else if (view.mode !== 'item' && view.band) {
+      from = screenX(view.band[0] / (total || 1));
+      to = screenX(view.band[1] / (total || 1));
     }
     const [, start, end] = els.chips;
     const [edgeA, edgeB] = els.edges;
@@ -195,8 +189,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
   }
 
   function drawAxis() {
-    const [a, b] = placesOf(total, view.window);
-    const marks = axisTicks(total, view.window, width, charWidth);
+    const [a, b] = placesOf(total, shown);
+    const marks = axisTicks(total, shown, width, charWidth);
     const empty = total <= 0;
     const step = resolution();
     const labels = empty
@@ -226,7 +220,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
       els.thumb.style.left = `${Math.min(a * width, width - thumbWidth)}px`;
       els.thumb.style.width = `${thumbWidth}px`;
       if (track) {
-        track.style.visibility = view.window ? 'visible' : 'hidden';
+        track.style.visibility = shown ? 'visible' : 'hidden';
         els.thumb.setAttribute('aria-valuenow', String(Math.round(a * 100)));
       }
     }
@@ -236,6 +230,27 @@ function createController(onChrome: (chrome: Chrome) => void) {
   const length = (block: PlannedBlock) =>
     (measured.work[block.to] ?? measured.total) - (measured.work[block.from] ?? 0);
   const reached = (block: PlannedBlock) => (plan.times[block.from] ?? 0) <= head.at;
+
+  // Where a bar is drawn, in work: what was measured, plus any correction.
+  function drawnSpan({ block, left, width: wide }: Placed): AxisWindow {
+    const from = (measured.work[block.from] ?? 0) + left.x;
+    return [from, from + Math.max(length(block) + wide.x, 0)];
+  }
+
+  // Where an item is now. A run that was starting has since taken its own id.
+  function span({ type, id }: TimelineItem): AxisWindow | undefined {
+    const ids = type === 'run' ? runIds : [id, id.replace(/:queued$/, '')];
+    let from = Infinity;
+    let to = -Infinity;
+    for (const each of ids) {
+      const item = placed.get(each);
+      if (!item || item.block.starting || !reached(item.block)) continue;
+      const [a, b] = drawnSpan(item);
+      from = Math.min(from, a);
+      to = Math.max(to, b);
+    }
+    return to >= from ? [from, to] : undefined;
+  }
 
   function drawTip() {
     const tip = els.tip;
@@ -303,7 +318,13 @@ function createController(onChrome: (chrome: Chrome) => void) {
     let moving = totalFix.x !== 0;
     total = measured.total + totalFix.x;
     const whole = total || 1;
-    const [a, b] = placesOf(total, view.window);
+    for (const item of placed.values()) {
+      item.left = easeCorrection(item.left, dt, growth);
+      item.width = easeCorrection(item.width, dt, growth);
+      if (item.left.x !== 0 || item.width.x !== 0) moving = true;
+    }
+    shown = windowOf(view, total, span);
+    const [a, b] = placesOf(total, shown);
     const target = { s: 1 / (b - a), o: a / (b - a) };
     if (tween) {
       const k = ease((stamp - tween.start) / zoomMs);
@@ -317,12 +338,10 @@ function createController(onChrome: (chrome: Chrome) => void) {
     if (head.at >= nextEnd) follow();
 
     for (const item of placed.values()) {
-      item.left = easeCorrection(item.left, dt, growth);
-      item.width = easeCorrection(item.width, dt, growth);
-      if (item.left.x !== 0 || item.width.x !== 0) moving = true;
       const { block } = item;
-      let place = ((measured.work[block.from] ?? 0) + item.left.x) / whole;
-      let share = Math.max(length(block) + item.width.x, 0) / whole;
+      const [start, end] = drawnSpan(item);
+      let place = start / whole;
+      let share = (end - start) / whole;
       if (block.starting) {
         place = Math.min(place, 1 - startingWidth);
         share = startingWidth;
@@ -377,6 +396,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     if (els.chart) {
       els.chart.dataset.total = String(Math.round(total));
       els.chart.dataset.delay = String(Math.round(Date.now() - head.at));
+      els.chart.dataset.window = shown ? shown.map((ms) => Math.round(ms)).join(' ') : '';
     }
     return live || moving;
   }
@@ -402,10 +422,14 @@ function createController(onChrome: (chrome: Chrome) => void) {
     if (els.tip) els.tip.style.display = 'none';
   }
 
+  const blocksOf = (next: TimelineView) =>
+    next.mode === 'item' && next.item.type === 'run' ? runBlocks(plan, runs, next.item.id) : [];
+
   // Moves to a new view, easing the window there.
-  function apply(next: View) {
-    const moved = !sameWindow(next.window, view.window);
-    view = next.window ? next : { range: next.range };
+  function apply(next: TimelineView) {
+    const moved = !sameView(next, view);
+    view = next;
+    runIds = blocksOf(view);
     if (moved) {
       if (!reduced()) tween = { ...transform, start: performance.now() };
       hideHover();
@@ -414,58 +438,41 @@ function createController(onChrome: (chrome: Chrome) => void) {
     kick();
   }
 
-  function push() {
-    if (sameView(history[at] as View, view)) return;
-    history.length = at + 1;
-    history.push(view);
-    at = history.length - 1;
-    publish();
-  }
-
-  function go(next: View) {
+  function go(next: TimelineView) {
+    history = visit(history, next);
     apply(next);
-    push();
   }
 
   function travel(by: number) {
-    const next = history[at + by];
+    const next = history.entries[history.at + by];
     if (!next) return;
-    at += by;
+    history = { ...history, at: history.at + by };
     apply(next);
   }
 
-  function zoomMoments(from: number, to: number) {
-    const place = (moment: number) => (measured.work[moment] ?? measured.total) / (total || 1);
-    return zoomTo(total, place(from), place(to));
-  }
-
   function zoomBlock(id: string) {
-    const block = plan.blocks.find((b) => b.id === id);
-    if (!block) return;
-    // A run that has not started has no work to zoom to.
-    go({
-      window: block.starting ? view.window : zoomMoments(block.from, block.to),
-      block: id,
-    });
+    go({ mode: 'item', item: { type: 'block', id } });
   }
 
   function zoomRun(id: string) {
-    const moments = runMoments(plan, runs, id);
-    if (moments) go({ window: zoomMoments(...moments), run: id });
+    go({ mode: 'item', item: { type: 'run', id } });
   }
 
   function reset() {
-    go({});
+    go({ mode: 'all' });
   }
 
   function pan(delta: number) {
-    if (!view.window) return;
-    const window = panBy(total, view.window, delta);
-    if (sameWindow(window, view.window)) return;
-    view = { ...view, window };
-    history[at] = { ...(history[at] as View), window };
+    const next = panView(view, total, shown, delta);
+    if (next === view || next.mode !== 'range') return;
+    const changed = view.mode !== 'range' || !history.entries[history.at + 1];
+    history = visitPan(history, next);
+    view = next;
+    shown = next.window;
     tween = undefined;
     hideHover();
+    // The breadcrumb and Forward only change on the first move.
+    if (changed) publish();
     kick();
   }
 
@@ -484,7 +491,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     pan,
     back: () => travel(-1),
     forward: () => travel(1),
-    isZoomed: () => !!(view.window || view.range),
+    isZoomed: () => view.mode !== 'all' || !!view.band,
 
     down(event: React.PointerEvent) {
       if (event.button) return;
@@ -529,14 +536,13 @@ function createController(onChrome: (chrome: Chrome) => void) {
         const b = placeOfX(Math.max(x, done.x));
         if (Math.abs(x - done.x) > width * 0.004) {
           const pad = (b - a) * 0.08;
-          go({
-            range: [a * total, b * total],
-            window: zoomTo(total, a - pad, b + pad),
-          });
+          const band: AxisWindow = [a * total, b * total];
+          const window = zoomTo(total, a - pad, b + pad);
+          go(window ? { mode: 'range', window, band } : { mode: 'all', band });
         }
         kick();
       } else if (done.block) zoomBlock(done.block);
-      else if (view.range) go({ ...view, range: undefined });
+      else if (view.mode !== 'item' && view.band) go({ ...view, band: undefined });
     },
     cancel() {
       press = undefined;
@@ -552,7 +558,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     },
 
     thumbDown(event: React.PointerEvent) {
-      thumbPress = { x: event.clientX, place: placesOf(total, view.window)[0] };
+      thumbPress = { x: event.clientX, place: placesOf(total, shown)[0] };
       event.currentTarget.setAttribute('data-drag', '');
       event.currentTarget.setPointerCapture(event.pointerId);
       event.stopPropagation();
@@ -560,7 +566,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     thumbMove(event: React.PointerEvent) {
       if (!thumbPress) return;
       const place = thumbPress.place + (event.clientX - thumbPress.x) / width;
-      pan(place - placesOf(total, view.window)[0]);
+      pan(place - placesOf(total, shown)[0]);
     },
     thumbUp(event: React.PointerEvent) {
       thumbPress = undefined;
@@ -568,7 +574,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     },
 
     wheel(event: WheelEvent) {
-      if (!view.window) return;
+      if (!shown) return;
       const delta =
         Math.abs(event.deltaX) > Math.abs(event.deltaY)
           ? event.deltaX
@@ -577,7 +583,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
           : 0;
       if (!delta) return;
       event.preventDefault();
-      const [a, b] = placesOf(total, view.window);
+      const [a, b] = placesOf(total, shown);
       pan((delta / width) * (b - a));
     },
 
@@ -668,6 +674,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
       cutEls = [...(els.chart?.querySelectorAll<HTMLElement>('[data-cut]') ?? [])];
       plan = nextPlan;
       runs = thread.runs;
+      runIds = blocksOf(view);
       hovered = hovered?.isConnected ? hovered : null;
       follow();
       cancelAnimationFrame(frame);
@@ -683,10 +690,10 @@ function createController(onChrome: (chrome: Chrome) => void) {
     // Forgets everything, for another thread.
     clear() {
       placed = new Map();
-      view = {};
-      history.length = 1;
-      history[0] = {};
-      at = 0;
+      view = { mode: 'all' };
+      history = newHistory();
+      shown = undefined;
+      runIds = [];
       transform = { s: 1, o: 0 };
       tween = undefined;
       totalFix = still();
@@ -729,13 +736,19 @@ function write(el: HTMLElement, text: string) {
 export function useLiveTimeline(thread: Thread) {
   const plan = useMemo(() => planTimeline(thread), [thread]);
   const [chrome, setChrome] = useState<Chrome>({
+    view: { mode: 'all' },
     canBack: false,
     canForward: false,
     going: new Set(),
   });
   const [controller] = useState(() => createController(setChrome));
   const key = useRef(thread.key);
-  const trail = chrome.block ? crumbsFor(plan, thread.runs, chrome.block) : undefined;
+  const item = chrome.view.mode === 'item' ? chrome.view.item : undefined;
+  const trail =
+    item?.type === 'block'
+      ? crumbsFor(plan, thread.runs, item.id) ??
+        crumbsFor(plan, thread.runs, item.id.replace(/:queued$/, ''))
+      : undefined;
 
   useLayoutEffect(() => {
     if (key.current !== thread.key) controller.clear();

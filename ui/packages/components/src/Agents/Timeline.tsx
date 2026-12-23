@@ -204,8 +204,11 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
   const { plan, chrome, trail, controller } = useLiveTimeline(thread);
   const { els } = controller;
 
-  const zoomed = !!chrome.window;
-  const run = chrome.run ? thread.runs.find((r) => r.id === chrome.run) : undefined;
+  const { view } = chrome;
+  const item = view.mode === 'item' ? view.item : undefined;
+  const band = view.mode === 'item' ? undefined : view.band;
+  const run = item?.type === 'run' ? thread.runs.find((r) => r.id === item.id) : undefined;
+  const picked = item?.type === 'block' ? item.id : undefined;
   const root: Crumb = {
     id: 'thread',
     content: (
@@ -214,7 +217,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
         {thread.key}
       </>
     ),
-    go: trail || run || (chrome.range && zoomed) ? controller.reset : undefined,
+    go: trail || run || (band && view.mode === 'range') ? controller.reset : undefined,
   };
   const crumbs: Crumb[] = [root];
   if (trail) {
@@ -232,11 +235,8 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
     }
     crumbs.push({ id: 'current', content: blockCrumb(trail.block) });
   } else if (run) crumbs.push({ id: run.id, content: runCrumb(run) });
-  else if (chrome.range && zoomed) {
-    crumbs.push({
-      id: 'range',
-      content: `${timeLabel(chrome.range[0])} to ${timeLabel(chrome.range[1])}`,
-    });
+  else if (band && view.mode === 'range') {
+    crumbs.push({ id: 'range', content: `${timeLabel(band[0])} to ${timeLabel(band[1])}` });
   }
 
   const rows = Math.max(plan.rows * lane - 3, blockHeight);
@@ -284,7 +284,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
           </div>
           <button
             type="button"
-            disabled={!zoomed && !chrome.range}
+            disabled={view.mode === 'all' && !band}
             onClick={controller.reset}
             className="border-muted bg-canvasBase text-basis enabled:hover:bg-canvasSubtle inline-flex h-6 items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium disabled:cursor-default disabled:opacity-40"
           >
@@ -352,7 +352,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
               key={block.id}
               block={block}
               going={chrome.going.has(block.id)}
-              selected={chrome.block ? chrome.block === block.id : selected === block.key}
+              selected={picked ? picked === block.id : selected === block.key}
             />
           ))}
           <div
