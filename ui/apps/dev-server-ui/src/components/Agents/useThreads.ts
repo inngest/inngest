@@ -77,11 +77,34 @@ export function useScrollMemory() {
   useLayoutEffect(() => {
     if (!element) return;
     const saved = scrollPositions.get(key);
-    if (saved === undefined) scrollPositions.set(key, element.scrollTop);
-    else element.scrollTop = saved;
-    const save = () => scrollPositions.set(key, element.scrollTop);
+    let restoring: MutationObserver | undefined;
+    const settle = () => {
+      restoring?.disconnect();
+      restoring = undefined;
+    };
+    const restore = () => {
+      element.scrollTop = saved ?? 0;
+      if (element.scrollTop >= (saved ?? 0)) settle();
+    };
+    const save = () => {
+      if (!restoring) scrollPositions.set(key, element.scrollTop);
+    };
+    if (saved === undefined) save();
+    else {
+      // The rows may arrive after the page: try again until it is tall enough.
+      restoring = new MutationObserver(restore);
+      restoring.observe(element, { childList: true, subtree: true });
+      restore();
+    }
+    // The person scrolling wins over the restore.
+    const inputs = ['wheel', 'pointerdown', 'keydown'] as const;
+    for (const type of inputs) element.addEventListener(type, settle);
     element.addEventListener('scroll', save, { passive: true });
-    return () => element.removeEventListener('scroll', save);
+    return () => {
+      settle();
+      for (const type of inputs) element.removeEventListener(type, settle);
+      element.removeEventListener('scroll', save);
+    };
   }, [element, key]);
   return setElement;
 }
