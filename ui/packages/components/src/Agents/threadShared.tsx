@@ -76,8 +76,8 @@ export function summary(call: ThreadToolCall): string {
     const input = call.input as { input?: unknown } | undefined;
     return messageText(input?.input ?? call.input);
   }
-  if (call.output === undefined || call.output === null) return '';
-  return compact(call.output);
+  const result = call.output ?? call.input;
+  return result === undefined || result === null ? '' : compact(result);
 }
 
 // `existing: 12, query: "bakery"` from the real output; nothing is added.
