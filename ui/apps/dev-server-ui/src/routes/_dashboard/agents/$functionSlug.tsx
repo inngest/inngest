@@ -28,7 +28,7 @@ import {
   useHelpers,
   useNeedsAttention,
 } from '@/components/Agents/useAgentOverview';
-import { useAgents } from '@/components/Agents/useAgents';
+import { useAgentDefinitions } from '@/components/Agents/useAgents';
 import { useLoadError } from '@/components/Agents/useLoadError';
 import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
 import { InsightsGuard } from '@/components/InsightsGuard';
@@ -120,7 +120,7 @@ function AgentPage() {
   const search = Route.useSearch();
   const tab: AgentTab = search.tab ?? 'overview';
   const navigate = useNavigate();
-  const agents = useAgents();
+  const agents = useAgentDefinitions();
   const { data, isPending } = agents;
   const agentsError = useLoadError(agents);
   const agent = data?.find((a) => a.slug === functionSlug);

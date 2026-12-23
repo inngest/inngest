@@ -213,10 +213,11 @@ export function AgentOverview({
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by thread ID" />
       </FilterBar>
 
-      {loadError ?? (
-        <>
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-            <div className="flex min-w-0 flex-1 flex-col gap-4">
+      {/* About is the agent's definition, so a failed read leaves it. */}
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+        <div className="flex min-w-0 flex-1 flex-col gap-4">
+          {loadError ?? (
+            <>
               <StatCards>
                 <StatCard
                   label="Threads"
@@ -241,16 +242,20 @@ export function AgentOverview({
                 empty={data ? empty : undefined}
                 loading={!data}
               />
-            </div>
-            <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
-              <AboutCard agent={agent} helpers={helpers} full>
-                <ViewLink href={configurationHref} onClick={onViewConfiguration}>
-                  View full definition
-                </ViewLink>
-              </AboutCard>
-            </div>
-          </div>
+            </>
+          )}
+        </div>
+        <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
+          <AboutCard agent={agent} helpers={helpers} full>
+            <ViewLink href={configurationHref} onClick={onViewConfiguration}>
+              View full definition
+            </ViewLink>
+          </AboutCard>
+        </div>
+      </div>
 
+      {!loadError && (
+        <>
           {/* Comes in at once: About and the map grow as they load, and would push it. */}
           {data && !mapLoading && (
             <>

@@ -212,6 +212,28 @@ export function useThreadTotals(time: string) {
 
 type ListedAgent = AgentSummary & DevAgentConfig & { costUsd?: number };
 
+// The agents as defined, without counts, so an agent's page does not wait on
+// or fail with those.
+export function useAgentDefinitions() {
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: ['agents', 'definitions'],
+    queryFn: async () => {
+      const { functions } = await client.request<FunctionsResult>(
+        functionsQuery,
+      );
+      return parseAgents(functions);
+    },
+    // A page opened from a list already knows its agents: no blank frame.
+    placeholderData: (): DevAgentConfig[] | undefined =>
+      queryClient
+        .getQueriesData<ListedAgent[]>({ queryKey: ['agents', 'list'] })
+        .find(([, data]) => data)?.[1],
+    refetchInterval: 5000,
+    retry: false,
+  });
+}
+
 // `time` bounds the counts only: every agent is listed, with its latest
 // activity, whatever it is.
 export function useAgents(time = '') {
