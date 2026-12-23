@@ -105,7 +105,11 @@ const columns: ListColumn<Agent>[] = [
     header: 'Last activity',
     align: 'right',
     width: 110,
-    sortValue: (a) => (a.lastActivityAt ? new Date(a.lastActivityAt).getTime() : 0),
+    // Everything that reads "Now" is equal, or busy agents keep swapping places.
+    sortValue: (a) => {
+      const at = a.lastActivityAt ? new Date(a.lastActivityAt).getTime() : 0;
+      return Date.now() - at < 60_000 ? Infinity : at;
+    },
     cell: (a) => (
       <span className="text-muted text-xs">
         {a.lastActivityAt ? <Ago value={a.lastActivityAt} /> : '-'}
