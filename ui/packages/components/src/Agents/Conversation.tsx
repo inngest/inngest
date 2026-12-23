@@ -56,7 +56,8 @@ export type Rows = Selection & {
   filtered?: boolean;
   // Widens the zoom to take in more of the thread.
   onReach?: (items: Reachable[]) => void;
-  onClearFilters?: () => void;
+  // Clears the filters and brings `item`, which they hid, into view.
+  onClearFilters?: (item: Reachable) => void;
   // The width the names of the steps share; RunCard sets it.
   column?: number;
   // Rows the reader has opened or closed; the rest follow their default.
@@ -106,7 +107,8 @@ export function GapRow<T extends Reachable>({
       title={zoomed ? 'Zoom out to show the next one' : 'Clear filters'}
       onClick={(event) => {
         event.stopPropagation();
-        if (!zoomed) onClearFilters?.();
+        const hiddenOne = where === 'after' ? hidden[0] : hidden[hidden.length - 1];
+        if (!zoomed) hiddenOne && onClearFilters?.(hiddenOne);
         else onReach?.(together || !nearest ? reachable : [nearest]);
       }}
       className={cn(

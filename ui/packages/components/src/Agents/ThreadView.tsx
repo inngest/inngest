@@ -45,7 +45,10 @@ function options(label: string, values: string[]) {
 // The focusable part of the row, card or heading that selects `key`.
 function selector(key: string): HTMLElement | null | undefined {
   const row = document.getElementById(key);
-  return row?.matches('[aria-pressed]') ? row : row?.querySelector<HTMLElement>('[aria-pressed]');
+  if (row?.matches('[aria-pressed]')) return row;
+  const inside = row?.querySelector<HTMLElement>('[aria-pressed]');
+  // A message's button follows the line that carries its key.
+  return inside ?? (row?.nextElementSibling as HTMLElement | null | undefined);
 }
 
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -346,7 +349,14 @@ export function ThreadView({
     passing,
     filtered: Boolean(filters.tool || filters.status || filters.search),
     onReach: reach,
-    onClearFilters: () => setFilters(noFilters),
+    onClearFilters: (item: Reachable) => {
+      // Or the rows the filters had opened would close, some over what was asked for.
+      const kept = Object.fromEntries([...(passing ?? [])].map((key) => [key, true]));
+      if (!scope) setOpenRows((current) => ({ ...kept, ...current }));
+      setFilters(noFilters);
+      show(item.key);
+      setScrollTo(item.key);
+    },
   };
   const showAll = () => {
     setFilters(noFilters);
