@@ -60,7 +60,6 @@ func newDevserverTask(ds *devserver) servicefx.Task {
 	return servicefx.Task{
 		Name: ds.Name(),
 		Run:  ds.Run,
-		Stop: ds.Stop,
 	}
 }
 

@@ -2,21 +2,33 @@ package cqrs
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/oklog/ulid/v2"
 )
 
-type SnapshotValue struct {
-	Type  string      `json:"type"`
-	Value interface{} `json:"value"`
+// QueueSnapshot is the content of the Redis servers that hold the queue and the
+// state of runs.
+type QueueSnapshot struct {
+	// Servers are the keys of each Redis server, by the name of the server.
+	Servers map[string][]SnapshotKey `json:"servers"`
 }
 
-type (
-	QueueSnapshot = map[string]SnapshotValue
-	SnapshotID    = ulid.ULID
-)
+// SnapshotKey is one key of a Redis server.  names and values are bytes because
+// they are not always valid UTF-8, which JSON strings need.
+type SnapshotKey struct {
+	Key  []byte `json:"key"`
+	Type string `json:"type"`
+	// Values holds the value of a string, the elements of a list or set, the
+	// fields and values of a hash, or the members and scores of a sorted set.
+	Values [][]byte `json:"values"`
+	// ExpiresAt is zero for a key that does not expire.
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+}
+
+type SnapshotID = ulid.ULID
 
 // QueueSnapshotManager is a manager for queue snapshots.
 type QueueSnapshotManager interface {

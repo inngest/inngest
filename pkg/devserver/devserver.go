@@ -97,6 +97,12 @@ type StartOpts struct {
 	// RedisURI allows connecting to external Redis instead of in-memory Redis
 	RedisURI string `json:"redis_uri"`
 
+	// RedisSnapshotInterval is how often to save the in-memory Redis servers
+	// to the database.  they are also saved when the server stops, and restored
+	// when it starts.  0 disables snapshots, and they have no effect with
+	// RedisURI.
+	RedisSnapshotInterval time.Duration `json:"-"`
+
 	// PostgresURI allows connecting to external Postgres instead of SQLite
 	PostgresURI             string `json:"postgres_uri"`
 	PostgresMaxIdleConns    int    `json:"postgres-max-idle-conns"`
