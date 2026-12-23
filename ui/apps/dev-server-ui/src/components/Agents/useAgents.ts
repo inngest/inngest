@@ -137,7 +137,8 @@ function triggerNames(config: FnConfig | undefined): string[] {
 }
 
 // The app page is addressed by the app's UUID.
-type DevAgentConfig = AgentConfig & { appID?: string };
+// `address` is how other agents name it: `<app>/<agent id>`.
+type DevAgentConfig = AgentConfig & { appID?: string; address?: string };
 
 function parseAgents(fns: FunctionsResult['functions']): DevAgentConfig[] {
   const bySlug = new Map(fns.map((fn) => [fn.slug, fn]));
@@ -159,6 +160,7 @@ function parseAgents(fns: FunctionsResult['functions']): DevAgentConfig[] {
         : fn.slug,
       app: fn.app?.name ?? '',
       appID: fn.app?.id,
+      address,
       model: meta.model,
       system: meta.system,
       description: card.description,
