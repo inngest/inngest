@@ -23,7 +23,8 @@ const threadCount = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'thread' :
 function axisStep(max: number): number {
   const third = Math.max(1, Math.ceil(max / 3));
   const scale = 10 ** Math.floor(Math.log10(third));
-  return [1, 2, 3, 4, 5, 6, 8, 10].find((n) => n * scale >= third)! * scale;
+  const rounds = scale > 1 ? [1, 1.5, 2, 3, 4, 5, 6, 8, 10] : [1, 2, 3, 4, 5, 6, 8, 10];
+  return rounds.find((n) => n * scale >= third)! * scale;
 }
 
 const shortNumber = (n: number) => (n >= 1000 ? `${Number((n / 1000).toFixed(1))}k` : `${n}`);
@@ -180,7 +181,11 @@ export function ThreadsChart({
           }}
           onBlur={release}
           onKeyDown={onKeyDown}
-          className={cn('relative h-[172px] rounded', focusRing)}
+          // The ring stands clear of the labels that hang past the plot.
+          className={cn(
+            'relative h-[172px] rounded focus-visible:outline-offset-[10px]',
+            focusRing.replace('focus-visible:outline-offset-2', '')
+          )}
         >
           {[0, 1, 2, 3].map((n) => {
             const y = plotHeight - n * tick * unit;
@@ -253,7 +258,8 @@ export function ThreadsChart({
               ref={tip}
               data-tip
               className="bg-contrast text-onContrast pointer-events-none absolute z-10 whitespace-pre rounded px-2.5 py-1.5 font-mono text-xs"
-              style={{ top: Math.max(0, plotHeight - sum(hovered) * unit - 10) }}
+              // Follows the bar's height, clear of the time labels.
+              style={{ top: Math.max(0, Math.min(122, plotHeight - sum(hovered) * unit - 10)) }}
             >
               {text.join('  |  ')}
             </div>
