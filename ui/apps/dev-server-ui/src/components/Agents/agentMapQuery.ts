@@ -4,8 +4,14 @@ import type {
   MapHelper,
 } from '@inngest/components/Agents/agentMapTypes';
 import {
-  sinceSql,
-  timeToSearch,
+  defaultThreadSort,
+  devServerThreadsScope as scope,
+  listed,
+  startedByAgent,
+  statusConditions,
+  quote,
+  toThreadSearch,
+  type ThreadFilters,
 } from '@inngest/components/Agents/threadsQuery';
 
 export type AgentMapRow = {
@@ -22,51 +28,56 @@ export type AgentMapRow = {
 
 const session = `sessions.id[indexOf(sessions.key, 'agent_session')]`;
 const thread = `sessions.id[indexOf(sessions.key, 'agent_thread')]`;
-// A run of a thread another agent started: the thread key names the run's own
-// function, and ends with who asked, its slash encoded.
-const asked = `(${thread} != ${session} AND replaceOne(splitByChar(':', ${thread})[1], '/', '-') = function_slug)`;
-const caller = `if(${asked}, replaceOne(replaceAll(arrayElement(splitByChar('.', ${thread}), -1), '%2F', '/'), '/', '-'), '')`;
+// Who asked ends the thread's key, its slash encoded.
+const caller = `if(${startedByAgent()}, replaceOne(replaceAll(arrayElement(splitByChar('.', ${thread}), -1), '%2F', '/'), '/', '-'), '')`;
 const name = `substring(function_slug, length(app_name) + 2)`;
+const agentRuns = `FROM runs
+WHERE has(sessions.key, 'agent_session') AND function_slug NOT LIKE '%-thread'`;
 
-// Every agent's part of the map over the window, in one read:
-// - `agent`: its threads, failed ones being those whose latest run failed
-// - `edge`: the runs one agent asked of another
-// - `tool`: tool calls, counted once however often they were tried
-export function agentMapSql(time: string, now: number = Date.now()): string {
-  const start = sinceSql(time, now);
-  const since = (column: string) => (start ? ` AND ${column} >= ${start}` : '');
-  const runs = `FROM runs
-WHERE has(sessions.key, 'agent_session') AND function_slug NOT LIKE '%-thread'${since(
-    'queued_at',
-  )}`;
-  return `
-SELECT 'agent' AS kind, '' AS caller, agent, any(short) AS name, count() AS n,
-  countIf(latest = 'Failed') AS failed, countIf(open > 0) AS running
-FROM (
-  SELECT function_slug AS agent, ${session} AS root, any(${name}) AS short,
-    argMax(status, queued_at) AS latest, countIf(ended_at IS NULL) AS open
-  ${runs}
-  GROUP BY agent, root
+// The map of `filters.agent` over the threads its page lists, each read on its own
+// to stay within what Insights takes in one query:
+// - `agent`: those threads, counted as the page's cards count them
+// - `edge`: the runs in them one agent asked of another
+// - `tool`: tool calls in them, counted once however often they were tried
+export function agentMapSql(
+  filters: ThreadFilters,
+  now: number = Date.now(),
+): string[] {
+  const rows = listed(scope, { ...filters, includeAsked: true }, true, now);
+  const keys = `(SELECT thread FROM (${rows}\n))`;
+  const inThreads = `(${session} IN ${keys} OR ${thread} IN ${keys})`;
+  // And whom those runs asked: a thread another agent started is listed with its
+  // own runs only. Their keys name the run that asked.
+  const runs = `${agentRuns}
+  AND (${inThreads}
+    OR extract(${thread}, ':([0-9A-Z]{26})\\\\.[0-9]+\\\\.') IN (SELECT id ${agentRuns} AND ${inThreads}))`;
+  return [
+    `
+SELECT 'agent' AS kind, '' AS caller, ${quote(
+      filters.agent,
+    )} AS agent, '' AS name,
+  count() AS n, countIf(${statusConditions.Failed}) AS failed,
+  countIf(${statusConditions.Running}) AS running
+FROM (${rows}
 )
-GROUP BY agent
-UNION ALL
-SELECT 'edge', ${caller} AS asker, function_slug AS agent, any(${name}), count(),
-  countIf(status = 'Failed'), countIf(ended_at IS NULL)
-${runs} AND ${asked}
-GROUP BY asker, agent
-UNION ALL
-SELECT 'tool', r.asker, r.agent, c.tool, count(),
-  countIf(c.status = 'Failed' OR c.tool_error),
-  countIf(c.status NOT IN ('Completed', 'Failed', 'Cancelled') AND r.open)
+`,
+    `
+SELECT 'edge' AS kind, ${caller} AS caller, function_slug AS agent, any(${name}) AS name, count() AS n,
+  countIf(status = 'Failed') AS failed, countIf(ended_at IS NULL) AS running
+${runs} AND ${startedByAgent()}
+GROUP BY caller, agent
+`,
+    `
+SELECT 'tool' AS kind, r.asker AS caller, r.agent AS agent, c.tool AS name, count() AS n,
+  countIf(c.status = 'Failed' OR c.tool_error) AS failed,
+  countIf(c.status NOT IN ('Completed', 'Failed', 'Cancelled') AND r.open) AS running
 FROM (
   SELECT run_id, extract(id, '^agent:[0-9]+\\\\.[0-9]+:([^:]+)') AS tool,
     extract(id, '^agent:([0-9]+\\\\.[0-9]+):') AS call,
     argMax(status, (attempt, ended_at)) AS status,
     argMax(startsWith(toString(output), '{"~error"'), (attempt, ended_at)) AS tool_error
   FROM step_attempts
-  WHERE id LIKE 'agent:%' AND id NOT LIKE 'agent:model:%'${since(
-    'run_queued_at',
-  )}
+  WHERE id LIKE 'agent:%' AND id NOT LIKE 'agent:model:%'
   GROUP BY run_id, tool, call
 ) c
 JOIN (
@@ -75,19 +86,27 @@ JOIN (
 ) r ON r.id = c.run_id
 WHERE c.tool NOT IN ('', 'start_agent', 'message_agent')
 GROUP BY r.asker, r.agent, c.tool
-`;
+`,
+  ];
 }
 
 // The map of `root` and, stepping into them, of everyone it asked.
 export function toAgentMap(
   rows: AgentMapRow[],
   root: { functionSlug: string; name: string },
-  time: string,
+  filters: ThreadFilters,
 ): AgentMapData {
   const edges = rows.filter((row) => row.kind === 'edge');
-  const window = timeToSearch(time);
-  const page = (slug: string, search: Record<string, string> = {}) => {
-    const query = new URLSearchParams(search).toString();
+  // Only the time means the same on another agent's page.
+  const search = toThreadSearch({ ...filters, agent: '' }, defaultThreadSort);
+  const carried = (slug: string) =>
+    slug === root.functionSlug ? search : { time: search.time };
+  const page = (slug: string, search: object = {}) => {
+    const query = new URLSearchParams(
+      Object.entries(search).filter((entry): entry is [string, string] =>
+        Boolean(entry[1]),
+      ),
+    ).toString();
     return `/agents/${encodeURIComponent(slug)}${query ? `?${query}` : ''}`;
   };
   const agents: Record<string, MapAgent> = {};
@@ -128,7 +147,7 @@ export function toAgentMap(
     const own =
       edge ?? rows.find((row) => row.kind === 'agent' && row.agent === slug);
     agents[id] = {
-      name: own?.name ?? root.name,
+      name: edge?.name ?? root.name,
       count: Number(own?.n ?? 0),
       failed: Number(own?.failed ?? 0),
       running: Number(own?.running ?? 0),
@@ -139,17 +158,10 @@ export function toAgentMap(
         .map(([tool, counts]) => ({
           name: tool,
           ...counts,
-          href: page(slug, {
-            tab: 'threads',
-            tool,
-            ...(window && { time: window }),
-          }),
+          href: page(slug, { ...carried(slug), tab: 'threads', tool }),
         })),
       href: page(slug),
-      threadsHref: page(slug, {
-        tab: 'threads',
-        ...(window && { time: window }),
-      }),
+      threadsHref: page(slug, { ...carried(slug), tab: 'threads' }),
     };
   }
   // Over many calls a failure or two is usual.

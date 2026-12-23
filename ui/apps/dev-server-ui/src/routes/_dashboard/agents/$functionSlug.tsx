@@ -6,7 +6,6 @@ import {
 import { AgentMap } from '@inngest/components/Agents/AgentMap';
 import { AgentOverview } from '@inngest/components/Agents/AgentOverview';
 import { ThreadsTable } from '@inngest/components/Agents/ThreadsTable';
-import { hasAgentMap } from '@inngest/components/Agents/threadAgentMap';
 import { shortThreadKey } from '@inngest/components/Agents/threadShared';
 import {
   defaultThreadSort,
@@ -105,13 +104,16 @@ function AgentThreads({
   );
 }
 
-function OverviewMap(props: {
-  functionSlug: string;
+// Drawn even with nothing to join, so that a filter never takes the panel away.
+function OverviewMap({
+  filters,
+  name,
+}: {
+  filters: ThreadFilters;
   name: string;
-  time: string;
 }) {
-  const { data } = useAgentMap(props, props.time);
-  return hasAgentMap(data) ? <AgentMap id="overview-map" data={data} /> : null;
+  const { data } = useAgentMap(filters, name);
+  return data ? <AgentMap id="overview-map" data={data} /> : null;
 }
 
 function AgentPage() {
@@ -237,13 +239,7 @@ function AgentPage() {
                       }
                       data={overview.data}
                       isLoading={overview.isPending}
-                      map={
-                        <OverviewMap
-                          functionSlug={functionSlug}
-                          name={agent.name}
-                          time={filters.time}
-                        />
-                      }
+                      map={<OverviewMap filters={filters} name={agent.name} />}
                       getHelper={getHelper}
                       getThreadHref={({ thread }) =>
                         pathCreator.thread({ thread })

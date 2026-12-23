@@ -72,7 +72,7 @@ const sortColumns: Record<ThreadSort['id'], string> = {
   lastActivity: 'last_activity_at',
 };
 
-const statusConditions: Record<string, string> = {
+export const statusConditions: Record<string, string> = {
   Running: 'open_runs > 0',
   Failed: "open_runs = 0 AND last_status = 'Failed'",
   Cancelled: "open_runs = 0 AND last_status = 'Cancelled'",
