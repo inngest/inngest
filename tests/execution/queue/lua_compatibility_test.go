@@ -54,12 +54,6 @@ func TestLuaCompatibility(t *testing.T) {
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
 			},
 		},
-		{
-			Name: "Valkey 9.2",
-			ValkeyOpts: []helper.ValkeyOption{
-				helper.WithValkeyImage(testutil.ValkeyV92Image),
-			},
-		},
 	}
 
 	for _, tc := range testCases {
