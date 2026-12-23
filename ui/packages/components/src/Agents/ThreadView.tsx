@@ -513,8 +513,19 @@ export function ThreadView({
           >
             {topRuns.length === 0 && (
               <EmptyMatches
-                onClear={showAll}
-                onZoomOut={scope && passing?.size ? () => controller.reset() : undefined}
+                onClear={() => {
+                  showAll();
+                  // These buttons go with the empty state.
+                  toggleAllButton.current?.focus({ preventScroll: true });
+                }}
+                onZoomOut={
+                  scope && passing?.size
+                    ? () => {
+                        controller.reset();
+                        toggleAllButton.current?.focus({ preventScroll: true });
+                      }
+                    : undefined
+                }
               />
             )}
             {topRuns.length > 0 &&

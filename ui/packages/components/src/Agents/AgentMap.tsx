@@ -843,7 +843,14 @@ export function AgentMap({
                       {data?.agents[node]?.name}
                     </>
                   ),
-                  go: i < path.length - 1 ? () => stepInto(path.slice(1, i + 1)) : undefined,
+                  go:
+                    i < path.length - 1
+                      ? () => {
+                          // At the root the breadcrumb goes, and focus with it.
+                          if (i === 0) focusNext.current = agentKey(node);
+                          stepInto(path.slice(1, i + 1));
+                        }
+                      : undefined,
                 }))}
               />
             </span>
