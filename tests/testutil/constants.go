@@ -8,9 +8,6 @@ const (
 	// ValkeyDefaultImageAlpine is the default Valkey image version for tests
 	ValkeyDefaultImageAlpine = "docker.io/valkey/valkey:9.2.2-alpine"
 
-	// ValkeyV9Image is the Valkey 9 image version for tests
-	ValkeyV9Image = "valkey/valkey:9.2.2"
-
 	// ValkeyV8Image is the Valkey 8 image version for tests
 	ValkeyV8Image = "valkey/valkey:8.0.1"
 
