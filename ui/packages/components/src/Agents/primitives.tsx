@@ -232,7 +232,7 @@ export function StatCard({
   return (
     <div
       className={cn(
-        'bg-canvasBase flex min-w-[10rem] flex-1 items-center gap-2 rounded-md border px-[18px] py-3.5 shadow-[0_1px_2px_#0000000d]',
+        'bg-canvasBase flex min-w-[8rem] flex-1 items-center gap-2 rounded-md border px-[18px] py-3.5 shadow-[0_1px_2px_#0000000d]',
         hairline
       )}
     >
