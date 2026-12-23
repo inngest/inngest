@@ -137,6 +137,8 @@ type Props = {
   agents: FilterOption[];
   // Tools to filter by; the filter is not offered without them.
   tools?: string[];
+  // Holds the tool filter's place while the tools are fetched.
+  toolsLoading?: boolean;
   // For a list already scoped to one agent.
   hideStats?: boolean;
   hideAgent?: boolean;
@@ -158,6 +160,7 @@ export function ThreadsTable({
   onSortChange,
   agents,
   tools = [],
+  toolsLoading = false,
   hideStats = false,
   hideAgent = false,
   embedded = false,
@@ -250,7 +253,7 @@ export function ThreadsTable({
             onChange={(agent) => set({ agent })}
           />
         )}
-        {tools.length > 0 && (
+        {(toolsLoading || tools.length > 0) && (
           <FilterSelect
             label="Tool"
             value={filters.tool ?? ''}

@@ -16,7 +16,11 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents } from '@/components/Agents/useAgents';
-import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
+import {
+  shortError,
+  useScrollMemory,
+  useThreads,
+} from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/threads/')({
@@ -66,8 +70,8 @@ function ThreadsPage() {
       <Header breadcrumb={[{ text: 'Threads' }]} />
       <ClientOnly>
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
-          {error ? (
-            <ErrorCard error={error} reset={() => refetch()} />
+          {error && !data ? (
+            <ErrorCard error={shortError(error)} reset={() => refetch()} />
           ) : (
             <ThreadsTable
               threads={data?.threads ?? []}
@@ -78,6 +82,7 @@ function ThreadsPage() {
               onSortChange={(next) => update(filters, next)}
               agents={agentOptions}
               tools={toolOptions}
+              toolsLoading={agentsLoading}
               setup={
                 agents?.length === 0
                   ? {

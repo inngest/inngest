@@ -60,6 +60,11 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
   });
 }
 
+// The request client appends the whole request to its message.
+export function shortError(error: Error): Error {
+  return new Error(error.message.split(': {"response"')[0]);
+}
+
 const scrollPositions = new Map<string, number>();
 
 // The list scrolls inside the page, which the router does not restore on Back.

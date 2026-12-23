@@ -12,7 +12,7 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents, useThreadTotals } from '@/components/Agents/useAgents';
-import { useScrollMemory } from '@/components/Agents/useThreads';
+import { shortError, useScrollMemory } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/agents/')({
@@ -34,8 +34,8 @@ function AgentsPage() {
       <Header breadcrumb={[{ text: 'Agents' }]} />
       <ClientOnly>
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
-          {error ? (
-            <ErrorCard error={error} reset={() => refetch()} />
+          {error && !data ? (
+            <ErrorCard error={shortError(error)} reset={() => refetch()} />
           ) : (
             <AgentsTable
               agents={data ?? []}

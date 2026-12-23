@@ -125,7 +125,7 @@ export function ListTable<T>({
   return (
     <section ref={tray} className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
       <table
-        className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm tabular-nums"
+        className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
         style={{ minWidth }}
       >
         <colgroup>

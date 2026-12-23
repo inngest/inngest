@@ -20,7 +20,11 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents } from '@/components/Agents/useAgents';
-import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
+import {
+  shortError,
+  useScrollMemory,
+  useThreads,
+} from '@/components/Agents/useThreads';
 import { InsightsGuard } from '@/components/InsightsGuard';
 import { pathCreator } from '@/utils/pathCreator';
 
@@ -65,7 +69,8 @@ function AgentThreads({
       resetScroll: false,
     });
 
-  if (error) return <ErrorCard error={error} reset={() => refetch()} />;
+  if (error && !data)
+    return <ErrorCard error={shortError(error)} reset={() => refetch()} />;
   return (
     <ThreadsTable
       threads={data?.threads ?? []}
@@ -111,13 +116,13 @@ function AgentPage() {
       <Header
         breadcrumb={[
           { text: 'Agents', href: pathCreator.agents() },
-          { text: agent?.name ?? functionSlug },
+          { text: agent?.name ?? (isPending ? '...' : functionSlug) },
         ]}
       />
       <ClientOnly>
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
-          {error ? (
-            <ErrorCard error={error} reset={() => refetch()} />
+          {error && !data ? (
+            <ErrorCard error={shortError(error)} reset={() => refetch()} />
           ) : isPending ? null : agent ? (
             <AgentConfiguration
               agent={agent}
