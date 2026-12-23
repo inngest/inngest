@@ -334,6 +334,7 @@ export type PlannedBlock = {
   live?: number;
   // Waiting to start. Its width stands for nothing and it takes no time.
   starting?: boolean;
+  runId: string;
 };
 
 export type TimelinePlan = {
@@ -343,6 +344,8 @@ export type TimelinePlan = {
   times: number[];
   // Whether anything was working between each of those and the next.
   busy: boolean[];
+  // Moments at which each run after the first begins, leaving out started agents.
+  cuts: number[];
 };
 
 export type TimelineBlock = PlannedBlock & {
@@ -505,7 +508,14 @@ export function planTimeline(thread: Thread): TimelinePlan {
       if (from === -1) from = times.length;
       const depth = lanes.place(run.queuedAt, Infinity, top);
       depths.set(run.id, depth);
-      const block = { key: run.key, tone: 'running', from, to: from, durationMs: 0 } as const;
+      const block = {
+        key: run.key,
+        runId: run.id,
+        tone: 'running',
+        from,
+        to: from,
+        durationMs: 0,
+      } as const;
       blocks.push(
         { ...block, id: run.key, label: run.agent, kind: 'agent', depth, starting: true },
         {
@@ -528,6 +538,7 @@ export function planTimeline(thread: Thread): TimelinePlan {
     blocks.push({
       id: run.key,
       key: run.key,
+      runId: run.id,
       label: run.agent,
       kind: 'agent',
       tone: tone(run.status),
@@ -555,6 +566,7 @@ export function planTimeline(thread: Thread): TimelinePlan {
       blocks.push({
         id: piece.live ? `${piece.key}:live` : `${piece.key}:${i}`,
         key: piece.key,
+        runId: run.id,
         label: piece.label,
         kind: piece.kind,
         tone: piece.tone,
@@ -567,7 +579,34 @@ export function planTimeline(thread: Thread): TimelinePlan {
     });
   }
 
-  return { blocks, rows: lanes.count(), times, busy };
+  const roots = rootRuns(thread.runs);
+  const starts = new Map<string, number>();
+  for (const block of blocks) {
+    const root = roots.get(block.runId) ?? block.runId;
+    starts.set(root, Math.min(starts.get(root) ?? times.length, block.from));
+  }
+  const cuts = [...new Set([...starts.values()].sort((a, b) => a - b).slice(1))].filter(
+    (moment) => moment > 0 && moment < times.length
+  );
+
+  return { blocks, rows: lanes.count(), times, busy, cuts };
+}
+
+// The outermost run of each run.
+function rootRuns(runs: ThreadRun[]): Map<string, string> {
+  return new Map(runs.map((run) => [run.id, runChain(runs, run.id)[0]?.id ?? run.id]));
+}
+
+// A run and the runs that started it, outermost first.
+export function runChain(runs: ThreadRun[], runId: string): ThreadRun[] {
+  const chain: ThreadRun[] = [];
+  let run = runs.find((r) => r.id === runId);
+  while (run && !chain.includes(run)) {
+    chain.unshift(run);
+    const parent: string | undefined = run.parentRunId;
+    run = parent ? runs.find((r) => r.id === parent) : undefined;
+  }
+  return chain;
 }
 
 // Stretches of work narrower than this share are widened to it, so a 1ms tool
@@ -583,13 +622,18 @@ const startingWidth = 0.12;
 export function measureTimeline({ times, busy }: TimelinePlan, now: number) {
   const count = times.length;
   const offsets = new Float64Array(count + 1);
+  // Time actually worked up to each moment, before anything is widened.
+  const work = new Float64Array(count + 1);
   let workMs = 0;
   const span = (i: number) => {
     if (!busy[i]) return 0;
     const start = times[i] as number;
     return i === count - 1 ? Math.max(now - start, 1) : (times[i + 1] as number) - start;
   };
-  for (let i = 0; i < count; i++) workMs += span(i);
+  for (let i = 0; i < count; i++) {
+    workMs += span(i);
+    work[i + 1] = workMs;
+  }
   const floor = workMs * minShare;
   let total = 0;
   for (let i = 0; i < count; i++) {
@@ -598,7 +642,7 @@ export function measureTimeline({ times, busy }: TimelinePlan, now: number) {
     offsets[i + 1] = total;
   }
   if (total > 0) for (let i = 1; i <= count; i++) offsets[i] = (offsets[i] as number) / total;
-  return { offsets, workMs };
+  return { offsets, work, workMs };
 }
 
 export function blockPosition(block: PlannedBlock, offsets: Float64Array): [number, number] {
@@ -615,4 +659,206 @@ export function layoutTimeline(thread: Thread, now: number = Date.now()): Timeli
     return { ...block, left, width };
   });
   return { blocks, rows: plan.rows, workMs };
+}
+
+// The view model of the timeline. A place on the axis is a fraction of the whole
+// thread's width; a time is milliseconds of work since the thread began. The
+// window is kept as times, so it stays on the same work while live work grows.
+export type Scale = { offsets: Float64Array; work: Float64Array };
+export type AxisWindow = readonly [number, number];
+
+function interpolate(from: Float64Array, to: Float64Array, value: number): number {
+  let low = 0;
+  let high = from.length - 1;
+  if (value <= (from[0] as number)) return to[0] as number;
+  if (value >= (from[high] as number)) return to[high] as number;
+  while (high - low > 1) {
+    const middle = (low + high) >> 1;
+    if ((from[middle] as number) <= value) low = middle;
+    else high = middle;
+  }
+  const a = from[low] as number;
+  const share = (value - a) / ((from[high] as number) - a || 1);
+  return (to[low] as number) + share * ((to[high] as number) - (to[low] as number));
+}
+
+export const placeAt = (scale: Scale, time: number) => interpolate(scale.work, scale.offsets, time);
+export const timeAt = (scale: Scale, place: number) =>
+  interpolate(scale.offsets, scale.work, place);
+
+const minWindowMs = 1;
+
+// The window covering two places, or undefined when that is the whole thread.
+export function zoomTo(scale: Scale, from: number, to: number): AxisWindow | undefined {
+  const total = scale.work[scale.work.length - 1] ?? 0;
+  let a = timeAt(scale, Math.max(from, 0));
+  let b = timeAt(scale, Math.min(to, 1));
+  if (b - a < minWindowMs) {
+    a = Math.max(0, (a + b) / 2 - minWindowMs / 2);
+    b = Math.min(total, a + minWindowMs);
+  }
+  if (b <= a || (a <= 0.001 && b >= total - 0.001)) return undefined;
+  return [a, b];
+}
+
+// The places a window covers now. No window is the whole thread.
+export function placesOf(scale: Scale, window: AxisWindow | undefined): [number, number] {
+  if (!window) return [0, 1];
+  const a = placeAt(scale, window[0]);
+  const b = placeAt(scale, window[1]);
+  return b > a ? [a, b] : [0, 1];
+}
+
+// Slides a window along by a share of the whole width, keeping its width.
+export function panBy(scale: Scale, window: AxisWindow, delta: number): AxisWindow {
+  const [a, b] = placesOf(scale, window);
+  const start = Math.min(Math.max(a + delta, 0), 1 - (b - a));
+  return [timeAt(scale, start), timeAt(scale, start + (b - a))];
+}
+
+export function timeLabel(ms: number): string {
+  if (ms <= 0) return '0s';
+  if (ms < 1000) return `${Math.max(Math.round(ms), 1)}ms`;
+  const s = Math.round(ms / 100) / 10;
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rest = Math.round((s - m * 60) * 10) / 10;
+  if (m >= 60) return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`;
+  return rest ? `${m}m ${rest}s` : `${m}m`;
+}
+
+const longSteps = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400].map(
+  (s) => s * 1000
+);
+
+// How far apart ticks are for a window of this length.
+export function tickStep(spanMs: number): number {
+  if (spanMs >= 240_000) {
+    return (
+      longSteps.find((step) => spanMs / step <= 5) ?? Math.ceil(spanMs / 5 / 86400e3) * 86400e3
+    );
+  }
+  if (spanMs >= 120_000) return 30_000;
+  if (spanMs >= 60_000) return 15_000;
+  if (spanMs >= 30_000) return 5000;
+  if (spanMs >= 12_000) return 2000;
+  if (spanMs >= 5000) return 1000;
+  const magnitude = 10 ** Math.floor(Math.log10(Math.max(spanMs, 1) / 6));
+  const step = [1, 2, 5, 10].find((n) => n * magnitude >= spanMs / 6) ?? 10;
+  return Math.max(step * magnitude, 1);
+}
+
+export type Tick = { label: string; x: number };
+
+// The labelled gridlines between the two ends of the axis, which are always
+// labelled. Ticks that would run into an end or each other are left out.
+export function axisTicks(
+  scale: Scale,
+  window: AxisWindow | undefined,
+  width: number,
+  charWidth: number
+): Tick[] {
+  const [a, b] = placesOf(scale, window);
+  const from = timeAt(scale, a);
+  const to = timeAt(scale, b);
+  const step = tickStep(to - from);
+  const min = timeLabel(from).length * charWidth + 24;
+  const max = width - timeLabel(to).length * charWidth - 70;
+  const ticks: Tick[] = [];
+  let clear = min;
+  for (let time = Math.ceil(from / step + 1e-9) * step; time < to; time += step) {
+    const x = Math.round(((placeAt(scale, time) - a) / (b - a)) * width);
+    if (x < clear || x > max) continue;
+    const label = timeLabel(time);
+    ticks.push({ label, x });
+    clear = x + label.length * charWidth + 12;
+  }
+  return ticks;
+}
+
+export type BlockLabel = { text: string; icon: boolean; time: boolean };
+
+// What fits in the visible part of a block: nothing, or its name (cut short if
+// need be), then its icon, then how long it took.
+export function fitLabel({
+  visible,
+  name,
+  time,
+  agent,
+  endVisible,
+  charWidth,
+}: {
+  visible: number;
+  name: string;
+  time: string;
+  agent: boolean;
+  // The duration sits at the block's end, so it needs that end on screen.
+  endVisible: boolean;
+  charWidth: number;
+}): BlockLabel | undefined {
+  if (visible < 40) return undefined;
+  const showTime = !!time && visible >= 150 && endVisible;
+  const icon = agent && visible >= 110;
+  const room = visible - 16 - (icon ? 18 : 0) - (showTime ? time.length * charWidth + 10 : 0);
+  const chars = Math.floor(room / charWidth);
+  if (chars >= name.length) return { text: name, icon, time: showTime };
+  if (chars < 4) return undefined;
+  return { text: `${name.slice(0, chars - 1)}…`, icon, time: showTime };
+}
+
+// The easing of a CSS cubic-bezier from (0,0) to (1,1).
+export function cubicBezier(x1: number, y1: number, x2: number, y2: number) {
+  const at = (a: number, b: number, t: number) =>
+    3 * a * t * (1 - t) ** 2 + 3 * b * t ** 2 * (1 - t) + t ** 3;
+  return (x: number) => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let low = 0;
+    let high = 1;
+    for (let i = 0; i < 24; i++) {
+      const middle = (low + high) / 2;
+      if (at(x1, x2, middle) < x) low = middle;
+      else high = middle;
+    }
+    return at(y1, y2, (low + high) / 2);
+  };
+}
+
+export type CrumbTrail = {
+  // The outermost run the block belongs to.
+  run: ThreadRun;
+  // The agents it sits under, outermost first.
+  parents: PlannedBlock[];
+  block: PlannedBlock;
+};
+
+export function crumbsFor(
+  plan: TimelinePlan,
+  runs: ThreadRun[],
+  id: string
+): CrumbTrail | undefined {
+  const block = plan.blocks.find((b) => b.id === id);
+  if (!block) return undefined;
+  const chain = runChain(runs, block.runId);
+  const run = chain[0];
+  if (!run) return undefined;
+  const parents = chain.flatMap(
+    (r) => plan.blocks.find((b) => b.kind === 'agent' && b.runId === r.id && b.id !== id) ?? []
+  );
+  return { run, parents, block };
+}
+
+// The moments spanned by a run and everything it started.
+export function runMoments(
+  plan: TimelinePlan,
+  runs: ThreadRun[],
+  runId: string
+): [number, number] | undefined {
+  const roots = rootRuns(runs);
+  const own = plan.blocks.filter((b) => roots.get(b.runId) === runId);
+  if (own.length === 0) return undefined;
+  return [
+    own.reduce((min, b) => Math.min(min, b.from), Infinity),
+    own.reduce((max, b) => Math.max(max, b.to), 0),
+  ];
 }

@@ -1,6 +1,24 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildThread, layoutTimeline, measureTimeline, planTimeline } from './buildThread';
+import {
+  axisTicks,
+  buildThread,
+  crumbsFor,
+  cubicBezier,
+  fitLabel,
+  layoutTimeline,
+  measureTimeline,
+  panBy,
+  placeAt,
+  placesOf,
+  planTimeline,
+  runMoments,
+  tickStep,
+  timeAt,
+  timeLabel,
+  zoomTo,
+  type Scale,
+} from './buildThread';
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
 
 const base = Date.parse('2026-12-22T10:00:00Z');
@@ -179,5 +197,122 @@ describe('layoutTimeline', () => {
     for (let i = 0; i < 100; i++) measureTimeline(plan, base + 200_000_000 + i);
     // About 0.1ms each; the limit only catches a return to quadratic work.
     expect((performance.now() - started) / 100).toBeLessThan(8);
+  });
+});
+
+describe('timeline view', () => {
+  // Two moments of work; the second is widened to four times its share of time.
+  const scale: Scale = {
+    offsets: Float64Array.from([0, 0.6, 1]),
+    work: Float64Array.from([0, 90_000, 100_000]),
+  };
+
+  it('maps between places and work time both ways', () => {
+    expect(placeAt(scale, 45_000)).toBeCloseTo(0.3);
+    expect(placeAt(scale, 95_000)).toBeCloseTo(0.8);
+    expect(timeAt(scale, 0.8)).toBeCloseTo(95_000);
+    expect(placeAt(scale, 200_000)).toBe(1);
+    expect(timeAt(scale, -1)).toBe(0);
+  });
+
+  it('has no window when zoomed out to everything, and never an empty one', () => {
+    expect(zoomTo(scale, -0.1, 1.2)).toBeUndefined();
+    expect(zoomTo(scale, 0, 0.6)).toEqual([0, 90_000]);
+    const [a, b] = zoomTo(scale, 0.3, 0.3) as [number, number];
+    expect(b - a).toBeCloseTo(1);
+  });
+
+  it('pans by screen distance and stops at the ends', () => {
+    const window = zoomTo(scale, 0.2, 0.4) as [number, number];
+    expect(placesOf(scale, panBy(scale, window, 0.1))[0]).toBeCloseTo(0.3);
+    expect(placesOf(scale, panBy(scale, window, -5))).toEqual([0, expect.closeTo(0.2)]);
+    expect(placesOf(scale, panBy(scale, window, 5))).toEqual([expect.closeTo(0.8), 1]);
+  });
+
+  it('keeps a window on the same work as live work grows', () => {
+    const grown: Scale = {
+      offsets: Float64Array.from([0, 0.3, 1]),
+      work: Float64Array.from([0, 90_000, 300_000]),
+    };
+    const window = zoomTo(scale, 0, 0.6) as [number, number];
+    expect(placesOf(grown, window)).toEqual([0, 0.3]);
+    expect(placesOf(grown, undefined)).toEqual([0, 1]);
+  });
+
+  it('chooses tick steps by the length in view', () => {
+    expect([3000, 8000, 20_000, 45_000, 77_000, 141_000].map(tickStep)).toEqual([
+      500, 1000, 2000, 5000, 15_000, 30_000,
+    ]);
+    expect(tickStep(1)).toBe(1);
+    expect(tickStep(90)).toBe(20);
+    expect(tickStep(3_600_000)).toBe(900_000);
+  });
+
+  it('labels ticks in work time, clear of the ends and each other', () => {
+    const ticks = axisTicks(scale, undefined, 1000, 7);
+    expect(ticks[0]).toEqual({ label: '15s', x: 100 });
+    for (let i = 1; i < ticks.length; i++) {
+      expect((ticks[i]?.x ?? 0) - (ticks[i - 1]?.x ?? 0)).toBeGreaterThan(30);
+    }
+    expect(ticks.every((tick) => tick.x > 30 && tick.x < 920)).toBe(true);
+  });
+
+  it('writes times the way the design does', () => {
+    expect([0, 40, 1500, 2000, 61_500, 120_000, 3_900_000].map(timeLabel)).toEqual([
+      '0s',
+      '40ms',
+      '1.5s',
+      '2s',
+      '1m 1.5s',
+      '2m',
+      '1h 5m',
+    ]);
+  });
+
+  it('fits a label to the width in view', () => {
+    const block = { name: 'company.lookup', time: '1.5s', agent: true, charWidth: 7 };
+    const fit = (visible: number, endVisible = true) => fitLabel({ ...block, visible, endVisible });
+    expect(fit(39)).toBeUndefined();
+    expect(fit(43)).toBeUndefined();
+    expect(fit(72)).toEqual({ text: 'company…', icon: false, time: false });
+    expect(fit(140)).toEqual({ text: 'company.lookup', icon: true, time: false });
+    expect(fit(200)).toEqual({ text: 'company.lookup', icon: true, time: true });
+    expect(fit(200, false)?.time).toBe(false);
+  });
+
+  it('eases from start to end', () => {
+    const ease = cubicBezier(0.2, 0.8, 0.2, 1);
+    expect([ease(0), ease(1)]).toEqual([0, 1]);
+    expect(ease(0.5)).toBeGreaterThan(0.9);
+    expect(cubicBezier(0, 0, 1, 1)(0.3)).toBeCloseTo(0.3);
+  });
+
+  it('trails from the outermost run down through the agents to a block', () => {
+    const thread = buildThread(
+      'root',
+      [
+        run(deskRun, 'desk', 0, 1000),
+        run('01AAAAAAAAAAAAAAAAAAAAAAB1', 'analyst', 600, 900, {
+          thread_key: `app/analyst:${deskRun}.0.tag.app%2Fdesk`,
+        }),
+        run('01AAAAAAAAAAAAAAAAAAAAAAC1', 'desk', 2000, 2500),
+      ],
+      [
+        step(deskRun, 'agent:model:1', 0, 500, { toolCalls: [startCall] }),
+        step('01AAAAAAAAAAAAAAAAAAAAAAB1', 'agent:model:1', 600, 900),
+        step('01AAAAAAAAAAAAAAAAAAAAAAC1', 'agent:model:1', 2000, 2500),
+      ]
+    );
+    const plan = planTimeline(thread);
+    const nested = plan.blocks.find((b) => b.kind === 'model' && b.runId.endsWith('B1'));
+    const trail = crumbsFor(plan, thread.runs, nested?.id ?? '');
+    expect(trail?.run.id).toBe(deskRun);
+    expect(trail?.parents.map((b) => b.label)).toEqual(['desk', 'analyst']);
+    const moments = runMoments(plan, thread.runs, deskRun) as [number, number];
+    expect(moments[0]).toBe(0);
+    // The cut is where the next run starts, which takes no room after this one ends.
+    expect(plan.cuts).toEqual([moments[1] + 1]);
+    const { work } = measureTimeline(plan, base + 5000);
+    expect(work[plan.cuts[0] as number]).toBe(800);
   });
 });
