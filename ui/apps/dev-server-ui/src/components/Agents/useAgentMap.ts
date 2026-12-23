@@ -8,7 +8,11 @@ import { queryInsights } from './insights';
 
 // Whom the agent asked and what it called in the threads its page lists, for
 // `AgentMap`. `filters.agent` is its function slug.
-export function useAgentMap(filters: ThreadFilters, name: string) {
+export function useAgentMap(
+  filters: ThreadFilters,
+  name: string,
+  enabled: boolean,
+) {
   return useQuery({
     queryKey: ['agents', 'map', filters],
     queryFn: (context) =>
@@ -26,6 +30,7 @@ export function useAgentMap(filters: ThreadFilters, name: string) {
       (query?.queryKey[2] as ThreadFilters | undefined)?.agent === filters.agent
         ? keepPreviousData(previous)
         : undefined,
+    enabled,
     refetchInterval: 5000,
     retry: false,
   });

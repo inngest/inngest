@@ -105,18 +105,6 @@ function AgentThreads({
   );
 }
 
-// Drawn even with nothing to join, so that a filter never takes the panel away.
-function OverviewMap({
-  filters,
-  name,
-}: {
-  filters: ThreadFilters;
-  name: string;
-}) {
-  const { data } = useAgentMap(filters, name);
-  return data ? <AgentMap id="overview-map" data={data} /> : null;
-}
-
 function AgentPage() {
   const remember = useScrollMemory();
   const scroller = useRef<HTMLDivElement | null>(null);
@@ -153,6 +141,11 @@ function AgentPage() {
     tab === 'configuration',
   );
   const overviewError = useLoadError(overview);
+  const map = useAgentMap(
+    filters,
+    agent?.name ?? '',
+    !!agent && tab === 'overview',
+  );
   const getHelper = (slug: string) => {
     const helper = data?.find((a) => a.slug === slug);
     if (!helper) return undefined;
@@ -243,9 +236,16 @@ function AgentPage() {
                         )
                       }
                       data={overview.data}
-                      isLoading={overview.isPending}
                       loadError={overviewError}
-                      map={<OverviewMap filters={filters} name={agent.name} />}
+                      // Drawn even with nothing to join, so that a filter never
+                      // takes the panel away.
+                      map={
+                        map.data && (
+                          <AgentMap id="overview-map" data={map.data} />
+                        )
+                      }
+                      // A retry is not waited for again.
+                      mapLoading={!map.data && !map.errorUpdateCount}
                       getHelper={getHelper}
                       getThreadHref={({ thread }) =>
                         pathCreator.thread({ thread })

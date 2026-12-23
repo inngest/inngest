@@ -40,7 +40,6 @@ type Props = {
   onFiltersChange: (filters: ThreadFilters) => void;
   // Absent until the first answer.
   data: AgentOverviewData | undefined;
-  isLoading: boolean;
   // Takes the content's place below the filters, which stay usable.
   loadError?: React.ReactNode;
   // Where a helper's page is, for those that are agents.
@@ -54,6 +53,7 @@ type Props = {
   onViewConfiguration: () => void;
   // The agent map, over the same time.
   map?: React.ReactNode;
+  mapLoading?: boolean;
 };
 
 // Whether the environment records cost, so loading holds the card's place.
@@ -125,7 +125,6 @@ export function AgentOverview({
   filters,
   onFiltersChange,
   data,
-  isLoading,
   loadError,
   getHelper,
   getThreadHref,
@@ -135,6 +134,7 @@ export function AgentOverview({
   configurationHref,
   onViewConfiguration,
   map,
+  mapLoading = false,
 }: Props) {
   const [search, setSearch] = useSearchDraft(filters, onFiltersChange);
   const set = (patch: Partial<ThreadFilters>) => onFiltersChange({ ...filters, ...patch });
@@ -249,49 +249,53 @@ export function AgentOverview({
             </div>
           </div>
 
-          {map}
+          {/* Comes in at once: About and the map grow as they load, and would push it. */}
+          {data && !mapLoading && (
+            <>
+              {map}
 
-          {data && data.attention.length > 0 && (
-            <Section
-              title="Needs attention"
-              link={
-                <ViewLink
-                  href={threadsHref(attentionStatus)}
-                  onClick={() => onViewThreads(attentionStatus)}
+              {data.attention.length > 0 && (
+                <Section
+                  title="Needs attention"
+                  link={
+                    <ViewLink
+                      href={threadsHref(attentionStatus)}
+                      onClick={() => onViewThreads(attentionStatus)}
+                    >
+                      View all {attention.toLocaleString()}
+                    </ViewLink>
+                  }
                 >
-                  View all {attention.toLocaleString()}
-                </ViewLink>
-              }
-            >
-              <ListTable
-                columns={columnsFor(data.attention)}
-                rows={data.attention}
-                rowKey={(t) => t.thread}
-                rowHref={getThreadHref}
-                onOpen={onOpen}
-                empty={null}
-              />
-            </Section>
-          )}
+                  <ListTable
+                    columns={columnsFor(data.attention)}
+                    rows={data.attention}
+                    rowKey={(t) => t.thread}
+                    rowHref={getThreadHref}
+                    onOpen={onOpen}
+                    empty={null}
+                  />
+                </Section>
+              )}
 
-          <Section
-            title="Recent threads"
-            link={
-              <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
-                View all threads
-              </ViewLink>
-            }
-          >
-            <ListTable
-              columns={columnsFor(data?.recent ?? [])}
-              rows={data?.recent ?? []}
-              rowKey={(t) => t.thread}
-              rowHref={getThreadHref}
-              onOpen={onOpen}
-              isLoading={isLoading}
-              empty={empty}
-            />
-          </Section>
+              <Section
+                title="Recent threads"
+                link={
+                  <ViewLink href={threadsHref()} onClick={() => onViewThreads()}>
+                    View all threads
+                  </ViewLink>
+                }
+              >
+                <ListTable
+                  columns={columnsFor(data.recent)}
+                  rows={data.recent}
+                  rowKey={(t) => t.thread}
+                  rowHref={getThreadHref}
+                  onOpen={onOpen}
+                  empty={empty}
+                />
+              </Section>
+            </>
+          )}
         </>
       )}
     </>
