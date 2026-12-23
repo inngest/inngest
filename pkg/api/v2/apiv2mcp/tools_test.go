@@ -219,6 +219,8 @@ func TestToolAnnotations(t *testing.T) {
 		destructive bool
 	}{
 		{method: "GetFunctions", readOnly: true, destructive: false},
+		{method: "QueryInsights", readOnly: true, destructive: false},
+		{method: "WaitSandboxProcess", readOnly: true, destructive: false},
 		{method: "SendEvent", readOnly: false, destructive: true},
 		{method: "InvokeFunction", readOnly: false, destructive: true},
 		{method: "CancelRun", readOnly: false, destructive: true},

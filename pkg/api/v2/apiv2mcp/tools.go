@@ -53,6 +53,11 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	}
 
 	readOnly := endpoint.HTTPMethod == http.MethodGet
+	// read-only despite post
+	switch endpoint.MethodName {
+	case "QueryInsights", "WaitSandboxProcess":
+		readOnly = true
+	}
 	idempotent := readOnly || endpoint.HTTPMethod == http.MethodPut || endpoint.HTTPMethod == http.MethodDelete
 	// idempotent despite post
 	switch endpoint.MethodName {
