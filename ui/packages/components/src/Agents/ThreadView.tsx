@@ -36,6 +36,7 @@ type Props = {
   getRunHref: (runId: string) => string;
   getAgentHref?: (functionSlug: string) => string;
   getEventHref?: (eventId: string) => string;
+  getThreadHref?: (threadKey: string) => string;
 };
 
 export function ThreadView({
@@ -43,6 +44,7 @@ export function ThreadView({
   getRunHref,
   getAgentHref,
   getEventHref = (id) => `/event?eventID=${encodeURIComponent(id)}`,
+  getThreadHref = (key) => `/threads/${encodeURIComponent(key)}`,
 }: Props) {
   const [selected, setSelected] = useState<string>();
   const [panelOpen, setPanelOpen] = useState(false);
@@ -228,6 +230,7 @@ export function ThreadView({
                 openRows={openRows}
                 setOpenRow={(key, open) => setOpenRows((current) => ({ ...current, [key]: open }))}
                 getEventHref={getEventHref}
+                getThreadHref={getThreadHref}
               />
             ))}
           </Panel>
@@ -241,6 +244,7 @@ export function ThreadView({
         getRunHref={getRunHref}
         getAgentHref={getAgentHref}
         getEventHref={getEventHref}
+        getThreadHref={getThreadHref}
       />
     </div>
   );

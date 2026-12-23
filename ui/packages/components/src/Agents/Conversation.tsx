@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -36,6 +37,7 @@ export type Rows = Selection & {
   openRows: Record<string, boolean>;
   setOpenRow: (key: string, open: boolean) => void;
   getEventHref?: (eventId: string) => string;
+  getThreadHref?: (threadKey: string) => string;
 };
 
 // The grey fill that bleeds 8px past a row, behind what it holds.
@@ -102,6 +104,7 @@ function Row({
   open,
   onToggle,
   onClick,
+  link,
   first,
 }: {
   id: string;
@@ -116,6 +119,7 @@ function Row({
   open?: boolean;
   onToggle?: () => void;
   onClick: () => void;
+  link?: React.ReactNode;
   first: boolean;
 }) {
   const failed = status === 'FAILED';
@@ -145,6 +149,7 @@ function Row({
         </span>
         <span className="text-subtle min-w-0 flex-1 truncate">{text}</span>
       </button>
+      {link}
       <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">{duration(ms)}</span>
       <span className="w-4 shrink-0">
         {onToggle && (
@@ -234,6 +239,8 @@ function ToolRow({
   const retried = call.attempts.length > 1;
   const expandable = children.length > 0 || retried;
   const { open, toggle } = useOpen(rows, call.key, call.status);
+  // The thread the started agent works in, which has a page of its own.
+  const nested = children.find((run) => run.threadKey !== rows.thread.key);
   const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
 
   return (
@@ -251,6 +258,19 @@ function ToolRow({
         onToggle={expandable ? toggle : undefined}
         onClick={() => rows.onSelect(call.key)}
         first={first}
+        link={
+          open &&
+          nested &&
+          rows.getThreadHref && (
+            <Link
+              to={rows.getThreadHref(nested.threadKey) as never}
+              onClick={(event: React.MouseEvent) => event.stopPropagation()}
+              className={cn('shrink-0 whitespace-nowrap no-underline', linkClass)}
+            >
+              Open nested thread
+            </Link>
+          )
+        }
       />
       {expandable && open && children.length > 0 && (
         <Nest failed={call.status === 'FAILED'}>
@@ -432,6 +452,13 @@ function eventId(message: ThreadMessage): string | undefined {
   return typeof id === 'string' && /^[0-9A-Z]{26}$/.test(id) ? id : undefined;
 }
 
+// Only a message another agent sent carries a sender address.
+function senderAgent(message: ThreadMessage): string | undefined {
+  const raw = message.raw as { data?: { from?: { address?: unknown } } } | null;
+  const address = raw?.data?.from?.address;
+  return typeof address === 'string' ? address.split('/').pop() : undefined;
+}
+
 export function RunCard({
   run,
   collapsed,
@@ -448,9 +475,6 @@ export function RunCard({
   const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
   const trailing = run.status === 'RUNNING' || runError;
   const trigger = first && eventId(first);
-  // A message another agent of this thread sent is that agent's, not the user's.
-  const sender = (message: ThreadMessage) =>
-    rows.thread.runs.find((r) => r.functionSlug === message.from.replace('/', '-'))?.agent;
 
   return (
     <PanelCard>
@@ -520,7 +544,7 @@ export function RunCard({
         <div className="px-4 pt-4">
           {items.map((item, index) => {
             const last = index === items.length - 1 && !trailing;
-            const from = item.kind === 'message' ? sender(item) : undefined;
+            const from = item.kind === 'message' ? senderAgent(item) : undefined;
             return item.kind === 'message' ? (
               <Node
                 key={item.key}
@@ -532,7 +556,7 @@ export function RunCard({
                   <span className={cn('text-basis', from ? 'font-mono' : 'font-medium')}>
                     {from ?? 'User'}
                   </span>
-                  <span className="text-muted truncate text-xs">{from ? 'Reply' : item.from}</span>
+                  {!from && <span className="text-muted truncate text-xs">{item.from}</span>}
                 </div>
                 <button
                   type="button"

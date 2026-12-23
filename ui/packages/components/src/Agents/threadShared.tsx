@@ -74,6 +74,11 @@ export function ago(at: number, now = Date.now()): string {
   return `${Math.floor(seconds / 86_400)}d ago`;
 }
 
+// A started agent's thread key runs to 100 characters: keep who and which run.
+export function shortThreadKey(key: string): string {
+  return key.length > 56 ? `${key.slice(0, 34)}…${key.slice(-14)}` : key;
+}
+
 // The keys the details panel resolves; `index` is the attempt's place in the list.
 export const attemptKey = (call: ThreadToolCall, index: number) => `${call.key}:attempt:${index}`;
 

@@ -1,4 +1,5 @@
 import { ThreadView } from '@inngest/components/Agents/ThreadView';
+import { shortThreadKey } from '@inngest/components/Agents/threadShared';
 import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
@@ -19,7 +20,7 @@ function ThreadPage() {
       <Header
         breadcrumb={[
           { text: 'Threads', href: pathCreator.threads() },
-          { text: key },
+          { text: shortThreadKey(key) },
         ]}
         loading={isPending}
       />
@@ -32,6 +33,7 @@ function ThreadPage() {
               key={key}
               thread={data}
               getRunHref={(runID) => pathCreator.runPopout({ runID })}
+              getThreadHref={(thread) => pathCreator.thread({ thread })}
             />
           ) : isPending ? null : (
             <p className="text-muted p-6 text-sm">

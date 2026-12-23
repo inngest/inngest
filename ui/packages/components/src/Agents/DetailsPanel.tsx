@@ -94,6 +94,7 @@ type Hrefs = {
   getRunHref: (runId: string) => string;
   getAgentHref: (functionSlug: string) => string;
   getEventHref: (eventId: string) => string;
+  getThreadHref: (threadKey: string) => string;
 };
 
 function ThreadDetails({ thread, getAgentHref }: { thread: Thread } & Hrefs) {
@@ -359,6 +360,14 @@ function AgentCallDetails({
           <span className="whitespace-pre-wrap">{back}</span>
         </Pair>
       )}
+      {child && child.threadKey !== thread.key && (
+        <Link
+          to={hrefs.getThreadHref(child.threadKey) as never}
+          className={cn('self-start text-sm no-underline', linkClass)}
+        >
+          Open nested thread
+        </Link>
+      )}
     </>
   );
 }
@@ -548,6 +557,7 @@ export function Details({
   getRunHref,
   getAgentHref = (slug) => `/agents/${encodeURIComponent(slug)}`,
   getEventHref = (id) => `/event?eventID=${encodeURIComponent(id)}`,
+  getThreadHref = (key) => `/threads/${encodeURIComponent(key)}`,
 }: {
   item?: ThreadItem & Extra;
   thread: Thread;
@@ -556,10 +566,11 @@ export function Details({
   getRunHref: (runId: string) => string;
   getAgentHref?: (functionSlug: string) => string;
   getEventHref?: (eventId: string) => string;
+  getThreadHref?: (threadKey: string) => string;
   onClose?: () => void;
 }) {
   const [wrap, setWrap] = useState(false);
-  const hrefs = { getRunHref, getAgentHref, getEventHref };
+  const hrefs = { getRunHref, getAgentHref, getEventHref, getThreadHref };
   const tabs = item ? codeTabs(item) : [];
   return (
     <>
