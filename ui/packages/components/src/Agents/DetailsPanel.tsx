@@ -7,7 +7,16 @@ import { AgentIcon } from './AgentIcon';
 import { CodeArea, type CodeTab } from './DetailsCode';
 import { messageText } from './buildThread';
 import { duration, focusRing, hairline, linkClass } from './primitives';
-import { StatusLabel, ago, runWorkMs, sender, shortId, splitError, turnsOf } from './threadShared';
+import {
+  StatusLabel,
+  ago,
+  replyText,
+  runWorkMs,
+  sender,
+  shortId,
+  splitError,
+  turnsOf,
+} from './threadShared';
 import type { Thread, ThreadItem, ThreadRun, ThreadToolCall, ThreadTurn } from './threadTypes';
 
 // A retry of a tool call, or a turn's parallel calls taken together. Both are
@@ -327,7 +336,7 @@ function returned(thread: Thread, call: ThreadToolCall, children: ThreadRun[]): 
     for (const item of run.items) {
       if (item.kind !== 'message') continue;
       const from = record(record(record(item.raw).data).from);
-      if ((from.key ?? from.thread) === last.threadKey) return item.text;
+      if ((from.key ?? from.thread) === last.threadKey) return replyText(item);
     }
   }
   return [...turnsOf(last)].reverse().find((turn) => turn.text)?.text ?? '';
