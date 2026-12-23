@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
+import { AgentMap } from './AgentMap';
 import { EmptyMatches, GapRow, RunCard, type Reachable } from './Conversation';
 import { Details, findItem } from './DetailsPanel';
 import { Timeline } from './Timeline';
+import type { MapTool } from './agentMapTypes';
 import { runChain, type TimelineView } from './buildThread';
 import {
   Button,
@@ -16,6 +18,7 @@ import {
   linkClass,
 } from './primitives';
 import { rangeOf, scopeOf } from './scope';
+import { hasAgentMap, threadAgentMap } from './threadAgentMap';
 import {
   StatusLabel,
   errorSummary,
@@ -259,6 +262,46 @@ export function ThreadView({
     ]);
     return new Set(keys ? all.filter((key) => keys.has(key)) : all);
   }, [thread, filters]);
+  // Left out altogether only for a thread that never used a helper or a tool.
+  const mapped = useMemo(() => hasAgentMap(threadAgentMap(thread)), [thread]);
+  const agentMap = useMemo(
+    () =>
+      threadAgentMap(
+        thread,
+        matching,
+        filters.agent,
+        getAgentHref ?? ((slug) => `/agents/${encodeURIComponent(slug)}`)
+      ),
+    [thread, matching, filters.agent, getAgentHref]
+  );
+  // Like `reveal`, but for the rows as they are while zoomed too.
+  const show = (key: string) => {
+    const path = pathTo(thread, key);
+    if (!path) return;
+    if (!scope) return reveal(key);
+    const rows = Object.fromEntries(path.open.map((row) => [row, true]));
+    setZoomed({ id: scope.id, rows: { ...zoomedRows, [path.runId]: true, ...rows } });
+  };
+  // Picks a tool's calls one after another, the failed ones first, then none.
+  const pickTool = ({ keys = [] }: MapTool) => {
+    const next = keys[keys.indexOf(selected?.replace(/:attempt:\d+$/, '') ?? '') + 1];
+    if (next) {
+      if (!panelOpen) holdPlace('agent-map');
+      show(next);
+      setPanelOpen(true);
+    }
+    setSelected(next);
+  };
+  const filterTool = ({ name, keys = [] }: MapTool) =>
+    filters.tool === name
+      ? { label: 'Show all tools', run: () => set({ tool: '' }) }
+      : {
+          label: 'Show calls',
+          run: () => {
+            set({ tool: name });
+            if (keys[0]) show(keys[0]);
+          },
+        };
   const shownRun = trail?.run.id ?? (view.mode === 'item' ? view.item.id : '');
   // Zooms out until all of `items` is on screen too.
   const reach = (items: Reachable[]) => {
@@ -389,6 +432,15 @@ export function ThreadView({
             />
           </FilterBar>
           <Timeline thread={thread} selected={selected} timeline={timeline} matching={passing} />
+          {mapped && (
+            <AgentMap
+              id="agent-map"
+              data={agentMap}
+              selected={selected}
+              onPickTool={pickTool}
+              toolAction={filterTool}
+            />
+          )}
           <Panel
             title={
               <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
