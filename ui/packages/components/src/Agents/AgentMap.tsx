@@ -18,9 +18,11 @@ import { historyKey } from './threadShared';
 
 export type { AgentMapData, MapAgent, MapHelper, MapTool } from './agentMapTypes';
 
-// The design's 900px canvas, and the narrowest it is squeezed to.
+// The design's 900px canvas. Under `columns` there is no room for a side each,
+// so everything hangs below the agent instead.
 const widest = 900;
-const narrowest = 440;
+const columns = 560;
+const narrowest = 300;
 const top = 30;
 const toolPitch = 50;
 const helperPitch = 66;
@@ -68,7 +70,18 @@ type Tile = {
   hot: boolean;
   node?: string;
   tool?: MapTool;
+  label: LabelPlace;
 };
+
+type LabelPlace = {
+  left: number;
+  top: number;
+  transform: string;
+  maxWidth: number;
+  align: 'items-start' | 'items-center' | 'items-end';
+};
+
+type Heading = { text: string; left: number; top: number; end: boolean };
 
 type Edge = { key: string; tile: string; d: string; width: number; kind: 'line' | 'hot' | 'more' };
 
@@ -86,6 +99,17 @@ function elbow(x1: number, y1: number, x2: number, y2: number, mx: number): stri
   }Q${mx} ${y2} ${mx + side * r} ${y2}L${x2} ${y2}`;
 }
 
+// A line down from the agent and across to what hangs below it, with the same
+// commands as `elbow` so that one can turn into the other.
+function drop(x1: number, y1: number, x2: number, y2: number): string {
+  const r = 12;
+  return `M${x1} ${y1}L${x1} ${y2 - r}Q${x1} ${y2} ${
+    x1 + r
+  } ${y2}L${x2} ${y2}Q${x2} ${y2} ${x2} ${y2}L${x2} ${y2}`;
+}
+
+const counted = (count: number, what: string) => `${count} ${count === 1 ? what : `${what}S`}`;
+
 function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: number, open: boolean) {
   const tools = [...agent.tools].sort((a, b) => b.calls - a.calls);
   const folded = tools.length > cap + 1 && !open;
@@ -93,20 +117,93 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
   const hidden = tools.slice(shown.length);
   const rows = shown.length + (folded ? 1 : 0);
   const helpers = agent.helpers;
-  const tall = Math.max(rows * toolPitch, helpers.length * helperPitch, 200);
-  const cy = top + tall / 2 - 14;
-  const height = top + tall + (open && tools.length > cap + 1 ? 40 : 0);
+  const unfolded = open && tools.length > cap + 1;
+  const tree = width < columns;
+  const headings: Heading[] = [];
 
+  // Where everything goes.
+  let cx: number;
+  let cy: number;
+  let height: number;
+  let helperX: number;
+  let toolX: number;
+  let helperY: (i: number) => number;
+  let toolY: (i: number) => number;
   // How far each column stands from the agent; less when there is less room.
   const side = Math.min(188, Math.max(116, width / 2 - 214));
-  // With one column only, the pair of them is centred rather than the agent.
-  const lopsided = Math.sign(helpers.length) - Math.sign(tools.length);
-  const cx = width / 2 + (lopsided * side) / 2;
-  const bend = 32 + (side - 50) * 0.4855;
-  const helperX = cx - side;
-  const toolX = cx + side;
-  const toolY = (i: number) => cy + (i - (rows - 1) / 2) * toolPitch;
-  const helperY = (i: number) => cy + (i - (helpers.length - 1) / 2) * helperPitch;
+  if (tree) {
+    cx = 52;
+    cy = 34;
+    helperX = toolX = 116;
+    let below = cy + 46;
+    const group = (count: number, pitch: number, what: string) => {
+      if (count)
+        headings.push({
+          text: counted(what === 'TOOL' ? tools.length : count, what),
+          left: helperX - 18,
+          top: below,
+          end: false,
+        });
+      const first = below + 24 + pitch / 2;
+      if (count) below = first + (count - 0.5) * pitch + 12;
+      return (i: number) => first + i * pitch;
+    };
+    helperY = group(helpers.length, 56, 'HELPER');
+    toolY = group(rows, 46, 'TOOL');
+    height = below + (unfolded ? 32 : 0);
+  } else {
+    const tall = Math.max(rows * toolPitch, helpers.length * helperPitch, 200);
+    cy = top + tall / 2 - 14;
+    height = top + tall + (unfolded ? 40 : 0);
+    // With one column only, the pair of them is centred rather than the agent.
+    const lopsided = Math.sign(helpers.length) - Math.sign(tools.length);
+    cx = width / 2 + (lopsided * side) / 2;
+    helperX = cx - side;
+    toolX = cx + side;
+    toolY = (i) => cy + (i - (rows - 1) / 2) * toolPitch;
+    helperY = (i) => cy + (i - (helpers.length - 1) / 2) * helperPitch;
+    if (helpers.length) {
+      headings.push({
+        text: counted(helpers.length, 'HELPER'),
+        left: helperX - 36,
+        top: 0,
+        end: true,
+      });
+    }
+    if (tools.length) {
+      headings.push({ text: counted(tools.length, 'TOOL'), left: toolX + 32, top: 0, end: false });
+    }
+  }
+
+  const after = (x: number, y: number): LabelPlace => ({
+    left: x,
+    top: y,
+    transform: 'translateY(-50%)',
+    maxWidth: width - x - 4,
+    align: 'items-start',
+  });
+  const labels = {
+    centre: tree
+      ? after(cx + 46, cy)
+      : {
+          left: cx,
+          top: cy + 40,
+          transform: 'translateX(-50%)',
+          maxWidth: side * 2 - 64,
+          align: 'items-center' as const,
+        },
+    helper: (y: number) =>
+      tree
+        ? after(helperX + 34, y)
+        : {
+            left: helperX - 36,
+            top: y,
+            transform: 'translate(-100%, -50%)',
+            maxWidth: helperX - 36,
+            align: 'items-end' as const,
+          },
+    tool: (y: number) => after(toolX + (tree ? 34 : 32), y),
+  };
 
   const hot = (calls: number, failed: number) => calls > 0 && failed / calls >= hotRate;
   const most = Math.max(1, ...shown.map((t) => t.calls), ...helpers.map((h) => h.calls));
@@ -124,6 +221,7 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
       running: agent.running,
       hot: false,
       node: centre,
+      label: labels.centre,
     },
     ...helpers.map(
       (helper, i): Tile => ({
@@ -135,6 +233,7 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
         y: helperY(i),
         hot: hot(helper.calls, helper.failed),
         node: helper.id,
+        label: labels.helper(helperY(i)),
       })
     ),
     ...shown.map(
@@ -146,29 +245,40 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
         y: toolY(i),
         hot: hot(tool.calls, tool.failed),
         tool,
+        label: labels.tool(toolY(i)),
       })
     ),
   ];
+  const moreY = rows ? toolY(rows - 1) : cy;
   if (folded) {
     tiles.push({
       key: 'more',
       role: 'more',
       name: `${hidden.length} more tools`,
       x: toolX,
-      y: toolY(rows - 1),
+      y: moreY,
       calls: hidden.length,
       failed: hidden.reduce((sum, t) => sum + t.failed, 0),
       running: 0,
       hot: false,
+      label: labels.tool(moreY),
     });
   }
 
+  const bend = 32 + (side - 50) * 0.4855;
+  // Where a line meets a tile.
+  const meets = (tile: Tile) =>
+    tree || tile.x > cx ? tile.x - sizes[tile.role] / 2 : tile.x + sizes[tile.role] / 2;
+  const route = (tile: Tile) => {
+    if (tree) return drop(cx, cy + 32, meets(tile), tile.y);
+    const direction = Math.sign(tile.x - cx);
+    return elbow(cx + direction * 32, cy, meets(tile), tile.y, cx + direction * bend);
+  };
+  const hotFrom = (tile: Tile) => (tree ? cx + 14 : cx + Math.sign(tile.x - cx) * (bend + 14));
   // Thinner lines first, so that the heavier ones lie on top.
   const byWeight = (a: Tile, b: Tile) => a.calls - b.calls;
-  const lines = (role: Tile['role'], direction: 1 | -1, edge: number): Edge[] => {
+  const lines = (role: Tile['role']): Edge[] => {
     const own = tiles.filter((tile) => tile.role === role);
-    const end = (tile: Tile) => tile.x - direction * edge;
-    const mx = cx + direction * bend;
     return [
       ...[...own].sort(byWeight).map(
         (tile): Edge => ({
@@ -176,7 +286,7 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
           tile: tile.key,
           kind: 'line',
           width: weight(tile.calls),
-          d: elbow(cx + direction * 32, cy, end(tile), tile.y, mx),
+          d: route(tile),
         })
       ),
       ...own
@@ -187,38 +297,30 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
             tile: tile.key,
             kind: 'hot',
             width: weight(tile.calls),
-            d: `M${mx + direction * 14} ${tile.y}L${end(tile)} ${tile.y}`,
+            d: `M${hotFrom(tile)} ${tile.y}L${meets(tile)} ${tile.y}`,
           })
         ),
     ];
   };
+  const more = tiles.find((tile) => tile.role === 'more');
   const edges: Edge[] = [
-    ...(folded
-      ? [
-          {
-            key: 'more',
-            tile: 'more',
-            kind: 'more' as const,
-            width: 1,
-            d: elbow(cx + 32, cy, toolX - 18, toolY(rows - 1), cx + bend),
-          },
-        ]
+    ...(more
+      ? [{ key: 'more', tile: 'more', kind: 'more' as const, width: 1, d: route(more) }]
       : []),
-    ...lines('tool', 1, 18),
-    ...lines('helper', -1, 22),
+    ...lines('tool'),
+    ...lines('helper'),
   ];
 
   return {
     tiles,
     edges,
     height,
-    cy,
-    cx,
-    side,
+    headings,
+    linkLeft: toolX + (tree ? 34 : 32),
     toolCount: tools.length,
     hidden,
     folded,
-    moreY: rows ? toolY(rows - 1) : cy,
+    moreY,
   };
 }
 
@@ -375,7 +477,9 @@ export function AgentMap({
 
   // Lines fade out, and are drawn again once the tiles are nearly there.
   const shape = layout
-    ? `${centre} ${view.expanded} ${layout.tiles.map((t) => `${t.key}@${t.y}`).join(' ')}`
+    ? `${centre} ${view.expanded} ${layout.tiles.map((t) => `${t.key}@${t.y}`).join(' ')} ${Number(
+        width && width < columns
+      )}`
     : '';
   const [drawn, setDrawn] = useState('');
   const swapping = !still && drawn !== shape;
@@ -610,32 +714,7 @@ export function AgentMap({
 
   const label = (tile: Tile) => {
     if (!layout || !width || tile.role === 'more' || !agent) return null;
-    const { cx, side } = layout;
-    const place =
-      tile.role === 'centre'
-        ? {
-            left: cx,
-            top: tile.y + 40,
-            transform: 'translateX(-50%)',
-            maxWidth: side * 2 - 64,
-            align: 'items-center',
-          }
-        : tile.role === 'helper'
-        ? {
-            left: cx - side - 36,
-            top: tile.y,
-            transform: 'translate(-100%, -50%)',
-            maxWidth: cx - side - 36,
-            align: 'items-end',
-          }
-        : {
-            left: cx + side + 32,
-            top: tile.y,
-            transform: 'translateY(-50%)',
-            maxWidth: width - cx - side - 36,
-            align: 'items-start',
-          };
-    const { align, ...style } = place;
+    const { align, ...style } = tile.label;
     return (
       <div
         // A new one for each view, so that it fades in where it now belongs.
@@ -663,15 +742,6 @@ export function AgentMap({
       </div>
     );
   };
-
-  const heading = (text: string, left: number, end: boolean) => (
-    <div
-      className="text-muted absolute top-0 whitespace-nowrap text-[11px] font-semibold leading-4 tracking-[.04em]"
-      style={{ left, transform: end ? 'translateX(-100%)' : undefined }}
-    >
-      {text}
-    </div>
-  );
 
   return (
     <Panel
@@ -760,19 +830,20 @@ export function AgentMap({
                   );
                 })}
               </svg>
-              {agent &&
-                agent.helpers.length > 0 &&
-                heading(
-                  `${agent.helpers.length} ${agent.helpers.length === 1 ? 'HELPER' : 'HELPERS'}`,
-                  layout.cx - layout.side - 36,
-                  true
-                )}
-              {layout.toolCount > 0 &&
-                heading(
-                  `${layout.toolCount} ${layout.toolCount === 1 ? 'TOOL' : 'TOOLS'}`,
-                  layout.cx + layout.side + 32,
-                  false
-                )}
+              {layout.headings.map((heading) => (
+                <div
+                  key={heading.text.replace(/[0-9]+ (\w+?)S?$/, '$1')}
+                  className="text-muted absolute whitespace-nowrap text-[11px] font-semibold leading-4 tracking-[.04em]"
+                  style={{
+                    left: heading.left,
+                    top: heading.top,
+                    transform: heading.end ? 'translateX(-100%)' : undefined,
+                    transition: transition(moving),
+                  }}
+                >
+                  {heading.text}
+                </div>
+              ))}
               {/* One list, so that a tile that is leaving stays the same element. */}
               {[...layout.tiles, ...gone].map((tile) => {
                 const left = gone.includes(tile);
@@ -793,7 +864,7 @@ export function AgentMap({
                   ref={fadeLabel}
                   className={cn('text-link absolute rounded text-sm font-medium', focusRing)}
                   style={{
-                    left: layout.cx + layout.side + 32,
+                    left: layout.linkLeft,
                     top: layout.moreY,
                     transform: 'translateY(-50%)',
                   }}
@@ -815,8 +886,8 @@ export function AgentMap({
                   type="button"
                   className={cn('text-link absolute rounded text-sm font-medium', focusRing)}
                   style={{
-                    left: layout.cx + layout.side + 32,
-                    top: layout.moreY + 42,
+                    left: layout.linkLeft,
+                    top: layout.moreY + (width && width < columns ? 36 : 42),
                     transform: 'translateY(-50%)',
                     transition: transition(moving),
                   }}

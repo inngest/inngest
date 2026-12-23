@@ -194,6 +194,8 @@ export function ThreadView({
     anchor.current = undefined;
     if (!held || !scroller.current) return;
     scroller.current.scrollTop += held.element.getBoundingClientRect().top - held.top;
+    // Or the slack below puts it back.
+    scrollTop.current = scroller.current.scrollTop;
   }, [panelOpen]);
 
   // Selecting opens the panel; clicking the selected item again deselects it.
@@ -234,16 +236,26 @@ export function ThreadView({
   // and gives that up as it is scrolled back.
   const page = useRef<HTMLDivElement>(null);
   const slack = useRef<HTMLDivElement>(null);
+  const pageHeight = useRef(0);
   const takeUpSlack = () => {
     if (!scroller.current || !page.current || !slack.current) return;
     const spare = scrollTop.current + scroller.current.clientHeight - page.current.offsetHeight;
     slack.current.style.height = `${Math.max(spare, 0)}px`;
+    pageHeight.current = page.current.offsetHeight;
   };
-  useLayoutEffect(() => {
+  const holdScroll = () => {
     const at = scrollTop.current;
     takeUpSlack();
     if (scroller.current && scroller.current.scrollTop !== at) scroller.current.scrollTop = at;
-  });
+  };
+  useLayoutEffect(holdScroll);
+  // The map's height eases into place after the page has been drawn.
+  useEffect(() => {
+    if (!page.current) return;
+    const observer = new ResizeObserver(holdScroll);
+    observer.observe(page.current);
+    return () => observer.disconnect();
+  }, []);
 
   const matching = useMemo(
     () => matchingKeys(thread, filters, scope?.keys),
@@ -345,6 +357,9 @@ export function ThreadView({
       <div
         ref={scroller}
         onScroll={(event) => {
+          // Shorter since last seen: the browser moved it, not the reader.
+          const shrunk = (page.current?.offsetHeight ?? 0) < pageHeight.current;
+          if (shrunk && event.currentTarget.scrollTop < scrollTop.current) return holdScroll();
           scrollTop.current = event.currentTarget.scrollTop;
           const view = entry ? views.get(entry) : undefined;
           if (view) view.scrollTop = scrollTop.current;
