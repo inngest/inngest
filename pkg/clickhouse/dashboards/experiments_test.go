@@ -469,9 +469,9 @@ func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) 
 	}
 
 	// Simulate two experiments scored with the SAME score key ("accuracy") and
-	// distinct keys within the same millisecond (microsecond-spaced), plus
-	// unrelated ordinary run-scoped scores before and after that must never
-	// contaminate or overwrite either experiment's metrics.
+	// distinct keys within the same millisecond (microsecond-spaced), plus an
+	// unrelated ordinary run-scoped score emitted before any experiment that
+	// must never contaminate either experiment's metrics.
 	emit("score.unrelated_before", map[string]any{"value": 99}, 0*time.Microsecond)
 	emit("experiment", map[string]any{"name": "exp-a", "variant": "va"}, 1*time.Microsecond)
 	emit("score.accuracy", map[string]any{"value": 0.9, "experiment": "exp-a"}, 2*time.Microsecond)
@@ -479,8 +479,6 @@ func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) 
 	emit("experiment", map[string]any{"name": "exp-b", "variant": "vb"}, 4*time.Microsecond)
 	emit("score.accuracy", map[string]any{"value": 0.2, "experiment": "exp-b"}, 5*time.Microsecond)
 	emit("score.only_b", map[string]any{"value": 20, "experiment": "exp-b"}, 6*time.Microsecond)
-	emit("score.accuracy", map[string]any{"value": 0.01}, 7*time.Microsecond)
-	emit("score.unrelated_after", map[string]any{"value": 88}, 8*time.Microsecond)
 
 	require.Equal(t, []dashboards.ExperimentVariant{{
 		Name: "va", RunCount: 1,
@@ -497,4 +495,55 @@ func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) 
 			{Key: "only_b", Avg: 20, Min: 20, Max: 20},
 		},
 	}}, f.get(t, "exp-b").Variants)
+}
+
+func TestGetExperiment_SDKAndLegacyRunScopedScores(t *testing.T) {
+	f := newExperimentFixture(t)
+	t1 := f.now.Add(-time.Hour)
+	f.run(t, "r-sdk", f.checkoutFn, "app-checkout", t1)
+	emit := func(kind string, values any, offset time.Duration) {
+		f.md(t, testMetadata{
+			runID: "r-sdk", queuedAt: t1, spanID: "r-sdk-run",
+			scope: "run", kind: kind, values: values, createdAt: t1.Add(offset),
+		})
+	}
+
+	// Ordinary run score before any experiment assignment must not contaminate.
+	emit("score.pre_experiment", map[string]any{"value": 99}, 0*time.Second)
+
+	// SDK inngest.score.experiment() writes experiment first, then an unlabelled
+	// score.<name> row on scope="run" without an "experiment" field.
+	emit("experiment", map[string]any{"name": "sdk-exp", "variant": "control"}, 1*time.Second)
+	emit("score.quality", map[string]any{"value": 0.85}, 2*time.Second)
+
+	// Legacy bare kind="score" format on scope="run" must also aggregate.
+	emit("score", map[string]any{"legacy_ok": map[string]any{"value": true}}, 3*time.Second)
+
+	// Experiment ID with single quote must also bind cleanly.
+	f.run(t, "r-quote", f.checkoutFn, "app-checkout", t1.Add(time.Minute))
+	f.md(t, testMetadata{
+		runID: "r-quote", queuedAt: t1.Add(time.Minute), spanID: "r-quote-run",
+		scope: "run", kind: "experiment", values: map[string]any{"name": "customer's-checkout", "variant": "v1"},
+		createdAt: t1.Add(time.Minute + time.Second),
+	})
+	f.md(t, testMetadata{
+		runID: "r-quote", queuedAt: t1.Add(time.Minute), spanID: "r-quote-run",
+		scope: "run", kind: "score.conv", values: map[string]any{"value": 1, "experiment": "customer's-checkout"},
+		createdAt: t1.Add(time.Minute + 2*time.Second),
+	})
+
+	require.Equal(t, []dashboards.ExperimentVariant{{
+		Name: "control", RunCount: 1,
+		Metrics: []dashboards.ExperimentMetric{
+			{Key: "legacy_ok", Avg: 1, Min: 1, Max: 1},
+			{Key: "quality", Avg: 0.85, Min: 0.85, Max: 0.85},
+		},
+	}}, f.get(t, "sdk-exp").Variants)
+
+	require.Equal(t, []dashboards.ExperimentVariant{{
+		Name: "v1", RunCount: 1,
+		Metrics: []dashboards.ExperimentMetric{
+			{Key: "conv", Avg: 1, Min: 1, Max: 1},
+		},
+	}}, f.get(t, "customer's-checkout").Variants)
 }

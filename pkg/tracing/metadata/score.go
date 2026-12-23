@@ -65,10 +65,7 @@ func validateScoreKindValues(name string, values Values) error {
 			continue
 		case "experiment":
 			var exp string
-			if err := json.Unmarshal(v, &exp); err != nil || strings.TrimSpace(exp) == "" {
-				return fmt.Errorf("invalid score value: %w", ErrScoreValueInvalid)
-			}
-			if err := validateScoreName(exp); err != nil {
+			if err := json.Unmarshal(v, &exp); err != nil || strings.TrimSpace(exp) == "" || len(exp) > MaxScoreNameByteLength {
 				return fmt.Errorf("invalid score value: %w", ErrScoreValueInvalid)
 			}
 		default:

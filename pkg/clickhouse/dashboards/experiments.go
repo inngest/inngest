@@ -240,17 +240,21 @@ attributed_emissions AS (
   WHERE sc.kind != 'experiment'
     AND (
       JSONExtractString(sc.raw, 'experiment') = ?
-      OR (
-        JSONExtractString(sc.raw, 'experiment') = ''
-        AND sc.scope != 'run'
-      )
+      OR JSONExtractString(sc.raw, 'experiment') = ''
     )
-  GROUP BY sc.run_id, sc.span_id, sc.kind, sc.created_at, sc.raw
+  GROUP BY sc.run_id, sc.span_id, sc.scope, sc.kind, sc.created_at, sc.raw
   HAVING JSONExtractString(sc.raw, 'experiment') = ?
-    OR coalesce(
-      nullIf(argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at), ''),
-      argMin(e.name, (e.created_at, e.raw))
-    ) = ?
+    OR (
+      JSONExtractString(sc.raw, 'experiment') = ''
+      AND if(
+        sc.scope = 'run',
+        argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at),
+        coalesce(
+          nullIf(argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at), ''),
+          argMin(e.name, (e.created_at, e.raw))
+        )
+      ) = ?
+    )
 ),
 latest_scores AS (
   SELECT run_id, span_id, kind, created_at, raw

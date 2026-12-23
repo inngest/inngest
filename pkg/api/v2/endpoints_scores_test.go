@@ -110,6 +110,29 @@ func TestCreateScore(t *testing.T) {
 		require.Equal(t, "baseline", resp.Data[0].Experiment.Variant)
 	})
 
+	t.Run("accepts experiment ID with single quote", func(t *testing.T) {
+		provider := &fakeScoreProvider{}
+		service := NewService(ServiceOptions{Scores: provider})
+
+		resp, err := service.CreateScore(context.Background(), &apiv2.CreateScoreRequest{
+			RunId: runID.String(),
+			Scores: []*apiv2.CreateScoreInput{
+				{
+					Name:  "accuracy",
+					Value: structpb.NewNumberValue(0.91),
+					Experiment: &apiv2.ScoreExperiment{
+						Id:      "customer's-checkout",
+						Variant: "v1",
+					},
+				},
+			},
+		})
+
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, "customer's-checkout", resp.Data[0].Experiment.Id)
+	})
+
 	t.Run("records multiple step scores", func(t *testing.T) {
 		provider := &fakeScoreProvider{}
 		service := NewService(ServiceOptions{Scores: provider})
