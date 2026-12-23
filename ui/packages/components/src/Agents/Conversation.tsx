@@ -1,16 +1,26 @@
 import { useState } from 'react';
-import { StatusDot } from '@inngest/components/Status/StatusDot';
-import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
-import { Time } from '@inngest/components/Time';
+import { Link } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
-import { RiArrowDownSLine, RiArrowRightSLine } from '@remixicon/react';
 
-import { Field, IconBox, PanelCard, duration } from './primitives';
+import { AgentIcon } from './AgentIcon';
+import {
+  IconBox,
+  PanelCard,
+  StatusDot,
+  duration,
+  focusRing,
+  hairline,
+  linkClass,
+} from './primitives';
 import {
   ErrorText,
   StatusLabel,
+  ago,
+  attemptKey,
+  groupKey,
   runWorkMs,
   statusLabel,
+  stepsOf,
   summary,
   turnsOf,
   visibleItems,
@@ -18,290 +28,571 @@ import {
   type Matching,
   type Selection,
 } from './threadShared';
-import type { Thread, ThreadMessage, ThreadRun, ThreadToolCall } from './threadTypes';
+import type { ItemStatus, Thread, ThreadMessage, ThreadRun, ThreadToolCall } from './threadTypes';
+
+export type Rows = Selection & {
+  thread: Thread;
+  matching: Matching;
+  // Rows the reader has opened or closed; the rest follow their default.
+  openRows: Record<string, boolean>;
+  setOpenRow: (key: string, open: boolean) => void;
+  getThreadHref?: (threadKey: string) => string;
+};
+
+// The grey fill that bleeds 8px past a row, behind what it holds.
+const bleed =
+  "relative isolate before:pointer-events-none before:absolute before:-inset-x-2 before:inset-y-0 before:-z-10 before:rounded-md before:content-['']";
+
+const rowClass = (selected: boolean) =>
+  cn(
+    bleed,
+    'flex min-h-[36px] cursor-pointer items-center gap-2.5 py-1.5 text-sm',
+    selected ? 'before:bg-canvasSubtle' : 'hover:before:bg-canvasSubtle/60'
+  );
+
+const divider = cn('border-t', hairline);
+
+function Chevron({ open, label, onClick }: { open: boolean; label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-expanded={open}
+      onClick={(event) => {
+        event.stopPropagation();
+        onClick();
+      }}
+      className={cn(
+        'text-subtle grid h-4 w-4 shrink-0 place-items-center rounded hover:bg-[rgb(var(--color-border-subtle))]',
+        focusRing
+      )}
+    >
+      <AgentIcon
+        name="right"
+        className={cn(
+          'h-3 w-3 transition-transform duration-150 motion-reduce:transition-none',
+          open && 'rotate-90'
+        )}
+      />
+    </button>
+  );
+}
+
+// A row is open when something in it failed or is still going. It stays open
+// when what was going finishes, so nothing closes under the reader.
+function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false) {
+  const [wasRunning, setWasRunning] = useState(status === 'RUNNING');
+  if (status === 'RUNNING' && !wasRunning) setWasRunning(true);
+  const open =
+    rows.openRows[key] ??
+    (byDefault || wasRunning || status === 'FAILED' || rows.matching !== undefined);
+  return { open, toggle: () => rows.setOpenRow(key, !open) };
+}
+
+const nameWidth = (depth: number) => Math.max(150 - depth * 27, 69);
+
+function Row({
+  id,
+  rows,
+  status,
+  icon,
+  name,
+  nameDepth,
+  text,
+  ms,
+  open,
+  onToggle,
+  onClick,
+  link,
+  first,
+}: {
+  id: string;
+  rows: Rows;
+  status: ItemStatus;
+  icon: 'agent' | 'tool';
+  name: string;
+  // Unset for a group, whose name takes what it needs.
+  nameDepth?: number;
+  text: string;
+  ms: number;
+  open?: boolean;
+  onToggle?: () => void;
+  onClick: () => void;
+  link?: React.ReactNode;
+  first: boolean;
+}) {
+  const failed = status === 'FAILED';
+  return (
+    <div
+      id={id}
+      onClick={onClick}
+      className={cn(rowClass(rows.selected === id), !first && divider)}
+    >
+      <button
+        type="button"
+        aria-pressed={rows.selected === id}
+        className={cn('flex min-w-0 flex-1 items-center gap-2.5 rounded text-left', focusRing)}
+      >
+        <StatusDot status={status} />
+        <IconBox kind={icon} failed={failed} />
+        <span
+          title={name}
+          style={nameDepth === undefined ? undefined : { width: nameWidth(nameDepth) }}
+          className={cn(
+            'shrink-0 truncate',
+            nameDepth !== undefined && 'font-mono',
+            failed ? 'text-error' : 'text-basis'
+          )}
+        >
+          {name}
+        </span>
+        <span className="text-subtle min-w-0 flex-1 truncate">{text}</span>
+      </button>
+      {link}
+      <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">{duration(ms)}</span>
+      <span className="w-4 shrink-0">
+        {onToggle && (
+          <Chevron open={!!open} label={open ? 'Collapse' : 'Expand'} onClick={onToggle} />
+        )}
+      </span>
+    </div>
+  );
+}
+
+function Nest({ failed, children }: { failed: boolean; children: React.ReactNode }) {
+  return (
+    <div
+      className={cn(
+        'mb-1.5 ml-[11px] border-l-[1.5px] pl-4',
+        failed ? 'border-[#e5574d] dark:border-[#cb2a1d]' : hairline
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
+function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; rows: Rows }) {
+  return (
+    <div>
+      {call.attempts.map((attempt, index) => {
+        const key = attemptKey(call, index);
+        return (
+          <div
+            key={key}
+            id={key}
+            onClick={() => rows.onSelect(key)}
+            className={cn(rowClass(rows.selected === key), '!min-h-[32px] !py-1')}
+          >
+            <button
+              type="button"
+              aria-pressed={rows.selected === key}
+              className={cn(
+                'flex min-w-0 flex-1 items-center gap-2.5 rounded text-left',
+                focusRing
+              )}
+            >
+              <span className="w-2.5 shrink-0" />
+              <StatusDot status={attempt.status} className="mr-3.5" />
+              <span className="text-basis shrink-0 truncate" style={{ width: nameWidth(depth) }}>
+                Attempt {attempt.attempt + 1}
+              </span>
+              <span className="text-subtle min-w-0 flex-1 truncate">
+                {attempt.error ?? statusLabel[attempt.status]}
+              </span>
+            </button>
+            <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">
+              {duration(attempt.endedAt - attempt.startedAt)}
+            </span>
+            <span className="w-4 shrink-0" />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const childRuns = (thread: Thread, call: ThreadToolCall) =>
+  thread.runs.filter((run) => call.childRunIds.includes(run.id));
+
+// For a started agent, the time its runs spent working, as the timeline shows.
+function callMs(thread: Thread, call: ThreadToolCall): number {
+  const children = childRuns(thread, call);
+  return children.length > 0
+    ? children.reduce((total, run) => total + runWorkMs(run), 0)
+    : call.workMs;
+}
 
 function ToolRow({
   call,
-  thread,
-  matching,
-  selected,
-  onSelect,
-}: { call: ThreadToolCall; thread: Thread; matching: Matching } & Selection) {
-  const children = thread.runs.filter((run) => call.childRunIds.includes(run.id));
-  const expandable = children.length > 0 || call.attempts.length > 1;
-  const [open, setOpen] = useState(true);
-  const failed = call.status === 'FAILED';
-  // For a started agent, the time its runs spent working, as the timeline shows.
-  const workMs =
-    children.length > 0 ? children.reduce((total, run) => total + runWorkMs(run), 0) : call.workMs;
+  depth,
+  first,
+  rows,
+}: {
+  call: ThreadToolCall;
+  depth: number;
+  first: boolean;
+  rows: Rows;
+}) {
+  const children = childRuns(rows.thread, call);
+  const retried = call.attempts.length > 1;
+  const expandable = children.length > 0 || retried;
+  const { open, toggle } = useOpen(rows, call.key, call.status);
   const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
+  const nested = children.find((run) => run.threadKey !== rows.thread.key);
 
   return (
-    <div id={call.key} className="border-subtle border-t first:border-t-0">
-      <div
-        className={cn(
-          'hover:bg-canvasSubtle flex items-center gap-3 rounded px-2 py-1.5',
-          selected === call.key && 'bg-canvasSubtle'
-        )}
-      >
-        <button
-          type="button"
-          onClick={() => onSelect(call.key)}
-          className="flex min-w-0 flex-1 items-center gap-3 text-left"
-        >
-          <StatusDot status={call.status} size="small" />
-          <IconBox kind={call.agentAddress ? 'agent' : 'tool'} size="small" failed={failed} />
-          <span
-            className={cn(
-              'w-40 shrink-0 truncate font-mono text-sm',
-              failed ? 'text-error' : 'text-basis'
-            )}
-          >
-            {name}
-          </span>
-          <span className="text-subtle min-w-0 flex-1 truncate text-sm">{summary(call)}</span>
-          <span className="text-muted shrink-0 font-mono text-xs">{duration(workMs)}</span>
-        </button>
-        {expandable ? (
-          <button
-            type="button"
-            aria-label={open ? 'Collapse' : 'Expand'}
-            onClick={() => setOpen(!open)}
-            className="text-muted hover:text-basis"
-          >
-            {open ? (
-              <RiArrowDownSLine className="h-4 w-4" />
-            ) : (
-              <RiArrowRightSLine className="h-4 w-4" />
-            )}
-          </button>
-        ) : (
-          <span className="w-4" />
-        )}
-      </div>
-      {expandable && open && (
-        <div className={cn('mb-1 ml-3 border-l-2 pl-4', failed ? 'border-error' : 'border-subtle')}>
-          {call.attempts.length > 1 &&
-            call.attempts.map((attempt) => (
-              <div key={attempt.attempt} className="flex items-center gap-3 px-2 py-1">
-                <StatusDot status={attempt.status} size="small" />
-                <span className="text-basis w-40 shrink-0 text-sm">
-                  Attempt {attempt.attempt + 1}
-                </span>
-                <span className="text-subtle min-w-0 flex-1 truncate text-sm">
-                  {attempt.error ?? statusLabel[attempt.status]}
-                </span>
-                <span className="text-muted shrink-0 font-mono text-xs">
-                  {duration(attempt.endedAt - attempt.startedAt)}
-                </span>
-                <span className="w-4" />
-              </div>
-            ))}
+    <>
+      <Row
+        id={call.key}
+        rows={rows}
+        status={call.status}
+        icon={call.agentAddress ? 'agent' : 'tool'}
+        name={name}
+        nameDepth={depth}
+        text={summary(call)}
+        ms={callMs(rows.thread, call)}
+        open={open}
+        onToggle={expandable ? toggle : undefined}
+        onClick={() => rows.onSelect(call.key)}
+        first={first}
+        link={
+          open &&
+          nested &&
+          rows.getThreadHref && (
+            <Link
+              to={rows.getThreadHref(nested.threadKey)}
+              onClick={(event: React.MouseEvent) => event.stopPropagation()}
+              className={cn('shrink-0 whitespace-nowrap no-underline', linkClass)}
+            >
+              Open nested thread
+            </Link>
+          )
+        }
+      />
+      {expandable && open && children.length > 0 && (
+        <Nest failed={call.status === 'FAILED'}>
           {children.map((run) => (
-            <div key={run.key} id={run.key}>
-              {visibleTurns(run, matching).map((turn) => (
-                <div key={turn.key}>
-                  {turn.text && (
-                    <p className="text-basis whitespace-pre-wrap px-2 py-1.5 text-sm">
-                      {turn.text}
-                    </p>
-                  )}
-                  {turn.error && <ErrorText error={turn.error} className="px-2 py-1.5" />}
-                  {turn.toolCalls.map((nested) => (
-                    <ToolRow
-                      key={nested.key}
-                      call={nested}
-                      thread={thread}
-                      matching={matching}
-                      selected={selected}
-                      onSelect={onSelect}
-                    />
-                  ))}
-                </div>
-              ))}
-              {run.status === 'RUNNING' && <Working starting={run.queued} />}
-            </div>
+            <ChildRun key={run.key} run={run} depth={depth + 1} rows={rows} />
           ))}
-        </div>
+        </Nest>
       )}
+      {expandable && open && retried && <Attempts call={call} depth={depth} rows={rows} />}
+    </>
+  );
+}
+
+// An agent this one started: its steps, and what it said only when it took none.
+function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: Rows }) {
+  const turns = visibleTurns(run, rows.matching);
+  const calls = turns.flatMap((turn) => turn.toolCalls);
+  return (
+    <div id={run.key} className={cn('[&+&]:border-t', hairline)}>
+      <Steps turnKey={run.key} calls={calls} depth={depth} rows={rows} />
+      {turns.map((turn) =>
+        turn.error || (calls.length === 0 && turn.text) ? (
+          <div key={turn.key} className="py-1.5 text-sm">
+            {turn.error ? (
+              <ErrorText error={turn.error} />
+            ) : (
+              <p className="text-basis whitespace-pre-wrap">{turn.text}</p>
+            )}
+          </div>
+        ) : null
+      )}
+      {run.status === 'RUNNING' && <Working starting={run.queued} />}
+    </div>
+  );
+}
+
+function GroupRow({
+  id,
+  calls,
+  depth,
+  first,
+  rows,
+}: {
+  id: string;
+  calls: ThreadToolCall[];
+  depth: number;
+  first: boolean;
+  rows: Rows;
+}) {
+  const status: ItemStatus =
+    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) => calls.some((c) => c.status === s)) ??
+    'COMPLETED';
+  const { open, toggle } = useOpen(rows, id, status, true);
+  return (
+    <>
+      <Row
+        id={id}
+        rows={rows}
+        status={status}
+        icon="agent"
+        name={`Asked ${calls.length} agents`}
+        text=""
+        // They run side by side, so the longest is how long the turn waited.
+        ms={Math.max(...calls.map((call) => callMs(rows.thread, call)))}
+        open={open}
+        onToggle={toggle}
+        onClick={() => rows.onSelect(id)}
+        first={first}
+      />
+      {open && (
+        <Nest failed={status === 'FAILED'}>
+          {calls.map((call, index) => (
+            <ToolRow key={call.key} call={call} depth={depth + 1} first={!index} rows={rows} />
+          ))}
+        </Nest>
+      )}
+    </>
+  );
+}
+
+function Steps({
+  turnKey,
+  calls,
+  depth,
+  rows,
+}: {
+  turnKey: string;
+  calls: ThreadToolCall[];
+  depth: number;
+  rows: Rows;
+}) {
+  if (calls.length === 0) return null;
+  const steps = stepsOf(calls);
+  // No rule above a row that follows a list of attempts, as designed.
+  const afterAttempts = (index: number) => {
+    const before = steps[index - 1];
+    return (
+      before?.kind === 'call' &&
+      before.call.attempts.length > 1 &&
+      (rows.openRows[before.call.key] ??
+        (before.call.status === 'FAILED' || rows.matching !== undefined))
+    );
+  };
+  return (
+    <div className="flex flex-col">
+      {steps.map((step, index) => {
+        const first = index === 0 || afterAttempts(index);
+        return step.kind === 'call' ? (
+          <ToolRow key={step.call.key} call={step.call} depth={depth} first={first} rows={rows} />
+        ) : (
+          <GroupRow
+            key={groupKey(turnKey)}
+            id={groupKey(turnKey)}
+            calls={step.calls}
+            depth={depth}
+            first={first}
+            rows={rows}
+          />
+        );
+      })}
     </div>
   );
 }
 
 export function EmptyMatches({ onClear }: { onClear: () => void }) {
   return (
-    <div className="bg-canvasBase text-muted flex flex-col items-center gap-2 rounded-md py-10 text-sm">
+    <PanelCard className="text-muted flex flex-col items-center gap-2 py-10 text-sm">
       Nothing matches these filters.
-      <button type="button" onClick={onClear} className="text-link hover:underline">
+      <button type="button" onClick={onClear} className={linkClass}>
         Clear filters
       </button>
-    </div>
+    </PanelCard>
   );
 }
 
 function Working({ starting }: { starting: boolean }) {
   return (
-    <div className="flex items-center gap-3 px-2 py-1.5">
-      <StatusDot status="RUNNING" size="small" />
-      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>
-        {starting ? 'Starting...' : 'Running'}
-      </span>
+    <div className="text-link flex min-h-[36px] items-center gap-2.5 py-1.5 text-sm">
+      <StatusDot status="RUNNING" />
+      {starting ? 'Starting...' : 'Running'}
     </div>
   );
 }
 
-function Rail({
+// One entry on the run's rail: its tile, the line down to the next, and its body.
+function Node({
   icon,
   last,
+  selected,
   children,
 }: {
   icon: React.ReactNode;
   last: boolean;
+  selected: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex gap-3">
-      <div className="flex flex-col items-center">
+    <div
+      className={cn(
+        'relative isolate flex gap-3',
+        selected &&
+          "before:bg-canvasSubtle before:absolute before:-inset-x-2 before:-top-1.5 before:bottom-2.5 before:-z-10 before:rounded-md before:content-['']"
+      )}
+    >
+      <div className="flex w-7 shrink-0 flex-col items-center gap-1">
         {icon}
-        {!last && <span className="border-subtle mt-1 flex-1 border-l" />}
+        {!last && (
+          <span className="w-0.5 flex-1 rounded-[1px] bg-[rgb(var(--color-background-canvas-muted))]" />
+        )}
       </div>
-      <div className="min-w-0 flex-1 pb-5">{children}</div>
+      <div className="flex min-w-0 flex-1 flex-col gap-2 pb-5 pt-1 text-sm">{children}</div>
     </div>
   );
 }
 
 export function RunCard({
   run,
-  thread,
-  matching,
   collapsed,
   onToggle,
-  selected,
-  onSelect,
+  ...rows
 }: {
   run: ThreadRun;
-  thread: Thread;
-  matching: Matching;
   collapsed: boolean;
   onToggle: () => void;
-} & Selection) {
-  const items = visibleItems(run, matching);
+} & Rows) {
+  const { selected, onSelect } = rows;
+  const items = visibleItems(run, rows.matching);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
+  const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
+  const trailing = run.status === 'RUNNING' || runError;
 
   return (
     <PanelCard>
       <div
         id={run.key}
+        onClick={() => onSelect(run.key)}
         className={cn(
-          'flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3',
-          selected === run.key && 'bg-canvasSubtle'
+          'flex cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-2 py-3 pl-4 pr-5',
+          selected === run.key && 'bg-canvasSubtle',
+          !collapsed && cn('border-b', hairline)
         )}
       >
-        <button
-          type="button"
-          aria-label={collapsed ? 'Expand run' : 'Collapse run'}
+        <Chevron
+          open={!collapsed}
+          label={collapsed ? 'Expand run' : 'Collapse run'}
           onClick={onToggle}
-          className="text-muted hover:text-basis"
-        >
-          {collapsed ? (
-            <RiArrowRightSLine className="h-4 w-4" />
-          ) : (
-            <RiArrowDownSLine className="h-4 w-4" />
-          )}
-        </button>
+        />
         <button
           type="button"
-          onClick={() => onSelect(run.key)}
-          className="flex min-w-[12rem] flex-1 items-center gap-3 text-left"
+          aria-pressed={selected === run.key}
+          className={cn('flex min-w-0 items-center gap-2.5 rounded text-left', focusRing)}
         >
           <StatusLabel status={run.status} />
           <span className="text-basis truncate font-mono text-sm">{run.id}</span>
         </button>
-        <div className="flex shrink-0 items-start gap-8">
+        <div className="ml-auto flex gap-8">
           {first && (
-            <Field label="Triggered by">
-              <span className="font-mono">{first.from}</span>
-            </Field>
+            <Meta label="Triggered by" className="w-28">
+              <span className="font-mono" title={first.from}>
+                {first.from}
+              </span>
+            </Meta>
           )}
-          <Field label="Started">
-            <Time value={new Date(run.startedAt)} format="relative" copyable={false} />
-          </Field>
-          <Field label="Turns">{turnsOf(run).length}</Field>
-          <Field label="Duration">
+          <Meta label="Started" className="w-[60px]">
+            <time
+              suppressHydrationWarning
+              dateTime={new Date(run.startedAt).toISOString()}
+              title={new Date(run.startedAt).toLocaleString()}
+            >
+              {ago(run.startedAt)}
+            </time>
+          </Meta>
+          <Meta label="Turns" className="w-9">
+            {turnsOf(run).length}
+          </Meta>
+          <Meta label="Duration" className="w-[60px]">
             <span className="font-mono">{duration(run.endedAt - run.startedAt)}</span>
-          </Field>
+          </Meta>
         </div>
       </div>
       {!collapsed && (
-        <div className="border-subtle border-t px-4 pt-5">
+        <div className="px-4 pt-4">
           {items.map((item, index) => {
-            const last = index === items.length - 1 && !run.error && run.status !== 'RUNNING';
+            const last = index === items.length - 1 && !trailing;
             return item.kind === 'message' ? (
-              <Rail key={item.key} last={last} icon={<IconBox kind="user" />}>
-                <div id={item.key} className="text-muted flex h-6 items-center font-mono text-xs">
-                  {item.from}
+              <Node
+                key={item.key}
+                last={last}
+                selected={selected === item.key}
+                icon={<IconBox kind="user" size="medium" />}
+              >
+                <div id={item.key} className="flex items-baseline gap-2">
+                  <span className="text-basis font-medium">User</span>
+                  <span className="text-muted truncate text-xs">{item.from}</span>
                 </div>
                 <button
                   type="button"
+                  aria-pressed={selected === item.key}
                   onClick={() => onSelect(item.key)}
                   className={cn(
-                    'bg-canvasSubtle hover:bg-canvasMuted text-basis mt-1 max-w-full whitespace-pre-wrap rounded-md px-3 py-2 text-left text-sm',
-                    selected === item.key && 'bg-canvasMuted'
+                    'text-basis max-w-full self-start whitespace-pre-wrap break-words rounded-lg px-3 py-2 text-left',
+                    selected === item.key
+                      ? 'bg-[rgb(var(--color-background-canvas-muted))]'
+                      : 'bg-canvasSubtle',
+                    focusRing
                   )}
                 >
                   {item.text}
                 </button>
-              </Rail>
+              </Node>
             ) : (
-              <Rail key={item.key} last={last} icon={<IconBox kind="agent" filled />}>
+              <Node
+                key={item.key}
+                last={last}
+                selected={selected === item.key}
+                icon={<IconBox kind="agent" size="medium" filled />}
+              >
                 <button
                   type="button"
                   id={item.key}
+                  aria-pressed={selected === item.key}
                   onClick={() => onSelect(item.key)}
                   className={cn(
-                    'hover:bg-canvasSubtle -mx-2 block w-[calc(100%+1rem)] rounded px-2 text-left',
-                    selected === item.key && 'bg-canvasSubtle'
+                    'flex items-baseline gap-2 self-stretch rounded text-left',
+                    focusRing
                   )}
                 >
-                  <span className="flex h-6 items-center gap-2">
-                    <span className="text-basis font-mono text-sm">{run.agent}</span>
-                    <span className="text-muted text-xs">Turn {item.n}</span>
-                    {item.status === 'RUNNING' && <StatusLabel status={item.status} />}
-                  </span>
-                  {item.text && (
-                    <span className="text-basis block whitespace-pre-wrap pb-1 pt-0.5 text-sm">
-                      {item.text}
-                    </span>
-                  )}
-                  {item.error && <ErrorText error={item.error} className="pb-1 pt-0.5" />}
+                  <span className="text-basis font-mono">{run.agent}</span>
+                  <span className="text-muted text-xs">Turn {item.n}</span>
+                  {item.status === 'RUNNING' && <StatusLabel status={item.status} />}
                 </button>
-                {item.toolCalls.length > 0 && (
-                  <div className="-mx-2 mt-1">
-                    {item.toolCalls.map((call) => (
-                      <ToolRow
-                        key={call.key}
-                        call={call}
-                        thread={thread}
-                        matching={matching}
-                        selected={selected}
-                        onSelect={onSelect}
-                      />
-                    ))}
-                  </div>
+                {item.text && (
+                  <p className="text-basis whitespace-pre-wrap break-words">{item.text}</p>
                 )}
-              </Rail>
+                {item.error && <ErrorText error={item.error} />}
+                <Steps turnKey={item.key} calls={item.toolCalls} depth={0} rows={rows} />
+              </Node>
             );
           })}
           {run.status === 'RUNNING' && (
-            <div className="pb-4">
+            <div className="pb-4 pl-10">
               <Working starting={run.queued} />
             </div>
           )}
-          {run.error && !turnsOf(run).some((turn) => turn.error === run.error) && (
-            <ErrorText error={run.error} className="pb-5" />
-          )}
+          {runError && <ErrorText error={run.error!} className="pb-5 pl-10" />}
         </div>
       )}
     </PanelCard>
+  );
+}
+
+function Meta({
+  label,
+  className,
+  children,
+}: {
+  label: string;
+  className: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={cn('flex min-w-0 flex-col gap-0.5', className)}>
+      <span className="text-muted text-xs">{label}</span>
+      <span className="text-basis truncate text-sm">{children}</span>
+    </div>
   );
 }

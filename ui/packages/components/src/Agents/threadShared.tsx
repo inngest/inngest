@@ -1,8 +1,7 @@
-import { StatusDot } from '@inngest/components/Status/StatusDot';
-import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { messageText } from './buildThread';
+import { StatusLabel as BaseStatusLabel } from './primitives';
 import type {
   ItemStatus,
   Thread,
@@ -21,10 +20,12 @@ export const statusLabel: Record<ItemStatus, string> = {
 
 export function StatusLabel({ status }: { status: ItemStatus }) {
   return (
-    <span className="flex items-center gap-1.5">
-      <StatusDot status={status} size="small" />
-      <span className={cn('text-sm', getStatusTextClass(status))}>{statusLabel[status]}</span>
-    </span>
+    <BaseStatusLabel
+      status={status}
+      label={statusLabel[status]}
+      // Cancelled has no colour of its own.
+      className={cn('text-sm', status === 'CANCELLED' && 'text-basis')}
+    />
   );
 }
 
@@ -62,6 +63,108 @@ function compact(value: unknown, depth = 0): string {
   return Object.entries(value)
     .map(([key, v]) => `${key}: ${compact(v, 1)}`)
     .join(', ');
+}
+
+// "4m ago", short enough for the run header's fixed column.
+export function ago(at: number, now = Date.now()): string {
+  const seconds = Math.max(Math.round((now - at) / 1000), 0);
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86_400)}d ago`;
+}
+
+// The keys the details panel resolves; `index` is the attempt's place in the list.
+export const attemptKey = (call: ThreadToolCall, index: number) => `${call.key}:attempt:${index}`;
+
+export const groupKey = (turnKey: string) => `${turnKey}:group`;
+
+export type Step =
+  | { kind: 'call'; call: ThreadToolCall }
+  | { kind: 'group'; calls: ThreadToolCall[] };
+
+// Agents one turn started together share a row, where the first of them was.
+export function stepsOf(calls: ThreadToolCall[]): Step[] {
+  const agents = calls.filter((call) => call.agentAddress);
+  if (agents.length < 2) return calls.map((call) => ({ kind: 'call', call }));
+  return calls.flatMap((call): Step[] => {
+    if (!call.agentAddress) return [{ kind: 'call', call }];
+    return call === agents[0] ? [{ kind: 'group', calls: agents }] : [];
+  });
+}
+
+// The run card and the rows that have to be open for `key` to be on screen.
+export function pathTo(thread: Thread, key: string): { runId: string; open: string[] } | undefined {
+  const target = key.replace(/:attempt:\d+$/, '');
+  const byId = new Map(thread.runs.map((run) => [run.id, run]));
+  const seen = new Set<string>();
+
+  const search = (run: ThreadRun): string[] | undefined => {
+    if (seen.has(run.id)) return undefined;
+    seen.add(run.id);
+    if (run.key === target) return [];
+    for (const item of run.items) {
+      if (item.key === target) return [];
+      if (item.kind !== 'turn') continue;
+      if (groupKey(item.key) === target) return [];
+      const grouped = item.toolCalls.filter((call) => call.agentAddress).length > 1;
+      for (const call of item.toolCalls) {
+        const group = grouped && call.agentAddress ? [groupKey(item.key)] : [];
+        // An attempt is inside its call's row, so that has to be open too.
+        if (call.key === target) return key === target ? group : [...group, call.key];
+        for (const id of call.childRunIds) {
+          const child = byId.get(id);
+          const inside = child && search(child);
+          if (inside) return [...group, call.key, ...inside];
+        }
+      }
+    }
+    return undefined;
+  };
+
+  for (const run of thread.runs.filter((r) => !r.parentRunId)) {
+    const open = search(run);
+    if (open) return { runId: run.id, open };
+  }
+  return undefined;
+}
+
+// Where a failed thread went wrong: the last failed step, however deep.
+export function findFailure(thread: Thread): { key: string; error: string } | undefined {
+  if (thread.status !== 'FAILED') return undefined;
+  const byId = new Map(thread.runs.map((run) => [run.id, run]));
+  const seen = new Set<string>();
+
+  const within = (run: ThreadRun): { key: string; error?: string } => {
+    seen.add(run.id);
+    for (const turn of [...turnsOf(run)].reverse()) {
+      if (turn.error) return { key: turn.key, error: turn.error };
+      const call = [...turn.toolCalls].reverse().find((c) => c.status === 'FAILED');
+      if (!call) continue;
+      const child = call.childRunIds
+        .map((id) => byId.get(id))
+        .reverse()
+        .find((c) => c && c.status === 'FAILED' && !seen.has(c.id));
+      if (child) {
+        const deeper = within(child);
+        return { key: deeper.key, error: deeper.error ?? call.error };
+      }
+      const index = call.attempts.length - 1;
+      return {
+        key: index > 0 ? attemptKey(call, index) : call.key,
+        error: call.attempts[index]?.error ?? call.error,
+      };
+    }
+    return { key: run.key, error: run.error };
+  };
+
+  const failed = [...thread.runs]
+    .reverse()
+    .find((run) => !run.parentRunId && run.status === 'FAILED');
+  if (!failed) return undefined;
+  const found = within(failed);
+  const error = failed.error ?? found.error;
+  return error ? { key: found.key, error } : undefined;
 }
 
 export function runWorkMs(run: ThreadRun): number {
