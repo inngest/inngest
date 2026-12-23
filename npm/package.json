@@ -6,7 +6,8 @@
   "scripts": {
     "prepublishOnly": "cp ../README.md .",
     "postinstall": "node postinstall.js",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "npm run build && node --test postinstall.test.js"
   },
   "bin": {
     "inngest-cli": "./bin/inngest",

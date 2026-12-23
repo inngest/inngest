@@ -1,3 +1,4 @@
 node_modules
 bin
 postinstall.js
+postinstall.test.js
