@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import type { Bucket, BucketStep } from './overviewQuery';
@@ -116,16 +116,23 @@ export function ThreadsChart({
       ]
     : [];
 
-  // Right of its slot, left of it when that would leave the card.
+  // Right of its slot, else left of it, else on several lines so it can be.
   useLayoutEffect(() => {
     if (!tip.current || !plot.current || active === null) return;
     const width = plot.current.clientWidth;
     const slot = (width - gutter) / slots;
     const left = gutter + active * slot;
+    delete tip.current.dataset.stacked;
+    const room = Math.max(width - left - slot, left) - 6;
+    if (tip.current.offsetWidth > room) tip.current.dataset.stacked = '';
     const tipWidth = tip.current.offsetWidth;
     let at = left + slot + 6;
     if (at + tipWidth > width) at = left - tipWidth - 6;
     tip.current.style.left = `${Math.max(0, Math.min(at, width - tipWidth))}px`;
+    // Follows the bar's height, clear of the time labels.
+    const bar = plotHeight - sum(shown[active]!) * unit - 10;
+    const lowest = plotHeight - tip.current.offsetHeight;
+    tip.current.style.top = `${Math.max(0, Math.min(lowest, bar))}px`;
   });
 
   const point = (index: number) => {
@@ -269,11 +276,14 @@ export function ThreadsChart({
             <div
               ref={tip}
               data-tip
-              className="bg-contrast text-onContrast pointer-events-none absolute z-10 whitespace-pre rounded px-2.5 py-1.5 font-mono text-xs"
-              // Follows the bar's height, clear of the time labels.
-              style={{ top: Math.max(0, Math.min(122, plotHeight - sum(hovered) * unit - 10)) }}
+              className="bg-contrast text-onContrast group/tip pointer-events-none absolute z-10 whitespace-pre rounded px-2.5 py-1.5 font-mono text-xs"
             >
-              {text.join('  |  ')}
+              {text.map((part, i) => (
+                <Fragment key={i}>
+                  {i > 0 && <span className="group-data-[stacked]/tip:hidden">{'  |  '}</span>}
+                  <span className="group-data-[stacked]/tip:block">{part}</span>
+                </Fragment>
+              ))}
             </div>
           )}
           <span className="sr-only" aria-live="polite">
