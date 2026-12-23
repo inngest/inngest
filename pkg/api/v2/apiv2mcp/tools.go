@@ -64,6 +64,13 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	case "PauseFunction", "ResumeFunction", "ArchiveFunction", "UnarchiveFunction", "PauseFunctions", "ResumeFunctions", "UpdateWebhook":
 		idempotent = true
 	}
+	// Writes are destructive unless known to be additive or reversible, so new endpoints fail safe.
+	destructive := !readOnly
+	switch endpoint.MethodName {
+	case "CreateEnv", "CreateWebhook", "CreateScore", "CreateSandboxSnapshot", "SubmitFeedback",
+		"PauseFunction", "ResumeFunction", "PauseFunctions", "ResumeFunctions", "ArchiveFunction", "UnarchiveFunction":
+		destructive = false
+	}
 	return &mcp.Tool{
 		Name:        endpoint.ToolName,
 		Title:       endpoint.Summary,
@@ -71,7 +78,7 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 		InputSchema: inputSchema(endpoint, includeEnv),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
-			DestructiveHint: new(!readOnly),
+			DestructiveHint: new(destructive),
 			IdempotentHint:  idempotent,
 			OpenWorldHint:   new(false),
 		},

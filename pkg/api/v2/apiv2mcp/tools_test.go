@@ -96,7 +96,7 @@ func TestFunctionStateActionRequest(t *testing.T) {
 			tool := Tool(endpoint)
 			require.Equal(t, action.name+"_function", tool.Name)
 			require.NotNil(t, tool.Annotations.DestructiveHint)
-			require.True(t, *tool.Annotations.DestructiveHint)
+			require.False(t, *tool.Annotations.DestructiveHint)
 			require.True(t, tool.Annotations.IdempotentHint)
 			require.False(t, tool.Annotations.ReadOnlyHint)
 		})
@@ -223,7 +223,23 @@ func TestToolAnnotations(t *testing.T) {
 		{method: "WaitSandboxProcess", readOnly: true, destructive: false},
 		{method: "SendEvent", readOnly: false, destructive: true},
 		{method: "InvokeFunction", readOnly: false, destructive: true},
+		{method: "Rerun", readOnly: false, destructive: true},
+		{method: "CreateReplay", readOnly: false, destructive: true},
+		{method: "SyncApp", readOnly: false, destructive: true},
 		{method: "CancelRun", readOnly: false, destructive: true},
+		{method: "UpdateWebhook", readOnly: false, destructive: true},
+		{method: "DeleteApp", readOnly: false, destructive: true},
+		{method: "CreateEnv", readOnly: false, destructive: false},
+		{method: "CreateWebhook", readOnly: false, destructive: false},
+		{method: "CreateScore", readOnly: false, destructive: false},
+		{method: "CreateSandboxSnapshot", readOnly: false, destructive: false},
+		{method: "SubmitFeedback", readOnly: false, destructive: false},
+		{method: "PauseFunction", readOnly: false, destructive: false},
+		{method: "PauseFunctions", readOnly: false, destructive: false},
+		{method: "ResumeFunction", readOnly: false, destructive: false},
+		{method: "ResumeFunctions", readOnly: false, destructive: false},
+		{method: "ArchiveFunction", readOnly: false, destructive: false},
+		{method: "UnarchiveFunction", readOnly: false, destructive: false},
 	} {
 		t.Run(tt.method, func(t *testing.T) {
 			annotations := Tool(endpointByMethod(t, tt.method)).Annotations
@@ -231,6 +247,14 @@ func TestToolAnnotations(t *testing.T) {
 			require.Equal(t, tt.destructive, *annotations.DestructiveHint)
 		})
 	}
+}
+
+func TestToolAnnotationsUnknownWrite(t *testing.T) {
+	endpoint := endpointByMethod(t, "PauseFunction")
+	endpoint.MethodName = "FutureWrite"
+	annotations := Tool(endpoint).Annotations
+	require.False(t, annotations.ReadOnlyHint)
+	require.True(t, *annotations.DestructiveHint)
 }
 
 func TestToolOmitsEnvWithoutHeader(t *testing.T) {
