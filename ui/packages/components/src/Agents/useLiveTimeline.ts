@@ -504,6 +504,17 @@ function createController(onChrome: (chrome: Chrome) => void) {
     kick();
   }
 
+  // The chart's width and the width of a character of its labels.
+  function size() {
+    width = els.chart?.clientWidth || width;
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:absolute;visibility:hidden';
+    probe.textContent = '0000000000';
+    els.ticks?.parentElement?.appendChild(probe);
+    charWidth = probe.offsetWidth / 10 || charWidth;
+    probe.remove();
+  }
+
   const chartX = (clientX: number) => {
     const box = els.chart?.getBoundingClientRect();
     return box ? Math.max(0, Math.min(box.width, clientX - box.left)) : 0;
@@ -613,13 +624,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
     },
 
     resize() {
-      width = els.chart?.clientWidth || width;
-      const probe = document.createElement('span');
-      probe.style.cssText = 'position:absolute;visibility:hidden';
-      probe.textContent = '0000000000';
-      els.ticks?.parentElement?.appendChild(probe);
-      charWidth = probe.offsetWidth / 10 || charWidth;
-      probe.remove();
+      size();
       for (const item of placed.values()) item.drawn.x = NaN;
       kick();
     },
@@ -711,7 +716,11 @@ function createController(onChrome: (chrome: Chrome) => void) {
       cancelAnimationFrame(frame);
       frame = 0;
       const stamp = performance.now();
-      if (first) last = stamp;
+      // Sized before the first frame, so that it is not seen to move.
+      if (first) {
+        size();
+        last = stamp;
+      }
       loading = true;
       const more = draw(stamp);
       loading = false;
