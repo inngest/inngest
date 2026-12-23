@@ -77,10 +77,14 @@ func (a *devapi) addRoutes(AuthMiddleware func(http.Handler) http.Handler) {
 
 	a.Post("/dev/traces", a.OTLPTrace) // Intentionally outside the AuthMiddleware
 
+	// The dev UI loads its state from GET /dev without a signing key, so this
+	// endpoint stays outside the AuthMiddleware. Otherwise `inngest start
+	// --signing-key ...` returns an auth error to the UI and the dashboard
+	// fails to load. Info is read-only and already returns 404 in cloud mode.
+	a.Get("/dev", a.Info)
+
 	a.Group(func(r chi.Router) {
 		r.Use(AuthMiddleware)
-
-		r.Get("/dev", a.Info)
 
 		r.Post("/fn/register", a.Register)
 		// This allows tests to remove apps by URL
@@ -138,8 +142,13 @@ func (a devapi) UI(w http.ResponseWriter, r *http.Request) {
 
 // Info returns information about the dev server and its registered functions.
 func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
-	// Return 404 in self-hosted mode
-	if a.devserver.Opts.Config.ServerKind == "cloud" {
+	// `inngest start` runs in cloud mode but still serves the dashboard, which
+	// loads its status from this endpoint (the UI uses isSingleNodeService to
+	// adapt). Serve it whenever the UI is enabled; keep the endpoint hidden
+	// only when the UI is disabled in cloud mode. Connection strings that can
+	// carry credentials are redacted below, so this is safe to serve without a
+	// signing key.
+	if a.devserver.Opts.Config.ServerKind == "cloud" && a.disableUI {
 		http.NotFound(w, r)
 		return
 	}
@@ -193,9 +202,16 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// This endpoint is served without a signing key so the dev UI can load.
+	// Redact connection strings, which can embed credentials in self-hosted
+	// mode; the UI does not use them.
+	opts := a.devserver.Opts
+	opts.PostgresURI = ""
+	opts.RedisURI = ""
+
 	ir := InfoResponse{
 		Version:             version.Print(),
-		StartOpts:           a.devserver.Opts,
+		StartOpts:           opts,
 		Functions:           funcs,
 		Handlers:            a.devserver.handlers,
 		IsSingleNodeService: a.devserver.IsSingleNodeService(),
