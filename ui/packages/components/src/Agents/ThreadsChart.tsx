@@ -41,13 +41,18 @@ const date = (at: Date, options: Intl.DateTimeFormatOptions = { day: 'numeric', 
   at.toLocaleDateString(undefined, options);
 
 // A bucket's full name, with the day wherever the time alone could mean two.
-function bucketName(start: number, { unit }: BucketStep): string {
+function bucketName(start: number, { unit, count }: BucketStep): string {
   const at = new Date(start);
+  // A bar of several hours says where it ends.
+  const hours =
+    unit === 'hour' && count > 1
+      ? `${clock(at)}-${clock(new Date(start + count * 3_600_000))}`
+      : clock(at);
   if (unit === 'month') return date(at, { month: 'short', year: 'numeric' });
   if (unit === 'week') return `Week of ${date(at)}`;
   if (unit === 'day') return date(at, { weekday: 'short', day: 'numeric', month: 'short' });
-  if (at.toDateString() === new Date().toDateString()) return clock(at);
-  return `${date(at, { weekday: 'short', day: 'numeric', month: 'short' })} ${clock(at)}`;
+  if (at.toDateString() === new Date().toDateString()) return hours;
+  return `${date(at, { weekday: 'short', day: 'numeric', month: 'short' })} ${hours}`;
 }
 
 function axisLabel(start: number, index: number, count: number, step: BucketStep): string {
