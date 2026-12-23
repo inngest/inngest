@@ -180,11 +180,19 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
         timed.length > 0
           ? Math.min(...timed.map((s) => ms(s.started_at) ?? turn.endedAt))
           : turn.endedAt;
+      // A run that was cancelled or failed cut short whatever it was last asked
+      // to do, and no step records that.
+      const cutShort =
+        timed.length === 0 &&
+        (status === 'CANCELLED' || status === 'FAILED') &&
+        turn.n === Math.max(...turns.keys());
       const callEnd =
         timed.length > 0
           ? Math.max(...timed.map((s) => ms(s.ended_at) ?? now))
           : runOpen
           ? now
+          : cutShort
+          ? ended ?? now
           : turn.endedAt;
 
       turn.toolCalls.push({
@@ -194,7 +202,13 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
         turn: turn.n,
         name,
         // Tools the agent loop answers itself leave no step behind.
-        status: last ? attemptStatus(last.status, runOpen) : runOpen ? 'RUNNING' : turn.status,
+        status: last
+          ? attemptStatus(last.status, runOpen)
+          : runOpen
+          ? 'RUNNING'
+          : cutShort
+          ? status
+          : turn.status,
         startedAt: callStart,
         endedAt: callEnd,
         workMs:

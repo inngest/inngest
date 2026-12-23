@@ -106,6 +106,21 @@ describe('buildThread', () => {
     expect(thread.status).toBe('CANCELLED');
   });
 
+  it('ends a call the run was cancelled in the middle of when the run did', () => {
+    const thread = buildThread(
+      'root',
+      [run(deskRun, 'desk', 0, 9000, { status: 'Cancelled' })],
+      [step(deskRun, 'agent:model:1', 0, 1000, { toolCalls: [{ name: 'fetch' }] })]
+    );
+    const turn = thread.runs[0]?.items[0];
+    if (turn?.kind !== 'turn') throw new Error('expected a turn');
+    expect(turn.toolCalls[0]).toMatchObject({
+      status: 'CANCELLED',
+      startedAt: base + 1000,
+      endedAt: base + 9000,
+    });
+  });
+
   it('is running while any run is open', () => {
     const thread = buildThread(
       'root',
