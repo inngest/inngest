@@ -257,6 +257,11 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
         if (event.key !== 'Escape' || !controller.isZoomed()) return;
         event.preventDefault();
         event.stopPropagation();
+        // The thumb goes away with the zoom, so it hands the keyboard on first.
+        const at = event.target as Element;
+        if (at.getAttribute('role') === 'scrollbar') {
+          event.currentTarget.querySelector<HTMLElement>('nav button')?.focus();
+        }
         controller.reset();
       }}
     >
