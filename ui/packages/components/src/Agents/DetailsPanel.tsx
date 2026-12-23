@@ -328,8 +328,17 @@ function TurnDetails({ turn, run, ...hrefs }: { turn: ThreadTurn; run?: ThreadRu
 // What a started agent sent back: the message in this thread from the child's
 // thread, else the last thing it said.
 function returned(thread: Thread, call: ThreadToolCall, children: ThreadRun[]): string {
-  if (call.status === 'FAILED') return `Nothing. ${call.error ?? ''}`.trim();
   const last = children[children.length - 1];
+  if (call.status === 'FAILED') {
+    // A started agent that failed leaves the reason on its run or its last turn.
+    const why =
+      last &&
+      (last.error ??
+        turnsOf(last)
+          .reverse()
+          .find((turn) => turn.error)?.error);
+    return `Nothing. ${call.error ?? why ?? ''}`.trim();
+  }
   if (!last) return '';
   if (children.some((run) => run.status === 'RUNNING')) return 'Still running.';
   if (last.status !== 'COMPLETED') return `Nothing. ${last.error ?? ''}`.trim();
@@ -614,7 +623,7 @@ export function Details({
       {open && (
         <aside
           aria-label="Details"
-          className={cn('flex w-80 shrink-0 flex-col border-l', hairline)}
+          className={cn('flex w-72 shrink-0 flex-col border-l xl:w-80', hairline)}
         >
           <div key={item?.key ?? 'thread'} className="flex min-h-0 flex-1 flex-col overflow-auto">
             <div className="flex shrink-0 flex-col gap-5 px-5 pb-5 pt-4">

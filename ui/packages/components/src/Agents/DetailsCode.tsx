@@ -46,6 +46,16 @@ export function codeText(value: unknown): string {
 const token = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(\d+(?:\.\d+)?)\b/g;
 
 function Line({ line }: { line: string }) {
+  // The count a folded value closes on is a note, not part of the data.
+  const note = / \/\/ \d+ (?:key|item)s?$/.exec(line);
+  if (note) {
+    return (
+      <>
+        <Line line={line.slice(0, note.index)} />
+        <span className="text-muted">{note[0]}</span>
+      </>
+    );
+  }
   const parts: React.ReactNode[] = [];
   let at = 0;
   for (const match of line.matchAll(token)) {

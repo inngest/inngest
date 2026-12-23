@@ -501,9 +501,9 @@ export function RunCard({
             </span>
           </button>
         </div>
-        <div className="ml-auto flex min-w-0 gap-x-4 xl:gap-x-8">
+        <div className="ml-auto flex min-w-0 flex-wrap justify-end gap-x-4 gap-y-2 xl:gap-x-8">
           {first && (
-            <Meta label="Triggered by" className="w-[120px]">
+            <Meta label="Triggered by" className="w-[120px] shrink-0">
               {trigger?.agent ? (
                 <span className="font-mono" title={first.from}>
                   {trigger.agent}
