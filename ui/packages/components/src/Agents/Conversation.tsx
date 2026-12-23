@@ -490,7 +490,7 @@ export function RunCard({
             </span>
           </button>
         </div>
-        <div className="ml-auto flex min-w-0 flex-wrap gap-x-8 gap-y-2">
+        <div className="ml-auto flex min-w-0 gap-x-4 xl:gap-x-8">
           {first && (
             <Meta label="Triggered by" className="w-[120px]">
               {trigger?.agent ? (
@@ -515,7 +515,7 @@ export function RunCard({
               )}
             </Meta>
           )}
-          <Meta label="Started" className="w-[60px]">
+          <Meta label="Started" className="w-[60px] shrink-0">
             <time
               suppressHydrationWarning
               dateTime={new Date(run.startedAt).toISOString()}
@@ -524,10 +524,10 @@ export function RunCard({
               {ago(run.startedAt)}
             </time>
           </Meta>
-          <Meta label="Turns" className="w-9">
+          <Meta label="Turns" className="w-9 shrink-0">
             {turnsOf(run).length}
           </Meta>
-          <Meta label="Duration" className="w-[60px]">
+          <Meta label="Duration" className="w-[60px] shrink-0">
             <span className="font-mono">{duration(run.endedAt - run.startedAt)}</span>
           </Meta>
         </div>
