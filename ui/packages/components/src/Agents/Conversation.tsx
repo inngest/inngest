@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
 
@@ -54,6 +54,8 @@ export type Rows = Selection & {
   // Widens the zoom to take in more of the thread.
   onReach?: (items: Reachable[]) => void;
   onClearFilters?: () => void;
+  // The width the names of the steps share; RunCard sets it.
+  column?: number;
   // Rows the reader has opened or closed; the rest follow their default.
   openRows: Record<string, boolean>;
   setOpenRow: (key: string, open: boolean) => void;
@@ -170,7 +172,34 @@ function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false)
   return { open, toggle: () => rows.setOpenRow(key, !open) };
 }
 
-const nameWidth = (depth: number) => Math.max(150 - depth * 27, 69);
+// How far each level of nesting moves a row in.
+const indent = 27;
+
+const nameWidth = (column = 150, depth: number) => Math.max(column - depth * indent, 69);
+
+const callName = (call: ThreadToolCall) =>
+  call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
+
+// Where every summary starts: past the longest name there is, at whatever depth,
+// so none is cut off to keep the column.
+function nameColumn(thread: Thread): number {
+  let column = 150;
+  const visit = (run: ThreadRun, depth: number) => {
+    for (const turn of turnsOf(run)) {
+      for (const step of stepsOf(turn.toolCalls)) {
+        const calls = step.kind === 'call' ? [step.call] : step.calls;
+        const at = step.kind === 'call' ? depth : depth + 1;
+        for (const call of calls) {
+          // A character of the mono face is 8.4px.
+          column = Math.max(column, at * indent + Math.ceil(callName(call).length * 8.5));
+          for (const child of childRuns(thread, call)) visit(child, at + 1);
+        }
+      }
+    }
+  };
+  for (const run of thread.runs) if (run.threadKey === thread.key) visit(run, 0);
+  return Math.min(column, 300);
+}
 
 function Row({
   id,
@@ -179,6 +208,7 @@ function Row({
   icon,
   name,
   nameDepth,
+  column,
   text,
   ms,
   open,
@@ -194,6 +224,7 @@ function Row({
   name: string;
   // Unset for a group, whose name takes what it needs.
   nameDepth?: number;
+  column?: number;
   text: string;
   ms: number;
   open?: boolean;
@@ -222,7 +253,7 @@ function Row({
         <IconBox kind={icon} failed={failed} />
         <span
           title={name}
-          style={nameDepth === undefined ? undefined : { width: nameWidth(nameDepth) }}
+          style={nameDepth === undefined ? undefined : { width: nameWidth(column, nameDepth) }}
           className={cn(
             'min-w-0 truncate',
             nameDepth !== undefined && 'font-mono',
@@ -282,7 +313,10 @@ function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; 
             >
               <span className="w-2.5 shrink-0" />
               <StatusDot status={attempt.status} className="mr-3.5" />
-              <span className="text-basis min-w-0 truncate" style={{ width: nameWidth(depth) }}>
+              <span
+                className="text-basis min-w-0 truncate"
+                style={{ width: nameWidth(rows.column, depth) }}
+              >
                 Attempt {attempt.attempt + 1}
               </span>
               <span className="text-subtle min-w-0 flex-1 truncate">
@@ -334,8 +368,6 @@ function ToolRow({
   const { open, toggle } = useOpen(rows, call.key, status);
   // The thread the started agent works in, which has a page of its own.
   const nested = children.find((run) => run.threadKey !== rows.thread.key);
-  const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
-
   return (
     <>
       <Row
@@ -343,8 +375,9 @@ function ToolRow({
         rows={rows}
         status={status}
         icon={call.agentAddress ? 'agent' : 'tool'}
-        name={name}
+        name={callName(call)}
         nameDepth={depth}
+        column={rows.column}
         text={summary(call)}
         ms={callMs(rows.thread, call)}
         open={open}
@@ -624,6 +657,7 @@ export function RunCard({
   onToggle: () => void;
 } & Rows) {
   const { selected, onSelect } = rows;
+  const column = useMemo(() => nameColumn(rows.thread), [rows.thread]);
   const items = visibleItems(run, rows.matching, !!rows.scope);
   const shown = new Map<string, ThreadMessage | ThreadTurn>(items.map((item) => [item.key, item]));
   const entries = withGaps(visibleItems(run, undefined), (item) => shown.has(item.key));
@@ -792,7 +826,7 @@ export function RunCard({
                   all={turnsOf(run).find((turn) => turn.key === item.key)?.toolCalls ?? []}
                   together
                   depth={0}
-                  rows={rows}
+                  rows={{ ...rows, column }}
                 />
               </Node>
             );
