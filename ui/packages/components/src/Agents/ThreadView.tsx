@@ -390,8 +390,8 @@ export function ThreadView({
           </div>
           {failure && (
             <div ref={openIn} className="shrink-0 overflow-hidden">
-              <div className="bg-error flex items-center gap-4 rounded-lg border border-[#e5574d] p-4 text-sm dark:border-[#cb2a1d] dark:bg-[#3a1411]">
-                <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+              <div className="bg-error flex flex-wrap items-center gap-4 rounded-lg border border-[#e5574d] p-4 text-sm dark:border-[#cb2a1d] dark:bg-[#3a1411]">
+                <div className="flex min-w-40 flex-1 flex-col gap-2.5">
                   <span className="text-error font-medium">This thread failed</span>
                   <span className="text-basis line-clamp-3 break-words">
                     {errorSummary(failure.error)}

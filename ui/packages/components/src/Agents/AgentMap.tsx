@@ -22,7 +22,9 @@ export type { AgentMapData, MapAgent, MapHelper, MapTool } from './agentMapTypes
 // so everything hangs below the agent instead.
 const widest = 900;
 const columns = 560;
-const narrowest = 300;
+const narrowest = 200;
+// Under this the tree takes less of an indent, to leave the names room.
+const tight = 280;
 const top = 30;
 const toolPitch = 50;
 const helperPitch = 66;
@@ -135,9 +137,9 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
   // How far each column stands from the agent; less when there is less room.
   const side = Math.min(188, Math.max(116, width / 2 - 214));
   if (tree) {
-    cx = 52;
+    cx = width < tight ? 36 : 52;
     cy = 34;
-    helperX = toolX = 116;
+    helperX = toolX = width < tight ? 72 : 116;
     let below = cy + 46;
     const group = (count: number, pitch: number, what: string) => {
       if (count)
@@ -668,7 +670,7 @@ export function AgentMap({
               origin + at >= view.top && origin + at + tall <= view.bottom;
             if (!fits(y) && fits(other)) y = other;
           }
-          element.style.left = `${Math.max(-16, Math.min(width - popWidth + 16, x))}px`;
+          element.style.left = `${Math.max(-16, Math.min(width - element.offsetWidth + 16, x))}px`;
           element.style.top = `${y}px`;
         }}
         key={`pop:${tile.key}`}
@@ -681,7 +683,7 @@ export function AgentMap({
           hairline
         )}
         style={{
-          width: popWidth,
+          width: Math.min(popWidth, (width ?? popWidth) + 16),
           opacity: open ? 1 : 0,
           visibility: open ? 'visible' : 'hidden',
           transition: transition(`opacity .12s, visibility 0s linear ${open ? '0s' : '.12s'}`),

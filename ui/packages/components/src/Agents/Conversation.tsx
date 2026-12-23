@@ -172,6 +172,9 @@ function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false)
   return { open, toggle: () => rows.setOpenRow(key, !open) };
 }
 
+// Beside the panel on a small window a row has only room to say what it was.
+const unlessTiny = '[@container(max-width:240px)]:hidden';
+
 // How far each level of nesting moves a row in.
 const indent = 27;
 
@@ -254,7 +257,7 @@ function Row({
         className={cn('flex min-w-0 flex-1 items-center gap-2.5 rounded text-left', focusRing)}
       >
         <StatusDot status={status} />
-        <IconBox kind={icon} failed={failed} />
+        <IconBox kind={icon} failed={failed} className={unlessTiny} />
         <span
           title={name}
           style={nameDepth === undefined ? undefined : { width: nameWidth(column, nameDepth) }}
@@ -266,10 +269,15 @@ function Row({
         >
           {name}
         </span>
-        <span className="text-subtle min-w-0 flex-1 truncate">{text}</span>
+        <span className={cn('text-subtle min-w-0 flex-1 truncate', unlessTiny)}>{text}</span>
       </button>
       {link}
-      <span className="text-muted w-14 shrink-0 text-right font-mono text-xs leading-5">
+      <span
+        className={cn(
+          'text-muted ml-auto w-14 shrink-0 text-right font-mono text-xs leading-5',
+          unlessTiny
+        )}
+      >
         {duration(ms)}
       </span>
       <span className="w-4 shrink-0">
@@ -702,7 +710,10 @@ export function RunCard({
           <button
             type="button"
             aria-pressed={selected === run.key}
-            className={cn('flex min-w-0 items-center gap-2.5 rounded text-left', focusRing)}
+            className={cn(
+              'flex min-w-0 flex-wrap items-center gap-x-2.5 rounded text-left',
+              focusRing
+            )}
           >
             <StatusLabel status={run.status} />
             <span title={run.id} className="text-basis truncate font-mono text-sm">
