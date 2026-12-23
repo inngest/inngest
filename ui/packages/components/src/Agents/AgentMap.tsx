@@ -728,7 +728,8 @@ export function AgentMap({
         aria-label={tile.role === 'more' ? `Show ${tile.name}` : tile.name}
         aria-pressed={tile.role === 'tool' && onPickTool ? picked(tile) : undefined}
         data-tile={left ? undefined : tile.key}
-        onMouseEnter={() => enter(tile.key)}
+        // Not on enter, which also fires when a tile arrives under a still pointer.
+        onMouseMove={() => enter(tile.key)}
         onMouseLeave={leave}
         onFocus={(event) => event.target.matches(':focus-visible') && enter(tile.key)}
         onBlur={leave}
@@ -785,7 +786,7 @@ export function AgentMap({
             fadeLabel(element);
           }
         }}
-        onMouseEnter={() => enter(tile.key)}
+        onMouseMove={() => enter(tile.key)}
         onMouseLeave={leave}
         onClick={clickable(tile) ? () => act(tile, false) : undefined}
         className={cn(
