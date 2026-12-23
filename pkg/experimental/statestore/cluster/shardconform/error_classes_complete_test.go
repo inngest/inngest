@@ -58,6 +58,7 @@ var engineErrorPackages = []string{
 	"queue",
 	"queue/engine",
 	"cluster",
+	"cluster/topology",
 }
 
 // classifiedEngineErrors maps "<relative-pkg>.<ErrName>" to its error class.
@@ -182,6 +183,17 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"cluster.ErrPartTargetDead":         ClassTransient,
 	"cluster.ErrPartitionMoved":         ClassCallerValidation,
 	"cluster.ErrPartitionNotFound":      ClassCallerValidation,
+
+	// cluster/topology
+	"cluster/topology.ErrAlreadyExists":      ClassCallerValidation,
+	"cluster/topology.ErrClockSkewTooHigh":   ClassCallerValidation,
+	"cluster/topology.ErrEpochMismatch":      ClassCallerValidation,
+	"cluster/topology.ErrIncompatibleFormat": ClassFatalStorage,
+	"cluster/topology.ErrInvalidCommand":     ClassCallerValidation,
+	"cluster/topology.ErrNodeNotFound":       ClassCallerValidation,
+	"cluster/topology.ErrPartitionNotFound":  ClassCallerValidation,
+	"cluster/topology.ErrShardNotFound":      ClassCallerValidation,
+	"cluster/topology.ErrStaleCandidateTerm": ClassCallerValidation,
 }
 
 // controlFlowSentinels lists the sentinels that are in no error class.  each
@@ -227,6 +239,8 @@ var controlFlowSentinels = map[string]string{
 	"cluster.ErrTermStale":                      "the sender is a deposed primary and steps down",
 	"cluster.ErrNeedCatchup":                    "the follower starts a full catchup",
 	"cluster.ErrCatchupAborted":                 "the catchup session was stopped",
+	"cluster/topology.ErrNotPrimary":            "the call goes to the shard primary",
+	"cluster/topology.ErrTermStale":             "the sender is a deposed primary and steps down",
 }
 
 // ErrorTypeClass documents how an exported concrete error type implementing

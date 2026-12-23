@@ -397,7 +397,7 @@ func TestClientDNSSRVBootstrapAndFullNodeRotationRefresh(t *testing.T) {
 	tbl, err := cli.RefreshTable(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), tbl.Version)
-	require.Equal(t, "10.0.0.1:7000", tbl.nodeAddr("old-1"))
+	require.Equal(t, "10.0.0.1:7000", tbl.NodeAddr("old-1"))
 
 	// Full cluster rotation: stop ALL old nodes and start replacement nodes at
 	// brand-new IPs, updating only the DNS SRV record (zero client config change).
@@ -432,7 +432,7 @@ func TestClientDNSSRVBootstrapAndFullNodeRotationRefresh(t *testing.T) {
 	rotated, err := cli.RefreshTable(ctx)
 	require.NoError(t, err)
 	require.Equal(t, newCoord.Table().Version, rotated.Version)
-	require.Equal(t, "10.0.2.1:7000", rotated.nodeAddr("new-1"))
+	require.Equal(t, "10.0.2.1:7000", rotated.NodeAddr("new-1"))
 }
 
 func TestClientFetchTableSkipsStaleNodeToForcedSRV(t *testing.T) {
@@ -550,7 +550,7 @@ func TestClientDNSHostnameHeadlessExpansion(t *testing.T) {
 	tbl, err := cli.RefreshTable(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), tbl.Version)
-	require.Equal(t, "10.1.0.2:7000", tbl.nodeAddr("pod-2"))
+	require.Equal(t, "10.1.0.2:7000", tbl.NodeAddr("pod-2"))
 }
 
 func TestClientWatchDNSSRVFullNodeRotation(t *testing.T) {
@@ -588,7 +588,7 @@ func TestClientWatchDNSSRVFullNodeRotation(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		tbl := cli.Table()
-		return tbl != nil && tbl.Version == 1 && tbl.nodeAddr("old-1") == "10.2.0.1:7000"
+		return tbl != nil && tbl.Version == 1 && tbl.NodeAddr("old-1") == "10.2.0.1:7000"
 	}, 3*time.Second, 10*time.Millisecond)
 
 	// Rotate the entire cluster to a new IP and close old node.
@@ -618,7 +618,7 @@ func TestClientWatchDNSSRVFullNodeRotation(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		tbl := cli.Table()
-		return tbl != nil && tbl.Version == newCoord.Table().Version && tbl.nodeAddr("new-1") == "10.2.1.1:7000"
+		return tbl != nil && tbl.Version == newCoord.Table().Version && tbl.NodeAddr("new-1") == "10.2.1.1:7000"
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
@@ -693,7 +693,7 @@ func TestClientWatchPartialPartitionSurvivingNonVoterRecoversViaSRV(t *testing.T
 	// timeouts the client forces DNS SRV refresh and discovers the new voter!
 	require.Eventually(t, func() bool {
 		tbl := cli.Table()
-		return tbl != nil && tbl.Version == newCoord.Table().Version && tbl.nodeAddr("new-v") == "10.8.1.1:7000"
+		return tbl != nil && tbl.Version == newCoord.Table().Version && tbl.NodeAddr("new-v") == "10.8.1.1:7000"
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
@@ -732,8 +732,8 @@ func TestClientWatchProactiveTableUpdateZeroWastedRetries(t *testing.T) {
 	if initialPrimary == "n2" {
 		otherNode = "n1"
 	}
-	oldAddr := coord.Table().nodeAddr(initialPrimary)
-	newAddr := coord.Table().nodeAddr(otherNode)
+	oldAddr := coord.Table().NodeAddr(initialPrimary)
+	newAddr := coord.Table().NodeAddr(otherNode)
 
 	coordNode := &Node{coord: coord, clock: coord.clock}
 	var oldExistsCalls, newExistsCalls atomic.Int32
@@ -743,10 +743,10 @@ func TestClientWatchProactiveTableUpdateZeroWastedRetries(t *testing.T) {
 			if msgID == MsgExists {
 				existsCounter.Add(1)
 				tbl := coord.Table()
-				if tbl.nodeAddr(tbl.Shards[1].Primary) != addr {
+				if tbl.NodeAddr(tbl.Shards[1].Primary) != addr {
 					return MsgExists, EncodeBoolResp(false, &NotPrimaryError{
 						ShardID:     1,
-						PrimaryAddr: tbl.nodeAddr(tbl.Shards[1].Primary),
+						PrimaryAddr: tbl.NodeAddr(tbl.Shards[1].Primary),
 					}), nil
 				}
 				return MsgExists, EncodeBoolResp(true, nil), nil
@@ -1281,7 +1281,7 @@ func TestRemoteCoordinatorDNSSRVBootstrapAndVoterRotation(t *testing.T) {
 	tbl, err := rc.RefreshTable(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), tbl.Version)
-	require.Equal(t, "10.9.0.1:7000", tbl.nodeAddr("v-old"))
+	require.Equal(t, "10.9.0.1:7000", tbl.NodeAddr("v-old"))
 
 	// Full voter rotation: stop old voter, bring up new voter at a new IP, and
 	// update DNS SRV. Watch and Propose must recover seamlessly.
@@ -1314,7 +1314,7 @@ func TestRemoteCoordinatorDNSSRVBootstrapAndVoterRotation(t *testing.T) {
 	watched, err := rc.Watch(watchCtx, 1)
 	require.NoError(t, err)
 	require.Equal(t, newCoord.Table().Version, watched.Version)
-	require.Equal(t, "10.9.1.1:7000", watched.nodeAddr("v-new"))
+	require.Equal(t, "10.9.1.1:7000", watched.NodeAddr("v-new"))
 
 	proposed, err := rc.Propose(ctx, Command{
 		Type:   CmdSetNodeDegraded,

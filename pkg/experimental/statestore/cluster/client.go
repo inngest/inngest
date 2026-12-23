@@ -1052,7 +1052,7 @@ func rotateStrings(in []string, offset uint64) []string {
 }
 
 func (c *Client) resolveNodeAddr(tbl *Table, nodeID string) string {
-	if addr := tbl.nodeAddr(nodeID); addr != "" {
+	if addr := tbl.NodeAddr(nodeID); addr != "" {
 		return addr
 	}
 	return nodeID

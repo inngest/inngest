@@ -888,7 +888,7 @@ func TestKVClientPartitionRedirectsAndRetries(t *testing.T) {
 		row2.OwnerGroupID = otherShardID
 		row2.OwnershipEpoch = row1.OwnershipEpoch + 1
 		tblV2.Partitions[row2.PartitionID] = row2
-		tblV2.KVSlots.setSlotsMatching(tblV2.KVSlotPartitions, uint32(row2.PartitionID), otherShardID)
+		tblV2.KVSlots.SetSlotsMatching(tblV2.KVSlotPartitions, uint32(row2.PartitionID), otherShardID)
 		sr2 := tblV2.Shards[otherShardID]
 		node2, _ := tblV2.Node(sr2.Primary)
 

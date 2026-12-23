@@ -2234,7 +2234,7 @@ func (c *Controller) canMarkNodeDegradedLive(t *Table, reports map[string]NodeRe
 			return c.isNodePlacementEligible(t, reports, n.ID, nowMono)
 		}
 	}
-	return t.canAutoQuarantineNode(nodeID, isLiveHealthy)
+	return t.CanAutoQuarantineNode(nodeID, isLiveHealthy)
 }
 
 // isClusterWideLatencySpike reports whether multiple distinct live follower

@@ -1,18 +1,17 @@
-package cluster_test
+package topology_test
 
 import (
-	"context"
 	"encoding/binary"
 	"testing"
 
-	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/stretchr/testify/require"
 )
 
 func TestQueueTableInitAndRouting(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:           cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:           topology.CmdInit,
 		Nodes:          threeAZNodes(),
 		RF:             2,
 		NumRunShards:   2,
@@ -27,15 +26,15 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 
 	// Verify even slot distribution across all 4,096 slots.
 	slotCounts := map[uint32]int{}
-	for slot := range uint16(cluster.SlotCount) {
+	for slot := range uint16(topology.SlotCount) {
 		row, ok := tbl.RouteQueue(slot)
 		require.True(t, ok)
-		require.Equal(t, cluster.ShardKindQueue, row.Kind)
+		require.Equal(t, topology.ShardKindQueue, row.Kind)
 		slotCounts[row.ShardID]++
 	}
 	require.Len(t, slotCounts, 4)
 	for _, id := range tbl.QueueShardIDs {
-		require.Equal(t, cluster.SlotCount/4, slotCounts[id], "queue shard %d slot count", id)
+		require.Equal(t, topology.SlotCount/4, slotCounts[id], "queue shard %d slot count", id)
 	}
 
 	// Verify QueueSlot and RouteQueueGroup determinism, spread, and zero allocations.
@@ -45,16 +44,16 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 		binary.LittleEndian.PutUint64(scope[:8], i)
 		binary.LittleEndian.PutUint64(scope[8:], i*0x9e3779b97f4a7c15)
 
-		slot := cluster.QueueSlot(scope)
-		require.Equal(t, cluster.SlotOf(scope[:]), slot)
-		require.Less(t, int(slot), cluster.SlotCount)
+		slot := topology.QueueSlot(scope)
+		require.Equal(t, topology.SlotOf(scope[:]), slot)
+		require.Less(t, int(slot), topology.SlotCount)
 
 		row1, ok1 := tbl.RouteQueueGroup(scope)
 		row2, ok2 := tbl.RouteQueueGroup(scope)
 		require.True(t, ok1)
 		require.True(t, ok2)
 		require.Equal(t, row1.ShardID, row2.ShardID)
-		require.Equal(t, cluster.ShardKindQueue, row1.Kind)
+		require.Equal(t, topology.ShardKindQueue, row1.Kind)
 		groupCounts[row1.ShardID]++
 	}
 	require.Len(t, groupCounts, 4)
@@ -65,7 +64,7 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 	var sampleScope [16]byte
 	sampleScope[0] = 0x42
 	slotAllocs := testing.AllocsPerRun(100, func() {
-		_ = cluster.QueueSlot(sampleScope)
+		_ = topology.QueueSlot(sampleScope)
 	})
 	require.Equal(t, 0.0, slotAllocs)
 
@@ -81,7 +80,7 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 		row, ok := tbl.RouteQueueLease(tok)
 		require.True(t, ok)
 		require.Equal(t, id, row.ShardID)
-		require.Equal(t, cluster.ShardKindQueue, row.Kind)
+		require.Equal(t, topology.ShardKindQueue, row.Kind)
 	}
 
 	// RouteQueueLease rejects non-queue shard IDs, unknown shard IDs, zero, and nil tables.
@@ -94,7 +93,7 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 	require.False(t, ok)
 	_, ok = tbl.RouteQueueLease(0)
 	require.False(t, ok)
-	var nilTbl *cluster.Table
+	var nilTbl *topology.Table
 	_, ok = nilTbl.RouteQueue(0)
 	require.False(t, ok)
 	_, ok = nilTbl.RouteQueueGroup(sampleScope)
@@ -105,11 +104,11 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 	// Verify JSON round-trip and Clone preserve QueueShardIDs and QueueSlots.
 	raw, err := tbl.MarshalBinary()
 	require.NoError(t, err)
-	decoded, err := cluster.DecodeTable(raw)
+	decoded, err := topology.DecodeTable(raw)
 	require.NoError(t, err)
 	require.NoError(t, decoded.ValidateInvariants())
 	require.Equal(t, tbl.QueueShardIDs, decoded.QueueShardIDs)
-	for slot := range uint16(cluster.SlotCount) {
+	for slot := range uint16(topology.SlotCount) {
 		r1, ok1 := tbl.RouteQueue(slot)
 		r2, ok2 := decoded.RouteQueue(slot)
 		require.True(t, ok1)
@@ -125,10 +124,10 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 	t.Run("queue-only init honors ShardKindQueue and rejects invalid configs", func(t *testing.T) {
 		qNodes := threeAZNodes()[:3]
 		for i := range qNodes {
-			qNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindQueue)
+			qNodes[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindQueue)
 		}
-		qTbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:           cluster.CmdInit,
+		qTbl, err := topology.NewTable().Apply(topology.Command{
+			Type:           topology.CmdInit,
 			Nodes:          qNodes,
 			RF:             2,
 			NumQueueShards: 4,
@@ -140,51 +139,51 @@ func TestQueueTableInitAndRouting(t *testing.T) {
 		require.Empty(t, qTbl.Epochs)
 
 		// Negative NumQueueShards rejected.
-		_, err = cluster.NewTable().Apply(cluster.Command{
-			Type:           cluster.CmdInit,
+		_, err = topology.NewTable().Apply(topology.Command{
+			Type:           topology.CmdInit,
 			Nodes:          qNodes,
 			RF:             2,
 			NumQueueShards: -1,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 
 		// Too few queue-accepting nodes rejected.
 		runOnlyNodes := threeAZNodes()[:3]
 		for i := range runOnlyNodes {
-			runOnlyNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+			runOnlyNodes[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindRun)
 		}
-		_, err = cluster.NewTable().Apply(cluster.Command{
-			Type:           cluster.CmdInit,
+		_, err = topology.NewTable().Apply(topology.Command{
+			Type:           topology.CmdInit,
 			Nodes:          runOnlyNodes,
 			RF:             2,
 			NumQueueShards: 4,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 		require.ErrorContains(t, err, "accept queue shards")
 	})
 }
 
 func TestQueueTableAddShards(t *testing.T) {
 	t.Run("rejected once QueueShardIDs is non-empty from CmdInit", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:           cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:           topology.CmdInit,
 			Nodes:          threeAZNodes(),
 			RF:             2,
 			NumQueueShards: 4,
 		})
 		require.NoError(t, err)
 
-		_, err = tbl.Apply(cluster.Command{
-			Type:      cluster.CmdAddShards,
+		_, err = tbl.Apply(topology.Command{
+			Type:      topology.CmdAddShards,
 			Count:     2,
-			ShardKind: cluster.ShardKindQueue,
+			ShardKind: topology.ShardKindQueue,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 
 	t.Run("allowed once when QueueShardIDs is empty and populates QueueSlots", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes(),
 			RF:           2,
 			NumRunShards: 2,
@@ -195,39 +194,39 @@ func TestQueueTableAddShards(t *testing.T) {
 		require.False(t, ok)
 
 		// Initial queue creation via CmdAddShards succeeds and initializes QueueSlots.
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:      cluster.CmdAddShards,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:      topology.CmdAddShards,
 			Count:     4,
-			ShardKind: cluster.ShardKindQueue,
+			ShardKind: topology.ShardKindQueue,
 		})
 		require.NoError(t, err)
 		require.NoError(t, tbl.ValidateInvariants())
 		require.Len(t, tbl.QueueShardIDs, 4)
 
 		counts := map[uint32]int{}
-		for slot := range uint16(cluster.SlotCount) {
+		for slot := range uint16(topology.SlotCount) {
 			row, found := tbl.RouteQueue(slot)
 			require.True(t, found)
-			require.Equal(t, cluster.ShardKindQueue, row.Kind)
+			require.Equal(t, topology.ShardKindQueue, row.Kind)
 			counts[row.ShardID]++
 		}
 		require.Len(t, counts, 4)
 		for _, id := range tbl.QueueShardIDs {
-			require.Equal(t, cluster.SlotCount/4, counts[id])
+			require.Equal(t, topology.SlotCount/4, counts[id])
 		}
 
 		// Second CmdAddShards(ShardKindQueue) must be rejected.
-		_, err = tbl.Apply(cluster.Command{
-			Type:      cluster.CmdAddShards,
+		_, err = tbl.Apply(topology.Command{
+			Type:      topology.CmdAddShards,
 			Count:     1,
-			ShardKind: cluster.ShardKindQueue,
+			ShardKind: topology.ShardKindQueue,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 
 	t.Run("rejects queue shard ID at or above 1<<20", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes(),
 			RF:           2,
 			NumRunShards: 1,
@@ -235,29 +234,29 @@ func TestQueueTableAddShards(t *testing.T) {
 		require.NoError(t, err)
 
 		tbl.NextShardID = 1 << 20
-		_, err = tbl.Apply(cluster.Command{
-			Type:      cluster.CmdAddShards,
+		_, err = tbl.Apply(topology.Command{
+			Type:      topology.CmdAddShards,
 			Count:     1,
-			ShardKind: cluster.ShardKindQueue,
+			ShardKind: topology.ShardKindQueue,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 }
 
 func TestQueueTableValidateInvariantsShardIDLimit(t *testing.T) {
-	base, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	base, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           2,
 		NumRunShards: 1,
 	})
 	require.NoError(t, err)
 
-	makeTableWithQueueID := func(id uint32) *cluster.Table {
+	makeTableWithQueueID := func(id uint32) *topology.Table {
 		tbl := base.Clone()
-		tbl.Shards[id] = cluster.ShardRow{
+		tbl.Shards[id] = topology.ShardRow{
 			ShardID:       id,
-			Kind:          cluster.ShardKindQueue,
+			Kind:          topology.ShardKindQueue,
 			Nonce:         100,
 			Epoch:         1,
 			Term:          1,
@@ -267,7 +266,7 @@ func TestQueueTableValidateInvariantsShardIDLimit(t *testing.T) {
 			InSync:        []string{"n1", "n2"},
 		}
 		tbl.QueueShardIDs = []uint32{id}
-		tbl.QueueSlots = cluster.NewEvenSlotTable(tbl.QueueShardIDs)
+		tbl.QueueSlots = topology.NewEvenSlotTable(tbl.QueueShardIDs)
 		return tbl
 	}
 
@@ -281,108 +280,6 @@ func TestQueueTableValidateInvariantsShardIDLimit(t *testing.T) {
 
 	// Empty QueueShardIDs with populated QueueSlots must be rejected.
 	danglingSlots := base.Clone()
-	danglingSlots.QueueSlots = cluster.NewEvenSlotTable([]uint32{base.RunShardIDs[0]})
+	danglingSlots.QueueSlots = topology.NewEvenSlotTable([]uint32{base.RunShardIDs[0]})
 	require.ErrorContains(t, danglingSlots.ValidateInvariants(), "queue slot table")
-}
-
-func TestAllowLatencyShrinkIsolatesKVAndQueueShards(t *testing.T) {
-	ctx := context.Background()
-	clk := newFakeClock()
-	coord := cluster.NewMemCoordinator(clk)
-	defer func() { _ = coord.Close() }()
-
-	nodes := threeAZNodes()[:3]
-	_, err := coord.Propose(ctx, cluster.Command{
-		Type:           cluster.CmdInit,
-		Nodes:          nodes,
-		RF:             2,
-		NumRunShards:   4,
-		NumIdemShards:  4,
-		NumKVShards:    4,
-		NumQueueShards: 4,
-	})
-	require.NoError(t, err)
-
-	// the breaker trips at 25% of the shards of one kind, which is 1 of 4.
-	// across all 16 shards, 1 shard at RF=1 is under 25%, so a breaker that
-	// counted every kind together would not trip.
-	ctrl := cluster.NewController(coord, cluster.ControllerConfig{
-		Clock:                  clk,
-		RF1CircuitBreakerRatio: 0.25,
-	})
-
-	tbl := coord.Table()
-	for sid, sh := range tbl.Shards {
-		_, err = coord.Propose(ctx, cluster.Command{
-			Type:           cluster.CmdConfirmTermBarrier,
-			ShardID:        sid,
-			ExpectedEpoch:  sh.Epoch,
-			ExpectedTerm:   sh.Term,
-			NodeID:         sh.Primary,
-			ProposerNodeID: sh.Primary,
-			ProposerBootID: sh.PrimaryBootID,
-			Term:           sh.Term,
-		})
-		require.NoError(t, err)
-	}
-	tbl = coord.Table()
-	for _, n := range nodes {
-		shards := map[uint32]cluster.ShardReport{}
-		for sid, sh := range tbl.Shards {
-			if sh.Primary != n.ID {
-				continue
-			}
-			shards[sid] = cluster.ShardReport{
-				ShardID: sid,
-				Term:    sh.Term,
-				Role:    "primary",
-				Open:    true,
-			}
-		}
-		_, err = coord.Report(ctx, cluster.NodeReport{
-			NodeID: n.ID,
-			BootID: n.BootID,
-			Shards: shards,
-		})
-		require.NoError(t, err)
-	}
-
-	follower := func(sh cluster.ShardRow) string {
-		for _, r := range sh.InSync {
-			if r != sh.Primary {
-				return r
-			}
-		}
-		return ""
-	}
-	timeoutShrink := func(sid uint32) error {
-		sh, ok := coord.Table().Shard(sid)
-		require.True(t, ok)
-		return ctrl.ProposeTimeoutShrink(ctx, sid, follower(sh), sh.Primary, sh.PrimaryBootID, sh.Term, sh.Epoch)
-	}
-
-	// a latency shrink never takes an RF=2 shard of any kind down to one copy.
-	now := clk.MonoNow()
-	for _, ids := range [][]uint32{tbl.RunShardIDs, tbl.IdemShardIDs, tbl.KVShardIDs, tbl.QueueShardIDs} {
-		sh, _ := tbl.Shard(ids[1])
-		require.False(t, ctrl.AllowLatencyShrink(tbl, sh.ShardID, follower(sh), now))
-	}
-
-	// each kind gets its own breaker.  the first shard of a kind may drop to
-	// RF=1 even when shards of other kinds are already at RF=1, and the second
-	// shard of the same kind is refused.
-	for _, kind := range []struct {
-		name string
-		ids  []uint32
-	}{
-		{name: "queue", ids: tbl.QueueShardIDs},
-		{name: "kv", ids: tbl.KVShardIDs},
-		{name: "run", ids: tbl.RunShardIDs},
-		{name: "idem", ids: tbl.IdemShardIDs},
-	} {
-		require.NoError(t, timeoutShrink(kind.ids[0]), "%s: first RF=1 shrink of this kind must pass", kind.name)
-		sh, _ := coord.Table().Shard(kind.ids[0])
-		require.Len(t, sh.InSync, 1, kind.name)
-		require.ErrorIs(t, timeoutShrink(kind.ids[1]), cluster.ErrCircuitBreakerOpen, "%s: second RF=1 shrink of this kind must trip the breaker", kind.name)
-	}
 }

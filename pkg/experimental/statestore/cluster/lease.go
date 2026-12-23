@@ -8,15 +8,6 @@ import (
 	"time"
 )
 
-const (
-	// DefaultLeaseTTL is the monotonic lease duration granted to a node on each
-	// acknowledged coordinator heartbeat report.
-	DefaultLeaseTTL = 1500 * time.Millisecond
-	// DefaultMaxLeaseDrift is the safety margin added to the coordinator's
-	// tracked lease expiry to absorb bounded monotonic clock frequency drift.
-	DefaultMaxLeaseDrift = 20 * time.Millisecond
-)
-
 // LeaseTracker tracks a primary replica's monotonic read/write lease.
 // Renewal deadlines are anchored to the local monotonic timestamp captured
 // before sending the Report RPC so delayed acknowledgements strictly shorten

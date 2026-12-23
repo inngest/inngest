@@ -885,8 +885,15 @@ func TestKVPrereqShardKindKVTableAndRouting(t *testing.T) {
 	require.Equal(t, tbl.KVSlots, decoded.KVSlots)
 
 	cloned := tbl.Clone()
-	cloned.KVSlots.shards[0] = 999_999
-	require.NotEqual(t, tbl.KVSlots.shards[0], cloned.KVSlots.shards[0])
+	origSlot0, ok := tbl.KVSlots.Route(0)
+	require.True(t, ok)
+	cloned.KVSlots.SetSlotsMatching(tbl.KVSlots, origSlot0, 999_999)
+	afterOrigSlot0, ok := tbl.KVSlots.Route(0)
+	require.True(t, ok)
+	clonedSlot0, ok := cloned.KVSlots.Route(0)
+	require.True(t, ok)
+	require.Equal(t, origSlot0, afterOrigSlot0)
+	require.NotEqual(t, afterOrigSlot0, clonedSlot0)
 	require.ErrorContains(t, cloned.ValidateInvariants(), "kv slot 0 points at shard 999999")
 
 	// 4. CmdAddShards for ShardKindKV on a cluster initialized with NumKVShards == 0

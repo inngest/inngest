@@ -1,4 +1,4 @@
-package cluster
+package topology
 
 import (
 	"crypto/rand"
@@ -212,9 +212,9 @@ func (s SlotTable) Clone() SlotTable {
 	return SlotTable{shards: slices.Clone(s.shards)}
 }
 
-// mapSlots returns a new SlotTable whose entries are fn(id) for each slot in s.
+// MapSlots returns a new SlotTable whose entries are fn(id) for each slot in s.
 // An empty SlotTable returns the zero value.
-func (s SlotTable) mapSlots(fn func(uint32) uint32) SlotTable {
+func (s SlotTable) MapSlots(fn func(uint32) uint32) SlotTable {
 	if len(s.shards) == 0 {
 		return SlotTable{}
 	}
@@ -225,9 +225,9 @@ func (s SlotTable) mapSlots(fn func(uint32) uint32) SlotTable {
 	return SlotTable{shards: out}
 }
 
-// setSlotsMatching sets s.shards[slot] = newValue for every slot where
+// SetSlotsMatching sets s.shards[slot] = newValue for every slot where
 // match.shards[slot] == target.
-func (s *SlotTable) setSlotsMatching(match SlotTable, target, newValue uint32) {
+func (s *SlotTable) SetSlotsMatching(match SlotTable, target, newValue uint32) {
 	if len(s.shards) != SlotCount || len(match.shards) != SlotCount {
 		return
 	}

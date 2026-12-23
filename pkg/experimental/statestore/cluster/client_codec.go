@@ -2680,7 +2680,7 @@ func DecodeReportResp(b []byte) (ReportReply, error) {
 			return ReportReply{}, fmt.Errorf("%w: decode report resp: %v", ErrInvalidMessage, err)
 		}
 		if reply.Table != nil {
-			reply.Table.normalize()
+			reply.Table.Normalize()
 		}
 	}
 	if err := r.checkDone(); err != nil {

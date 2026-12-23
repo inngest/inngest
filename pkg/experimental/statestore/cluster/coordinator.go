@@ -15,27 +15,9 @@ var (
 	// ErrNotLeader is returned when a mutating or leader-only coordinator call
 	// reaches a non-leader instance.
 	ErrNotLeader = errors.New("cluster: not coordinator leader")
-	// ErrEpochMismatch is returned when a shard command's ExpectedEpoch does
-	// not match the shard's current epoch.
-	ErrEpochMismatch = errors.New("cluster: shard epoch mismatch")
-	// ErrStaleCandidateTerm is returned when CmdElectPrimary attempts to elect
-	// a candidate whose highest durable WAL term is below MinCommittedTerm.
-	ErrStaleCandidateTerm = errors.New("cluster: candidate term below min committed term")
-	// ErrClockSkewTooHigh is returned when a run ULID timestamp or new epoch
-	// start time violates clock-skew bounds relative to the Raft leader clock.
-	ErrClockSkewTooHigh = errors.New("cluster: clock skew exceeds maximum allowed")
 	// ErrCircuitBreakerOpen is returned when a latency-triggered ShrinkInSync
 	// is blocked by the cluster RF=1 circuit breaker or AZ brownout guard.
 	ErrCircuitBreakerOpen = errors.New("cluster: latency shrink blocked by circuit breaker")
-	// ErrInvalidCommand is returned when a Table command fails validation.
-	ErrInvalidCommand = errors.New("cluster: invalid command")
-	// ErrShardNotFound is returned when a command references an unknown shard.
-	ErrShardNotFound = errors.New("cluster: shard not found")
-	// ErrNodeNotFound is returned when a command references an unknown node.
-	ErrNodeNotFound = errors.New("cluster: node not found")
-	// ErrAlreadyExists is returned when initializing an already initialized
-	// table or adding an already-present member.
-	ErrAlreadyExists = errors.New("cluster: already exists")
 )
 
 // ShardReport carries one replica's local WAL progress and health telemetry for

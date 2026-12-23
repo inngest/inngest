@@ -5020,7 +5020,7 @@ func (n *Node) resolveNodeAddrCurrent(nodeID string) string {
 }
 
 func (n *Node) resolveNodeAddr(tbl *Table, nodeID string) string {
-	if addr := tbl.nodeAddr(nodeID); addr != "" {
+	if addr := tbl.NodeAddr(nodeID); addr != "" {
 		return addr
 	}
 	if nodeID == n.cfg.NodeID && n.cfg.Addr != "" {

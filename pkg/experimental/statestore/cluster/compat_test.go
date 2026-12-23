@@ -325,7 +325,7 @@ func TestGoldenTableJSON(t *testing.T) {
 				},
 			},
 		}
-		want.normalize()
+		want.Normalize()
 
 		encoded, err := want.MarshalBinary()
 		require.NoError(t, err)

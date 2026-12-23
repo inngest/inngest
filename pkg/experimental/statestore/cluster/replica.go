@@ -4934,7 +4934,7 @@ func (r *Replica) resolveNodeAddr(nodeID string) string {
 		}
 	}
 	if ps := r.primarySnap.Load(); ps != nil {
-		if addr := ps.table.nodeAddr(nodeID); addr != "" {
+		if addr := ps.table.NodeAddr(nodeID); addr != "" {
 			return addr
 		}
 	}

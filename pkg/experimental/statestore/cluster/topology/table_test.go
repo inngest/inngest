@@ -1,4 +1,4 @@
-package cluster_test
+package topology_test
 
 import (
 	"bytes"
@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/topology"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -20,8 +20,8 @@ func makeULID(ms uint64, seq uint64) ulid.ULID {
 	return id
 }
 
-func threeAZNodes() []cluster.NodeRow {
-	return []cluster.NodeRow{
+func threeAZNodes() []topology.NodeRow {
+	return []topology.NodeRow{
 		{ID: "n1", Addr: "10.0.1.1:7000", AZ: "az-a", BootID: "boot-1", Voter: true},
 		{ID: "n2", Addr: "10.0.2.1:7000", AZ: "az-b", BootID: "boot-2", Voter: true},
 		{ID: "n3", Addr: "10.0.3.1:7000", AZ: "az-c", BootID: "boot-3", Voter: true},
@@ -34,9 +34,9 @@ func threeAZNodes() []cluster.NodeRow {
 func TestCmdInitCrossAZPlacement(t *testing.T) {
 	for _, rf := range []int{2, 3} {
 		t.Run("RF="+string(rune('0'+rf)), func(t *testing.T) {
-			base := cluster.NewTable()
-			cmd := cluster.Command{
-				Type:          cluster.CmdInit,
+			base := topology.NewTable()
+			cmd := topology.Command{
+				Type:          topology.CmdInit,
 				Nodes:         threeAZNodes(),
 				RF:            rf,
 				NumRunShards:  18,
@@ -54,7 +54,7 @@ func TestCmdInitCrossAZPlacement(t *testing.T) {
 			require.Equal(t, int64(0), tbl.Epochs[0].StartMS)
 
 			// Verify determinism by replaying the exact same command.
-			tbl2, err := cluster.NewTable().Apply(cmd)
+			tbl2, err := topology.NewTable().Apply(cmd)
 			require.NoError(t, err)
 			b1, err := tbl.MarshalBinary()
 			require.NoError(t, err)
@@ -68,7 +68,7 @@ func TestCmdInitCrossAZPlacement(t *testing.T) {
 			for _, id := range tbl.RunShardIDs {
 				s, ok := tbl.Shard(id)
 				require.True(t, ok)
-				require.Equal(t, cluster.ShardKindRun, s.Kind)
+				require.Equal(t, topology.ShardKindRun, s.Kind)
 				require.Len(t, s.Replicas, rf)
 				require.Len(t, s.InSync, rf)
 				require.Equal(t, uint64(1), s.Epoch)
@@ -94,7 +94,7 @@ func TestCmdInitCrossAZPlacement(t *testing.T) {
 			for _, id := range tbl.IdemShardIDs {
 				s, ok := tbl.Shard(id)
 				require.True(t, ok)
-				require.Equal(t, cluster.ShardKindIdem, s.Kind)
+				require.Equal(t, topology.ShardKindIdem, s.Kind)
 				seenAZ := map[string]bool{}
 				for _, r := range s.Replicas {
 					node, _ := tbl.Node(r)
@@ -107,8 +107,8 @@ func TestCmdInitCrossAZPlacement(t *testing.T) {
 }
 
 func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           2,
 		NumRunShards: 4,
@@ -118,8 +118,8 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	// Advance MinCommittedTerm on shard 1 via CmdConfirmTermBarrier.
 	s1, ok := tbl.Shard(tbl.RunShardIDs[0])
 	require.True(t, ok)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdConfirmTermBarrier,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdConfirmTermBarrier,
 		ShardID:        s1.ShardID,
 		ExpectedEpoch:  s1.Epoch,
 		ExpectedTerm:   s1.Term,
@@ -136,9 +136,9 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	// Re-register the primary node with a brand-new BootID (simulating restart).
 	// CmdRegisterNode preserves Replicas, InSync, Term, MinCommittedTerm, and
 	// PrimaryBootID so a rebooted primary cannot reopen at a stale term.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type: cluster.CmdRegisterNode,
-		Node: cluster.NodeRow{
+	tbl, err = tbl.Apply(topology.Command{
+		Type: topology.CmdRegisterNode,
+		Node: topology.NodeRow{
 			ID:     s1.Primary,
 			Addr:   "10.0.1.99:7000",
 			AZ:     "az-a",
@@ -170,9 +170,9 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 	if otherNode == s1.Primary {
 		otherNode = after.InSync[0]
 	}
-	tbl, err = tbl.Apply(cluster.Command{
-		Type: cluster.CmdRegisterNode,
-		Node: cluster.NodeRow{
+	tbl, err = tbl.Apply(topology.Command{
+		Type: topology.CmdRegisterNode,
+		Node: topology.NodeRow{
 			ID:     otherNode,
 			BootID: "boot-other-restarted",
 		},
@@ -186,8 +186,8 @@ func TestCmdRegisterNodePreservesShardsOnRestart(t *testing.T) {
 }
 
 func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:          cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:          topology.CmdInit,
 		Nodes:         threeAZNodes()[:3],
 		RF:            2,
 		NumRunShards:  4,
@@ -196,13 +196,13 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 	require.NoError(t, err)
 
 	// Register a 4th node and allocate 2 new run shards for zero-migration scale-out.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type: cluster.CmdRegisterNode,
-		Node: cluster.NodeRow{ID: "n4", Addr: "10.0.1.2:7000", AZ: "az-a", BootID: "boot-4"},
+	tbl, err = tbl.Apply(topology.Command{
+		Type: topology.CmdRegisterNode,
+		Node: topology.NodeRow{ID: "n4", Addr: "10.0.1.2:7000", AZ: "az-a", BootID: "boot-4"},
 	})
 	require.NoError(t, err)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:  cluster.CmdAddShards,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:  topology.CmdAddShards,
 		Count: 2,
 	})
 	require.NoError(t, err)
@@ -211,24 +211,24 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 	leaderNowMS := int64(1_700_000_000_000)
 
 	// Clock-skew guard on CmdAddEpoch: StartMS < leaderNowMS + 60s must fail.
-	_, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdAddEpoch,
+	_, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdAddEpoch,
 		StartMS:     leaderNowMS + 30_000,
 		LeaderNowMS: leaderNowMS,
-		EpochShards: []cluster.WeightedShard{
+		EpochShards: []topology.WeightedShard{
 			{ShardID: tbl.RunShardIDs[4], Weight: 100},
 			{ShardID: tbl.RunShardIDs[5], Weight: 300},
 		},
 	})
-	require.ErrorIs(t, err, cluster.ErrClockSkewTooHigh)
+	require.ErrorIs(t, err, topology.ErrClockSkewTooHigh)
 
 	// Adding epoch at leaderNowMS + 60s succeeds.
-	epoch2Start := leaderNowMS + cluster.MinEpochLeadMS
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdAddEpoch,
+	epoch2Start := leaderNowMS + topology.MinEpochLeadMS
+	tbl, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdAddEpoch,
 		StartMS:     epoch2Start,
 		LeaderNowMS: leaderNowMS,
-		EpochShards: []cluster.WeightedShard{
+		EpochShards: []topology.WeightedShard{
 			{ShardID: tbl.RunShardIDs[4], Weight: 100},
 			{ShardID: tbl.RunShardIDs[5], Weight: 300},
 		},
@@ -277,8 +277,8 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 	// Verify RouteIdem matches the slot of xxhash(accountID + "\x00" + idemKey).
 	gotIdem, ok := tbl.RouteIdem("acct-123", "idem-key-456")
 	require.True(t, ok)
-	expectedSlot := uint16(xxhash.Sum64String("acct-123\x00idem-key-456") & (cluster.SlotCount - 1))
-	require.Equal(t, expectedSlot, cluster.IdemSlot("acct-123", "idem-key-456"))
+	expectedSlot := uint16(xxhash.Sum64String("acct-123\x00idem-key-456") & (topology.SlotCount - 1))
+	require.Equal(t, expectedSlot, topology.IdemSlot("acct-123", "idem-key-456"))
 	expectedShard, ok := tbl.IdemSlots.Route(expectedSlot)
 	require.True(t, ok)
 	require.Equal(t, expectedShard, gotIdem.ShardID)
@@ -286,7 +286,7 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 	// Verify CheckCreateClockSkew (+15s rejected, +5s accepted, +10s accepted).
 	require.ErrorIs(t,
 		tbl.CheckCreateClockSkew(makeULID(uint64(leaderNowMS+15_000), 1), leaderNowMS, 0),
-		cluster.ErrClockSkewTooHigh,
+		topology.ErrClockSkewTooHigh,
 	)
 	require.NoError(t,
 		tbl.CheckCreateClockSkew(makeULID(uint64(leaderNowMS+5_000), 1), leaderNowMS, 0),
@@ -297,8 +297,8 @@ func TestRouteRunEpochsClockSkewAndAddShards(t *testing.T) {
 }
 
 func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           2,
 		NumRunShards: 2,
@@ -310,8 +310,8 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 	follower := s.Replicas[1]
 
 	// Confirm term 1 barrier on primary -> MinCommittedTerm advances to 1.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdConfirmTermBarrier,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdConfirmTermBarrier,
 		ShardID:        s.ShardID,
 		ExpectedEpoch:  s.Epoch,
 		ExpectedTerm:   s.Term,
@@ -325,30 +325,30 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 	require.Equal(t, uint64(1), s.MinCommittedTerm)
 
 	// Reject stale candidate with CandidateTerm < MinCommittedTerm.
-	_, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdElectPrimary,
+	_, err = tbl.Apply(topology.Command{
+		Type:          topology.CmdElectPrimary,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch,
 		ExpectedTerm:  s.Term,
 		NodeID:        follower,
 		CandidateTerm: 0,
 	})
-	require.ErrorIs(t, err, cluster.ErrStaleCandidateTerm)
+	require.ErrorIs(t, err, topology.ErrStaleCandidateTerm)
 
 	// Reject epoch mismatch.
-	_, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdElectPrimary,
+	_, err = tbl.Apply(topology.Command{
+		Type:          topology.CmdElectPrimary,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch + 99,
 		ExpectedTerm:  s.Term,
 		NodeID:        follower,
 		CandidateTerm: 1,
 	})
-	require.ErrorIs(t, err, cluster.ErrEpochMismatch)
+	require.ErrorIs(t, err, topology.ErrEpochMismatch)
 
 	// Valid election bumps Term and Epoch, does NOT advance MinCommittedTerm yet.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdElectPrimary,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:            topology.CmdElectPrimary,
 		ShardID:         s.ShardID,
 		ExpectedEpoch:   s.Epoch,
 		ExpectedTerm:    s.Term,
@@ -364,8 +364,8 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 	require.Equal(t, uint64(1), s.MinCommittedTerm)
 
 	// Confirm term 2 barrier advances MinCommittedTerm to 2.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdConfirmTermBarrier,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdConfirmTermBarrier,
 		ShardID:        s.ShardID,
 		ExpectedEpoch:  s.Epoch,
 		ExpectedTerm:   s.Term,
@@ -379,8 +379,8 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 	require.Equal(t, uint64(2), s.MinCommittedTerm)
 
 	// Planned TransferPrimary keeps the old primary in InSync (zero RF dip).
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdTransferPrimary,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:            topology.CmdTransferPrimary,
 		ShardID:         s.ShardID,
 		ExpectedEpoch:   s.Epoch,
 		ExpectedTerm:    s.Term,
@@ -398,8 +398,8 @@ func TestElectPrimaryTermBarrierAndTransfer(t *testing.T) {
 }
 
 func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           2,
 		NumRunShards: 1,
@@ -419,8 +419,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	oldFollower := s.Replicas[1]
 
 	// Confirm Term 1 barrier before expanding ISR.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdConfirmTermBarrier,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdConfirmTermBarrier,
 		ShardID:        s.ShardID,
 		ExpectedEpoch:  s.Epoch,
 		ExpectedTerm:   s.Term,
@@ -433,8 +433,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	s, _ = tbl.Shard(s.ShardID)
 
 	// Add third node -> temporary RF+1 replicas.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdAddReplica,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:          topology.CmdAddReplica,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch,
 		NodeID:        third,
@@ -445,8 +445,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.Len(t, s.InSync, 2)
 
 	// BeginExpand -> ExpandInSync once caught up.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdBeginExpand,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:            topology.CmdBeginExpand,
 		ShardID:         s.ShardID,
 		ExpectedEpoch:   s.Epoch,
 		ExpectedTerm:    s.Term,
@@ -459,8 +459,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	s, _ = tbl.Shard(s.ShardID)
 	require.Equal(t, []string{third}, s.Expanding)
 
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdExpandInSync,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:            topology.CmdExpandInSync,
 		ShardID:         s.ShardID,
 		ExpectedEpoch:   s.Epoch,
 		ExpectedTerm:    s.Term,
@@ -475,17 +475,17 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.Len(t, s.InSync, 3)
 
 	// Removing a replica that is still in InSync must fail.
-	_, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdRemoveReplica,
+	_, err = tbl.Apply(topology.Command{
+		Type:          topology.CmdRemoveReplica,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch,
 		NodeID:        oldFollower,
 	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	require.ErrorIs(t, err, topology.ErrInvalidCommand)
 
 	// ShrinkInSync -> RemoveReplica returns cleanly to RF=2 without dipping below RF.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdShrinkInSync,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdShrinkInSync,
 		ShardID:        s.ShardID,
 		ExpectedEpoch:  s.Epoch,
 		ExpectedTerm:   s.Term,
@@ -497,8 +497,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	s, _ = tbl.Shard(s.ShardID)
 	require.Len(t, s.InSync, 2)
 
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:          cluster.CmdRemoveReplica,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:          topology.CmdRemoveReplica,
 		ShardID:       s.ShardID,
 		ExpectedEpoch: s.Epoch,
 		NodeID:        oldFollower,
@@ -510,15 +510,15 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	require.ElementsMatch(t, []string{s.Primary, third}, s.InSync)
 
 	// SetNodeDegraded and RemoveNode on the drained node.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:     cluster.CmdSetNodeDegraded,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:     topology.CmdSetNodeDegraded,
 		NodeID:   oldFollower,
 		Degraded: new(true),
 		Drain:    new(true),
 	})
 	require.NoError(t, err)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:   cluster.CmdRemoveNode,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:   topology.CmdRemoveNode,
 		NodeID: oldFollower,
 	})
 	require.NoError(t, err)
@@ -526,7 +526,7 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 	// Deterministic MarshalBinary / DecodeTable round-trip.
 	raw1, err := tbl.MarshalBinary()
 	require.NoError(t, err)
-	decoded, err := cluster.DecodeTable(raw1)
+	decoded, err := topology.DecodeTable(raw1)
 	require.NoError(t, err)
 	raw2, err := decoded.MarshalBinary()
 	require.NoError(t, err)
@@ -542,8 +542,8 @@ func TestRFPlusOneReplicaLifecycleAndRoundTrip(t *testing.T) {
 }
 
 func TestAddEpochMaxLeaderNowMSAndDegradedExclusion(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           2,
 		NumRunShards: 2,
@@ -551,54 +551,54 @@ func TestAddEpochMaxLeaderNowMSAndDegradedExclusion(t *testing.T) {
 	require.NoError(t, err)
 
 	baseMS := int64(1_750_000_000_000)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdAddEpoch,
-		StartMS:     baseMS + cluster.MinEpochLeadMS,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdAddEpoch,
+		StartMS:     baseMS + topology.MinEpochLeadMS,
 		LeaderNowMS: baseMS,
-		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+		EpochShards: []topology.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, baseMS, tbl.MaxLeaderNowMS)
 
 	// Even if a new Raft leader reports a rolled-back wall clock, StartMS must
 	// still satisfy MaxLeaderNowMS + MinEpochLeadMS.
-	_, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdAddEpoch,
-		StartMS:     baseMS + cluster.MinEpochLeadMS - 10_000,
+	_, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdAddEpoch,
+		StartMS:     baseMS + topology.MinEpochLeadMS - 10_000,
 		LeaderNowMS: baseMS - 30_000,
-		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+		EpochShards: []topology.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
 	})
-	require.ErrorIs(t, err, cluster.ErrClockSkewTooHigh)
+	require.ErrorIs(t, err, topology.ErrClockSkewTooHigh)
 
 	// Mark a replica of shard 0 as Degraded: CmdAddEpoch must reject placing
 	// new traffic on shards backed by degraded nodes.
 	s0, _ := tbl.Shard(tbl.RunShardIDs[0])
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:     cluster.CmdSetNodeDegraded,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:     topology.CmdSetNodeDegraded,
 		NodeID:   s0.Primary,
 		Degraded: new(true),
 	})
 	require.NoError(t, err)
 
-	_, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdAddEpoch,
-		StartMS:     baseMS + 2*cluster.MinEpochLeadMS,
+	_, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdAddEpoch,
+		StartMS:     baseMS + 2*topology.MinEpochLeadMS,
 		LeaderNowMS: baseMS + 10_000,
-		EpochShards: []cluster.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
+		EpochShards: []topology.WeightedShard{{ShardID: tbl.RunShardIDs[0], Weight: 100}},
 	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	require.ErrorIs(t, err, topology.ErrInvalidCommand)
 }
 
 func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 	kvNodes := threeAZNodes()[:3]
 	for i := range kvNodes {
-		kvNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+		kvNodes[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindKV)
 	}
 
 	for _, rf := range []int{2, 3} {
 		t.Run("RF="+string(rune('0'+rf)), func(t *testing.T) {
-			tbl, err := cluster.NewTable().Apply(cluster.Command{
-				Type:          cluster.CmdInit,
+			tbl, err := topology.NewTable().Apply(topology.Command{
+				Type:          topology.CmdInit,
 				Nodes:         kvNodes,
 				RF:            rf,
 				NumRunShards:  0,
@@ -618,14 +618,14 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 			for _, id := range tbl.KVShardIDs {
 				s, ok := tbl.Shard(id)
 				require.True(t, ok)
-				require.Equal(t, cluster.ShardKindKV, s.Kind)
+				require.Equal(t, topology.ShardKindKV, s.Kind)
 				require.Len(t, s.Replicas, rf)
 				require.Len(t, s.InSync, rf)
 				seenAZ := map[string]bool{}
 				for _, r := range s.Replicas {
 					n, ok := tbl.Node(r)
 					require.True(t, ok)
-					require.True(t, n.ShardKinds.Accepts(cluster.ShardKindKV))
+					require.True(t, n.ShardKinds.Accepts(topology.ShardKindKV))
 					require.False(t, seenAZ[n.AZ])
 					seenAZ[n.AZ] = true
 					replicaCounts[r]++
@@ -640,15 +640,15 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 			_, _, ok := tbl.RouteRun(makeULID(1_700_000_000_000, 1))
 			require.False(t, ok)
 
-			for slot := range uint16(cluster.SlotCount) {
+			for slot := range uint16(topology.SlotCount) {
 				sr, found := tbl.RouteKV(slot)
 				require.True(t, found)
-				require.Equal(t, cluster.ShardKindKV, sr.Kind)
+				require.Equal(t, topology.ShardKindKV, sr.Kind)
 			}
 
 			raw, err := tbl.MarshalBinary()
 			require.NoError(t, err)
-			decoded, err := cluster.DecodeTable(raw)
+			decoded, err := topology.DecodeTable(raw)
 			require.NoError(t, err)
 			require.NoError(t, decoded.ValidateInvariants())
 			require.Equal(t, tbl.KVShardIDs, decoded.KVShardIDs)
@@ -659,13 +659,13 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 	t.Run("mixed pool places kv shards only on kv nodes when NumRunShards is zero", func(t *testing.T) {
 		mixed := threeAZNodes()
 		for i := range 3 {
-			mixed[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+			mixed[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindRun)
 		}
 		for i := 3; i < 6; i++ {
-			mixed[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindKV)
+			mixed[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindKV)
 		}
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:        cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:        topology.CmdInit,
 			Nodes:       mixed,
 			RF:          3,
 			NumKVShards: 6,
@@ -685,10 +685,10 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 	t.Run("idem-only init succeeds on idem-only nodes", func(t *testing.T) {
 		idemNodes := threeAZNodes()[:3]
 		for i := range idemNodes {
-			idemNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindIdem)
+			idemNodes[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindIdem)
 		}
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:          cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:          topology.CmdInit,
 			Nodes:         idemNodes,
 			RF:            2,
 			NumIdemShards: 4,
@@ -701,43 +701,43 @@ func TestCmdInitKVOnlyAndZeroRunShards(t *testing.T) {
 	})
 
 	t.Run("rejects zero total shards and negative run shards", func(t *testing.T) {
-		_, err := cluster.NewTable().Apply(cluster.Command{
-			Type:  cluster.CmdInit,
+		_, err := topology.NewTable().Apply(topology.Command{
+			Type:  topology.CmdInit,
 			Nodes: kvNodes,
 			RF:    2,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 
-		_, err = cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		_, err = topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        kvNodes,
 			RF:           2,
 			NumRunShards: -1,
 			NumKVShards:  6,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 
 	t.Run("rejects kv-only init when no nodes accept kv shards", func(t *testing.T) {
 		runNodes := threeAZNodes()[:3]
 		for i := range runNodes {
-			runNodes[i].ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
+			runNodes[i].ShardKinds = topology.NewShardKindSet(topology.ShardKindRun)
 		}
-		_, err := cluster.NewTable().Apply(cluster.Command{
-			Type:        cluster.CmdInit,
+		_, err := topology.NewTable().Apply(topology.Command{
+			Type:        topology.CmdInit,
 			Nodes:       runNodes,
 			RF:          2,
 			NumKVShards: 6,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 		require.ErrorContains(t, err, "accept kv shards")
 	})
 }
 
 func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 	nodes := threeAZNodes()[:3]
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:        cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:        topology.CmdInit,
 		Nodes:       nodes,
 		RF:          3,
 		NumKVShards: 2,
@@ -749,8 +749,8 @@ func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 	require.True(t, ok)
 
 	// Confirm term barrier so planned transfer is otherwise eligible.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:           cluster.CmdConfirmTermBarrier,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:           topology.CmdConfirmTermBarrier,
 		ShardID:        sid,
 		ExpectedEpoch:  sh.Epoch,
 		ExpectedTerm:   sh.Term,
@@ -774,16 +774,16 @@ func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 	require.True(t, ok)
 
 	// re-register the InSync follower as run-only while it still hosts a KV replica.
-	fNode.ShardKinds = cluster.NewShardKindSet(cluster.ShardKindRun)
-	tbl, err = tbl.Apply(cluster.Command{
-		Type: cluster.CmdRegisterNode,
+	fNode.ShardKinds = topology.NewShardKindSet(topology.ShardKindRun)
+	tbl, err = tbl.Apply(topology.Command{
+		Type: topology.CmdRegisterNode,
 		Node: fNode,
 	})
 	require.NoError(t, err)
 
 	// Transferring KV primary ownership to the run-only follower must be rejected.
-	_, err = tbl.Apply(cluster.Command{
-		Type:            cluster.CmdTransferPrimary,
+	_, err = tbl.Apply(topology.Command{
+		Type:            topology.CmdTransferPrimary,
 		ShardID:         sid,
 		ExpectedEpoch:   sh.Epoch,
 		ExpectedTerm:    sh.Term,
@@ -793,13 +793,13 @@ func TestApplyTransferPrimaryRejectsIncompatibleShardKind(t *testing.T) {
 		ToNode:          follower,
 		CandidateBootID: fNode.BootID,
 	})
-	require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+	require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	require.ErrorContains(t, err, "does not accept")
 }
 
 func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
-	tbl, err := cluster.NewTable().Apply(cluster.Command{
-		Type:         cluster.CmdInit,
+	tbl, err := topology.NewTable().Apply(topology.Command{
+		Type:         topology.CmdInit,
 		Nodes:        threeAZNodes()[:3],
 		RF:           3,
 		NumRunShards: 2,
@@ -807,8 +807,8 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 	require.NoError(t, err)
 
 	// n1: operator drain (Drain=true, DrainBootID="") + Degraded=true.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:     cluster.CmdSetNodeDegraded,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:     topology.CmdSetNodeDegraded,
 		NodeID:   "n1",
 		Degraded: new(true),
 		Drain:    new(true),
@@ -817,8 +817,8 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 
 	// n2: boot-scoped drain (Drain=true, DrainBootID="boot-2") + Degraded=true.
 	n2Boot := tbl.Nodes["n2"].BootID
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:        cluster.CmdSetNodeDegraded,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:        topology.CmdSetNodeDegraded,
 		NodeID:      "n2",
 		Degraded:    new(true),
 		Drain:       new(true),
@@ -829,8 +829,8 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 	// Clearing Degraded on n1 must preserve operator Drain=true and DrainBootID=""
 	// and be idempotent on repeated application.
 	for range 2 {
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:     cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:     topology.CmdSetNodeDegraded,
 			NodeID:   "n1",
 			Degraded: new(false),
 		})
@@ -845,8 +845,8 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 	// Clearing Degraded on n2 must preserve boot-scoped Drain=true and DrainBootID
 	// and be idempotent on repeated application.
 	for range 2 {
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:     cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:     topology.CmdSetNodeDegraded,
 			NodeID:   "n2",
 			Degraded: new(false),
 		})
@@ -859,8 +859,8 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 	}
 
 	// Clearing Degraded on an already-healthy node n3 is a clean no-op.
-	tbl, err = tbl.Apply(cluster.Command{
-		Type:     cluster.CmdSetNodeDegraded,
+	tbl, err = tbl.Apply(topology.Command{
+		Type:     topology.CmdSetNodeDegraded,
 		NodeID:   "n3",
 		Degraded: new(false),
 	})
@@ -874,26 +874,26 @@ func TestSetNodeDegradedClearIdempotentPreservesDrain(t *testing.T) {
 
 func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 	t.Run("3-node RF=3 rejects auto-quarantine but allows manual operator degrade", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes()[:3],
 			RF:           3,
 			NumRunShards: 2,
 		})
 		require.NoError(t, err)
 
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 		require.False(t, tbl.Nodes["n1"].Degraded)
 
 		// Manual operator degrade (RequireReplacementCapacity: false) remains allowed.
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:     cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:     topology.CmdSetNodeDegraded,
 			NodeID:   "n1",
 			Degraded: new(true),
 		})
@@ -902,16 +902,16 @@ func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 	})
 
 	t.Run("4-node RF=3 accepts first auto-quarantine and rejects second deterministically", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes()[:4],
 			RF:           3,
 			NumRunShards: 4,
 		})
 		require.NoError(t, err)
 
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
@@ -920,8 +920,8 @@ func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 		require.True(t, tbl.Nodes["n1"].Degraded)
 
 		// Re-applying to an already-degraded node is idempotent.
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
@@ -930,20 +930,20 @@ func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 		require.True(t, tbl.Nodes["n1"].Degraded)
 
 		// Second node in 4-node RF=3 cluster would leave 2 < max(3, 3) healthy nodes.
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n2",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 		require.False(t, tbl.Nodes["n2"].Degraded)
 	})
 
 	t.Run("mixed pool 5 run-only and 3 KV-only at RF=3 enforces per-pool RF capacity", func(t *testing.T) {
-		runOnly := cluster.NewShardKindSet(cluster.ShardKindRun)
-		kvOnly := cluster.NewShardKindSet(cluster.ShardKindKV)
-		nodes := []cluster.NodeRow{
+		runOnly := topology.NewShardKindSet(topology.ShardKindRun)
+		kvOnly := topology.NewShardKindSet(topology.ShardKindKV)
+		nodes := []topology.NodeRow{
 			{ID: "r1", Addr: "r1:9001", AZ: "az-a", BootID: "br1", Voter: true, ShardKinds: runOnly},
 			{ID: "r2", Addr: "r2:9001", AZ: "az-b", BootID: "br2", Voter: true, ShardKinds: runOnly},
 			{ID: "r3", Addr: "r3:9001", AZ: "az-c", BootID: "br3", Voter: true, ShardKinds: runOnly},
@@ -953,8 +953,8 @@ func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 			{ID: "k2", Addr: "k2:9001", AZ: "az-b", BootID: "bk2", Voter: true, ShardKinds: kvOnly},
 			{ID: "k3", Addr: "k3:9001", AZ: "az-c", BootID: "bk3", Voter: true, ShardKinds: kvOnly},
 		}
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        nodes,
 			RF:           3,
 			NumRunShards: 4,
@@ -962,86 +962,86 @@ func TestSetNodeDegradedRequireReplacementCapacity(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "k1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 
 		// Run pool (5 nodes, RF=3) allows 2 auto-quarantines (leaving 3/5) and rejects the 3rd.
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "r1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
 		require.NoError(t, err)
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "r2",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
 		require.NoError(t, err)
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "r3",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 
 	t.Run("draining peer reduces eligible pool capacity below RF", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes()[:4],
 			RF:           3,
 			NumRunShards: 2,
 		})
 		require.NoError(t, err)
 
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:   cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:   topology.CmdSetNodeDegraded,
 			NodeID: "n4",
 			Drain:  new(true),
 		})
 		require.NoError(t, err)
 
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 
 	t.Run("3-node RF=2 allows 1 auto-quarantine and rejects 2nd", func(t *testing.T) {
-		tbl, err := cluster.NewTable().Apply(cluster.Command{
-			Type:         cluster.CmdInit,
+		tbl, err := topology.NewTable().Apply(topology.Command{
+			Type:         topology.CmdInit,
 			Nodes:        threeAZNodes()[:3],
 			RF:           2,
 			NumRunShards: 2,
 		})
 		require.NoError(t, err)
 
-		tbl, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		tbl, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n1",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
 		require.NoError(t, err)
 
-		_, err = tbl.Apply(cluster.Command{
-			Type:                       cluster.CmdSetNodeDegraded,
+		_, err = tbl.Apply(topology.Command{
+			Type:                       topology.CmdSetNodeDegraded,
 			NodeID:                     "n2",
 			Degraded:                   new(true),
 			RequireReplacementCapacity: true,
 		})
-		require.ErrorIs(t, err, cluster.ErrInvalidCommand)
+		require.ErrorIs(t, err, topology.ErrInvalidCommand)
 	})
 }

@@ -1267,12 +1267,12 @@ func (c *Client) QueueClaimWorkNode(ctx context.Context, nodeID string, req stqu
 		if err != nil {
 			return stqueue.ClaimWorkNodeResp{}, mapQueueClientErr(err)
 		}
-		targetAddr := tbl.nodeAddr(nodeID)
+		targetAddr := tbl.NodeAddr(nodeID)
 		if targetAddr == "" {
 			refreshed, refErr := c.refreshAfter(ctx, tbl.Version)
 			if refErr == nil && refreshed != nil {
 				tbl = refreshed
-				targetAddr = tbl.nodeAddr(nodeID)
+				targetAddr = tbl.NodeAddr(nodeID)
 			}
 		}
 		if targetAddr == "" {

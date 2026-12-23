@@ -231,12 +231,10 @@ func TestQueueBatchMovedPartitionDoesNotStarveOldShard(t *testing.T) {
 			}
 		}
 		tbl.QueueSlotPartitions = NewEvenSlotTable(partIDs)
-		slotShards := make([]uint32, SlotCount)
-		for slot, pidRaw := range tbl.QueueSlotPartitions.shards {
-			slotShards[slot] = tbl.Partitions[partition.PartitionID(pidRaw)].OwnerGroupID
-		}
-		tbl.QueueSlots = SlotTable{shards: slotShards}
-		require.NoError(t, tbl.validatePartitionInvariants())
+		tbl.QueueSlots = tbl.QueueSlotPartitions.MapSlots(func(pidRaw uint32) uint32 {
+			return tbl.Partitions[partition.PartitionID(pidRaw)].OwnerGroupID
+		})
+		require.NoError(t, tbl.ValidatePartitionInvariants())
 		return tbl
 	}
 

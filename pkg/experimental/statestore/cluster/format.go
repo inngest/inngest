@@ -26,10 +26,6 @@ const (
 	dataDirFormatTmpPattern = "format.json.tmp.*"
 )
 
-// ErrIncompatibleFormat is returned when a data directory or registering node
-// violates the storage format version floor.
-var ErrIncompatibleFormat = errors.New("cluster: incompatible storage format version")
-
 // DataDirFormat is persisted atomically in <data-dir>/format.json before the
 // WAL or shard engines open so an older binary fails closed on rollback once a
 // newer release raises min_reader_version.

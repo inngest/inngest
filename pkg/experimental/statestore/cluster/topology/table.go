@@ -1,9 +1,4 @@
-// Package cluster places shards on storage nodes, routes requests to their
-// primaries, and keeps replicas up to date.  nodes and clients use an immutable
-// routing table to agree on where each shard belongs and which primary can
-// accept writes.  the coordinator tracks leases and the controller updates
-// placement so replicas can take over after a node fails.
-package cluster
+package topology
 
 import (
 	"encoding/json"
@@ -114,10 +109,6 @@ const (
 	// before all clients observe the epoch (+60s).
 	MinEpochLeadMS int64 = 60_000
 )
-
-// ErrPartitionNotFound is returned when a command references an unknown
-// logical partition ID.
-var ErrPartitionNotFound = errors.New("cluster: partition not found")
 
 // NodeRow describes one storage node registered in the routing table.
 type NodeRow struct {
@@ -481,8 +472,8 @@ func (t *Table) UnmarshalBinary(b []byte) error {
 	if len(decoded.Partitions) == 0 {
 		decoded.Partitions = nil
 	}
-	decoded.normalize()
-	if err := decoded.validatePartitionInvariants(); err != nil {
+	decoded.Normalize()
+	if err := decoded.ValidatePartitionInvariants(); err != nil {
 		return fmt.Errorf("cluster: decode table: %w", err)
 	}
 	*t = decoded
@@ -544,9 +535,9 @@ func (t *Table) Clone() *Table {
 	return c
 }
 
-// normalize keeps sorted shard ID slices canonical and precomputes cumulative
+// Normalize keeps sorted shard ID slices canonical and precomputes cumulative
 // weights for zero-allocation RouteRun lookups.
-func (t *Table) normalize() {
+func (t *Table) Normalize() {
 	slices.Sort(t.RunShardIDs)
 	slices.Sort(t.IdemShardIDs)
 	slices.Sort(t.KVShardIDs)
@@ -822,7 +813,8 @@ func (t *Table) CheckCreateClockSkew(runID ulid.ULID, raftLeaderNowMS int64, max
 	return nil
 }
 
-func (t *Table) nodeAddr(id string) string {
+// NodeAddr returns the network address of node id, or "" if unknown or nil.
+func (t *Table) NodeAddr(id string) string {
 	if t == nil {
 		return ""
 	}
@@ -994,7 +986,7 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		return nil, err
 	}
 	next.Version++
-	next.normalize()
+	next.Normalize()
 	switch cmd.Type {
 	case CmdInit, CmdAddShards,
 		CmdPartitionStartMigration, CmdPartitionMarkFreezeSent,
@@ -1002,7 +994,7 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 		CmdPartitionCompleteMigration, CmdPartitionCancelPreFreeze,
 		CmdPartitionAbortMigration, CmdPartitionCompleteAbort,
 		CmdPartitionRecoverDeadDest, CmdPartitionRetarget:
-		if err := next.validatePartitionInvariants(); err != nil {
+		if err := next.ValidatePartitionInvariants(); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 		}
 	}
@@ -1743,7 +1735,7 @@ func (t *Table) ValidateInvariants() error {
 	if err := t.KVSlots.validate(ShardKindKV, seenKV); err != nil {
 		return err
 	}
-	if err := t.validatePartitionInvariants(); err != nil {
+	if err := t.ValidatePartitionInvariants(); err != nil {
 		return err
 	}
 	seenQueue := make(map[uint32]bool, len(t.QueueShardIDs))
@@ -2299,7 +2291,7 @@ func (t *Table) applySetNodeDegraded(cmd Command) error {
 			ErrInvalidCommand, cmd.NodeID, cmd.DrainBootID, node.BootID)
 	}
 	if cmd.Degraded != nil && *cmd.Degraded && cmd.RequireReplacementCapacity && !node.Degraded {
-		if !t.canAutoQuarantineNode(cmd.NodeID, nil) {
+		if !t.CanAutoQuarantineNode(cmd.NodeID, nil) {
 			return fmt.Errorf("%w: marking node %q degraded violates pool replacement capacity", ErrInvalidCommand, cmd.NodeID)
 		}
 	}
@@ -2380,7 +2372,9 @@ func (t *Table) shardAtEpoch(shardID uint32, expectedEpoch uint64) (ShardRow, er
 	return shard, nil
 }
 
-func (t *Table) validatePartitionInvariants() error {
+// ValidatePartitionInvariants checks the logical partition and slot-mapping
+// invariants for KV and queue partitions.
+func (t *Table) ValidatePartitionInvariants() error {
 	hasKVSlotPartitions := len(t.KVSlotPartitions.shards) > 0
 	if hasKVSlotPartitions {
 		if len(t.KVShardIDs) == 0 {
@@ -2562,7 +2556,7 @@ func (t *Table) initKVPartitions(requestedCount int) error {
 		}
 	}
 	t.KVSlotPartitions = NewEvenSlotTable(partIDs)
-	t.KVSlots = t.KVSlotPartitions.mapSlots(func(pid uint32) uint32 {
+	t.KVSlots = t.KVSlotPartitions.MapSlots(func(pid uint32) uint32 {
 		return t.Partitions[partition.PartitionID(pid)].OwnerGroupID
 	})
 	return nil
@@ -2622,7 +2616,7 @@ func (t *Table) initQueuePartitions(requestedCount int) error {
 		}
 	}
 	t.QueueSlotPartitions = NewEvenSlotTable(partIDs)
-	t.QueueSlots = t.QueueSlotPartitions.mapSlots(func(pid uint32) uint32 {
+	t.QueueSlots = t.QueueSlotPartitions.MapSlots(func(pid uint32) uint32 {
 		return t.Partitions[partition.PartitionID(pid)].OwnerGroupID
 	})
 	return nil
@@ -2632,14 +2626,14 @@ func (t *Table) syncKVSlotsForPartition(pid partition.PartitionID, ownerGroupID 
 	if uint64(pid) > math.MaxUint32 {
 		return
 	}
-	t.KVSlots.setSlotsMatching(t.KVSlotPartitions, uint32(pid), ownerGroupID)
+	t.KVSlots.SetSlotsMatching(t.KVSlotPartitions, uint32(pid), ownerGroupID)
 }
 
 func (t *Table) syncQueueSlotsForPartition(pid partition.PartitionID, ownerGroupID uint32) {
 	if uint64(pid) > math.MaxUint32 || len(t.QueueSlotPartitions.shards) == 0 {
 		return
 	}
-	t.QueueSlots.setSlotsMatching(t.QueueSlotPartitions, uint32(pid), ownerGroupID)
+	t.QueueSlots.SetSlotsMatching(t.QueueSlotPartitions, uint32(pid), ownerGroupID)
 }
 
 func (t *Table) partitionAtEpoch(pid partition.PartitionID, expectedEpoch partition.OwnershipEpoch) (PartitionRow, error) {
@@ -3049,13 +3043,13 @@ func (t *Table) applyPartitionRetarget(cmd Command) error {
 	return nil
 }
 
-// canAutoQuarantineNode reports whether marking nodeID degraded leaves a strict
+// CanAutoQuarantineNode reports whether marking nodeID degraded leaves a strict
 // majority of active (non-removed, non-draining) nodes healthy globally AND
 // leaves at least max(poolActive/2+1, RF) healthy nodes in every shard-kind
 // pool served by nodeID so shards can actually be evacuated without losing RF.
 // When isHealthy is nil, every non-removed, non-draining, non-degraded peer in
 // the table is counted as healthy (deterministic FSM evaluation).
-func (t *Table) canAutoQuarantineNode(nodeID string, isHealthy func(NodeRow) bool) bool {
+func (t *Table) CanAutoQuarantineNode(nodeID string, isHealthy func(NodeRow) bool) bool {
 	if t == nil {
 		return false
 	}

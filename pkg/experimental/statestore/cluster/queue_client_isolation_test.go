@@ -236,7 +236,7 @@ func TestQueuePartitionMoveRetryStormAndBoundedTableFetches(t *testing.T) {
 				OwnerActivated: true,
 			},
 		}
-		require.NoError(t, tbl.validatePartitionInvariants())
+		require.NoError(t, tbl.ValidatePartitionInvariants())
 		return tbl
 	}
 	tblV1 := buildTable(1, 1)

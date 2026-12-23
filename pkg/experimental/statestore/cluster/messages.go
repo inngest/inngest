@@ -188,9 +188,6 @@ const (
 )
 
 var (
-	// ErrNotPrimary is returned when an operation requiring an active primary
-	// reaches a non-primary, unfenced/closed, or lease-expired replica.
-	ErrNotPrimary = errors.New("cluster: not shard primary")
 	// ErrWrongShard is returned when a request targets a shard that does not
 	// own the given key or is not hosted on the receiving node.
 	ErrWrongShard = errors.New("cluster: wrong shard")
@@ -210,9 +207,6 @@ var (
 	ErrPeerUnavailable = errors.New("cluster: peer unavailable")
 	// ErrReplicaClosed is returned when a replica has been stopped or closed.
 	ErrReplicaClosed = errors.New("cluster: replica closed")
-	// ErrTermStale is returned when a replication message carries a term lower
-	// than the replica's known term.
-	ErrTermStale = errors.New("cluster: stale term")
 	// ErrNeedCatchup is returned when a follower cannot apply a batch due to an
 	// LSN gap or prefix hash divergence and must run catchup.
 	ErrNeedCatchup = errors.New("cluster: follower needs catchup")

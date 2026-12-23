@@ -142,6 +142,17 @@ func TestMonotonicLeaseTracker(t *testing.T) {
 	require.False(t, lt.Valid(clk.MonoNow()))
 }
 
+func threeAZNodes() []cluster.NodeRow {
+	return []cluster.NodeRow{
+		{ID: "n1", Addr: "10.0.1.1:7000", AZ: "az-a", BootID: "boot-1", Voter: true},
+		{ID: "n2", Addr: "10.0.2.1:7000", AZ: "az-b", BootID: "boot-2", Voter: true},
+		{ID: "n3", Addr: "10.0.3.1:7000", AZ: "az-c", BootID: "boot-3", Voter: true},
+		{ID: "n4", Addr: "10.0.1.2:7000", AZ: "az-a", BootID: "boot-4"},
+		{ID: "n5", Addr: "10.0.2.2:7000", AZ: "az-b", BootID: "boot-5"},
+		{ID: "n6", Addr: "10.0.3.2:7000", AZ: "az-c", BootID: "boot-6"},
+	}
+}
+
 func TestPromotionTimingFenceAndLeaderTurnoverGrace(t *testing.T) {
 	ctx := context.Background()
 	clk := newFakeClock()

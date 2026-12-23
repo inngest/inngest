@@ -79,6 +79,14 @@ type fakePartitionMoveCluster struct {
 	reclaimBeforeActiveCP bool
 }
 
+func partitionTestNodes() []NodeRow {
+	return []NodeRow{
+		{ID: "n1", Addr: "10.0.0.1:9000", AZ: "az-a", BootID: "b1", Voter: true},
+		{ID: "n2", Addr: "10.0.0.2:9000", AZ: "az-b", BootID: "b2", Voter: true},
+		{ID: "n3", Addr: "10.0.0.3:9000", AZ: "az-c", BootID: "b3", Voter: true},
+	}
+}
+
 func newFakePartitionMoveCluster(t *testing.T, numKVGroups, numPartitions int) *fakePartitionMoveCluster {
 	t.Helper()
 	coord := NewMemCoordinator(nil)
