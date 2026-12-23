@@ -5,9 +5,9 @@ import * as Portal from '@radix-ui/react-portal';
 import { AgentIcon } from './AgentIcon';
 import { timeLabel, type CrumbTrail, type PlannedBlock } from './buildThread';
 import { focusRing } from './primitives';
-import { shortId, type Selection } from './threadShared';
+import { shortId, type Matching } from './threadShared';
 import type { ItemStatus, Thread } from './threadTypes';
-import { useLiveTimeline, zoomMs } from './useLiveTimeline';
+import { zoomMs, type LiveTimeline } from './useLiveTimeline';
 
 // A lane is a block and the gap under it.
 const blockHeight = 26;
@@ -85,12 +85,12 @@ function blockClass({ kind, tone, starting }: PlannedBlock, selected: boolean): 
   );
 }
 
-type BlockProps = { block: PlannedBlock; selected: boolean; going: boolean };
+type BlockProps = { block: PlannedBlock; selected: boolean; going: boolean; dimmed: boolean };
 
 // Drawn once and then left alone: the controller places it and writes its label,
 // so a thread that is still going does not render its blocks on every frame.
 const Block = memo(
-  function Block({ block, selected, going }: BlockProps) {
+  function Block({ block, selected, going, dimmed }: BlockProps) {
     // Until the timeline reaches its end a bar is still running, however it ends.
     const tone = going ? 'running' : block.tone;
     return (
@@ -104,6 +104,7 @@ const Block = memo(
           focusRing,
           'agents-block absolute cursor-zoom-in overflow-hidden whitespace-nowrap rounded-[5px] p-0 text-left font-mono text-xs leading-[26px] focus-visible:-outline-offset-2',
           selected && 'z-[1]',
+          dimmed && 'opacity-30',
           blockClass({ ...block, tone }, selected)
         )}
       >
@@ -122,6 +123,7 @@ const Block = memo(
   (a, b) =>
     a.selected === b.selected &&
     a.going === b.going &&
+    a.dimmed === b.dimmed &&
     a.block.id === b.block.id &&
     a.block.label === b.block.label &&
     a.block.kind === b.block.kind &&
@@ -209,10 +211,18 @@ function runCrumb(run: CrumbTrail['run']) {
   );
 }
 
-// Keeps Timeline's `onSelect` for callers, though zooming does not select: the
-// design keeps the timeline's view apart from the conversation.
-export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
-  const { plan, chrome, trail, controller } = useLiveTimeline(thread);
+export function Timeline({
+  thread,
+  selected,
+  timeline: { plan, chrome, trail, controller },
+  matching,
+}: {
+  thread: Thread;
+  selected?: string;
+  timeline: LiveTimeline;
+  // What the page's filters leave in; the rest is dimmed.
+  matching: Matching;
+}) {
   const { els } = controller;
 
   const { view } = chrome;
@@ -371,6 +381,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
               key={block.id}
               block={block}
               going={chrome.going.has(block.id)}
+              dimmed={!!matching && !matching.has(block.key)}
               selected={picked ? picked === block.id : selected === block.key}
             />
           ))}

@@ -4,6 +4,7 @@ import { cn } from '@inngest/components/utils/classNames';
 import { EmptyMatches, RunCard } from './Conversation';
 import { Details, findItem } from './DetailsPanel';
 import { Timeline } from './Timeline';
+import { runChain, type TimelineView } from './buildThread';
 import {
   Button,
   FilterBar,
@@ -12,7 +13,9 @@ import {
   Panel,
   focusRing,
   hairline,
+  linkClass,
 } from './primitives';
+import { scopeOf } from './scope';
 import {
   StatusLabel,
   errorSummary,
@@ -23,10 +26,10 @@ import {
   pathTo,
   statusLabel,
   turnsOf,
-  visibleItems,
   type Filters,
 } from './threadShared';
 import type { Thread } from './threadTypes';
+import { useLiveTimeline } from './useLiveTimeline';
 
 function options(label: string, values: string[]) {
   return [{ value: '', label }, ...[...new Set(values)].map((value) => ({ value, label: value }))];
@@ -46,6 +49,7 @@ type View = {
   filters: Filters;
   collapsed: string[];
   openRows: Record<string, boolean>;
+  timeline: TimelineView;
   scrollTop: number;
 };
 
@@ -74,6 +78,14 @@ export function ThreadView({
   const [filters, setFilters] = useState<Filters>(saved?.filters ?? noFilters);
   const [collapsed, setCollapsed] = useState<string[]>(saved?.collapsed ?? []);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>(saved?.openRows ?? {});
+  const timeline = useLiveTimeline(thread, saved?.timeline);
+  const { controller, plan, trail } = timeline;
+  const { view } = timeline.chrome;
+  const scope = useMemo(() => scopeOf(thread, plan, view), [thread, plan, view]);
+  // Rows opened and closed while zoomed, so that zooming out finds the
+  // conversation as it was left.
+  const [zoomed, setZoomed] = useState<{ id: string; rows: Record<string, boolean> }>();
+  const zoomedRows = zoomed && zoomed.id === scope?.id ? zoomed.rows : {};
   const scroller = useRef<HTMLDivElement>(null);
   const scrollTop = useRef(saved?.scrollTop ?? 0);
   // Where something on screen was before the panel changed the column's width.
@@ -83,6 +95,17 @@ export function ThreadView({
   const drawn = useRef(false);
   const item = findItem(thread, selected);
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
+
+  // Zooming to something picks it out, and zooming away lets go of it, unless
+  // the reader has selected something else since.
+  const focus = scope?.focus;
+  const lastFocus = useRef(focus);
+  useEffect(() => {
+    const was = lastFocus.current;
+    if (was === focus) return;
+    lastFocus.current = focus;
+    setSelected((current) => focus ?? (current === was ? undefined : current));
+  }, [focus]);
 
   useEffect(() => {
     if (!selected) return;
@@ -117,9 +140,12 @@ export function ThreadView({
     if (!scrollTo) return;
     // Focus goes along, or the next Tab throws the reader back to the button.
     selector(scrollTo)?.focus({ preventScroll: true });
-    document
-      .getElementById(scrollTo)
-      ?.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+    const row = document.getElementById(scrollTo);
+    const column = scroller.current?.getBoundingClientRect();
+    const at = row?.getBoundingClientRect();
+    if (row && column && at && (at.top < column.top || at.bottom > column.bottom)) {
+      row.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+    }
     setScrollTo(undefined);
   }, [scrollTo]);
 
@@ -131,9 +157,10 @@ export function ThreadView({
       filters,
       collapsed,
       openRows,
+      timeline: view,
       scrollTop: scrollTop.current,
     });
-  }, [entry, selected, panelOpen, filters, collapsed, openRows]);
+  }, [entry, selected, panelOpen, filters, collapsed, openRows, view]);
   useLayoutEffect(() => {
     const element = scroller.current;
     if (element) element.scrollTop = scrollTop.current;
@@ -167,7 +194,7 @@ export function ThreadView({
     if (selected !== key) setPanelOpen(true);
     setSelected(selected === key ? undefined : key);
   };
-  // Opens whatever hides `key` in the conversation.
+  // Opens whatever hides `key` in the conversation, for once it is zoomed out.
   const reveal = (key: string) => {
     const path = pathTo(thread, key);
     if (!path) return;
@@ -183,21 +210,57 @@ export function ThreadView({
     setFilters(noFilters);
     setCollapsed([]);
     reveal(key);
+    // An attempt's block is numbered as its key is; a turn has none, so its run does.
+    const id = key.replace(/:attempt:(\d+)$/, ':$1');
+    const block = plan.blocks.find((b) => b.id === id || b.id === `${id}:0`);
+    const run = thread.runs.find((r) => r.key === key || r.items.some((i) => i.key === key));
+    if (block) controller.zoomBlock(block.id);
+    else if (run) controller.zoomRun(run.id);
     setSelected(key);
     setPanelOpen(true);
     setScrollTo(key);
   };
 
-  const matching = useMemo(() => matchingKeys(thread, filters), [thread, filters]);
+  const matching = useMemo(
+    () => matchingKeys(thread, filters, scope?.keys),
+    [thread, filters, scope]
+  );
+  // The timeline shows its own zoom, so there only the filters dim anything.
+  const passing = useMemo(() => {
+    const keys = matchingKeys(thread, filters);
+    if (!filters.agent) return keys;
+    const led = thread.runs.filter(
+      (run) => runChain(thread.runs, run.id)[0]?.agent === filters.agent
+    );
+    const all = led.flatMap((run) => [
+      run.key,
+      ...turnsOf(run).flatMap((turn) => turn.toolCalls.map((call) => call.key)),
+    ]);
+    return new Set(keys ? all.filter((key) => keys.has(key)) : all);
+  }, [thread, filters]);
+  const shownRun = trail?.run.id ?? (view.mode === 'item' ? view.item.id : '');
+  const showAll = () => {
+    setFilters(noFilters);
+    controller.reset();
+  };
   const topRuns = thread.runs.filter(
     (run) =>
       !run.parentRunId &&
-      (!filters.run || run.id === filters.run) &&
       (!filters.agent || run.agent === filters.agent) &&
-      (!matching || visibleItems(run, matching).length > 0)
+      (!matching || matching.has(run.key))
   );
   const calls = thread.runs.flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls));
-  const allCollapsed = topRuns.length > 0 && topRuns.every((run) => collapsed.includes(run.id));
+  const isCollapsed = (id: string) => (scope ? zoomedRows[id] === false : collapsed.includes(id));
+  const setRow = (key: string, open: boolean) => {
+    if (scope) setZoomed({ id: scope.id, rows: { ...zoomedRows, [key]: open } });
+    else setOpenRows((current) => ({ ...current, [key]: open }));
+  };
+  const allCollapsed = topRuns.length > 0 && topRuns.every((run) => isCollapsed(run.id));
+  const toggleAll = () => {
+    if (!scope) return setCollapsed(allCollapsed ? [] : topRuns.map((run) => run.id));
+    const runs = Object.fromEntries(topRuns.map((run) => [run.id, allCollapsed]));
+    setZoomed({ id: scope.id, rows: { ...zoomedRows, ...runs } });
+  };
 
   return (
     <div className="flex h-full min-h-0">
@@ -234,11 +297,11 @@ export function ThreadView({
               shown. Counts and filters cover what is shown.
             </p>
           )}
-          <FilterBar onClear={() => setFilters(noFilters)}>
+          <FilterBar onClear={showAll}>
             <FilterSelect
               label="Run"
-              value={filters.run}
-              onChange={(run) => set({ run })}
+              value={shownRun}
+              onChange={(run) => (run ? controller.zoomRun(run) : controller.reset())}
               options={[
                 { value: '', label: 'All' },
                 ...thread.runs
@@ -289,39 +352,63 @@ export function ThreadView({
               placeholder="Search steps and messages"
             />
           </FilterBar>
-          <Timeline thread={thread} selected={selected} onSelect={onSelect} />
+          <Timeline thread={thread} selected={selected} timeline={timeline} matching={passing} />
           <Panel
-            title="Conversation"
+            title={
+              <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
+                Conversation
+                {scope && (
+                  <span className="text-muted flex min-w-0 items-baseline gap-2 text-xs font-normal">
+                    <span className="min-w-0 truncate">
+                      Only <span className="text-basis font-mono">{scope.label}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => controller.reset()}
+                      className={cn('shrink-0', linkClass, focusRing)}
+                    >
+                      Show all
+                    </button>
+                  </span>
+                )}
+              </span>
+            }
+            // Held open, or a short conversation would pull the timeline from
+            // under the pointer that has just zoomed it.
+            className={cn(scope && 'min-h-screen')}
             flush
             action={
               <button
                 type="button"
                 className={cn('text-basis rounded font-medium', focusRing)}
-                onClick={() => setCollapsed(allCollapsed ? [] : topRuns.map((run) => run.id))}
+                onClick={toggleAll}
               >
                 {allCollapsed ? 'Expand all runs' : 'Collapse all runs'}
               </button>
             }
           >
-            {topRuns.length === 0 && <EmptyMatches onClear={() => setFilters(noFilters)} />}
+            {topRuns.length === 0 && <EmptyMatches onClear={showAll} />}
             {topRuns.map((run) => (
               <RunCard
                 key={run.key}
                 run={run}
                 thread={thread}
                 matching={matching}
-                collapsed={collapsed.includes(run.id)}
+                scope={scope}
+                collapsed={isCollapsed(run.id)}
                 onToggle={() =>
-                  setCollapsed((current) =>
-                    current.includes(run.id)
-                      ? current.filter((id) => id !== run.id)
-                      : [...current, run.id]
-                  )
+                  scope
+                    ? setRow(run.id, isCollapsed(run.id))
+                    : setCollapsed((current) =>
+                        current.includes(run.id)
+                          ? current.filter((id) => id !== run.id)
+                          : [...current, run.id]
+                      )
                 }
                 selected={selected}
                 onSelect={onSelect}
-                openRows={openRows}
-                setOpenRow={(key, open) => setOpenRows((current) => ({ ...current, [key]: open }))}
+                openRows={scope ? zoomedRows : openRows}
+                setOpenRow={setRow}
                 getEventHref={getEventHref}
                 getThreadHref={getThreadHref}
               />

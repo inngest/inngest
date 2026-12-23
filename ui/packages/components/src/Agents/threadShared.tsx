@@ -62,8 +62,8 @@ export function turnOutcome(thread: Thread, turn: ThreadTurn): { status: ItemSta
 
 export type Selection = { selected: string | undefined; onSelect: (key: string) => void };
 
-export type Filters = { run: string; status: string; agent: string; tool: string; search: string };
-export const noFilters: Filters = { run: '', status: '', agent: '', tool: '', search: '' };
+export type Filters = { status: string; agent: string; tool: string; search: string };
+export const noFilters: Filters = { status: '', agent: '', tool: '', search: '' };
 
 export function turnsOf(run: ThreadRun): ThreadTurn[] {
   return run.items.filter((item): item is ThreadTurn => item.kind === 'turn');
@@ -266,11 +266,17 @@ function callMatches(call: ThreadToolCall, filters: Filters): boolean {
   return true;
 }
 
-// Keys of the messages, turns and tool calls the filters leave in, or nothing
-// when no filter is set. A call that started another agent stays while
-// anything in that agent's runs matches, however deep.
-export function matchingKeys(thread: Thread, filters: Filters): Set<string> | undefined {
-  if (!filters.tool && !filters.status && !filters.search) return undefined;
+// Keys of the runs, messages, turns and tool calls that pass the filters and are
+// in `scope`, or nothing when neither narrows anything. What started another
+// agent stays while anything in that agent's runs does, however deep.
+export function matchingKeys(
+  thread: Thread,
+  filters: Filters,
+  scope?: Set<string>
+): Set<string> | undefined {
+  const filtered = Boolean(filters.tool || filters.status || filters.search);
+  if (!filtered && !scope) return undefined;
+  const inScope = (key: string) => !scope || scope.has(key);
   const keys = new Set<string>();
   const byId = new Map(thread.runs.map((run) => [run.id, run]));
   const done = new Map<string, boolean>();
@@ -279,10 +285,15 @@ export function matchingKeys(thread: Thread, filters: Filters): Set<string> | un
     const known = done.get(run.id);
     if (known !== undefined) return known;
     done.set(run.id, false);
-    let any = false;
+    let any = !filtered && scope !== undefined && scope.has(run.key);
     for (const item of run.items) {
       if (item.kind === 'message') {
-        if (!filters.tool && !filters.status && matches(item.text, filters.search)) {
+        if (
+          !filters.tool &&
+          !filters.status &&
+          matches(item.text, filters.search) &&
+          inScope(item.key)
+        ) {
           keys.add(item.key);
           any = true;
         }
@@ -290,6 +301,7 @@ export function matchingKeys(thread: Thread, filters: Filters): Set<string> | un
       }
       if (
         !filters.tool &&
+        inScope(item.key) &&
         (!filters.status || item.status === filters.status) &&
         (!filters.search || matches(`${item.text} ${item.error ?? ''}`, filters.search))
       ) {
@@ -301,12 +313,13 @@ export function matchingKeys(thread: Thread, filters: Filters): Set<string> | un
           const child = byId.get(id);
           return child ? visit(child) : false;
         });
-        if (callMatches(call, filters) || inside.some(Boolean)) {
+        if ((inScope(call.key) && callMatches(call, filters)) || inside.some(Boolean)) {
           keys.add(call.key);
           any = true;
         }
       }
     }
+    if (any) keys.add(run.key);
     done.set(run.id, any);
     return any;
   };

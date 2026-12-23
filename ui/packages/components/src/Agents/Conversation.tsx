@@ -12,6 +12,7 @@ import {
   hairline,
   linkClass,
 } from './primitives';
+import type { Scope } from './scope';
 import {
   ErrorText,
   StatusLabel,
@@ -37,6 +38,8 @@ import type { ItemStatus, Thread, ThreadMessage, ThreadRun, ThreadToolCall } fro
 export type Rows = Selection & {
   thread: Thread;
   matching: Matching;
+  // What the timeline is zoomed to.
+  scope?: Scope;
   // Rows the reader has opened or closed; the rest follow their default.
   openRows: Record<string, boolean>;
   setOpenRow: (key: string, open: boolean) => void;
@@ -90,7 +93,12 @@ function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false)
   if (status === 'RUNNING' && !wasRunning) setWasRunning(true);
   const open =
     rows.openRows[key] ??
-    (byDefault || wasRunning || status === 'FAILED' || rows.matching !== undefined);
+    (byDefault ||
+      wasRunning ||
+      status === 'FAILED' ||
+      rows.scope?.open.has(key) ||
+      // Filters and ranges say nothing of where the matches are, so show them all.
+      (rows.matching !== undefined && !rows.scope?.focus));
   return { open, toggle: () => rows.setOpenRow(key, !open) };
 }
 
@@ -224,6 +232,9 @@ function Attempts({ call, depth, rows }: { call: ThreadToolCall; depth: number; 
   );
 }
 
+// Whether how the run itself is going belongs to what is shown.
+const inScope = ({ scope }: Rows, run: ThreadRun) => !scope || scope.keys.has(run.key);
+
 const isRunning = (call: ThreadToolCall) => call.status === 'RUNNING';
 
 const childRuns = (thread: Thread, call: ThreadToolCall) =>
@@ -304,6 +315,7 @@ function ToolRow({
 
 // An agent this one started: its steps, and what it said only when it took none.
 function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: Rows }) {
+  if (rows.matching && !rows.matching.has(run.key)) return null;
   const turns = visibleTurns(run, rows.matching);
   const calls = turns.flatMap((turn) => turn.toolCalls);
   return (
@@ -320,7 +332,9 @@ function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: R
           </div>
         ) : null
       )}
-      {run.status === 'RUNNING' && !calls.some(isRunning) && <Working starting={run.queued} />}
+      {run.status === 'RUNNING' && inScope(rows, run) && !calls.some(isRunning) && (
+        <Working starting={run.queued} />
+      )}
     </div>
   );
 }
@@ -465,10 +479,12 @@ export function RunCard({
   const { selected, onSelect } = rows;
   const items = visibleItems(run, rows.matching);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
-  const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
+  const runError =
+    run.error && inScope(rows, run) && !turnsOf(run).some((turn) => turn.error === run.error);
   // A running turn or call already shows its ring.
   const waiting =
     run.status === 'RUNNING' &&
+    inScope(rows, run) &&
     !turnsOf(run).some((turn) => turn.status === 'RUNNING' || turn.toolCalls.some(isRunning));
   const trigger = first && sender(first);
 

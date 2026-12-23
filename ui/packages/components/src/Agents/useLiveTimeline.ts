@@ -89,7 +89,7 @@ type Elements = {
 // history of both. React draws each block once per read; every frame after that
 // is written straight to the elements, and only to those that moved by enough to
 // see, so live work grows and the view zooms without rendering.
-function createController(onChrome: (chrome: Chrome) => void) {
+function createController(onChrome: (chrome: Chrome) => void, initial: TimelineView) {
   const els: Elements = {
     root: null,
     chart: null,
@@ -108,8 +108,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
   let cutEls: HTMLElement[] = [];
   // The blocks row by row, earliest first within each.
   let rows: Placed[] = [];
-  let view: TimelineView = { mode: 'all' };
-  let history = newHistory();
+  let view = initial;
+  let history = visit(newHistory(), initial);
   // The stretch of work on screen as of the last frame; none is all of it.
   let shown: AxisWindow | undefined;
   // Ids of the blocks of the run being followed.
@@ -815,15 +815,17 @@ function write(el: HTMLElement, text: string) {
   if (el.textContent !== text) el.textContent = text;
 }
 
-export function useLiveTimeline(thread: Thread) {
+export type LiveTimeline = ReturnType<typeof useLiveTimeline>;
+
+export function useLiveTimeline(thread: Thread, initial: TimelineView = { mode: 'all' }) {
   const plan = useMemo(() => planTimeline(thread), [thread]);
   const [chrome, setChrome] = useState<Chrome>({
-    view: { mode: 'all' },
-    canBack: false,
+    view: initial,
+    canBack: initial.mode !== 'all',
     canForward: false,
     going: new Set(),
   });
-  const [controller] = useState(() => createController(setChrome));
+  const [controller] = useState(() => createController(setChrome, initial));
   const key = useRef(thread.key);
   const item = chrome.view.mode === 'all' ? undefined : chrome.view.item;
   const trail =
