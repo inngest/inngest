@@ -199,7 +199,10 @@ export function AgentConfiguration({
     <div className="flex justify-center px-8 pb-14 pt-8 text-sm">
       <div className="flex w-full min-w-0 max-w-[1158px] flex-col gap-4">
         <div className="flex items-center gap-3">
-          <h1 className="text-basis min-w-0 truncate font-mono text-base font-normal">
+          <h1
+            title={agent.name}
+            className="text-basis min-w-0 truncate font-mono text-base font-normal"
+          >
             {agent.name}
           </h1>
           {needsAttention && (
@@ -209,8 +212,10 @@ export function AgentConfiguration({
           )}
           <span className="flex-1" />
           {agent.app && appHref && (
-            <AppLink href={appHref} className={buttonClass()}>
-              App: {agent.app}
+            <AppLink href={appHref} className={cn(buttonClass(), 'min-w-0 max-w-[45%]')}>
+              <span className="truncate" title={agent.app}>
+                App: {agent.app}
+              </span>
             </AppLink>
           )}
         </div>
