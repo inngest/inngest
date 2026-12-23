@@ -658,10 +658,11 @@ function createController(onChrome: (chrome: Chrome) => void) {
           time,
           left,
           width: wide,
-          drawn: { x: NaN, width: NaN, label: '' },
-          hidden: false,
+          // An element already in place is only written again if it has moved.
+          ...(old?.el === el
+            ? { drawn: old.drawn, hidden: old.hidden }
+            : { drawn: { x: NaN, width: NaN, label: '' }, hidden: false }),
         });
-        el.style.visibility = '';
       });
       placed = next;
       cutEls = [...(els.chart?.querySelectorAll<HTMLElement>('[data-cut]') ?? [])];
