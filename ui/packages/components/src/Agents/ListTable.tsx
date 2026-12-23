@@ -165,8 +165,8 @@ export function ListTable<T>({
                           'h-2.5 w-2.5',
                           active && !sort?.desc && 'rotate-180',
                           !marked && 'hidden group-hover/sort:block group-focus-visible/sort:block',
-                          !marked && column.align !== 'right' && '-mr-3.5',
-                          !marked && column.align === 'right' && '-ml-3.5'
+                          // Hangs in the padding, so no header moves when it shows.
+                          column.align === 'right' ? '-ml-3.5' : '-mr-3.5'
                         )}
                       />
                     </button>
