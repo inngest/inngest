@@ -317,6 +317,28 @@ export function buildThread(
     call?.childRunIds.push(run.id);
   }
 
+  // A call that started an agent resolves before that agent is done, and even
+  // when it fails: its status is what became of the agent.
+  for (const call of toolCalls) {
+    if (call.status !== 'COMPLETED' || call.childRunIds.length === 0) continue;
+    const children = runs.filter((run) => call.childRunIds.includes(run.id));
+    if (children.some((run) => run.status === 'RUNNING')) call.status = 'RUNNING';
+    else if (children[children.length - 1]?.status === 'FAILED') call.status = 'FAILED';
+  }
+
+  // Turns count on through all of a thread's runs, for each of its agents. Steps
+  // and keys keep the number each run gave its own.
+  const counted = new Map<string, number>();
+  for (const run of [...runs].sort((a, b) => a.startedAt - b.startedAt)) {
+    const thread = `${run.threadKey} ${run.functionSlug}`;
+    for (const item of run.items) {
+      if (item.kind !== 'turn') continue;
+      item.n = (counted.get(thread) ?? 0) + 1;
+      counted.set(thread, item.n);
+      for (const call of item.toolCalls) call.turn = item.n;
+    }
+  }
+
   const last = runs[runs.length - 1];
   return {
     key,
@@ -395,6 +417,8 @@ function recordedPieces(run: ThreadRun): Piece[] {
       const piece = { key: call.key, label: call.name, kind: 'tool' as const };
       // A call the model has asked for is under way before any step records it.
       // Only the latest turn can have one: some calls never leave a step.
+      // A started agent has a bar of its own, so the call that started it has none.
+      if (call.childRunIds.length > 0) return [];
       const going = open && call.status === 'RUNNING' && t === turns.length - 1;
       const done = call.attempts.map((attempt, index): Piece => {
         const last = index === call.attempts.length - 1;

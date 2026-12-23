@@ -10,7 +10,6 @@ import { duration, focusRing, hairline, linkClass } from './primitives';
 import {
   StatusLabel,
   ago,
-  callStatus,
   replyText,
   runWorkMs,
   sender,
@@ -364,7 +363,7 @@ function AgentCallDetails({
       </Pair>
       <Two>
         <Pair label="Status">
-          <StatusLabel status={callStatus(thread, call)} />
+          <StatusLabel status={call.status} />
         </Pair>
         <Pair label="Duration" mono>
           {duration(
@@ -485,7 +484,7 @@ function GroupDetails({
 }) {
   const calls = turn.toolCalls.filter((call) => call.agentAddress);
   const status = (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) =>
-    calls.some((call) => callStatus(thread, call) === s)
+    calls.some((call) => call.status === s)
   );
   // They run side by side, so the longest is how long the turn waited.
   const ms = Math.max(

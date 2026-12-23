@@ -121,6 +121,54 @@ describe('buildThread', () => {
     });
   });
 
+  it('gives the call that started an agent the status of that agent', () => {
+    const after = (more: object) => {
+      const thread = buildThread(
+        'root',
+        [
+          run(deskRun, 'desk', 0, 1000),
+          run('01AAAAAAAAAAAAAAAAAAAAAAB1', 'analyst', 600, 900, {
+            thread_key: `app/analyst:${deskRun}.0.tag.app%2Fdesk`,
+            ...more,
+          }),
+        ],
+        [step(deskRun, 'agent:model:1', 0, 500, { toolCalls: [startCall] })]
+      );
+      const turn = thread.runs[0]?.items[0];
+      return turn?.kind === 'turn' ? turn.toolCalls[0]?.status : undefined;
+    };
+    expect(after({ status: 'Running', ended_at: null })).toBe('RUNNING');
+    expect(after({ status: 'Failed' })).toBe('FAILED');
+    expect(after({})).toBe('COMPLETED');
+  });
+
+  it('counts turns on through a thread, and apart for each agent it starts', () => {
+    const helper = '01AAAAAAAAAAAAAAAAAAAAAAB1';
+    const later = '01AAAAAAAAAAAAAAAAAAAAAAC1';
+    const thread = buildThread(
+      'root',
+      [
+        run(deskRun, 'desk', 0, 1000),
+        run(helper, 'analyst', 600, 900, { thread_key: `app/analyst:${deskRun}.0.x.app%2Fdesk` }),
+        run(later, 'desk', 2000, 3000),
+      ],
+      [
+        step(deskRun, 'agent:model:1', 0, 500, { toolCalls: [startCall] }),
+        step(deskRun, 'agent:model:2', 900, 1000),
+        step(helper, 'agent:model:1', 600, 900),
+        step(later, 'agent:model:1', 2000, 2500, { toolCalls: [{ name: 'search' }] }),
+        step(later, 'agent:1.0:search', 2500, 2600),
+      ]
+    );
+    const turns = thread.runs.map((r) => r.items.flatMap((i) => (i.kind === 'turn' ? [i] : [])));
+    expect(turns.map((own) => own.map((t) => t.n))).toEqual([[1, 2], [1], [3]]);
+    const last = turns[2]?.[0];
+    // The key and the step it was read from keep the run's own number.
+    expect(last?.key).toBe(`${later}:turn:1`);
+    expect(last?.toolCalls[0]).toMatchObject({ turn: 3, key: `${later}:tool:1.0` });
+    expect(last?.toolCalls[0]?.attempts).toHaveLength(1);
+  });
+
   it('is running while any run is open', () => {
     const thread = buildThread(
       'root',
@@ -350,9 +398,8 @@ describe('timeline view', () => {
       plan.blocks.filter((b) => !b.runId.endsWith('C1')).map((b) => b.id)
     );
     const { work } = measureTimeline(plan, base + 5000);
-    // The cut is where the next run starts: after 500ms and 300ms of turns, and
-    // the 1ms a call without a step is given.
-    expect(work[plan.cuts[0] as number]).toBe(801);
+    // The cut is where the next run starts: after 500ms and 300ms of turns.
+    expect(work[plan.cuts[0] as number]).toBe(800);
   });
 });
 

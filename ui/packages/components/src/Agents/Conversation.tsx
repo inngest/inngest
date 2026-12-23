@@ -17,7 +17,6 @@ import {
   StatusLabel,
   ago,
   attemptKey,
-  callStatus,
   groupKey,
   replyText,
   runWorkMs,
@@ -249,7 +248,7 @@ function ToolRow({
   const children = childRuns(rows.thread, call);
   const retried = call.attempts.length > 1;
   const expandable = children.length > 0 || retried;
-  const status = callStatus(rows.thread, call);
+  const status = call.status;
   const { open, toggle } = useOpen(rows, call.key, status);
   // The thread the started agent works in, which has a page of its own.
   const nested = children.find((run) => run.threadKey !== rows.thread.key);
@@ -337,9 +336,8 @@ function GroupRow({
   rows: Rows;
 }) {
   const status: ItemStatus =
-    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) =>
-      calls.some((c) => callStatus(rows.thread, c) === s)
-    ) ?? 'COMPLETED';
+    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) => calls.some((c) => c.status === s)) ??
+    'COMPLETED';
   const { open, toggle } = useOpen(rows, id, status, true);
   return (
     <>
