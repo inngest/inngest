@@ -53,7 +53,7 @@ function AgentThreads({
   const navigate = useNavigate();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
   const scoped = useMemo(
-    () => ({ ...filters, agent: functionSlug }),
+    () => ({ ...filters, agent: functionSlug, includeAsked: true }),
     [filters, functionSlug],
   );
   const { data, error, isPending, refetch } = useThreads(scoped, sort);
@@ -84,6 +84,7 @@ function AgentThreads({
       tools={tools}
       hideStats
       hideAgent
+      showStartedBy
       embedded
       isLoading={isPending}
       getThreadHref={({ thread }) => pathCreator.thread({ thread })}
@@ -97,7 +98,7 @@ function AgentThreads({
 function AgentPage() {
   const scroller = useScrollMemory();
   const { functionSlug } = Route.useParams();
-  const { tab = 'configuration' } = Route.useSearch();
+  const { tab = 'configuration', time } = Route.useSearch();
   const navigate = useNavigate();
   const { data, error, isPending, refetch } = useAgents();
   const agent = data?.find((a) => a.slug === functionSlug);
@@ -108,6 +109,7 @@ function AgentPage() {
       params: { functionSlug },
       search: {
         tab: next === 'threads' ? 'threads' : undefined,
+        time,
       },
       resetScroll: false,
     });

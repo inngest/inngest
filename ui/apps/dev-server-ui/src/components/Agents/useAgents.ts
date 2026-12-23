@@ -4,6 +4,7 @@ import type {
   AgentSummary,
 } from '@inngest/components/Agents/agentTypes';
 import {
+  agentThreadsSql,
   defaultThreadFilters,
   devServerThreadsScope,
   sinceSql,
@@ -62,7 +63,6 @@ const statsSql = (time: string, now: number) => {
   return `
 SELECT
   function_slug,
-  uniqExactIf(sessions.id[indexOf(sessions.key, 'agent_session')], ${inWindow}) AS threads,
   countIf(${inWindow}) AS runs,
   countIf(status = 'Failed' AND ${inWindow}) AS failed_runs,
   max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
@@ -93,7 +93,6 @@ type StepsRow = { fn: string; model_ms: number | null; tool_calls: number };
 
 type StatsRow = {
   function_slug: string;
-  threads: number;
   runs: number;
   failed_runs: number;
   last_activity_at: string | null;
@@ -217,9 +216,12 @@ export function useAgents(time = '') {
     queryKey: ['agents', 'list', time],
     queryFn: async (): Promise<ListedAgent[]> => {
       const now = Date.now();
-      const [{ functions }, stats, steps, costs] = await Promise.all([
+      const [{ functions }, stats, threads, steps, costs] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
         queryInsights<StatsRow>(statsSql(time, now)),
+        queryInsights<{ lead_agent: string; threads: number }>(
+          agentThreadsSql(devServerThreadsScope, time, now),
+        ),
         queryInsights<StepsRow>(stepsSql(time, now)),
         // Cost reads step output as JSON; the list stands without it.
         queryInsights<{ fn: string; cost_usd: number }>(
@@ -229,12 +231,15 @@ export function useAgents(time = '') {
       const costBySlug = new Map(
         costs.map((row) => [row.fn, Number(row.cost_usd) || undefined]),
       );
+      const threadsBySlug = new Map(
+        threads.map((row) => [row.lead_agent, Number(row.threads)]),
+      );
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(
         stats.map((row) => [
           row.function_slug,
           {
-            threads: Number(row.threads),
+            threads: threadsBySlug.get(row.function_slug) ?? 0,
             runs: Number(row.runs),
             failedRuns: Number(row.failed_runs),
             toolCalls: Number(

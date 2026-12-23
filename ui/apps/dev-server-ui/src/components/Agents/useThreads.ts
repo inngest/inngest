@@ -31,26 +31,38 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
     }> => {
       const now = Date.now();
       const scope = devServerThreadsScope;
+      // An agent's page shows no cards, so nothing there needs the total cost.
+      const own = filters.includeAsked;
       const [rows, totals, totalCost] = await Promise.all([
         queryInsights<ThreadsRow>(threadsSql(scope, filters, sort, now)),
         queryInsights<ThreadTotalsRow>(threadTotalsSql(scope, filters, now)),
         // Cost reads step output as JSON; the list stands without it.
-        queryInsights<{ cost_usd: number }>(
-          totalCostSql(scope, filters, now),
-        ).catch(() => []),
+        own
+          ? []
+          : queryInsights<{ cost_usd: number }>(
+              totalCostSql(scope, filters, now),
+            ).catch(() => []),
       ]);
-      const keys = rows.map((row) => row.thread);
-      const [tools, costs] =
-        keys.length > 0
-          ? await Promise.all([
-              queryInsights<ThreadToolsRow>(threadToolCallsSql(scope, keys)),
-              queryInsights<ThreadCostRow>(threadCostSql(scope, keys)).catch(
-                () => [],
-              ),
-            ])
-          : [[], []];
+      // A thread another agent started is read by its own key, the rest whole.
+      const read = async (asked: boolean) => {
+        const keys = rows
+          .filter((row) => Boolean(row.parent_thread) === asked)
+          .map((row) => row.thread);
+        if (keys.length === 0) return [[], []] as const;
+        return Promise.all([
+          queryInsights<ThreadToolsRow>(threadToolCallsSql(scope, keys, asked)),
+          queryInsights<ThreadCostRow>(threadCostSql(scope, keys, asked)).catch(
+            () => [],
+          ),
+        ]);
+      };
+      const [whole, asked] = await Promise.all([read(false), read(true)]);
       return {
-        threads: toThreadSummaries(rows, tools, costs),
+        threads: toThreadSummaries(
+          rows,
+          [...whole[0], ...asked[0]],
+          [...whole[1], ...asked[1]],
+        ),
         totals: toThreadTotals(totals[0], totalCost[0]?.cost_usd),
       };
     },

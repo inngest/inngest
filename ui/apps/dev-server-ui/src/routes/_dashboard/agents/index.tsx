@@ -55,13 +55,17 @@ function AgentsPage() {
                   replace: true,
                 })
               }
-              getAgentHref={({ slug }) =>
-                pathCreator.agent({ functionSlug: slug })
-              }
+              // The agent's page opens on the window its counts were read in.
+              getAgentHref={({ slug }) => {
+                const href = pathCreator.agent({ functionSlug: slug });
+                const window = timeToSearch(time);
+                return window ? `${href}?time=${window}` : href;
+              }}
               onOpen={({ slug }) =>
                 navigate({
                   to: '/agents/$functionSlug',
                   params: { functionSlug: slug },
+                  search: { time: timeToSearch(time) },
                 })
               }
             />
