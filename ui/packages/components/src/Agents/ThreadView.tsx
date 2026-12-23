@@ -32,6 +32,12 @@ function options(label: string, values: string[]) {
   return [{ value: '', label }, ...[...new Set(values)].map((value) => ({ value, label: value }))];
 }
 
+// The focusable part of the row, card or heading that selects `key`.
+function selector(key: string): HTMLElement | null | undefined {
+  const row = document.getElementById(key);
+  return row?.matches('[aria-pressed]') ? row : row?.querySelector<HTMLElement>('[aria-pressed]');
+}
+
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 type View = {
@@ -81,7 +87,10 @@ export function ThreadView({
   useEffect(() => {
     if (!selected) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) setSelected(undefined);
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // The panel's controls go with the selection: hand focus back to the row.
+      if (document.activeElement?.closest('aside')) selector(selected)?.focus();
+      setSelected(undefined);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -106,6 +115,8 @@ export function ThreadView({
 
   useEffect(() => {
     if (!scrollTo) return;
+    // Focus goes along, or the next Tab throws the reader back to the button.
+    selector(scrollTo)?.focus({ preventScroll: true });
     document
       .getElementById(scrollTo)
       ?.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
