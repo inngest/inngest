@@ -803,6 +803,9 @@ export function RunCard({
             </div>
           </Closing>
           {runError && <ErrorText error={run.error!} className="pb-5 pl-10" />}
+          {entries.length === 0 && !waiting && !runError && (
+            <p className="text-muted pb-4 pl-10 text-sm">No turns.</p>
+          )}
         </div>
       )}
     </PanelCard>
