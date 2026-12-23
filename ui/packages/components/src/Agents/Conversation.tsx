@@ -381,7 +381,18 @@ function ToolRow({
   const children = childRuns(rows.thread, call);
   const retried = call.attempts.length > 1;
   // A row whose agent's steps are all filtered out has nothing to open.
-  const shown = children.filter((run) => !rows.matching || rows.matching.has(run.key));
+  const shown = children.filter(
+    ({ key, status, items }) =>
+      !rows.matching ||
+      (rows.matching.has(key) &&
+        (status === 'RUNNING' ||
+          items.some(
+            (item) =>
+              item.kind === 'turn' &&
+              (rows.matching!.has(item.key) ||
+                item.toolCalls.some((c) => rows.matching!.has(c.key)))
+          )))
+  );
   const expandable = shown.length > 0 || retried;
   const status = call.status;
   const { open, toggle } = useOpen(rows, call.key, status);

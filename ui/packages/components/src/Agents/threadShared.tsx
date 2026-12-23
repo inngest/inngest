@@ -329,7 +329,15 @@ export function matchingKeys(
           const child = byId.get(id);
           return child ? visit(child, within) : false;
         });
-        if ((inScope(call.key) && callMatches(call, filters)) || inside.some(Boolean)) {
+        const own = inScope(call.key) && callMatches(call, filters);
+        // Its row names the agent, so the map and timeline count it too.
+        if (own) {
+          for (const id of call.childRunIds) {
+            const child = byId.get(id);
+            if (child && inScope(child.key)) keys.add(child.key);
+          }
+        }
+        if (own || inside.some(Boolean)) {
           keys.add(call.key);
           any = true;
         }
