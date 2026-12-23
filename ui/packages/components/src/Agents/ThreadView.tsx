@@ -153,12 +153,6 @@ export function ThreadView({
       ...Object.fromEntries(path.open.map((row) => [row, true])),
     }));
   };
-  const onSelectFromTimeline = (key: string) => {
-    if (!panelOpen) holdPlace();
-    setSelected(key);
-    setPanelOpen(true);
-    reveal(key);
-  };
 
   const failure = findFailure(thread);
   const viewError = (key: string) => {
@@ -269,7 +263,7 @@ export function ThreadView({
               placeholder="Search steps and messages"
             />
           </FilterBar>
-          <Timeline thread={thread} selected={selected} onSelect={onSelectFromTimeline} />
+          <Timeline thread={thread} selected={selected} onSelect={onSelect} />
           <Panel
             title="Conversation"
             flush

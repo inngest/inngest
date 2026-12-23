@@ -124,12 +124,13 @@ export function stepsOf(calls: ThreadToolCall[]): Step[] {
   });
 }
 
-// A call that started an agent resolves even when that agent failed; show what
-// became of the agent, as the timeline does.
+// A call that started an agent resolves before that agent is done, and even when
+// it fails; show what became of the agent, as the timeline does.
 export function callStatus(thread: Thread, call: ThreadToolCall): ItemStatus {
   if (call.status !== 'COMPLETED' || call.childRunIds.length === 0) return call.status;
-  const last = thread.runs.filter((run) => call.childRunIds.includes(run.id)).at(-1);
-  return last?.status === 'FAILED' ? 'FAILED' : call.status;
+  const runs = thread.runs.filter((run) => call.childRunIds.includes(run.id));
+  if (runs.some((run) => run.status === 'RUNNING')) return 'RUNNING';
+  return runs.at(-1)?.status === 'FAILED' ? 'FAILED' : call.status;
 }
 
 // The run card and the rows that have to be open for `key` to be on screen.
