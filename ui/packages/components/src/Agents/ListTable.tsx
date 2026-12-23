@@ -107,10 +107,10 @@ const holdMs = 2000;
 // so a click lands on the row it was aimed at.
 function useStillRows<T>(rows: T[], rowKey: (row: T) => string) {
   const [holding, setHolding] = useState(false);
-  const order = useRef<string[]>([]);
+  const snapshot = useRef<T[]>([]);
   const timer = useRef<ReturnType<typeof setTimeout>>();
   useLayoutEffect(() => {
-    if (!holding) order.current = rows.map(rowKey);
+    if (!holding) snapshot.current = rows;
   });
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -124,12 +124,22 @@ function useStillRows<T>(rows: T[], rowKey: (row: T) => string) {
     timer.current = setTimeout(release, holdMs);
     setHolding(true);
   };
+  // A key may sort or filter the list, which has to show at once.
+  useEffect(() => {
+    if (!holding) return;
+    const onKey = (event: KeyboardEvent) => {
+      // Held to open a row in a new tab.
+      if (!['Meta', 'Control', 'Shift', 'Alt'].includes(event.key)) release();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [holding]);
 
   let still = rows;
-  if (holding) {
+  if (holding && snapshot.current.length > 0) {
+    // A row that has since left stays, or the ones below would move up.
     const now = new Map(rows.map((row) => [rowKey(row), row]));
-    const held = order.current.flatMap((key) => now.get(key) ?? []);
-    if (held.length > 0) still = held;
+    still = snapshot.current.map((row) => now.get(rowKey(row)) ?? row);
   }
   return { still, hold, release };
 }
