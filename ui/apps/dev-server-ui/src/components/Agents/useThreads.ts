@@ -18,7 +18,7 @@ import {
 import type { ThreadSummary } from '@inngest/components/Agents/types';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useRouterState } from '@tanstack/react-router';
-import { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 import { ifChanged } from './ifChanged';
 import { queryInsights } from './insights';
@@ -96,7 +96,9 @@ export function useScrollMemory() {
   const key = useRouterState({
     select: (s) => s.location.state.__TSR_key ?? s.location.href,
   });
+  const path = useRouterState({ select: (s) => s.location.pathname });
   const [element, setElement] = useState<HTMLDivElement | null>(null);
+  const shown = useRef<{ element: Element; path: string }>();
   useLayoutEffect(() => {
     if (!element) return;
     const saved = scrollPositions.get(key);
@@ -112,8 +114,15 @@ export function useScrollMemory() {
     const save = () => {
       if (!restoring) scrollPositions.set(key, element.scrollTop);
     };
-    if (saved === undefined) save();
-    else {
+    // The page being left is still here when the address changes, and its place
+    // must not be taken for the next one's.
+    const moved =
+      shown.current?.element === element && shown.current.path !== path;
+    shown.current = { element, path };
+    if (saved === undefined) {
+      if (moved) element.scrollTop = 0;
+      save();
+    } else {
       // The rows may arrive after the page: try again until it is tall enough.
       restoring = new MutationObserver(restore);
       restoring.observe(element, { childList: true, subtree: true });
@@ -128,6 +137,6 @@ export function useScrollMemory() {
       for (const type of inputs) element.removeEventListener(type, settle);
       element.removeEventListener('scroll', save);
     };
-  }, [element, key]);
+  }, [element, key, path]);
   return setElement;
 }
