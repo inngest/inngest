@@ -119,7 +119,7 @@ export function ThreadView({
   return (
     <div className="flex h-full min-h-0">
       <div className="min-w-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[1084px] flex-col gap-4 px-8 pb-14 pt-8">
+        <div className="mx-auto flex w-full max-w-[1084px] flex-col gap-4 px-4 pb-14 pt-8 xl:px-8">
           <div className="flex min-w-0 flex-col items-start gap-0.5">
             <StatusLabel status={thread.status} />
             <h1 className="text-basis break-all font-mono text-base">{thread.key}</h1>

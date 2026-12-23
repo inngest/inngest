@@ -172,7 +172,9 @@ export function CodeArea({
                 <code
                   className={cn(
                     'text-basis min-h-[1.5rem]',
-                    wrap ? 'min-w-0 whitespace-pre-wrap break-all' : 'whitespace-pre'
+                    wrap
+                      ? 'min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]'
+                      : 'whitespace-pre'
                   )}
                 >
                   <Line line={line} />

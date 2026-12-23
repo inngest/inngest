@@ -18,6 +18,7 @@ import {
   ago,
   attemptKey,
   groupKey,
+  replyText,
   runWorkMs,
   sender,
   shortId,
@@ -486,7 +487,7 @@ export function RunCard({
             </span>
           </button>
         </div>
-        <div className="ml-auto flex min-w-0 flex-wrap justify-end gap-x-8 gap-y-2">
+        <div className="ml-auto flex min-w-0 flex-wrap gap-x-8 gap-y-2">
           {first && (
             <Meta label="Triggered by" className="w-[120px]">
               {trigger?.agent ? (
@@ -560,7 +561,7 @@ export function RunCard({
                     focusRing
                   )}
                 >
-                  {item.text}
+                  {replyText(item)}
                 </button>
               </Node>
             ) : (

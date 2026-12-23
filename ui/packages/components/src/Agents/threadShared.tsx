@@ -94,6 +94,17 @@ export function sender(message: ThreadMessage): { eventId?: string; agent?: stri
   };
 }
 
+// An agent that ended with nothing to say sends only the envelope: not worth
+// printing as JSON.
+export function replyText(message: ThreadMessage): string {
+  const data = (message.raw as { data?: Record<string, unknown> } | null)?.data;
+  if (typeof data?.outcome !== 'string') return message.text;
+  const envelope = ['agent', 'from', 'messageIds', 'outcome', 'thread', '::agents'];
+  return Object.keys(data).every((key) => envelope.includes(key))
+    ? `No reply (${data.outcome})`
+    : message.text;
+}
+
 // The keys the details panel resolves; `index` is the attempt's place in the list.
 export const attemptKey = (call: ThreadToolCall, index: number) => `${call.key}:attempt:${index}`;
 
