@@ -16,11 +16,21 @@ import {
   visibleItems,
   type Filters,
 } from './threadShared';
-import type { Thread } from './threadTypes';
+import type { Thread, ThreadItem } from './threadTypes';
 
 function options(label: string, values: string[]) {
   return [{ value: '', label }, ...[...new Set(values)].map((value) => ({ value, label: value }))];
 }
+
+// What DetailsPanel takes. `item` undefined means the thread itself.
+const DetailsRail = Details as unknown as React.ComponentType<{
+  thread: Thread;
+  item: ThreadItem | undefined;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
+  getRunHref: (runId: string) => string;
+}>;
 
 type Props = {
   thread: Thread;
@@ -29,6 +39,7 @@ type Props = {
 
 export function ThreadView({ thread, getRunHref }: Props) {
   const [selected, setSelected] = useState<string>();
+  const [panelOpen, setPanelOpen] = useState(false);
   const [filters, setFilters] = useState<Filters>(noFilters);
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const item = findItem(thread, selected);
@@ -43,9 +54,14 @@ export function ThreadView({ thread, getRunHref }: Props) {
     return () => window.removeEventListener('keydown', onKey);
   }, [selected]);
 
-  const onSelect = (key: string) => setSelected((current) => (current === key ? undefined : key));
+  // Selecting opens the panel; clicking the selected item again deselects it.
+  const onSelect = (key: string) => {
+    if (selected !== key) setPanelOpen(true);
+    setSelected(selected === key ? undefined : key);
+  };
   const onSelectFromTimeline = (key: string) => {
     setSelected(key);
+    setPanelOpen(true);
     document.getElementById(key)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   };
 
@@ -216,11 +232,13 @@ export function ThreadView({ thread, getRunHref }: Props) {
         </Panel>
       </div>
       {item && (
-        <Details
-          item={item}
+        <DetailsRail
           thread={thread}
-          getRunHref={getRunHref}
+          item={item}
+          open={panelOpen}
+          onOpenChange={setPanelOpen}
           onClose={() => setSelected(undefined)}
+          getRunHref={getRunHref}
         />
       )}
     </div>
