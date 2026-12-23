@@ -121,6 +121,9 @@ const statusOptions = [
   { value: 'Cancelled', label: 'Cancelled' },
 ];
 
+// Whether the environment records cost, so loading holds the right number of cards.
+let seenCost = true;
+
 type Props = {
   // The page of threads the filters and sort select; the query applies both.
   threads: Thread[];
@@ -137,6 +140,8 @@ type Props = {
   // For a list already scoped to one agent.
   hideStats?: boolean;
   hideAgent?: boolean;
+  // Inside a page that already pads its content.
+  embedded?: boolean;
   // Given when there are no agents at all: where to go to add one.
   setup?: { href: string; onOpen: () => void };
   isLoading: boolean;
@@ -155,6 +160,7 @@ export function ThreadsTable({
   tools = [],
   hideStats = false,
   hideAgent = false,
+  embedded = false,
   setup,
   isLoading,
   getThreadHref,
@@ -182,7 +188,8 @@ export function ThreadsTable({
     { value: '', label: 'All' },
     ...tools.map((name) => ({ value: name, label: name })),
   ];
-  const hasCost = totals?.cost_usd !== undefined;
+  const hasCost = totals ? totals.cost_usd !== undefined : seenCost;
+  if (totals) seenCost = hasCost;
   const shownColumns = columns.filter(
     (c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent')
   );
@@ -193,7 +200,7 @@ export function ThreadsTable({
   }
 
   return (
-    <div className="flex flex-col gap-4 px-8 pb-14 pt-8 text-sm">
+    <div className={cn('flex flex-col gap-4 text-sm', !embedded && 'px-8 pb-14 pt-8')}>
       {!hideStats && (
         <StatCards>
           <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
@@ -213,8 +220,11 @@ export function ThreadsTable({
                 : undefined
             }
           />
-          {totals?.cost_usd !== undefined && (
-            <StatCard label="Est. cost" value={cost(totals.cost_usd)} />
+          {hasCost && (
+            <StatCard
+              label="Est. cost"
+              value={totals?.cost_usd === undefined ? '-' : cost(totals.cost_usd)}
+            />
           )}
         </StatCards>
       )}

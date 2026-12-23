@@ -25,6 +25,9 @@ function errorRate(a: AgentSummary): number {
 
 type Agent = AgentSummary & { costUsd?: number };
 
+// Whether the environment records cost, so loading holds the right number of cards.
+let seenCost = true;
+
 const columns: ListColumn<Agent>[] = [
   {
     id: 'name',
@@ -146,7 +149,9 @@ export function AgentsTable({
   ];
   // The column and card appear only once a model call has recorded a cost.
   const totalCost = agents.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
-  const shownColumns = totalCost > 0 ? columns : columns.filter((c) => c.id !== 'cost');
+  const hasCost = isLoading ? seenCost : totalCost > 0;
+  if (!isLoading) seenCost = hasCost;
+  const shownColumns = hasCost ? columns : columns.filter((c) => c.id !== 'cost');
 
   if (!isLoading && agents.length === 0) return <NoAgents />;
 
@@ -159,7 +164,7 @@ export function AgentsTable({
   return (
     <div className="flex flex-col gap-4 px-8 pb-14 pt-8 text-sm">
       <StatCards>
-        <StatCard label="Agents" value={agents.length} />
+        <StatCard label="Agents" value={isLoading ? '-' : agents.length} />
         <StatCard
           label="Threads"
           value={threadTotals ? threadTotals.threads.toLocaleString() : '-'}
@@ -179,7 +184,7 @@ export function AgentsTable({
               : undefined
           }
         />
-        {totalCost > 0 && <StatCard label="Est. cost" value={cost(totalCost)} />}
+        {hasCost && <StatCard label="Est. cost" value={isLoading ? '-' : cost(totalCost)} />}
       </StatCards>
       <FilterBar onClear={clear}>
         <FilterSelect

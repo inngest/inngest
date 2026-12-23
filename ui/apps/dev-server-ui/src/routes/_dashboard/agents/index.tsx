@@ -12,6 +12,7 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents, useThreadTotals } from '@/components/Agents/useAgents';
+import { useScrollMemory } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/agents/')({
@@ -22,6 +23,7 @@ export const Route = createFileRoute('/_dashboard/agents/')({
 });
 
 function AgentsPage() {
+  const scroller = useScrollMemory();
   const time = timeFromSearch(Route.useSearch().time);
   const { data, error, isPending, refetch } = useAgents(time);
   const { data: threadTotals } = useThreadTotals(time);
@@ -31,7 +33,7 @@ function AgentsPage() {
     <>
       <Header breadcrumb={[{ text: 'Agents' }]} />
       <ClientOnly>
-        <div className="bg-canvasBase flex-1 overflow-y-auto">
+        <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
           {error ? (
             <ErrorCard error={error} reset={() => refetch()} />
           ) : (

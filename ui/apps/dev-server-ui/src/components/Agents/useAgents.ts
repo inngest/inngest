@@ -13,7 +13,11 @@ import {
   type ThreadTotals,
   type ThreadTotalsRow,
 } from '@inngest/components/Agents/threadsQuery';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 
 import { client } from '@/store/baseApi';
 import { queryInsights } from './insights';
@@ -203,14 +207,15 @@ export function useThreadTotals(time: string) {
   });
 }
 
+type ListedAgent = AgentSummary & DevAgentConfig & { costUsd?: number };
+
 // `time` bounds the counts only: every agent is listed, with its latest
 // activity, whatever it is.
 export function useAgents(time = '') {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: ['agents', 'list', time],
-    queryFn: async (): Promise<
-      (AgentSummary & DevAgentConfig & { costUsd?: number })[]
-    > => {
+    queryFn: async (): Promise<ListedAgent[]> => {
       const now = Date.now();
       const [{ functions }, stats, steps, costs] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
@@ -249,7 +254,14 @@ export function useAgents(time = '') {
         costUsd: costBySlug.get(agent.slug),
       }));
     },
-    placeholderData: keepPreviousData,
+    // A page opened from another list already knows its agents: no blank frame.
+    placeholderData: (previous) =>
+      previous ??
+      (time === ''
+        ? queryClient
+            .getQueriesData<ListedAgent[]>({ queryKey: ['agents', 'list'] })
+            .find(([, data]) => data)?.[1]
+        : undefined),
     refetchInterval: 5000,
     retry: false,
   });

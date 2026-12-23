@@ -20,7 +20,7 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents } from '@/components/Agents/useAgents';
-import { useThreads } from '@/components/Agents/useThreads';
+import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
 import { InsightsGuard } from '@/components/InsightsGuard';
 import { pathCreator } from '@/utils/pathCreator';
 
@@ -67,30 +67,29 @@ function AgentThreads({
 
   if (error) return <ErrorCard error={error} reset={() => refetch()} />;
   return (
-    // The list pads itself; the page already does.
-    <div className="-mx-8 -mb-14 -mt-8">
-      <ThreadsTable
-        threads={data?.threads ?? []}
-        totals={data?.totals}
-        filters={filters}
-        onFiltersChange={(next) => update(next, sort)}
-        sort={sort}
-        onSortChange={(next) => update(filters, next)}
-        agents={[]}
-        tools={tools}
-        hideStats
-        hideAgent
-        isLoading={isPending}
-        getThreadHref={({ thread }) => pathCreator.thread({ thread })}
-        onOpen={({ thread }) =>
-          navigate({ to: '/threads/$thread', params: { thread } })
-        }
-      />
-    </div>
+    <ThreadsTable
+      threads={data?.threads ?? []}
+      totals={data?.totals}
+      filters={filters}
+      onFiltersChange={(next) => update(next, sort)}
+      sort={sort}
+      onSortChange={(next) => update(filters, next)}
+      agents={[]}
+      tools={tools}
+      hideStats
+      hideAgent
+      embedded
+      isLoading={isPending}
+      getThreadHref={({ thread }) => pathCreator.thread({ thread })}
+      onOpen={({ thread }) =>
+        navigate({ to: '/threads/$thread', params: { thread } })
+      }
+    />
   );
 }
 
 function AgentPage() {
+  const scroller = useScrollMemory();
   const { functionSlug } = Route.useParams();
   const { tab = 'configuration' } = Route.useSearch();
   const navigate = useNavigate();
@@ -116,7 +115,7 @@ function AgentPage() {
         ]}
       />
       <ClientOnly>
-        <div className="bg-canvasBase flex-1 overflow-y-auto">
+        <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
           {error ? (
             <ErrorCard error={error} reset={() => refetch()} />
           ) : isPending ? null : agent ? (

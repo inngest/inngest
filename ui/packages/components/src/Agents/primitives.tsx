@@ -238,7 +238,7 @@ export function StatCard({
         <div className="mt-0.5 flex items-baseline gap-2">
           <b
             className={cn(
-              'text-2xl font-normal leading-8',
+              'text-2xl font-normal tabular-nums leading-8',
               tone === 'error' ? 'text-error' : 'text-basis'
             )}
           >

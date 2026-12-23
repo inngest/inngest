@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -125,7 +125,7 @@ export function ListTable<T>({
   return (
     <section ref={tray} className="bg-canvasSubtle overflow-x-auto rounded-xl px-1 pb-1">
       <table
-        className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm"
+        className="w-full table-fixed border-separate border-spacing-0 whitespace-nowrap text-sm tabular-nums"
         style={{ minWidth }}
       >
         <colgroup>
@@ -243,7 +243,7 @@ export function ListTable<T>({
                   hairline
                 )}
               >
-                {isLoading ? 'Loading...' : empty}
+                {isLoading ? <Loading /> : empty}
               </td>
             </tr>
           )}
@@ -252,6 +252,16 @@ export function ListTable<T>({
       {footer && sorted.length > 0 && <div className="text-muted px-3 pt-2 text-xs">{footer}</div>}
     </section>
   );
+}
+
+// Held back so a quick answer does not flash it.
+function Loading() {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true), 300);
+    return () => clearTimeout(timer);
+  }, []);
+  return <span className={cn(!shown && 'invisible')}>Loading...</span>;
 }
 
 function defaultSortId(sort: ListSort | undefined): string {

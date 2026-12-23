@@ -17,6 +17,8 @@ import {
 } from '@inngest/components/Agents/threadsQuery';
 import type { ThreadSummary } from '@inngest/components/Agents/types';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useRouterState } from '@tanstack/react-router';
+import { useLayoutEffect, useState } from 'react';
 
 import { queryInsights } from './insights';
 
@@ -56,4 +58,25 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
     refetchInterval: 2000,
     retry: false,
   });
+}
+
+const scrollPositions = new Map<string, number>();
+
+// The list scrolls inside the page, which the router does not restore on Back.
+// Positions are kept per history entry, so a fresh visit starts at the top.
+export function useScrollMemory() {
+  const key = useRouterState({
+    select: (s) => s.location.state.__TSR_key ?? s.location.href,
+  });
+  const [element, setElement] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!element) return;
+    const saved = scrollPositions.get(key);
+    if (saved === undefined) scrollPositions.set(key, element.scrollTop);
+    else element.scrollTop = saved;
+    const save = () => scrollPositions.set(key, element.scrollTop);
+    element.addEventListener('scroll', save, { passive: true });
+    return () => element.removeEventListener('scroll', save);
+  }, [element, key]);
+  return setElement;
 }

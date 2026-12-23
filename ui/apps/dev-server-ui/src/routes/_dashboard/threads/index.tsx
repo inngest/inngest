@@ -16,7 +16,7 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents } from '@/components/Agents/useAgents';
-import { useThreads } from '@/components/Agents/useThreads';
+import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/threads/')({
@@ -25,6 +25,7 @@ export const Route = createFileRoute('/_dashboard/threads/')({
 });
 
 function ThreadsPage() {
+  const scroller = useScrollMemory();
   const search = Route.useSearch();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
   const { data, error, isPending, refetch } = useThreads(filters, sort);
@@ -64,7 +65,7 @@ function ThreadsPage() {
     <>
       <Header breadcrumb={[{ text: 'Threads' }]} />
       <ClientOnly>
-        <div className="bg-canvasBase flex-1 overflow-y-auto">
+        <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
           {error ? (
             <ErrorCard error={error} reset={() => refetch()} />
           ) : (

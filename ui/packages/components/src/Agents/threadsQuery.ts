@@ -79,8 +79,14 @@ const statusConditions: Record<string, string> = {
 export function sinceSql(time: string, now: number = Date.now()): string | undefined {
   const window = windowMs[time];
   if (!window) return undefined;
-  const cutoff = new Date(now - window).toISOString().replace('T', ' ').replace('Z', '');
-  return `toDateTime64('${cutoff}', 3, 'UTC')`;
+  return timeSql(now - window);
+}
+
+function timeSql(at: number): string {
+  return `toDateTime64('${new Date(at)
+    .toISOString()
+    .replace('T', ' ')
+    .replace('Z', '')}', 3, 'UTC')`;
 }
 
 // The `time` search param: absent is the default window, `all` is all time.
@@ -188,7 +194,7 @@ SELECT
   argMax(status, queued_at) AS last_status,
   argMin(${scope.functionColumn}, queued_at) AS lead_agent,
   argMin(${scope.appColumn}, queued_at) AS app,
-  sum(dateDiff('millisecond', started_at, ended_at)) AS run_ms,
+  sum(dateDiff('millisecond', started_at, coalesce(ended_at, ${timeSql(now)}))) AS run_ms,
   min(queued_at) AS first_queued_at,
   max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
 FROM runs${scope.cloud ? ' ARRAY JOIN sessions AS s' : ''}
