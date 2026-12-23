@@ -4,12 +4,15 @@ import type { BooleanFlag } from '@inngest/components/SharedContext/useBooleanFl
 
 import { createDevServerURL } from './useFeatureFlags';
 
+// The last answer, so that a page mounted later does not draw a blank first.
+let known: Record<string, boolean> | undefined;
+
 export const useBooleanFlag = (
   flag: ClientFeatureFlagKey,
   defaultValue: boolean = false,
 ): BooleanFlag => {
-  const [featureFlags, setFeatureFlags] = useState<Record<string, boolean>>({});
-  const [loading, setLoading] = useState(true);
+  const [featureFlags, setFeatureFlags] = useState(known ?? {});
+  const [loading, setLoading] = useState(!known);
 
   const loadFeatureFlags = async () => {
     try {
@@ -18,6 +21,7 @@ export const useBooleanFlag = (
         throw new Error('feature flag response not ok');
       }
       const data = await response.json();
+      known = data.features || {};
       setFeatureFlags(data.features || {});
     } catch (err) {
       console.error('error fetching feature flags', err);
