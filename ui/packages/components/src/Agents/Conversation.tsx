@@ -561,12 +561,19 @@ function Steps({
   );
 }
 
-export function EmptyMatches({ onClear }: { onClear: () => void }) {
+// `onZoomOut` is set when what matches is outside the part being looked at.
+export function EmptyMatches({
+  onClear,
+  onZoomOut,
+}: {
+  onClear: () => void;
+  onZoomOut?: () => void;
+}) {
   return (
     <PanelCard className="text-muted flex flex-col items-center gap-2 py-10 text-sm">
-      Nothing matches these filters.
-      <button type="button" onClick={onClear} className={linkClass}>
-        Clear filters
+      {onZoomOut ? 'Nothing matches in this part of the thread.' : 'Nothing matches these filters.'}
+      <button type="button" onClick={onZoomOut ?? onClear} className={linkClass}>
+        {onZoomOut ? 'Show matches in the full thread' : 'Clear filters'}
       </button>
     </PanelCard>
   );

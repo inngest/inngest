@@ -511,7 +511,12 @@ export function ThreadView({
               </button>
             }
           >
-            {topRuns.length === 0 && <EmptyMatches onClear={showAll} />}
+            {topRuns.length === 0 && (
+              <EmptyMatches
+                onClear={showAll}
+                onZoomOut={scope && passing?.size ? () => controller.reset() : undefined}
+              />
+            )}
             {topRuns.length > 0 &&
               withGaps(rootRuns, (run) => topRuns.includes(run)).map((entry, index) => {
                 if ('hidden' in entry) {

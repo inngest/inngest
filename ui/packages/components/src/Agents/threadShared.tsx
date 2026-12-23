@@ -76,7 +76,8 @@ export function summary(call: ThreadToolCall): string {
     const input = call.input as { input?: unknown } | undefined;
     return messageText(input?.input ?? call.input);
   }
-  const result = call.output ?? call.input;
+  // Its input stands in only until the result is there.
+  const result = call.status === 'RUNNING' ? call.output ?? call.input : call.output;
   return result === undefined || result === null ? '' : compact(result);
 }
 
