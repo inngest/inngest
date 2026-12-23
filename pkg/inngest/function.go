@@ -98,6 +98,9 @@ type Function struct {
 	// Object represents the config if this function is an object
 	Object *Object `json:"object,omitempty"`
 
+	// Metadata is free-form JSON the SDK attaches to the function.
+	Metadata map[string]any `json:"metadata,omitempty"`
+
 	Priority *Priority `json:"priority,omitempty"`
 
 	// Timeouts represents timeouts for a function.

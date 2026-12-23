@@ -183,6 +183,100 @@ export const getGoogleAttribution = (): Record<string, string> => {
   return attribution;
 };
 
+// Tags on the sign-up link itself (last touch), next to first touch above.
+const SIGNUP_LINK_STORAGE_KEY = 'inngest_signup_link';
+
+const signupLinkFields = {
+  ref: 'signupRef',
+  utm_source: 'signupUtmSource',
+  utm_medium: 'signupUtmMedium',
+  utm_campaign: 'signupUtmCampaign',
+  utm_content: 'signupUtmContent',
+  utm_term: 'signupUtmTerm',
+} as const;
+
+// Matches the backend's checks; anything else is dropped there anyway.
+const SIGNUP_REF_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
+const MAX_SIGNUP_UTM_LENGTH = 200;
+
+const hasControlCharacter = (value: string): boolean =>
+  Array.from(value).some((c) => {
+    const code = c.charCodeAt(0);
+    return code < 0x20 || code === 0x7f;
+  });
+
+const isValidSignupLinkValue = (param: string, value: string): boolean =>
+  param === 'ref'
+    ? SIGNUP_REF_PATTERN.test(value)
+    : value.length <= MAX_SIGNUP_UTM_LENGTH && !hasControlCharacter(value);
+
+/**
+ * Returns the ref and UTM parameters on the sign-up link, e.g. a tagged link in
+ * an agent setup prompt.  Later steps of the flow (email verification, OAuth
+ * callbacks) drop them from the URL, so they're kept in sessionStorage for the
+ * rest of the tab's session and a later step can't overwrite them with blanks.
+ */
+export const getSignupLinkAttribution = (): Record<string, string> => {
+  if (typeof window === 'undefined') return {};
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = Object.fromEntries(
+      Object.entries(signupLinkFields).flatMap(([param, metadataKey]) => {
+        const value = params.get(param);
+        return value && isValidSignupLinkValue(param, value)
+          ? [[metadataKey, value]]
+          : [];
+      }),
+    );
+
+    if (Object.keys(fromUrl).length > 0) {
+      try {
+        window.sessionStorage.setItem(
+          SIGNUP_LINK_STORAGE_KEY,
+          JSON.stringify(fromUrl),
+        );
+      } catch {
+        // storage can be unavailable; the URL values still apply
+      }
+      return fromUrl;
+    }
+
+    const stored: unknown = JSON.parse(
+      window.sessionStorage.getItem(SIGNUP_LINK_STORAGE_KEY) ?? 'null',
+    );
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+      return {};
+    }
+    const allowed = new Set<string>(Object.values(signupLinkFields));
+    return Object.fromEntries(
+      Object.entries(stored as Record<string, unknown>).flatMap(
+        ([key, value]) =>
+          allowed.has(key) && typeof value === 'string' && value
+            ? [[key, value]]
+            : [],
+      ),
+    );
+  } catch {
+    return {};
+  }
+};
+
+/**
+ * Forgets the saved sign-up link values. Called once the user reaches the
+ * dashboard: Clerk has stored them on the new user by then, and keeping them
+ * would credit a later sign-up in the same tab to this link.
+ */
+export const clearSignupLinkAttribution = (): void => {
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.sessionStorage.removeItem(SIGNUP_LINK_STORAGE_KEY);
+  } catch {
+    // storage may be blocked by the browser
+  }
+};
+
 export const getSignupMetadata = (): Record<string, string> => {
   if (typeof document === 'undefined') return {};
 
@@ -194,5 +288,6 @@ export const getSignupMetadata = (): Record<string, string> => {
     ...(anonymousID && { anonymousID }),
     ...getSignupAttribution(),
     ...getGoogleAttribution(),
+    ...getSignupLinkAttribution(),
   };
 };

@@ -106,6 +106,8 @@ const (
 	V2ListDeploysProcedure = "/api.v2.V2/ListDeploys"
 	// V2CancelDeployProcedure is the fully-qualified name of the V2's CancelDeploy RPC.
 	V2CancelDeployProcedure = "/api.v2.V2/CancelDeploy"
+	// V2ListComputeLogsProcedure is the fully-qualified name of the V2's ListComputeLogs RPC.
+	V2ListComputeLogsProcedure = "/api.v2.V2/ListComputeLogs"
 	// V2CreateSandboxProcedure is the fully-qualified name of the V2's CreateSandbox RPC.
 	V2CreateSandboxProcedure = "/api.v2.V2/CreateSandbox"
 	// V2ListSandboxesProcedure is the fully-qualified name of the V2's ListSandboxes RPC.
@@ -180,6 +182,8 @@ const (
 	V2ResumeFunctionsProcedure = "/api.v2.V2/ResumeFunctions"
 	// V2GetFunctionsProcedure is the fully-qualified name of the V2's GetFunctions RPC.
 	V2GetFunctionsProcedure = "/api.v2.V2/GetFunctions"
+	// V2ListFunctionsProcedure is the fully-qualified name of the V2's ListFunctions RPC.
+	V2ListFunctionsProcedure = "/api.v2.V2/ListFunctions"
 	// V2ListEventsProcedure is the fully-qualified name of the V2's ListEvents RPC.
 	V2ListEventsProcedure = "/api.v2.V2/ListEvents"
 	// V2GetEventProcedure is the fully-qualified name of the V2's GetEvent RPC.
@@ -253,6 +257,7 @@ type V2Client interface {
 	GetDeploy(context.Context, *connect.Request[v2.GetDeployRequest]) (*connect.Response[v2.DeployResponse], error)
 	ListDeploys(context.Context, *connect.Request[v2.ListDeploysRequest]) (*connect.Response[v2.ListDeploysResponse], error)
 	CancelDeploy(context.Context, *connect.Request[v2.CancelDeployRequest]) (*connect.Response[v2.DeployResponse], error)
+	ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error)
 	CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error)
 	ListSandboxes(context.Context, *connect.Request[v2.ListSandboxesRequest]) (*connect.Response[v2.ListSandboxesResponse], error)
 	GetSandbox(context.Context, *connect.Request[v2.GetSandboxRequest]) (*connect.Response[v2.GetSandboxResponse], error)
@@ -288,6 +293,7 @@ type V2Client interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
@@ -526,6 +532,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("CancelDeploy")),
 			connect.WithClientOptions(opts...),
 		),
+		listComputeLogs: connect.NewClient[v2.ListComputeLogsRequest, v2.ListComputeLogsResponse](
+			httpClient,
+			baseURL+V2ListComputeLogsProcedure,
+			connect.WithSchema(v2Methods.ByName("ListComputeLogs")),
+			connect.WithClientOptions(opts...),
+		),
 		createSandbox: connect.NewClient[v2.CreateSandboxRequest, v2.CreateSandboxResponse](
 			httpClient,
 			baseURL+V2CreateSandboxProcedure,
@@ -736,6 +748,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("GetFunctions")),
 			connect.WithClientOptions(opts...),
 		),
+		listFunctions: connect.NewClient[v2.ListFunctionsRequest, v2.ListFunctionsResponse](
+			httpClient,
+			baseURL+V2ListFunctionsProcedure,
+			connect.WithSchema(v2Methods.ByName("ListFunctions")),
+			connect.WithClientOptions(opts...),
+		),
 		listEvents: connect.NewClient[v2.ListEventsRequest, v2.ListEventsResponse](
 			httpClient,
 			baseURL+V2ListEventsProcedure,
@@ -866,6 +884,7 @@ type v2Client struct {
 	getDeploy                  *connect.Client[v2.GetDeployRequest, v2.DeployResponse]
 	listDeploys                *connect.Client[v2.ListDeploysRequest, v2.ListDeploysResponse]
 	cancelDeploy               *connect.Client[v2.CancelDeployRequest, v2.DeployResponse]
+	listComputeLogs            *connect.Client[v2.ListComputeLogsRequest, v2.ListComputeLogsResponse]
 	createSandbox              *connect.Client[v2.CreateSandboxRequest, v2.CreateSandboxResponse]
 	listSandboxes              *connect.Client[v2.ListSandboxesRequest, v2.ListSandboxesResponse]
 	getSandbox                 *connect.Client[v2.GetSandboxRequest, v2.GetSandboxResponse]
@@ -901,6 +920,7 @@ type v2Client struct {
 	pauseFunctions             *connect.Client[v2.PauseFunctionsRequest, v2.PauseFunctionsResponse]
 	resumeFunctions            *connect.Client[v2.ResumeFunctionsRequest, v2.ResumeFunctionsResponse]
 	getFunctions               *connect.Client[v2.GetFunctionsRequest, v2.GetFunctionsResponse]
+	listFunctions              *connect.Client[v2.ListFunctionsRequest, v2.ListFunctionsResponse]
 	listEvents                 *connect.Client[v2.ListEventsRequest, v2.ListEventsResponse]
 	getEvent                   *connect.Client[v2.GetEventRequest, v2.GetEventResponse]
 	sendEvent                  *connect.Client[v2.SendEventRequest, v2.SendEventResponse]
@@ -1093,6 +1113,11 @@ func (c *v2Client) CancelDeploy(ctx context.Context, req *connect.Request[v2.Can
 	return c.cancelDeploy.CallUnary(ctx, req)
 }
 
+// ListComputeLogs calls api.v2.V2.ListComputeLogs.
+func (c *v2Client) ListComputeLogs(ctx context.Context, req *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error) {
+	return c.listComputeLogs.CallUnary(ctx, req)
+}
+
 // CreateSandbox calls api.v2.V2.CreateSandbox.
 func (c *v2Client) CreateSandbox(ctx context.Context, req *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error) {
 	return c.createSandbox.CallUnary(ctx, req)
@@ -1268,6 +1293,11 @@ func (c *v2Client) GetFunctions(ctx context.Context, req *connect.Request[v2.Get
 	return c.getFunctions.CallUnary(ctx, req)
 }
 
+// ListFunctions calls api.v2.V2.ListFunctions.
+func (c *v2Client) ListFunctions(ctx context.Context, req *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return c.listFunctions.CallUnary(ctx, req)
+}
+
 // ListEvents calls api.v2.V2.ListEvents.
 func (c *v2Client) ListEvents(ctx context.Context, req *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {
 	return c.listEvents.CallUnary(ctx, req)
@@ -1383,6 +1413,7 @@ type V2Handler interface {
 	GetDeploy(context.Context, *connect.Request[v2.GetDeployRequest]) (*connect.Response[v2.DeployResponse], error)
 	ListDeploys(context.Context, *connect.Request[v2.ListDeploysRequest]) (*connect.Response[v2.ListDeploysResponse], error)
 	CancelDeploy(context.Context, *connect.Request[v2.CancelDeployRequest]) (*connect.Response[v2.DeployResponse], error)
+	ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error)
 	CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error)
 	ListSandboxes(context.Context, *connect.Request[v2.ListSandboxesRequest]) (*connect.Response[v2.ListSandboxesResponse], error)
 	GetSandbox(context.Context, *connect.Request[v2.GetSandboxRequest]) (*connect.Response[v2.GetSandboxResponse], error)
@@ -1418,6 +1449,7 @@ type V2Handler interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
@@ -1652,6 +1684,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("CancelDeploy")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2ListComputeLogsHandler := connect.NewUnaryHandler(
+		V2ListComputeLogsProcedure,
+		svc.ListComputeLogs,
+		connect.WithSchema(v2Methods.ByName("ListComputeLogs")),
+		connect.WithHandlerOptions(opts...),
+	)
 	v2CreateSandboxHandler := connect.NewUnaryHandler(
 		V2CreateSandboxProcedure,
 		svc.CreateSandbox,
@@ -1862,6 +1900,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("GetFunctions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2ListFunctionsHandler := connect.NewUnaryHandler(
+		V2ListFunctionsProcedure,
+		svc.ListFunctions,
+		connect.WithSchema(v2Methods.ByName("ListFunctions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	v2ListEventsHandler := connect.NewUnaryHandler(
 		V2ListEventsProcedure,
 		svc.ListEvents,
@@ -2024,6 +2068,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListDeploysHandler.ServeHTTP(w, r)
 		case V2CancelDeployProcedure:
 			v2CancelDeployHandler.ServeHTTP(w, r)
+		case V2ListComputeLogsProcedure:
+			v2ListComputeLogsHandler.ServeHTTP(w, r)
 		case V2CreateSandboxProcedure:
 			v2CreateSandboxHandler.ServeHTTP(w, r)
 		case V2ListSandboxesProcedure:
@@ -2094,6 +2140,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ResumeFunctionsHandler.ServeHTTP(w, r)
 		case V2GetFunctionsProcedure:
 			v2GetFunctionsHandler.ServeHTTP(w, r)
+		case V2ListFunctionsProcedure:
+			v2ListFunctionsHandler.ServeHTTP(w, r)
 		case V2ListEventsProcedure:
 			v2ListEventsHandler.ServeHTTP(w, r)
 		case V2GetEventProcedure:
@@ -2273,6 +2321,10 @@ func (UnimplementedV2Handler) CancelDeploy(context.Context, *connect.Request[v2.
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.CancelDeploy is not implemented"))
 }
 
+func (UnimplementedV2Handler) ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListComputeLogs is not implemented"))
+}
+
 func (UnimplementedV2Handler) CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.CreateSandbox is not implemented"))
 }
@@ -2411,6 +2463,10 @@ func (UnimplementedV2Handler) ResumeFunctions(context.Context, *connect.Request[
 
 func (UnimplementedV2Handler) GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetFunctions is not implemented"))
+}
+
+func (UnimplementedV2Handler) ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListFunctions is not implemented"))
 }
 
 func (UnimplementedV2Handler) ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {

@@ -34,6 +34,7 @@ func TestCLIScopesExcludeNonDelegatableKeys(t *testing.T) {
 	scopes := CLIScopes()
 	require.Contains(t, scopes, "accounts:read:*")
 	require.Contains(t, scopes, "events:read:*")
+	require.Contains(t, scopes, "functions:read:*")
 
 	require.Contains(t, scopes, "apps:read:*")
 	require.Contains(t, scopes, "apps:write:*")
@@ -56,4 +57,15 @@ func TestFunctionArchiveScopes(t *testing.T) {
 			require.Contains(t, CLIScopes(), "functions:write:*")
 		})
 	}
+}
+
+func TestListFunctionsScope(t *testing.T) {
+	var endpoints []apiv2endpoint.Endpoint
+	for _, endpoint := range apiv2endpoint.Discover() {
+		if endpoint.MethodName == "ListFunctions" {
+			endpoints = append(endpoints, endpoint)
+		}
+	}
+	require.Len(t, endpoints, 1)
+	require.Equal(t, []string{"functions:read:*"}, scopesForEndpoints(endpoints, cliExcludedResources))
 }

@@ -99,7 +99,13 @@
                 "type": "EVENT",
                 "value": "user.created"
               }
-            ]
+            ],
+            "metadata": {
+              "type": "agent",
+              "card": {
+                "description": "Greets new users"
+              }
+            }
           }
         ],
         "metadata": {
@@ -674,6 +680,72 @@
         },
         "metadata": {
           "fetchedAt": "2024-01-20T14:22:33Z"
+        }
+      }
+    }
+  },
+  "/functions": {
+    "get": {
+      "200": {
+        "data": [
+          {
+            "app": {
+              "id": "agents"
+            },
+            "configuration": {
+              "retries": {
+                "isDefault": true,
+                "value": 3
+              }
+            },
+            "id": "planner",
+            "isArchived": false,
+            "isPaused": false,
+            "name": "Planner",
+            "slug": "planner",
+            "metadata": {
+              "type": "agent",
+              "card": {
+                "description": "Breaks a goal into steps"
+              }
+            },
+            "triggers": [
+              {
+                "type": "EVENT",
+                "value": "agent/planner.requested"
+              }
+            ]
+          },
+          {
+            "app": {
+              "id": "billing"
+            },
+            "configuration": {
+              "retries": {
+                "isDefault": true,
+                "value": 3
+              }
+            },
+            "id": "send-invoice",
+            "isArchived": false,
+            "isPaused": true,
+            "name": "Send invoice",
+            "slug": "send-invoice",
+            "triggers": [
+              {
+                "type": "EVENT",
+                "value": "invoice.created"
+              }
+            ]
+          }
+        ],
+        "metadata": {
+          "fetchedAt": "2026-06-10T12:00:00Z"
+        },
+        "page": {
+          "cursor": null,
+          "hasMore": false,
+          "limit": 20
         }
       }
     }
