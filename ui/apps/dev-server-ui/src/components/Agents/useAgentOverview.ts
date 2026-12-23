@@ -12,6 +12,7 @@ import {
   type OverviewCountRow,
 } from '@inngest/components/Agents/overviewQuery';
 import {
+  defaultThreadFilters,
   defaultThreadSort,
   devServerThreadsScope as scope,
   threadsSql,
@@ -78,17 +79,57 @@ async function rows(filters: ThreadFilters, now: number) {
   return toThreadSummaries(result, []);
 }
 
-// `filters.agent` is the agent's function slug. Without `full` only the counts
-// and the attention rows are read, for the header on the other tabs.
+// Whether any thread in the time range needs attention, for the header pill,
+// which the page's other filters leave alone.
+export function useNeedsAttention(agent: string, time: string) {
+  return useQuery({
+    queryKey: ['agents', 'needs-attention', agent, time],
+    queryFn: (context) =>
+      ifChanged(context, async () => {
+        const filters = { ...defaultThreadFilters, agent, time };
+        const found = await rows(
+          { ...filters, status: 'Attention' },
+          Date.now(),
+        );
+        return found.length > 0;
+      }),
+    refetchInterval: 3000,
+    retry: false,
+  });
+}
+
+async function helperSlugs(address: string, time: string, now: number) {
+  const found = await queryInsights<{ function_slug: string }>(
+    helpersSql(address, time, now),
+  );
+  return found.map((row) => row.function_slug);
+}
+
+// The overview's helpers alone, for the Configuration tab.
+export function useHelpers(
+  address: string | undefined,
+  time: string,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ['agents', 'helpers', address, time],
+    queryFn: (context) =>
+      ifChanged(context, () => helperSlugs(address ?? '', time, Date.now())),
+    enabled: enabled && !!address,
+    refetchInterval: 5000,
+    retry: false,
+  });
+}
+
+// `filters.agent` is the agent's function slug.
 export function useAgentOverview(
   filters: ThreadFilters,
   // How other agents name this one.
   address: string | undefined,
-  full: boolean,
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: ['agents', 'overview', filters, address, full],
+    queryKey: ['agents', 'overview', filters, address],
     queryFn: (context) =>
       ifChanged(context, async (): Promise<AgentOverviewData> => {
         const now = Date.now();
@@ -101,39 +142,29 @@ export function useAgentOverview(
             : undefined;
         const [totals, recent, needy, cost, helpers] = await Promise.all([
           counts(filters, now),
-          full ? rows(filters, now) : [],
+          rows(filters, now),
           attention ? rows({ ...filters, status: attention }, now) : [],
           // Cost reads step output as JSON; the page stands without it.
-          full
-            ? queryInsights<{ cost_usd: number | null }>(
-                overviewCostSql(scope, filters, now),
-              ).catch(() => [])
-            : [],
-          full && address
-            ? queryInsights<{ function_slug: string }>(
-                helpersSql(address, filters.time, now),
-              )
-            : [],
+          queryInsights<{ cost_usd: number | null }>(
+            overviewCostSql(scope, filters, now),
+          ).catch(() => []),
+          address ? helperSlugs(address, filters.time, now) : [],
         ]);
         return {
           ...totals,
           recent,
           attention: needy,
-          helpers: helpers.map((row) => row.function_slug),
+          helpers,
           costUsd: Number(cost[0]?.cost_usd) || undefined,
         };
       }),
     enabled,
-    // Another filter keeps the last answer up. Another agent's does not, nor
-    // do the header's bare counts stand in for the whole page.
-    placeholderData: (previous, query) => {
-      const [, , last, , wasFull] = query?.queryKey ?? [];
-      return (last as ThreadFilters | undefined)?.agent === filters.agent &&
-        (wasFull || !full)
+    // Another filter keeps the last answer up. Another agent's does not.
+    placeholderData: (previous, query) =>
+      (query?.queryKey[2] as ThreadFilters | undefined)?.agent === filters.agent
         ? keepPreviousData(previous)
-        : undefined;
-    },
-    refetchInterval: full ? 3000 : 5000,
+        : undefined,
+    refetchInterval: 3000,
     retry: false,
   });
 }

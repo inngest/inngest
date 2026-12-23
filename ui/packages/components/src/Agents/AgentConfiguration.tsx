@@ -140,6 +140,8 @@ type Props = {
   overview?: React.ReactNode;
   threads?: React.ReactNode;
   needsAttention?: boolean;
+  // Agents this one has asked.
+  helpers?: Array<{ name: string; href: string }>;
 };
 
 export function AgentConfiguration({
@@ -152,6 +154,7 @@ export function AgentConfiguration({
   overview,
   threads,
   needsAttention = false,
+  helpers,
 }: Props) {
   const words = agent.system ? agent.system.trim().split(/\s+/).length : 0;
   const { does, use, avoid } = describeAgent(agent.description);
@@ -239,7 +242,7 @@ export function AgentConfiguration({
             </div>
 
             <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
-              <AboutCard agent={agent}>
+              <AboutCard agent={agent} helpers={helpers}>
                 {threads === undefined && (
                   <AppLink href={threadsHref} className={cn('rounded', linkClass)}>
                     View threads
