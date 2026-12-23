@@ -98,11 +98,7 @@ export const threadColumns: ListColumn<Thread>[] = [
     align: 'right',
     width: 84,
     sortable: true,
-    cell: (row) => (
-      <span className="text-muted font-mono text-xs">
-        {duration(row.runMs).replace(/m (\d)s/, 'm 0$1s')}
-      </span>
-    ),
+    cell: (row) => <span className="text-muted font-mono text-xs">{duration(row.runMs)}</span>,
   },
   {
     id: 'cost',
