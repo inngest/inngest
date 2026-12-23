@@ -267,6 +267,7 @@ describe('timeline view', () => {
       '2m',
       '1h 5m',
     ]);
+    expect(timeLabel(9420, 20)).toBe('9.42s');
   });
 
   it('fits a label to the width in view', () => {

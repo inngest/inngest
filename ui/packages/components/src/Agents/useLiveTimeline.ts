@@ -1,170 +1,677 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { blockPosition, measureTimeline, planTimeline, type PlannedBlock } from './buildThread';
+import {
+  axisTicks,
+  blockPosition,
+  crumbsFor,
+  cubicBezier,
+  fitLabel,
+  measureTimeline,
+  panBy,
+  placeAt,
+  placesOf,
+  planTimeline,
+  runMoments,
+  tickStep,
+  timeAt,
+  timeLabel,
+  zoomTo,
+  type AxisWindow,
+  type PlannedBlock,
+  type Scale,
+} from './buildThread';
 import type { Thread } from './threadTypes';
 
-// Stiffness of the spring that carries a block to where the latest read puts
-// it. Critically damped: it sets off gently and settles without overshoot, in
-// about half a second.
+export const zoomMs = 380;
+const ease = cubicBezier(0.2, 0.8, 0.2, 1);
+
+// Stiffness of the spring that carries a block from where it was to where a new
+// read puts it. Critically damped, so it settles without overshoot.
 const omega = 11;
 const settled = 0.0002;
-// Moves smaller than this many pixels cannot be seen, so they are not made.
 const visiblePx = 0.25;
 
+// How far a block still is from where it belongs, in shares of the whole width.
 type Spring = { x: number; v: number };
 
-function advance(spring: Spring, target: number, dt: number): boolean {
-  const offset = spring.x - target;
-  const pull = spring.v + omega * offset;
+function advance(spring: Spring, dt: number): boolean {
+  if (spring.x === 0 && spring.v === 0) return false;
+  const pull = spring.v + omega * spring.x;
   const decay = Math.exp(-omega * dt);
-  spring.x = target + (offset + pull * dt) * decay;
+  spring.x = (spring.x + pull * dt) * decay;
   spring.v = (spring.v - omega * pull * dt) * decay;
-  if (Math.abs(spring.x - target) > settled || Math.abs(spring.v) > settled) return true;
-  spring.x = target;
+  if (Math.abs(spring.x) > settled || Math.abs(spring.v) > settled) return true;
+  spring.x = 0;
   spring.v = 0;
   return false;
 }
 
+type Drawn = { x: number; width: number; label: string };
+
 type Placed = {
   block: PlannedBlock;
   el: HTMLElement;
-  time: HTMLElement | null;
+  label: HTMLElement;
+  icon: HTMLElement | null;
+  name: HTMLElement;
+  time: HTMLElement;
   left: Spring;
   width: Spring;
-  drawnLeft: number;
-  drawnWidth: number;
-  fit: string;
+  // Where it was last put, to spare writes that could not be seen.
+  drawn: Drawn;
+  hidden: boolean;
 };
 
-// Draws the thread's timeline and keeps it moving while anything is running.
-// Live work grows with the clock between reads, and when a read moves things -
-// a step lands, the scope narrows - blocks ease to their new places.
-//
-// React only draws the blocks when a read changes them. Every frame in between
-// is written straight to the elements, and only to those that moved by enough
-// to see, so a long thread costs little more to animate than a short one.
-export function useLiveTimeline(thread: Thread, formatMs: (ms: number) => string) {
-  const ref = useRef<HTMLDivElement>(null);
-  const plan = useMemo(() => planTimeline(thread), [thread]);
-  // Kept from one read to the next, so a block already on the move bends
-  // towards its new place instead of stopping and restarting.
-  const placed = useRef(new Map<string, Placed>());
-  const work = useRef<Spring>();
-  const frameRef = useRef<(at: number) => boolean>(() => false);
+// What the timeline is showing, beyond the window it is zoomed to.
+export type View = {
+  window?: AxisWindow;
+  // Id of the block zoomed to.
+  block?: string;
+  run?: string;
+  range?: AxisWindow;
+};
 
-  useLayoutEffect(() => {
-    const root = ref.current;
-    const rows = root?.querySelector<HTMLElement>('[data-rows]');
-    if (!root || !rows) return;
-    const instant = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const ticks = [...root.querySelectorAll<HTMLElement>('[data-tick]')];
-    const elements = new Map(
-      [...rows.querySelectorAll<HTMLElement>('[data-block]')].map((el) => [el.dataset.block, el])
-    );
-    const first = placed.current.size === 0;
-    const initial = measureTimeline(plan, Date.now());
+export type Chrome = View & { canBack: boolean; canForward: boolean };
 
-    const next = new Map<string, Placed>();
-    for (const block of plan.blocks) {
-      const el = elements.get(block.id);
-      if (!el) continue;
-      const before = placed.current.get(block.id);
-      const [left, width] = blockPosition(block, initial.offsets);
-      const same = before?.el === el;
-      next.set(block.id, {
-        block,
-        el,
-        time: el.querySelector<HTMLElement>('[data-duration]'),
-        left: before?.left ?? { x: left, v: 0 },
-        // A block that has just appeared grows out from its left edge.
-        width: before?.width ?? { x: first || instant ? width : 0, v: 0 },
-        drawnLeft: same ? before.drawnLeft : NaN,
-        drawnWidth: same ? before.drawnWidth : NaN,
-        fit: same ? before.fit : '',
+const sameWindow = (a?: AxisWindow, b?: AxisWindow) =>
+  a === b || (!!a && !!b && Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3);
+
+const sameView = (a: View, b: View) =>
+  sameWindow(a.window, b.window) &&
+  sameWindow(a.range, b.range) &&
+  a.block === b.block &&
+  a.run === b.run;
+
+type Elements = {
+  root: HTMLElement | null;
+  chart: HTMLElement | null;
+  ticks: HTMLElement | null;
+  grid: HTMLElement | null;
+  band: HTMLElement | null;
+  edges: [HTMLElement | null, HTMLElement | null];
+  cursor: HTMLElement | null;
+  // The time chips of the pointer, and of the two ends of a range.
+  chips: [HTMLElement | null, HTMLElement | null, HTMLElement | null];
+  thumb: HTMLElement | null;
+  tip: HTMLElement | null;
+};
+
+// Owns the timeline's view: which work is on screen, what is selected, and the
+// history of both. React draws each block once per read; every frame after that
+// is written straight to the elements, and only to those that moved by enough to
+// see, so live work grows and the view zooms without rendering.
+function createController(onChrome: (chrome: Chrome) => void) {
+  const els: Elements = {
+    root: null,
+    chart: null,
+    ticks: null,
+    grid: null,
+    band: null,
+    edges: [null, null],
+    cursor: null,
+    chips: [null, null, null],
+    thumb: null,
+    tip: null,
+  };
+  let plan = planTimeline({ runs: [] } as unknown as Thread);
+  let runs: Thread['runs'] = [];
+  let placed = new Map<string, Placed>();
+  let cutEls: HTMLElement[] = [];
+  let view: View = {};
+  const history: View[] = [{}];
+  let at = 0;
+  let width = 1000;
+  let charWidth = 7.2;
+  let scale: Scale = measureTimeline(plan, 0);
+  // The screen shows fraction `p` of the axis at `(p * s - o) * width`.
+  let transform = { s: 1, o: 0 };
+  let tween: { s: number; o: number; start: number } | undefined;
+  let frame = 0;
+  let last = 0;
+  let pointer: { x: number; y: number } | undefined;
+  let hovered: HTMLElement | null = null;
+  let focused: string | undefined;
+  let press: { x: number; block?: string; dragging: boolean; now: number } | undefined;
+  let thumbPress: { x: number; place: number } | undefined;
+
+  const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const screenX = (place: number) => (place * transform.s - transform.o) * width;
+  const placeOfX = (x: number) => (x / width + transform.o) / transform.s;
+
+  function publish() {
+    onChrome({ ...view, canBack: at > 0, canForward: at < history.length - 1 });
+  }
+
+  function show(el: HTMLElement | null, x?: number, text?: string) {
+    if (!el) return;
+    el.style.display = x === undefined ? 'none' : 'block';
+    if (x !== undefined) el.style.left = `${x}px`;
+    if (text !== undefined) write(el, text);
+  }
+
+  // How finely the pointer and the ends of the axis need telling apart.
+  function resolution() {
+    const [a, b] = placesOf(scale, view.window);
+    return tickStep(timeAt(scale, b) - timeAt(scale, a));
+  }
+
+  const timeUnder = (x: number) => timeLabel(timeAt(scale, placeOfX(x)), resolution());
+
+  function drawRange() {
+    let from: number | undefined;
+    let to: number | undefined;
+    if (press?.dragging) {
+      from = Math.min(press.x, press.now);
+      to = Math.max(press.x, press.now);
+    } else if (view.range) {
+      from = screenX(placeAt(scale, view.range[0]));
+      to = screenX(placeAt(scale, view.range[1]));
+    }
+    const [, start, end] = els.chips;
+    const [edgeA, edgeB] = els.edges;
+    const off = from === undefined || to === undefined || to <= 0 || from >= width;
+    if (els.band) {
+      els.band.style.display = off ? 'none' : 'block';
+      if (!off) {
+        const left = Math.max(from as number, 0);
+        els.band.style.left = `${left}px`;
+        els.band.style.width = `${Math.min(to as number, width) - left}px`;
+      }
+    }
+    const inside = (x?: number) =>
+      !off && x !== undefined && x >= 0 && x <= width ? x : undefined;
+    const a = inside(from);
+    const b = inside(to);
+    show(edgeA, a);
+    show(edgeB, b === undefined ? undefined : Math.min(b, width - 1));
+    show(start, a, a === undefined ? undefined : timeUnder(a));
+    show(end, b, b === undefined ? undefined : timeUnder(b));
+  }
+
+  function drawAxis() {
+    const [a, b] = placesOf(scale, view.window);
+    const marks = axisTicks(scale, view.window, width, charWidth);
+    const empty = (scale.work[scale.work.length - 1] ?? 0) === 0;
+    const step = resolution();
+    const labels = empty
+      ? []
+      : [
+          { label: timeLabel(timeAt(scale, a), step), x: 0 },
+          ...marks,
+          { label: timeLabel(timeAt(scale, b), step), x: undefined },
+        ];
+    if (els.ticks) {
+      sync(els.ticks, labels.length, 'absolute top-0 whitespace-nowrap', (el, i) => {
+        const tick = labels[i] as { label: string; x?: number };
+        write(el, tick.label);
+        el.style.left = tick.x === undefined ? 'auto' : `${tick.x}px`;
+        el.style.right = tick.x === undefined ? '0' : 'auto';
       });
     }
-    placed.current = next;
-    work.current ??= { x: initial.workMs, v: 0 };
+    if (els.grid) {
+      const lines = empty ? [] : [0, ...marks.map((m) => m.x), width - 1];
+      sync(els.grid, lines.length, gridClass, (el, i) => {
+        el.style.left = `${lines[i]}px`;
+      });
+    }
+    if (els.thumb) {
+      const track = els.thumb.parentElement;
+      const thumbWidth = Math.max((b - a) * width, 24);
+      els.thumb.style.left = `${Math.min(a * width, width - thumbWidth)}px`;
+      els.thumb.style.width = `${thumbWidth}px`;
+      if (track) {
+        track.style.visibility = view.window ? 'visible' : 'hidden';
+        els.thumb.setAttribute('aria-valuenow', String(Math.round(a * 100)));
+      }
+    }
+  }
 
-    let size = rows.clientWidth || 1000;
-    const observer = new ResizeObserver(() => {
-      size = rows.clientWidth || size;
+  function drawTip(now: number) {
+    const tip = els.tip;
+    if (!tip) return;
+    const el = hovered ?? (focused ? placed.get(focused)?.el : undefined);
+    const item = el && placed.get(el.dataset.block ?? '');
+    if (!el || !item || press?.dragging) {
+      tip.style.display = 'none';
+      return;
+    }
+    const [name, time] = tip.children as unknown as HTMLElement[];
+    if (!name || !time) return;
+    write(name, item.block.label);
+    write(time, item.block.starting ? '' : timeLabel(length(item.block, now)));
+    tip.style.display = 'block';
+    let x: number;
+    let y: number;
+    if (hovered && pointer) {
+      x = pointer.x;
+      y = pointer.y + 18;
+    } else {
+      const box = el.getBoundingClientRect();
+      const chart = els.chart?.getBoundingClientRect();
+      x = chart
+        ? (Math.max(box.left, chart.left) + Math.min(box.right, chart.right)) / 2
+        : box.left;
+      y = box.bottom + 8;
+    }
+    const half = tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(8, Math.min(window.innerWidth - half * 2 - 8, x - half))}px`;
+    tip.style.top = `${y}px`;
+  }
+
+  function draw(stamp: number): boolean {
+    const dt = Math.min(Math.max(stamp - last, 0), 100) / 1000;
+    last = stamp;
+    const now = Date.now();
+    const measured = measureTimeline(plan, now);
+    scale = measured;
+    const [a, b] = placesOf(scale, view.window);
+    const target = { s: 1 / (b - a), o: a / (b - a) };
+    let moving = false;
+    if (tween) {
+      const k = ease((stamp - tween.start) / zoomMs);
+      transform = {
+        s: tween.s + (target.s - tween.s) * k,
+        o: tween.o + (target.o - tween.o) * k,
+      };
+      if (stamp - tween.start >= zoomMs) tween = undefined;
+      else moving = true;
+    } else transform = target;
+
+    let live = false;
+    for (const item of placed.values()) {
+      if (item.block.live !== undefined) live = true;
+      if (advance(item.left, dt)) moving = true;
+      if (advance(item.width, dt)) moving = true;
+      const [left, share] = blockPosition(item.block, measured.offsets);
+      const x = screenX(left + item.left.x);
+      const w = Math.max(Math.max(share + item.width.x, 0) * transform.s * width - 1, 3);
+
+      const off = x + w <= 0 || x >= width;
+      if (off !== item.hidden) {
+        item.hidden = off;
+        item.el.style.visibility = off ? 'hidden' : '';
+      }
+      if (off) continue;
+
+      const duration = item.block.starting ? '' : timeLabel(length(item.block, now));
+      const still =
+        Math.abs(x - item.drawn.x) < visiblePx &&
+        Math.abs(w - item.drawn.width) < visiblePx &&
+        duration === item.drawn.label;
+      if (still) continue;
+      item.drawn = { x, width: w, label: duration };
+      item.el.style.left = `${x}px`;
+      item.el.style.width = `${w}px`;
+
+      // The label keeps to the part of the block that is on screen.
+      const from = Math.max(x, 0);
+      const fit = fitLabel({
+        visible: Math.min(x + w, width) - from,
+        name: item.block.label,
+        time: duration,
+        agent: item.block.kind === 'agent',
+        endVisible: x + w <= width + 0.5,
+        charWidth,
+      });
+      item.label.style.display = fit ? '' : 'none';
+      item.time.style.display = fit?.time ? '' : 'none';
+      if (!fit) continue;
+      item.label.style.left = `${from - x + 8}px`;
+      if (item.icon) item.icon.style.display = fit.icon ? '' : 'none';
+      write(item.name, fit.text);
+      if (fit.time) write(item.time, duration);
+    }
+
+    cutEls.forEach((cut, i) => {
+      cut.style.left = `${screenX(measured.offsets[plan.cuts[i] as number] ?? 0)}px`;
     });
-    observer.observe(rows);
-    const live = plan.blocks.some((block) => block.live !== undefined);
+    drawAxis();
+    drawRange();
+    drawTip(now);
+    return live || moving;
+  }
 
-    let last = performance.now();
-    const draw = (at: number): boolean => {
-      const dt = Math.min(Math.max(at - last, 0), 100) / 1000;
-      last = at;
+  function step(stamp: number) {
+    frame = 0;
+    if (draw(stamp) && !frame) frame = requestAnimationFrame(step);
+  }
+  function kick() {
+    if (!frame) frame = requestAnimationFrame(step);
+  }
+
+  function hideHover() {
+    hovered?.removeAttribute('data-hov');
+    hovered = null;
+    pointer = undefined;
+    show(els.cursor);
+    show(els.chips[0]);
+    if (els.tip) els.tip.style.display = 'none';
+  }
+
+  // Moves to a new view, easing the window there.
+  function apply(next: View) {
+    const moved = !sameWindow(next.window, view.window);
+    view = next.window ? next : { range: next.range };
+    if (moved) {
+      if (!reduced()) tween = { ...transform, start: performance.now() };
+      hideHover();
+    }
+    publish();
+    kick();
+  }
+
+  function push() {
+    if (sameView(history[at] as View, view)) return;
+    history.length = at + 1;
+    history.push(view);
+    at = history.length - 1;
+    publish();
+  }
+
+  function go(next: View) {
+    apply(next);
+    push();
+  }
+
+  function travel(by: number) {
+    const next = history[at + by];
+    if (!next) return;
+    at += by;
+    apply(next);
+  }
+
+  function zoomMoments(from: number, to: number) {
+    return zoomTo(scale, scale.offsets[from] ?? 0, scale.offsets[to] ?? 1);
+  }
+
+  function zoomBlock(id: string) {
+    const block = plan.blocks.find((b) => b.id === id);
+    if (!block) return;
+    // A run that has not started has no work to zoom to.
+    go({
+      window: block.starting ? view.window : zoomMoments(block.from, block.to),
+      block: id,
+    });
+  }
+
+  function zoomRun(id: string) {
+    const moments = runMoments(plan, runs, id);
+    if (moments) go({ window: zoomMoments(...moments), run: id });
+  }
+
+  function reset() {
+    go({});
+  }
+
+  function pan(delta: number) {
+    if (!view.window) return;
+    const window = panBy(scale, view.window, delta);
+    if (sameWindow(window, view.window)) return;
+    view = { ...view, window };
+    history[at] = { ...(history[at] as View), window };
+    tween = undefined;
+    hideHover();
+    kick();
+  }
+
+  const chartX = (clientX: number) => {
+    const box = els.chart?.getBoundingClientRect();
+    return box ? Math.max(0, Math.min(box.width, clientX - box.left)) : 0;
+  };
+  const blockUnder = (target: Element | null) =>
+    target?.closest<HTMLElement>('[data-block]') ?? null;
+
+  return {
+    els,
+    zoomBlock,
+    zoomRun,
+    reset,
+    pan,
+    back: () => travel(-1),
+    forward: () => travel(1),
+    isZoomed: () => !!(view.window || view.range),
+
+    down(event: React.PointerEvent) {
+      if (event.button) return;
+      press = {
+        x: chartX(event.clientX),
+        now: chartX(event.clientX),
+        block: blockUnder(event.target as Element)?.dataset.block,
+        dragging: false,
+      };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    },
+    move(event: React.PointerEvent) {
+      const x = chartX(event.clientX);
+      if (press) {
+        press.now = x;
+        if (!press.dragging && Math.abs(x - press.x) > 4) {
+          press.dragging = true;
+          hideHover();
+        }
+        if (press.dragging) drawRange();
+        return;
+      }
+      if (event.pointerType === 'touch') return;
+      pointer = { x: event.clientX, y: event.clientY };
+      show(els.cursor, x);
+      show(els.chips[0], x, timeUnder(x));
+      const under = blockUnder(document.elementFromPoint(event.clientX, event.clientY));
+      if (under !== hovered) {
+        hovered?.removeAttribute('data-hov');
+        under?.setAttribute('data-hov', '');
+        hovered = under;
+      }
+      drawTip(Date.now());
+    },
+    up(event: React.PointerEvent) {
+      if (!press) return;
+      const x = chartX(event.clientX);
+      const done = press;
+      press = undefined;
+      if (done.dragging) {
+        const a = placeOfX(Math.min(x, done.x));
+        const b = placeOfX(Math.max(x, done.x));
+        if (Math.abs(x - done.x) > width * 0.004) {
+          const pad = (b - a) * 0.08;
+          go({
+            range: [timeAt(scale, a), timeAt(scale, b)],
+            window: zoomTo(scale, a - pad, b + pad),
+          });
+        }
+        kick();
+      } else if (done.block) zoomBlock(done.block);
+      else if (view.range) go({ ...view, range: undefined });
+    },
+    cancel() {
+      press = undefined;
+      hideHover();
+      kick();
+    },
+    leave() {
+      if (!press) hideHover();
+    },
+    focus(id: string | undefined) {
+      focused = id;
+      drawTip(Date.now());
+    },
+
+    thumbDown(event: React.PointerEvent) {
+      thumbPress = { x: event.clientX, place: placesOf(scale, view.window)[0] };
+      event.currentTarget.setAttribute('data-drag', '');
+      event.currentTarget.setPointerCapture(event.pointerId);
+      event.stopPropagation();
+    },
+    thumbMove(event: React.PointerEvent) {
+      if (!thumbPress) return;
+      const place = thumbPress.place + (event.clientX - thumbPress.x) / width;
+      pan(place - placesOf(scale, view.window)[0]);
+    },
+    thumbUp(event: React.PointerEvent) {
+      thumbPress = undefined;
+      event.currentTarget.removeAttribute('data-drag');
+    },
+
+    wheel(event: WheelEvent) {
+      if (!view.window) return;
+      const delta =
+        Math.abs(event.deltaX) > Math.abs(event.deltaY)
+          ? event.deltaX
+          : event.shiftKey
+          ? event.deltaY
+          : 0;
+      if (!delta) return;
+      event.preventDefault();
+      const [a, b] = placesOf(scale, view.window);
+      pan((delta / width) * (b - a));
+    },
+
+    resize() {
+      width = els.chart?.clientWidth || width;
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden';
+      probe.textContent = '0000000000';
+      els.ticks?.parentElement?.appendChild(probe);
+      charWidth = probe.offsetWidth / 10 || charWidth;
+      probe.remove();
+      for (const item of placed.values()) item.drawn.x = NaN;
+      last = performance.now();
+      draw(last);
+      kick();
+    },
+
+    // Takes the blocks React has just drawn and puts each where it was, so
+    // that it eases to where it now belongs.
+    load(nextPlan: typeof plan, thread: Thread) {
+      const first = placed.size === 0;
       const now = Date.now();
-      const { offsets, workMs } = measureTimeline(plan, now);
-      const step = visiblePx / size;
-      let moving = false;
-
-      for (const item of placed.current.values()) {
-        const [left, width] = blockPosition(item.block, offsets);
-        if (instant) {
-          item.left.x = left;
-          item.width.x = width;
-        } else {
-          if (advance(item.left, left, dt)) moving = true;
-          if (advance(item.width, width, dt)) moving = true;
+      const before = measureTimeline(plan, now);
+      const after = measureTimeline(nextPlan, now);
+      const elements = els.chart?.querySelectorAll<HTMLElement>('[data-block]') ?? [];
+      const byId = new Map(nextPlan.blocks.map((block) => [block.id, block]));
+      const next = new Map<string, Placed>();
+      elements.forEach((el) => {
+        const id = el.dataset.block ?? '';
+        const block = byId.get(id);
+        const label = el.querySelector<HTMLElement>('[data-label]');
+        const name = el.querySelector<HTMLElement>('[data-name]');
+        const time = el.querySelector<HTMLElement>('[data-time]');
+        if (!block || !label || !name || !time) return;
+        const old = placed.get(id);
+        const [left, share] = blockPosition(block, after.offsets);
+        const left0 = { x: 0, v: 0 };
+        const width0 = { x: 0, v: 0 };
+        if (!reduced() && !first) {
+          if (old) {
+            const [was, wide] = blockPosition(old.block, before.offsets);
+            left0.x = was + old.left.x - left;
+            left0.v = old.left.v;
+            width0.x = wide + old.width.x - share;
+            width0.v = old.width.v;
+          } else width0.x = -share; // a new block grows out from its left edge
         }
-        // Written on a visible move, and once more where the block comes to rest.
-        const rest = item.left.v === 0 && item.width.v === 0;
-        if (
-          !(Math.abs(item.left.x - item.drawnLeft) < step) ||
-          (rest && item.left.x !== item.drawnLeft && !live)
-        ) {
-          item.drawnLeft = item.left.x;
-          item.el.style.left = `${item.left.x * 100}%`;
-        }
-        if (
-          !(Math.abs(item.width.x - item.drawnWidth) < step) ||
-          (rest && item.width.x !== item.drawnWidth && !live)
-        ) {
-          item.drawnWidth = item.width.x;
-          item.el.style.width = `calc(${Math.max(item.width.x, 0) * 100}% - 2px)`;
-          // How much of the label there is room for.
-          const fit = item.width.x > 0.12 ? '2' : item.width.x > 0.02 ? '1' : '0';
-          if (fit !== item.fit) {
-            item.fit = fit;
-            item.el.dataset.fit = fit;
-          }
-        }
-        if (item.block.live !== undefined && item.time) {
-          write(item.time, formatMs(item.block.durationMs + Math.max(now - item.block.live, 0)));
-        }
-      }
+        next.set(id, {
+          block,
+          el,
+          label,
+          icon: el.querySelector<HTMLElement>('[data-icon]'),
+          name,
+          time,
+          left: left0,
+          width: width0,
+          drawn: { x: NaN, width: NaN, label: '' },
+          hidden: false,
+        });
+      });
+      placed = next;
+      cutEls = [...(els.chart?.querySelectorAll<HTMLElement>('[data-cut]') ?? [])];
+      plan = nextPlan;
+      runs = thread.runs;
+      hovered = hovered?.isConnected ? hovered : null;
+      last = performance.now();
+      draw(last);
+      kick();
+    },
 
-      const spring = work.current as Spring;
-      if (instant) spring.x = workMs;
-      // Work is in milliseconds, so it is eased as a share of itself.
-      else {
-        const share = { x: spring.x / (workMs || 1), v: spring.v / (workMs || 1) };
-        if (advance(share, workMs ? 1 : 0, dt)) moving = true;
-        spring.x = share.x * (workMs || 1);
-        spring.v = share.v * (workMs || 1);
-      }
-      for (const tick of ticks) write(tick, formatMs(spring.x * Number(tick.dataset.tick)));
-      return live || moving;
-    };
-    frameRef.current = draw;
-    draw(last);
-    return () => observer.disconnect();
-  }, [plan, formatMs]);
+    // Forgets everything, for another thread.
+    clear() {
+      placed = new Map();
+      view = {};
+      history.length = 1;
+      history[0] = {};
+      at = 0;
+      transform = { s: 1, o: 0 };
+      tween = undefined;
+      publish();
+    },
 
-  useEffect(() => {
-    let frame = requestAnimationFrame(function step(at) {
-      if (frameRef.current(at)) frame = requestAnimationFrame(step);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [plan]);
+    stop() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    },
+  };
+}
 
-  return { plan, ref };
+export const gridClass = 'bg-canvasMuted absolute inset-y-0 w-px';
+
+// Work a block stands for at `now`.
+function length(block: PlannedBlock, now: number): number {
+  return block.durationMs + (block.live === undefined ? 0 : Math.max(now - block.live, 0));
+}
+
+function sync(
+  parent: HTMLElement,
+  count: number,
+  className: string,
+  update: (el: HTMLElement, i: number) => void
+) {
+  while (parent.children.length > count) parent.lastElementChild?.remove();
+  while (parent.children.length < count) {
+    const el = document.createElement('span');
+    el.className = className;
+    parent.appendChild(el);
+  }
+  for (let i = 0; i < count; i++) update(parent.children[i] as HTMLElement, i);
 }
 
 function write(el: HTMLElement, text: string) {
   if (el.textContent !== text) el.textContent = text;
+}
+
+export function useLiveTimeline(thread: Thread) {
+  const plan = useMemo(() => planTimeline(thread), [thread]);
+  const [chrome, setChrome] = useState<Chrome>({ canBack: false, canForward: false });
+  const [controller] = useState(() => createController(setChrome));
+  const key = useRef(thread.key);
+  const trail = chrome.block ? crumbsFor(plan, thread.runs, chrome.block) : undefined;
+
+  useLayoutEffect(() => {
+    if (key.current !== thread.key) controller.clear();
+    key.current = thread.key;
+    controller.load(plan, thread);
+  }, [controller, plan, thread]);
+
+  useEffect(() => {
+    const chart = controller.els.chart;
+    if (!chart) return;
+    const observer = new ResizeObserver(() => controller.resize());
+    observer.observe(chart);
+    void document.fonts?.ready.then(() => controller.resize());
+    chart.addEventListener('wheel', controller.wheel, { passive: false });
+    // Escape also works once a click has left nothing focused.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.target !== document.body || !controller.isZoomed())
+        return;
+      controller.reset();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      observer.disconnect();
+      chart.removeEventListener('wheel', controller.wheel);
+      window.removeEventListener('keydown', onKey);
+      controller.stop();
+    };
+  }, [controller]);
+
+  return { plan, chrome, trail, controller };
 }
