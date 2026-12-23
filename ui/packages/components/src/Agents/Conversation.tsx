@@ -780,6 +780,12 @@ export function RunCard({
                   <p className="text-basis whitespace-pre-wrap break-words">{item.text}</p>
                 )}
                 {item.error && <ErrorText error={item.error} />}
+                {item.status === 'COMPLETED' &&
+                  !item.text &&
+                  !item.error &&
+                  item.toolCalls.length === 0 && (
+                    <p className="text-muted">The model returned no text.</p>
+                  )}
                 <Steps
                   turnKey={item.key}
                   calls={item.toolCalls}
