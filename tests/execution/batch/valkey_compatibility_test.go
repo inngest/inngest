@@ -35,6 +35,13 @@ func TestBatchValkeyCompatibility(t *testing.T) {
 				helper.WithValkeyCluster(true),
 			},
 		},
+		{
+			Name: "Valkey 8 cluster",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV8Image),
+				helper.WithValkeyCluster(true),
+			},
+		},
 	}
 
 	for _, tc := range testCases {
