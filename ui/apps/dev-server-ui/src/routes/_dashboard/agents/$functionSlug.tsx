@@ -242,7 +242,9 @@ function AgentPage() {
                       // A retry is not waited for again.
                       mapLoading={
                         (!map.data && !map.errorUpdateCount) ||
-                        helpers.isLoading
+                        (!!agent.address &&
+                          !helpers.data &&
+                          !helpers.errorUpdateCount)
                       }
                       helpers={helperLinks}
                       getThreadHref={({ thread }) =>
