@@ -38,6 +38,7 @@ export const zoomMs = 380;
 const ease = cubicBezier(0.2, 0.8, 0.2, 1);
 
 const visiblePx = 0.25;
+const cutGapPx = 6;
 // The thread has to have been over this long for late news to be applied fast.
 const overMs = 1500;
 // Frames further apart than this were not being watched.
@@ -418,10 +419,15 @@ function createController(onChrome: (chrome: Chrome) => void) {
       if (fit.time) write(item.time, duration);
     }
 
+    // Runs over in an instant would leave a pair of lines: the first stands for both.
+    let lastCut = -Infinity;
     cutEls.forEach((cut, i) => {
       const moment = plan.cuts[i] as number;
-      cut.style.visibility = (plan.times[moment] ?? 0) <= head.at ? '' : 'hidden';
-      cut.style.left = `${screenX((measured.work[moment] ?? 0) / whole)}px`;
+      const x = screenX((measured.work[moment] ?? 0) / whole);
+      const seen = (plan.times[moment] ?? 0) <= head.at && x - lastCut >= cutGapPx;
+      if (seen) lastCut = x;
+      cut.style.visibility = seen ? '' : 'hidden';
+      cut.style.left = `${x}px`;
     });
     drawAxis();
     drawRange();
