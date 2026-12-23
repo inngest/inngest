@@ -25,7 +25,7 @@ export const cloudThreadsScope: ThreadsScope = {
 export type ThreadFilters = {
   // '' | '1h' | '24h' | '7d'
   time: string;
-  // '' | 'Running' | 'Failed' | 'Cancelled' | 'Completed'
+  // '' | 'Running' | 'Failed' | 'Cancelled' | 'Completed' | 'Attention'
   status: string;
   // Function slug of the lead agent.
   agent: string;
@@ -77,6 +77,8 @@ const statusConditions: Record<string, string> = {
   Failed: "open_runs = 0 AND last_status = 'Failed'",
   Cancelled: "open_runs = 0 AND last_status = 'Cancelled'",
   Completed: "open_runs = 0 AND last_status NOT IN ('Failed', 'Cancelled')",
+  // Failed or cancelled.
+  Attention: "open_runs = 0 AND last_status IN ('Failed', 'Cancelled')",
 };
 
 // The start of a time window as SQL, or nothing for all time.
@@ -103,7 +105,7 @@ export function timeToSearch(time: string): string | undefined {
   return time === defaultTime ? undefined : time || 'all';
 }
 
-function quote(value: string): string {
+export function quote(value: string): string {
   return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
 
@@ -183,7 +185,7 @@ export type ThreadCostRow = { thread: string; cost_usd: number | null };
 // Whether a run belongs to a thread another agent started: its thread's key then
 // names the run's own function. Such runs are steps of the conversation, not
 // runs of it.
-function startedByAgent(run = ''): string {
+export function startedByAgent(run = ''): string {
   const thread = `${run}sessions.id[indexOf(${run}sessions.key, 'agent_thread')]`;
   return `(${thread} != ${run}sessions.id[indexOf(${run}sessions.key, 'agent_session')] AND replaceOne(splitByChar(':', ${thread})[1], '/', '-') = ${run}function_slug)`;
 }
@@ -278,7 +280,7 @@ GROUP BY thread${havingSql(having)}`;
 }
 
 // The rows a list is made of.
-function listed(
+export function listed(
   scope: ThreadsScope,
   filters: ThreadFilters,
   withStatus: boolean,
@@ -308,10 +310,11 @@ export function threadsSql(
   scope: ThreadsScope,
   filters: ThreadFilters,
   sort: ThreadSort,
-  now: number = Date.now()
+  now: number = Date.now(),
+  limit: number = threadsLimit
 ): string {
   const order = `ORDER BY ${sortColumns[sort.id]} ${sort.desc ? 'DESC' : 'ASC'}, thread
-LIMIT ${threadsLimit}
+LIMIT ${limit}
 `;
   const rows = listed(scope, filters, true, now);
   // A union is ordered from outside it.

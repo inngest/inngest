@@ -1,40 +1,21 @@
 import { useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
-import { Link as RouterLink, type LinkComponentProps } from '@tanstack/react-router';
 
+import { AboutCard, describeAgent } from './AboutCard';
+import { AppLink } from './AppLink';
 import type { AgentConfig } from './agentTypes';
-import { Field, Panel, PanelCard, buttonClass, focusRing, hairline, linkClass } from './primitives';
+import {
+  Field,
+  Panel,
+  PanelCard,
+  Pill,
+  buttonClass,
+  focusRing,
+  hairline,
+  linkClass,
+} from './primitives';
 
-export type AgentTab = 'threads' | 'configuration';
-
-// An in-app link for an href that may carry a query string.
-function AppLink({
-  href,
-  className,
-  children,
-}: {
-  href: string;
-  className?: string;
-  children: React.ReactNode;
-}) {
-  const [to, query] = href.split('?');
-  const props = {
-    to,
-    search: query ? Object.fromEntries(new URLSearchParams(query)) : undefined,
-  } as unknown as LinkComponentProps;
-  return (
-    <RouterLink {...props} className={className}>
-      {children}
-    </RouterLink>
-  );
-}
-
-function formatLimits({ depth, idle, ...rest }: NonNullable<AgentConfig['limits']>): string {
-  const parts = Object.entries(rest).map(([key, value]) => `${value} ${key}`);
-  if (depth !== undefined) parts.push(`Sub-agent depth ${depth}`);
-  if (idle !== undefined) parts.push(`Idle ${typeof idle === 'number' ? `${idle}s` : idle}`);
-  return parts.join(', ');
-}
+export type AgentTab = 'overview' | 'threads' | 'configuration';
 
 function Instructions({ system }: { system: string }) {
   const [open, setOpen] = useState(false);
@@ -135,7 +116,9 @@ function Tabs({
           onClick={() => onChange?.(id)}
           className={cn(
             '-mb-px h-8 cursor-pointer border-b-2 px-0.5 text-sm',
-            id === active ? 'text-basis border-current' : 'text-muted border-transparent',
+            id === active
+              ? 'text-basis border-current'
+              : 'text-muted hover:text-basis border-transparent',
             focusRing
           )}
         >
@@ -154,8 +137,11 @@ type Props = {
   appHref?: string;
   tab?: AgentTab;
   onTabChange?: (tab: AgentTab) => void;
-  // The Threads tab's content. Without it there is only the configuration.
+  // The Overview and Threads tabs' content. Without them there is only the
+  // configuration.
+  overview?: React.ReactNode;
   threads?: React.ReactNode;
+  needsAttention?: boolean;
 };
 
 export function AgentConfiguration({
@@ -165,14 +151,12 @@ export function AgentConfiguration({
   appHref,
   tab = 'configuration',
   onTabChange,
+  overview,
   threads,
+  needsAttention = false,
 }: Props) {
   const words = agent.system ? agent.system.trim().split(/\s+/).length : 0;
-  const limits = agent.limits && Object.keys(agent.limits).length > 0 ? agent.limits : null;
-  // A card written as does / use / avoid reaches us as one string:
-  // "<does>. Use it <use>. Don't use it <avoid>."
-  const card = agent.description?.match(/^(.*?)\. Use it (.*?)\. Don't use it (.*?)\.?$/s);
-  const [does, use, avoid] = card ? card.slice(1) : [];
+  const { does, use, avoid } = describeAgent(agent.description);
 
   const reach: Array<[string, React.ReactNode]> = [
     ['Tools', agent.tools.length > 0 ? `${agent.tools.length}, listed above` : 'None listed'],
@@ -207,6 +191,8 @@ export function AgentConfiguration({
 
   const tabs: Array<[AgentTab, string]> = [['configuration', 'Configuration']];
   if (threads !== undefined) tabs.unshift(['threads', 'Threads']);
+  if (overview !== undefined) tabs.unshift(['overview', 'Overview']);
+  const content = tab === 'overview' ? overview : tab === 'threads' ? threads : undefined;
 
   return (
     <div className="flex justify-center px-8 pb-14 pt-8 text-sm">
@@ -215,6 +201,11 @@ export function AgentConfiguration({
           <h1 className="text-basis min-w-0 truncate font-mono text-base font-normal">
             {agent.name}
           </h1>
+          {needsAttention && (
+            <Pill tone="error" className="shrink-0">
+              Needs attention
+            </Pill>
+          )}
           <span className="flex-1" />
           {agent.app && appHref && (
             <AppLink href={appHref} className={buttonClass()}>
@@ -224,8 +215,8 @@ export function AgentConfiguration({
         </div>
         <Tabs tabs={tabs} active={tab} onChange={onTabChange} />
 
-        {tab === 'threads' && threads !== undefined ? (
-          threads
+        {content !== undefined ? (
+          content
         ) : (
           <div className="flex flex-col gap-4 [overflow-wrap:anywhere] lg:flex-row lg:items-start">
             <div className="flex min-w-0 flex-1 flex-col gap-4">
@@ -250,42 +241,16 @@ export function AgentConfiguration({
             </div>
 
             <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
-              <Panel title="About">
-                <div className="flex flex-col gap-4 p-4">
-                  {agent.description && (
-                    <p className="text-basis text-sm">{does ? `${does}.` : agent.description}</p>
-                  )}
-                  {(agent.model || limits) && (
-                    <div className="flex gap-4 [&>*]:flex-1">
-                      {agent.model && (
-                        <Field label="Model">
-                          <span className="break-all">{agent.model}</span>
-                        </Field>
-                      )}
-                      {limits && <Field label="Limits">{formatLimits(limits)}</Field>}
-                    </div>
-                  )}
-                  {agent.triggers.length > 0 && (
-                    <Field label="Started by" mono>
-                      <span className="flex flex-col break-all">
-                        {agent.triggers.map((t) => (
-                          <span key={t}>{t}</span>
-                        ))}
-                      </span>
-                    </Field>
-                  )}
-                  <div className="flex gap-4 text-sm">
-                    {threads === undefined && (
-                      <AppLink href={threadsHref} className={cn('rounded', linkClass)}>
-                        View threads
-                      </AppLink>
-                    )}
-                    <AppLink href={functionHref} className={cn('rounded', linkClass)}>
-                      View function
-                    </AppLink>
-                  </div>
-                </div>
-              </Panel>
+              <AboutCard agent={agent}>
+                {threads === undefined && (
+                  <AppLink href={threadsHref} className={cn('rounded', linkClass)}>
+                    View threads
+                  </AppLink>
+                )}
+                <AppLink href={functionHref} className={cn('rounded', linkClass)}>
+                  View function
+                </AppLink>
+              </AboutCard>
 
               {persona.length + traits.length > 0 && (
                 <Panel title="Persona">
