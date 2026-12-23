@@ -93,6 +93,9 @@ export function useNeedsAttention(agent: string, time: string) {
         );
         return found.length > 0;
       }),
+    // Another time range keeps the pill up until it is read. Another agent's does not.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === agent ? previous : undefined,
     refetchInterval: 3000,
     retry: false,
   });
