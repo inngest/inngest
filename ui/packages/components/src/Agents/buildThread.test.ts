@@ -195,6 +195,12 @@ describe('planTimeline', () => {
     expect(measureTimeline(plan, base + 8_000_000).total).toBe(200);
   });
 
+  it('keeps runs queued together in one order, however they are read', () => {
+    const rows = [run(deskRun, 'desk', 0, 10), run('01AAAAAAAAAAAAAAAAAAAAAAB1', 'desk', 0, 10)];
+    const ids = (order: typeof rows) => buildThread('root', order, []).runs.map((r) => r.id);
+    expect(ids([...rows].reverse())).toEqual(ids(rows));
+  });
+
   it('counts no work after a live run has given its answer', () => {
     const live = (output: unknown) =>
       planTimeline(

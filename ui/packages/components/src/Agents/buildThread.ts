@@ -273,7 +273,8 @@ export function buildThread(
 
   const runs = runRows
     .map((row) => buildRun(row, stepsByRun.get(row.id) ?? [], key, now))
-    .sort((a, b) => a.queuedAt - b.queuedAt);
+    // Runs queued in the same millisecond must not swap rows from read to read.
+    .sort((a, b) => a.queuedAt - b.queuedAt || a.id.localeCompare(b.id));
 
   const turns = runs.flatMap((run) =>
     run.items.filter((item): item is ThreadTurn => item.kind === 'turn')
