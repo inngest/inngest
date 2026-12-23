@@ -2548,9 +2548,12 @@ func newRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runsQuer
 		}
 		filter = append(filter, sq.C("status").In(status))
 	}
-	// Skipped runs should only be visible in event-scoped queries, not the runs list
-	for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
-		filter = append(filter, sq.C("status").Neq(skipped))
+	// Skipped runs should only be visible when explicitly requested (e.g.
+	// status=[SKIPPED] or replay selection), not in ordinary run lists.
+	if !opt.IncludeSkipped {
+		for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
+			filter = append(filter, sq.C("status").Neq(skipped))
+		}
 	}
 	tsfield := strings.ToLower(opt.Filter.TimeField.String())
 	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From.UnixMilli()))

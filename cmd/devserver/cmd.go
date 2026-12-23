@@ -124,6 +124,50 @@ func Command() *cli.Command {
 				Usage:    "Serve the GQL API and REST trace/run endpoints from DuckDB (requires --duckdb)",
 				Value:    false,
 			},
+			&cli.BoolFlag{
+				Category: "Advanced",
+				Name:     "clickhouse",
+				Usage:    "Enable ClickHouse tracing v3 dual-write (managed local server, remote server, or ClickHouse Cloud)",
+				Value:    false,
+			},
+			&cli.BoolFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-reads",
+				Usage:    "Serve GQL and REST trace/run/event reads from ClickHouse (requires --clickhouse)",
+				Value:    false,
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-mode",
+				Usage:    "ClickHouse backend mode: auto, subprocess, remote, or cloud",
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-dsn",
+				Usage:    "Remote ClickHouse server or ClickHouse Cloud DSN (clickhouse://, clickhouses://, http://, https://)",
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-readonly-dsn",
+				Usage:    "Optional read-only ClickHouse DSN for Insights queries",
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-database",
+				Usage:    "ClickHouse database name (default: inngest)",
+			},
+			&cli.StringFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-bin",
+				Usage:    "Explicit path to a local clickhouse binary for subprocess mode",
+			},
+			&cli.BoolFlag{
+				Category: "Advanced",
+				Name:     "clickhouse-skip-migrations",
+				Usage:    "Skip running embedded ClickHouse migrations at startup",
+				Value:    false,
+				Hidden:   true,
+			},
 			&cli.StringFlag{
 				Category: "Persistence",
 				Name:     "postgres-uri",

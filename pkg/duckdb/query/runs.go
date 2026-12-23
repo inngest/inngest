@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,9 +21,8 @@ const runColumns = "account_id, env_id, app_id, function_id, run_id, queued_at, 
 
 // runStatusToStepStatusString maps a cqrs.TraceRun filter's RunStatus back
 // to the StepStatus string inngest.runs.status actually stores. Only
-// covers the five values dual-write ever writes — a RunStatus that maps
-// only from an unwritten status has nothing to match and is silently
-// dropped from the filter.
+// covers the values dual-write ever writes — a RunStatus that maps
+// only from an unwritten status has nothing to match.
 func runStatusToStepStatusString(s enums.RunStatus) (string, bool) {
 	switch s {
 	case enums.RunStatusScheduled:
@@ -35,6 +35,8 @@ func runStatusToStepStatusString(s enums.RunStatus) (string, bool) {
 		return enums.StepStatusFailed.String(), true
 	case enums.RunStatusCancelled:
 		return enums.StepStatusCancelled.String(), true
+	case enums.RunStatusSkipped:
+		return enums.StepStatusSkipped.String(), true
 	default:
 		return "", false
 	}
@@ -153,7 +155,7 @@ const latestRunOrder = `COALESCE(ended_at, started_at, queued_at) DESC,
 // tie (a Queued and a Running row in the same ms), so the rest of the order
 // prefers the furthest-along row, matching the inngest_local.insights_runs macro
 // and dashboards.latestRunOrder.
-func runsQualify(filter cqrs.GetTraceRunFilter) (string, []any) {
+func runsQualify(filter cqrs.GetTraceRunFilter, includeSkipped bool) (string, []any) {
 	where := []string{
 		`ROW_NUMBER() OVER (
 			PARTITION BY run_id ORDER BY ` + latestRunOrder + `
@@ -175,7 +177,15 @@ func runsQualify(filter cqrs.GetTraceRunFilter) (string, []any) {
 				args = append(args, v)
 			}
 			where = append(where, fmt.Sprintf("status IN (%s)", strings.Join(placeholders, ", ")))
+		} else {
+			// A non-empty status filter with no mapped values must match nothing,
+			// never silently drop the status filter and return ordinary runs.
+			where = append(where, "1 = 0")
 		}
+	}
+	if !includeSkipped && !slices.Contains(filter.Status, enums.RunStatusSkipped) {
+		where = append(where, "status != ?")
+		args = append(args, enums.StepStatusSkipped.String())
 	}
 
 	tsField := strings.ToLower(filter.TimeField.String())
@@ -343,7 +353,7 @@ type runsQuery struct {
 //
 // That SQL is only a superset of what filter.CEL means (see celmatch.go),
 // so callers must also check each row against the returned matcher.
-func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQuery, error) {
+func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter, includeSkipped bool) (runsQuery, error) {
 	expHandler, err := run.NewExpressionHandler(ctx, run.WithExpressionHandlerBlob(filter.CEL, "\n"))
 	if err != nil {
 		return runsQuery{}, fmt.Errorf("duckdbquery: parsing CEL filter: %w", err)
@@ -351,7 +361,7 @@ func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQue
 
 	q := runsQuery{}
 	q.preWhere, q.preArgs = latestRunsWhere(filter)
-	q.qualify, q.qualifyArgs = runsQualify(filter)
+	q.qualify, q.qualifyArgs = runsQualify(filter, includeSkipped)
 
 	eventFilters, err := CELEventFilters(ctx, expHandler.EventExprList)
 	if err != nil {
@@ -397,7 +407,7 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 	}
 	opt.Filter = resolvedFilter
 
-	rq, err := buildRunsQuery(ctx, opt.Filter)
+	rq, err := buildRunsQuery(ctx, opt.Filter, opt.IncludeSkipped)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +579,7 @@ func (m *Manager) GetTraceRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt
 	}
 	opt.Filter = resolvedFilter
 
-	rq, err := buildRunsQuery(ctx, opt.Filter)
+	rq, err := buildRunsQuery(ctx, opt.Filter, opt.IncludeSkipped)
 	if err != nil {
 		return 0, err
 	}

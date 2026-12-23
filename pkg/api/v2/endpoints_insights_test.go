@@ -9,6 +9,7 @@ import (
 	"github.com/inngest/inngest/pkg/duckdb/icebergcatalog/icebergtest"
 
 	"github.com/google/uuid"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/db/duckdb"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
@@ -294,4 +295,18 @@ func TestQueryInsights_EncodesUnrepresentableNumbers(t *testing.T) {
 	require.Equal(t, "NaN", v[2].GetStringValue())
 	require.Equal(t, "9007199254740993", v[3].GetStringValue())
 	require.Equal(t, float64(42), v[4].GetNumberValue())
+}
+
+func TestQueryInsights_ClickHouseRequiresReadOnlyDSN(t *testing.T) {
+	service := NewService(ServiceOptions{
+		ClickHouse: &chdriver.Handle{Mode: chdriver.ModeRemote, ReadOnly: nil},
+	})
+
+	resp, err := service.QueryInsights(context.Background(), &apiv2.QueryInsightsRequest{
+		Query: "SELECT id FROM runs",
+	})
+	require.Nil(t, resp)
+	require.Error(t, err)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.Contains(t, err.Error(), "--clickhouse-readonly-dsn")
 }
