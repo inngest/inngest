@@ -17,6 +17,7 @@ import {
   percent,
   type FilterOption,
 } from './primitives';
+import { shortThreadKey } from './threadShared';
 import {
   defaultThreadFilters,
   defaultTime,
@@ -45,8 +46,15 @@ const columns: ListColumn<Thread>[] = [
     id: 'thread',
     header: 'Thread',
     cell: (row) => (
-      <span className="block truncate font-mono" title={row.thread}>
-        {row.thread}
+      <span className="block" title={row.thread}>
+        <span className="block truncate font-mono">
+          {row.askedBy ? shortThreadKey(row.thread) : row.thread}
+        </span>
+        {row.parentThread && (
+          <span className="text-muted block truncate text-xs">
+            in <span className="font-mono">{shortThreadKey(row.parentThread)}</span>
+          </span>
+        )}
       </span>
     ),
   },
@@ -113,6 +121,31 @@ const columns: ListColumn<Thread>[] = [
   },
 ];
 
+// On an agent's own page, in the lead agent's place.
+const startedByColumn: ListColumn<Thread> = {
+  id: 'startedBy',
+  header: 'Started by',
+  width: 140,
+  cell: (row) => {
+    if (!row.askedBy) return <span className="text-muted text-xs">event or code</span>;
+    // An agent of the same app goes by its name.
+    const name = row.askedBy.startsWith(`${row.app}/`)
+      ? row.askedBy.slice(row.app.length + 1)
+      : row.askedBy;
+    return (
+      <span className="block truncate font-mono" title={row.askedBy}>
+        {name}
+      </span>
+    );
+  },
+};
+
+const startedByOptions = [
+  { value: '', label: 'All' },
+  { value: 'events', label: 'Events or code' },
+  { value: 'agent', label: 'Another agent' },
+];
+
 const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
@@ -142,6 +175,8 @@ type Props = {
   // For a list already scoped to one agent.
   hideStats?: boolean;
   hideAgent?: boolean;
+  // For an agent's own page: says who started each thread and filters by it.
+  showStartedBy?: boolean;
   // Inside a page that already pads its content.
   embedded?: boolean;
   // Given when no thread has ever started: where the agents are, or are added.
@@ -163,6 +198,7 @@ export function ThreadsTable({
   toolsLoading = false,
   hideStats = false,
   hideAgent = false,
+  showStartedBy = false,
   embedded = false,
   setup,
   isLoading,
@@ -185,7 +221,9 @@ export function ThreadsTable({
     setSearch('');
     onFiltersChange(defaultThreadFilters);
   };
-  const narrowed = Boolean(filters.status || filters.agent || filters.tool || filters.search);
+  const narrowed = Boolean(
+    filters.status || filters.agent || filters.tool || filters.startedBy || filters.search
+  );
   const agentOptions = [{ value: '', label: 'All' }, ...agents];
   const toolOptions = [
     { value: '', label: 'All' },
@@ -193,11 +231,15 @@ export function ThreadsTable({
   ];
   // A filter that matches nothing has no cost to tell by.
   const known = totals && totals.matching > 0;
-  const hasCost = known ? totals.cost_usd !== undefined : seenCost;
+  // Without the cards, the listed rows say whether there is a cost to show.
+  const costed = hideStats
+    ? threads.some((t) => t.costUsd !== undefined)
+    : totals?.cost_usd !== undefined;
+  const hasCost = known ? costed : seenCost;
   if (known) seenCost = hasCost;
-  const shownColumns = columns.filter(
-    (c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent')
-  );
+  const shownColumns = columns
+    .flatMap((c) => (showStartedBy && c.id === 'thread' ? [c, startedByColumn] : [c]))
+    .filter((c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent'));
   const hidden = totals ? totals.matching - threads.length : 0;
 
   if (setup && !isLoading && !narrowed && threads.length === 0) {
@@ -247,6 +289,14 @@ export function ThreadsTable({
           options={statusOptions}
           onChange={(status) => set({ status })}
         />
+        {showStartedBy && (
+          <FilterSelect
+            label="Started by"
+            value={filters.startedBy ?? ''}
+            options={startedByOptions}
+            onChange={(startedBy) => set({ startedBy })}
+          />
+        )}
         {!hideAgent && (
           <FilterSelect
             label="Agent"
