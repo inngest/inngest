@@ -57,7 +57,11 @@ function bucketName(start: number, { unit, count }: BucketStep): string {
 
 function axisLabel(start: number, index: number, count: number, step: BucketStep): string {
   const at = new Date(start);
-  if (step.unit === 'minute') return at.getMinutes() % (step.count * 5) === 0 ? clock(at) : '';
+  if (step.unit === 'minute') {
+    // A round gap that divides the hour, or the labels come unevenly spaced.
+    const gap = [5, 10, 20, 30, 60].find((m) => m % step.count === 0 && m >= step.count * 4) ?? 60;
+    return at.getMinutes() % gap === 0 ? clock(at) : '';
+  }
   if (step.unit === 'hour' && step.count === 1) return at.getHours() % 4 === 0 ? clock(at) : '';
   if (step.unit === 'hour') return at.getHours() === 0 ? date(at) : '';
   return index % Math.ceil(count / 7) === 0 ? date(at) : '';
