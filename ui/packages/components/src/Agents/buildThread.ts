@@ -391,6 +391,8 @@ type Piece = {
   endedAt: number;
   // Still going: it ends whenever now is.
   live?: boolean;
+  // The run is open, but what is left of it is a wait.
+  idle?: boolean;
 };
 
 function tone(status: ItemStatus): PlannedBlock['tone'] {
@@ -465,6 +467,9 @@ function runPieces(run: ThreadRun): Piece[] {
     (max, piece) => (piece.live ? max : Math.max(max, endOf(piece))),
     run.startedAt
   );
+  // A turn that asked for nothing is the answer: the run is only waiting for
+  // more to arrive, so that time is not counted as work.
+  const last = run.items.filter((item): item is ThreadTurn => item.kind === 'turn').pop();
   const tail: Piece = {
     id: `${run.key}:live`,
     key: run.key,
@@ -472,11 +477,15 @@ function runPieces(run: ThreadRun): Piece[] {
     kind: 'model',
     tone: 'running',
     live: true,
+    idle: last?.status === 'COMPLETED' && askedForNothing(last.raw),
     startedAt: from,
     endedAt: Infinity,
   };
   return [...recorded, tail];
 }
+
+const askedForNothing = (raw: unknown) =>
+  isObject(raw) && Array.isArray(raw.toolCalls) && raw.toolCalls.length === 0;
 
 const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 
@@ -538,7 +547,7 @@ export function planTimeline(thread: Thread): TimelinePlan {
       if (piece.live && piece.kind === 'model') {
         const from = Math.max(piece.startedAt, recordedTo.get(run.id) ?? 0);
         change(piece.startedAt, 0);
-        change(from, 1);
+        if (!piece.idle) change(from, 1);
         continue;
       }
       change(piece.startedAt, 1);

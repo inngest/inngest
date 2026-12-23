@@ -688,6 +688,11 @@ function createController(onChrome: (chrome: Chrome) => void) {
 
       const elements = els.chart?.querySelectorAll<HTMLElement>('[data-block]') ?? [];
       const byId = new Map(nextPlan.blocks.map((block) => [block.id, block]));
+      // Whether any bar already drawn is changing rows.
+      const moving = nextPlan.blocks.some((block) => {
+        const old = placed.get(block.id);
+        return !!old && old.block.depth !== block.depth;
+      });
       const next = new Map<string, Placed>();
       elements.forEach((el) => {
         const id = el.dataset.block ?? '';
@@ -715,7 +720,11 @@ function createController(onChrome: (chrome: Chrome) => void) {
           left = { x: share * from, v: 0 };
           wide = { x: share * ((after.work[block.to] ?? after.total) - from), v: 0 };
         }
-        if (!old && ease && (nextPlan.times[block.from] ?? 0) < head.at - 300) {
+        const late = (nextPlan.times[block.from] ?? 0) < head.at - 300;
+        if (!old && ease && moving) {
+          // A new bar may take the row another is leaving, so it waits for that.
+          el.animate?.([{ opacity: 0 }, { opacity: 0, offset: 0.5 }, { opacity: 1 }], zoomMs * 2);
+        } else if (!old && ease && late) {
           // Told of too late to grow in its turn, so it fades in where it is.
           el.animate?.([{ opacity: 0 }, { opacity: 1 }], 500);
         }

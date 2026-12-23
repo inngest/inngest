@@ -195,6 +195,20 @@ describe('planTimeline', () => {
     expect(measureTimeline(plan, base + 8_000_000).total).toBe(200);
   });
 
+  it('counts no work after a live run has given its answer', () => {
+    const live = (output: unknown) =>
+      planTimeline(
+        buildThread(
+          'root',
+          [run(deskRun, 'desk', 0, 0, { status: 'Running', ended_at: null })],
+          [step(deskRun, 'agent:model:1', 0, 100, output)],
+          base + 5000
+        )
+      );
+    expect(measureTimeline(live({ toolCalls: [] }), base + 5000).total).toBe(100);
+    expect(measureTimeline(live({ toolCalls: [{ name: 'a' }] }), base + 5000).total).toBe(5000);
+  });
+
   it('is empty for a thread with no steps', () => {
     const plan = planTimeline(buildThread('root', [run(deskRun, 'desk', 0, 10)], []));
     expect(plan).toMatchObject({ blocks: [], rows: 0 });
