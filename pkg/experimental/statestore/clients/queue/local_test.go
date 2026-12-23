@@ -97,6 +97,9 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 	require.Equal(t, 12, lb.ReadyHub().MaxEntriesPerL1())
 	require.Equal(t, uint64(8), lb.ReadyHub().OverflowProbeInterval())
 	require.Equal(t, uint64(4), lb.ReadyHub().RotationDispatchInterval())
+	ptrBound, scopeBound := lb.ReadyHub().HasPriorityResolvers()
+	require.True(t, ptrBound)
+	require.True(t, scopeBound)
 
 	baseMS := clk.NowMS()
 	var gid [16]byte
@@ -151,4 +154,7 @@ func TestLocalBackend_BoundedReadyHubForwardingAndDrain(t *testing.T) {
 	require.Len(t, claimed, total)
 	require.NoError(t, lb.ReadyHub().VerifyInvariants())
 	require.NoError(t, lb.Close())
+	ptrBound, scopeBound = lb.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound)
+	require.False(t, scopeBound)
 }

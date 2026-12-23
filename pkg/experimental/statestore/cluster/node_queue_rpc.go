@@ -955,10 +955,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 						ItemIDHash: batchResps[i].ItemKey,
 					}
 				}
-			} else if !isEnqueueBatchShardErr(batchErr) {
-				// Prevalidation rejected at least one item before WAL staging;
-				// fall back to per-item enqueue to preserve exact per-item
-				// QueueEnqueueBatchItemResp semantics (duplicates, cancels, etc.).
+			} else if !isEnqueueBatchShardErr(batchErr) || (len(req.Items) > 1 && errors.Is(batchErr, stqueue.ErrOverlayFull)) {
+				// Prevalidation rejected at least one item before WAL staging
+				// (or the combined envelope exceeded overlay budget before WAL
+				// staging); fall back to per-item enqueue to preserve exact
+				// per-item QueueEnqueueBatchItemResp semantics (duplicates,
+				// cancels, partial overlay abort, etc.).
 				results = make([]QueueEnqueueBatchItemResp, len(req.Items))
 				anyAttemptedWAL := false
 				for i := range req.Items {

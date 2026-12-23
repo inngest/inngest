@@ -1006,6 +1006,9 @@ func TestSSQueueE2E_LeaderFailoverHotAndCold(t *testing.T) {
 	var (
 		mu          sync.Mutex
 		gotTags     = make(map[string]string, len(wantTags))
+		hotWant     = 7 // held + 3 target hot + 3 other hot
+		hotDone     = make(chan struct{})
+		hotDoneOnce sync.Once
 		heldStarted = make(chan struct{})
 		heldOnce    sync.Once
 		resumeHeld  = make(chan struct{})
@@ -1054,6 +1057,9 @@ func TestSSQueueE2E_LeaderFailoverHotAndCold(t *testing.T) {
 				}
 				mu.Lock()
 				gotTags[qi.ID] = outTag
+				if len(gotTags) >= hotWant {
+					hotDoneOnce.Do(func() { close(hotDone) })
+				}
 				if len(gotTags) == len(wantTags) {
 					allDoneOnce.Do(func() { close(allDone) })
 				}
@@ -1117,9 +1123,18 @@ func TestSSQueueE2E_LeaderFailoverHotAndCold(t *testing.T) {
 	require.NotNil(t, owner)
 	require.Equal(t, sglRun, *owner)
 
-	// Release held worker to extend lease & dequeue on promoted primary, then advance wall clock
-	// so all far-future cold items promote and drain from the new primary.
+	// Release held worker to extend lease & dequeue on promoted primary, wait for all
+	// immediate hot items to finish before advancing the simulated clock past their 15s
+	// lease TTL, then advance wall clock so all far-future cold items promote and drain.
 	close(resumeHeld)
+	select {
+	case <-hotDone:
+	case <-time.After(20 * time.Second):
+		mu.Lock()
+		nGot := len(gotTags)
+		mu.Unlock()
+		t.Fatalf("timed out draining hot items after failover: got %d/%d (err=%v)", nGot, hotWant, workerErr.Load())
+	}
 	tc.clk.AdvanceWall(130 * time.Second)
 
 	select {

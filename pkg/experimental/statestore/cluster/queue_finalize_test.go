@@ -2128,15 +2128,25 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			AtMS:    nowMS - 10,
 			Payload: payload2K,
 		})
-		fillerKeys := make([]stqueue.ItemKey, 4)
-		for i := range 4 {
-			fillerKeys[i] = enqueueRetry(stqueue.EnqueueReq{
-				Pointer: ptrColdLast,
-				ItemID:  []byte(fmt.Sprintf("sc4-cold-filler-%d", i)),
-				GroupID: makeFinalizeULIDGroup(nowMS, uint32(400+i)),
-				AtMS:    nowMS - 50 + int64(i),
-				Payload: payload2K,
-			})
+		// Enqueue DefaultHotHeadMaxItems (256) small earlier-AtMS fillers so
+		// ptrColdLast reaches DefaultHotHeadMaxItems and deterministically spills
+		// lastStepKey (the largest-AtMS tail item) into cold storage.
+		fillerGroup := makeFinalizeULIDGroup(nowMS, 400)
+		const numFillers = queueengine.DefaultHotHeadMaxItems
+		for start := 0; start < numFillers; start += 64 {
+			end := min(start+64, numFillers)
+			batch := make([]stqueue.EnqueueReq, 0, end-start)
+			for i := start; i < end; i++ {
+				batch = append(batch, stqueue.EnqueueReq{
+					Pointer: ptrColdLast,
+					ItemID:  []byte(fmt.Sprintf("sc4-cold-filler-%d", i)),
+					GroupID: fillerGroup,
+					AtMS:    nowMS - 1_000 + int64(i),
+					Payload: []byte("f"),
+				})
+			}
+			_, bErr := c.QueueEnqueueBatch(ctx, batch)
+			require.NoError(t, bErr)
 		}
 		// Ack Start so lastStepKey is the ONLY remaining job of runCold.
 		require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
@@ -2151,14 +2161,11 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			it, gErr := c.QueueGetItem(ctx, stqueue.GetItemReq{ItemIDHash: lastStepKey, Pointer: &ptrColdLast})
 			return gErr == nil && it.Location == stqueue.ItemLocCold
 		})
-		// Cancel the 4 filler jobs so claiming ptrColdLast refills and claims lastStepKey directly.
-		for i, fk := range fillerKeys {
-			require.NoError(t, c.QueueCancelItem(ctx, stqueue.CancelItemReq{
-				Pointer:    ptrColdLast,
-				ItemIDHash: fk,
-				GroupID:    makeFinalizeULIDGroup(nowMS, uint32(400+i)),
-			}))
-		}
+		// Cancel the filler group so claiming ptrColdLast refills and claims lastStepKey directly.
+		require.NoError(t, c.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
+			GroupScope: l4,
+			GroupID:    fillerGroup,
+		}))
 
 		// Claim & ack the cold-spilled last job -> F must be enqueued atomically!
 		var cbLast stqueue.ClaimBatchResp
@@ -2244,14 +2251,24 @@ func TestQueueFinalizeClusterScenarios(t *testing.T) {
 			AtMS:    nowMS - 10,
 			Payload: payload2K,
 		})
-		for i := range 80 {
-			enqueueRetry(stqueue.EnqueueReq{
-				Pointer: ptrBulkCold,
-				ItemID:  []byte(fmt.Sprintf("sc4-cold-ptr-fill-%03d", i)),
-				GroupID: makeFinalizeULIDGroup(nowMS, uint32(500+i)),
-				AtMS:    nowMS - 200 + int64(i),
-				Payload: payload2K,
-			})
+		// Enqueue DefaultHotHeadMaxItems + 64 small earlier-AtMS fillers so
+		// ptrBulkCold reaches DefaultHotHeadMaxItems (256) and deterministically
+		// spills pcStepKey and >= 60 fillers into cold storage.
+		const numPCFillers = queueengine.DefaultHotHeadMaxItems + 64
+		for start := 0; start < numPCFillers; start += 64 {
+			end := min(start+64, numPCFillers)
+			batch := make([]stqueue.EnqueueReq, 0, end-start)
+			for i := start; i < end; i++ {
+				batch = append(batch, stqueue.EnqueueReq{
+					Pointer: ptrBulkCold,
+					ItemID:  []byte(fmt.Sprintf("sc4-cold-ptr-fill-%03d", i)),
+					GroupID: makeFinalizeULIDGroup(nowMS, uint32(500+i)),
+					AtMS:    nowMS - 1_000 + int64(i),
+					Payload: []byte("f"),
+				})
+			}
+			_, bErr := c.QueueEnqueueBatch(ctx, batch)
+			require.NoError(t, bErr)
 		}
 		require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
 			ItemIDHash: cbPC.Items[0].ItemIDHash,

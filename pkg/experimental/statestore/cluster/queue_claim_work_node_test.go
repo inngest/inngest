@@ -409,8 +409,9 @@ func TestClaimWorkNode_100ConcurrentWaiters_BoundedGoroutinesAndNoWakeStorm(t *t
 		"expected O(waiters) goroutines for 100 parked RPCs over 16 shards, got delta=%d (would be >=%d with per-shard fanout)",
 		deltaG, numWaiters*numShards)
 
-	// Wake-storm check: enqueue 1 item on shard 11 -> exactly 1 waiter claims it,
-	// while the other 99 waiters stay parked without waking!
+	// commit and apply can each wake one worker.  the second worker
+	// must park again because only one can claim the item.
+	before := h.node.queueWakeHub.Snapshot(nil)
 	h.enqueueOnShard(ctx, h.shards[11], 0x2011, "single-storm-check", h.clk.NowMS())
 	select {
 	case out := <-resCh:
@@ -421,8 +422,12 @@ func TestClaimWorkNode_100ConcurrentWaiters_BoundedGoroutinesAndNoWakeStorm(t *t
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for single item claim")
 	}
-	require.Equal(t, numWaiters-1, h.node.ClaimWorkNodeWaiters(),
-		"only 1 waiter should leave on 1 enqueued item; remaining 99 must stay parked")
+	require.GreaterOrEqual(t, h.node.ClaimWorkNodeWaiters(), numWaiters-2)
+	waitCondReal(t, 2*time.Second, "remaining 99 ClaimWorkNode waiters parked", func() bool {
+		return h.node.ClaimWorkNodeWaiters() == numWaiters-1
+	})
+	require.LessOrEqual(t, h.node.queueWakeHub.Snapshot(nil).globalSeq-before.globalSeq, uint64(2))
+	require.Empty(t, resCh)
 
 	// Enqueue 99 more items spread across all 16 shards -> all remaining 99 waiters claim unique items!
 	for i := range numWaiters - 1 {

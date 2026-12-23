@@ -215,7 +215,7 @@ func newSingleCutFuzzHarness(t *testing.T, seed int64, mode sim.PowerLossMode) *
 		ptrCancelSeq: make(map[queue.PointerKey]uint64),
 		nextGroupSeq: 10,
 		stats:        make(map[string]int),
-		traceEnabled: os.Getenv("QUEUE_V2_FUZZ_TRACE") != "",
+		traceEnabled: os.Getenv("QUEUE_FUZZ_TRACE") != "" || os.Getenv("QUEUE_V2_FUZZ_TRACE") != "",
 	}
 
 	if err := h.open(24 << 10); err != nil {
@@ -2564,15 +2564,26 @@ func fuzzEnvInt(name string, def int) int {
 	return def
 }
 
+func fuzzEnvIntAny(def int, names ...string) int {
+	for _, name := range names {
+		if raw := os.Getenv(name); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	return def
+}
+
 // TestQueueSingleCutCrashFuzzer runs a multi-pointer, full-feature randomized
 // crash fuzzer with strict per-step raw-storage invariant verification across
 // both PowerLossDropAll and PowerLossReorderSubset.
 func TestQueueSingleCutCrashFuzzer(t *testing.T) {
-	seeds := fuzzEnvInt("QUEUE_V2_FUZZ_SEEDS", 16)
-	steps := fuzzEnvInt("QUEUE_V2_FUZZ_STEPS", 100)
+	seeds := fuzzEnvIntAny(16, "QUEUE_FUZZ_SEEDS", "QUEUE_V2_FUZZ_SEEDS")
+	steps := fuzzEnvIntAny(100, "QUEUE_FUZZ_STEPS", "QUEUE_V2_FUZZ_STEPS")
 	if lockrank.Enabled {
 		// Lockrank checks add significant per-op overhead; keep runtime bounded.
-		steps = fuzzEnvInt("QUEUE_V2_FUZZ_STEPS", 45)
+		steps = fuzzEnvIntAny(45, "QUEUE_FUZZ_STEPS", "QUEUE_V2_FUZZ_STEPS")
 	}
 
 	modes := []struct {

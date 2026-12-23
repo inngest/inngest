@@ -826,6 +826,7 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				} else {
 					require.False(t, foll2.NeedsCatchup(), "Queue_Cold must preserve snapshot at snapLSN when abort cannot restore marker")
 					foll2.Unfence(term)
+					require.NoError(t, syncTestDefaultQueuePartition(foll2))
 					it, gErr := foll2.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, enqResp.ItemKey)
 					require.NoError(t, gErr)
 					require.Equal(t, []byte("payload-q1"), it.Payload, "Queue_Cold snapshot item must not be silently lost")

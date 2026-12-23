@@ -414,7 +414,8 @@ func (g *QueueGroup) handleOutboxEnqueue(
 	// OpEnqueue op. Under point-in-time cancel semantics, earlier cancels never
 	// reject later enqueues, so an outbox job sent before a cancel and
 	// delivered after it is accepted and runs normally.
-	if part, ok := ctx.Value(outboxPartitionCtxKey{}).(*queueGroupPartition); ok && part != nil {
+	part, _ := ctx.Value(outboxPartitionCtxKey{}).(*queueGroupPartition)
+	if part != nil {
 		if ent, dup := part.lookupStagedItemKey(itemKey); dup {
 			if ent.mustWaitApply || (g.rt != nil && (ent.lsn > g.rt.CommittedLSN() || ent.resetGen != g.rt.ResetGen())) {
 				return outbox.Outcome{}, errWaitStagedItemKey{
@@ -434,7 +435,7 @@ func (g *QueueGroup) handleOutboxEnqueue(
 			}
 		}
 	}
-	op := buildQueueWALEnqueueOp(req, itemKey, g.clock.NowMS())
+	op := buildQueueWALEnqueueOp(req, itemKey, g.effectiveNowMS(part))
 	AppendOutboxQueueOp(ctx, op)
 
 	var meta [8 + 16]byte

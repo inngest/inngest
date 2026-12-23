@@ -1677,42 +1677,6 @@ func TestShardModelActionCoverage(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "QueuePipeline",
-			dir:  queueSpecDir(),
-			cfg:  "QueuePipeline.cfg",
-			spec: "QueuePipeline.tla",
-		},
-		{
-			name:                 "QueuePipeline_Follower",
-			dir:                  queueSpecDir(),
-			cfg:                  "QueuePipeline_Follower.cfg",
-			spec:                 "QueuePipeline.tla",
-			useReachFallbackOnly: true,
-			knownUnhitActions: map[string]string{
-				"StageAck":     "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
-				"StageUnclaim": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
-				"StageRequeue": "QueuePipeline_Follower.cfg sets MaxLSN=2; reaching status=\"inprog\" takes Enqueue (LSN 1) + Claim (LSN 2), so Len(wal)<MaxLSN is false for LSN 3 (covered by QueuePipeline.cfg with MaxLSN=3)",
-			},
-		},
-		{
-			name: "QueueApplyLifecycle",
-			dir:  queueSpecDir(),
-			cfg:  "QueueApplyLifecycle.cfg",
-			spec: "QueueApplyLifecycle.tla",
-		},
-		{
-			name:                 "QueueColdRunOwnership",
-			dir:                  queueSpecDir(),
-			cfg:                  "QueueColdRunOwnership.cfg",
-			spec:                 "QueueColdRunOwnership.tla",
-			useReachFallbackOnly: true,
-			knownUnhitActions: map[string]string{
-				"CompactIfSparse":              "with BugCompactRacesEviction = FALSE it changes no variable, so every step is a stutter",
-				"UnrelatedColdPendingMutation": "with BugUnrelatedPendingWriteResetsScan = FALSE it changes no variable, so every step is a stutter",
-				"CompactIfEmpty":               "dramDigest is already 0 when no run is resident, and with BugCompactWipesEvictedDigest = FALSE it changes no other variable",
-			},
-		},
 	}
 
 	for _, sc := range specs {

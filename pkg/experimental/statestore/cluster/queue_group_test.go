@@ -4411,7 +4411,10 @@ func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *t
 	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
 	require.NoError(t, node.reclaimShardWAL(ctx, qg))
 	part.coldGCDirty.Store(false)
-	require.GreaterOrEqual(t, part.coldStore.DiskStats().LiveRatio, 0.50, "post-reclaim live ratio must be >= 50%% so HasMaintenanceWork depends on HasUnsweptWindowedBulkCancels")
+	// With coldlog v2 Meta Index Block framing on 64 B payloads, 12,440/15,000
+	// live rows yields ~0.40 LiveRatio — still well above DefaultGCRelocateLiveRatio
+	// (0.25), so HasMaintenanceWork depends solely on HasUnsweptWindowedBulkCancels.
+	require.GreaterOrEqual(t, part.coldStore.DiskStats().LiveRatio, 0.35, "post-reclaim live ratio must stay well above 0.25 DefaultGCRelocateLiveRatio so HasMaintenanceWork depends on HasUnsweptWindowedBulkCancels")
 	require.True(t, part.coldStore.HasUnsweptWindowedBulkCancels(), "committed >256-row windowed BulkCancel must report HasUnsweptWindowedBulkCancels()==true")
 	require.True(t, qg.HasMaintenanceWork(), "HasMaintenanceWork() must be true for unswept windowed BulkCancel even when coldGCDirty is false")
 
@@ -4866,4 +4869,101 @@ func TestQueueGroupDeferredPreEncodePatchFirstSeqAndTiming(t *testing.T) {
 	require.Empty(t, part.activeStagedTruncGens)
 	require.Empty(t, part.stagedTruncHistory)
 	part.stagedKeysMu.Unlock()
+}
+
+// TestQueueGroupDeferredFarFutureDoesNotSuppressDueWake verifies that a
+// far-future direct-cold deferred enqueue never suppresses the authoritative
+// ReadyHub wake when an unrelated due-now item subsequently becomes ready
+// (regression test for deferredWakeCredits + OnReadyEventQuiet lost wakes).
+func TestQueueGroupDeferredFarFutureDoesNotSuppressDueWake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clk := sys.NewRealClock()
+	tc := newQueueTCPCluster(t, 1, 1, 1)
+	sid := tc.client.QueueShardIDs()[0]
+	tbl := tc.coord.Table()
+	sr, ok := tbl.Shard(sid)
+	require.True(t, ok)
+
+	node := tc.nodes[sr.Primary]
+	qg := node.QueueGroup(sid)
+	require.NotNil(t, qg)
+
+	g0 := findQueueGroupForShard(t, tbl, sid, 811)
+	ptrFar := makeQueuePointerForGroup(g0, 1, 1)
+	ptrDue := makeQueuePointerForGroup(g0, 1, 2)
+	pid, ep := queueGroupPartitionForScope(t, tbl, qg, g0)
+
+	// Enqueue and claim an item on ptrDue so we can later trigger a Requeue
+	// (which fires ReadySink.OnPointerReady without going through stageDeferredQueueOps).
+	nowMS := tc.clk.NowMS()
+	enqDue, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptrDue,
+		ItemID:  []byte("due-requeue-item"),
+		GroupID: testBytes16(0x91),
+		AtMS:    nowMS - 10,
+		Payload: []byte("due"),
+	})
+	require.NoError(t, err)
+	cl, err := tc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:    ptrDue,
+		MaxItems:   1,
+		LeaseTTLMS: 30_000,
+		ClientID:   "requeue-holder",
+	})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+
+	// Enqueue a far-future direct-cold item under DeferEngineApply (without
+	// flushing apply yet) before parking a ClaimWorkNode long-poll waiter.
+	_, err = qg.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+		Pointer: ptrFar,
+		ItemID:  []byte("far-future-cold"),
+		GroupID: testBytes16(0x92),
+		AtMS:    nowMS + 10*60_000, // far beyond DirectColdLeadMS
+		Payload: []byte("cold"),
+	})
+	require.NoError(t, err)
+
+	// Start a long-polling ClaimWorkNode waiter with a long MaxWait (5s).
+	type claimRes struct {
+		resp stqueue.ClaimWorkResp
+		err  error
+	}
+	resCh := make(chan claimRes, 1)
+	go func() {
+		resp, cerr := tc.client.QueueClaimWorkNode(ctx, sr.Primary, stqueue.ClaimWorkNodeReq{
+			ShardIDs:   []uint32{sid},
+			ClientID:   "wake-waiter",
+			MaxItems:   1,
+			LeaseTTLMS: 10_000,
+			MaxWait:    5 * time.Second,
+		})
+		resCh <- claimRes{resp: resp.Resp, err: cerr}
+	}()
+
+	// Wait briefly so the waiter parks in nodeQueueWakeHub.
+	time.Sleep(50 * time.Millisecond)
+
+	// Requeue the leased item on ptrDue to be due immediately; the parked
+	// ClaimWorkNode waiter MUST wake up promptly (well before the 5s MaxWait).
+	start := clk.MonoNow()
+	require.NoError(t, tc.client.QueueRequeue(ctx, stqueue.RequeueReq{
+		ItemIDHash: enqDue.ItemIDHash,
+		LeaseToken: cl.Items[0].LeaseToken,
+		NewAtMS:    tc.clk.NowMS() - 10,
+		ClientID:   "requeue-holder",
+	}))
+
+	select {
+	case got := <-resCh:
+		elapsed := clk.MonoNow() - start
+		require.NoError(t, got.err)
+		require.Len(t, got.resp.Items, 1)
+		require.Equal(t, enqDue.ItemIDHash, got.resp.Items[0].ItemIDHash)
+		require.Less(t, elapsed, 2*time.Second, "ClaimWorkNode waiter must wake promptly on due-now Requeue after far-future enqueue")
+	case <-time.After(3 * time.Second):
+		t.Fatal("ClaimWorkNode waiter hung: far-future deferred enqueue suppressed due-now ReadyHub wake")
+	}
 }

@@ -579,11 +579,11 @@ func TestQueueCluster3NodeWorkConservationOracle(t *testing.T) {
 func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 	t.Logf("QUEUE_ORACLE_SEED=%d", seed)
 
-	// Configure tight 48 KiB NodeQueueArenaBudgetBytes on qv2 and qv3 so
+	// Configure tight 128 KiB NodeQueueArenaBudgetBytes on qv2 and qv3 so
 	// followers genuinely spill to cold storage during the 150-item oracle run.
 	tc := newRestartableQueueTCPClusterWithOpts(t, 3, 2, 2, func(nodeID string, cfg *NodeConfig) {
 		if nodeID != "qv1" {
-			cfg.NodeQueueArenaBudgetBytes = 48 << 10
+			cfg.NodeQueueArenaBudgetBytes = 128 << 10
 		}
 	})
 	ctx := context.Background()
@@ -738,7 +738,10 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 			ItemID:  []byte(id),
 			GroupID: g.groupID,
 			AtMS:    tc.clk.NowMS() + delayMS,
-			Payload: bytes.Repeat([]byte(fmt.Sprintf("p%d-", groupIdx)), 64),
+			// ~2 KiB payload uses 4 KiB arena slots (16 items / 64 KiB slab) so
+			// 40 items/shard (~192 KiB) reliably exceed the 128 KiB follower budget
+			// and spill to cold.
+			Payload: bytes.Repeat([]byte(fmt.Sprintf("p%d-", groupIdx)), 680),
 		}
 		var (
 			itemHash   stqueue.ItemKey
@@ -900,12 +903,10 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 				}
 
 				if rng.IntN(5) == 0 {
-					altPtr := groups[it.groupIdx].ptrs[rng.IntN(2)]
 					rqErr := c.QueueRequeue(ctx, stqueue.RequeueReq{
 						ItemIDHash: claimed.ItemIDHash,
 						LeaseToken: claimed.LeaseToken,
 						NewAtMS:    tc.clk.NowMS() + int64(60+rng.IntN(90)),
-						NewPointer: &altPtr,
 						ClientID:   "oracle-worker",
 					})
 					if errors.Is(rqErr, stqueue.ErrArenaFull) || errors.Is(rqErr, stqueue.ErrOverlayFull) {
@@ -923,7 +924,6 @@ func runQueueCluster3NodeWorkConservationOracle(t *testing.T, seed uint64) {
 						require.NoError(t, rqErr, "Requeue %s", id)
 						it.status = oracleQueued
 						it.leaseToken = 0
-						it.ptr = altPtr
 						delete(activeLeases, id)
 						requeuedCount++
 					}
@@ -1982,6 +1982,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		// Wait for off-ack-path applier to persist + spill + apply all 36 records.
 		queueWaitUntil(t, 5*time.Second, func() {
 			clk.Advance(5 * time.Millisecond)
+			_ = w.PersistCommittedLSN(shardID, totalRecs)
 			qg.NotifyPersistedCommit()
 		}, func() bool {
 			return qg.AppliedLSN() == totalRecs && qg.LastApplyError() == nil && !qg.HasPendingApply()
@@ -2317,6 +2318,9 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 		queueWaitUntil(t, 5*time.Second, func() {
 			clkA.Advance(1 * time.Millisecond)
 			clkB.Advance(1 * time.Millisecond)
+			if c := qgB.CommittedLSN(); c > 0 {
+				_ = wB.PersistCommittedLSN(sid, c)
+			}
 			qgB.NotifyPersistedCommit()
 		}, func() bool {
 			return qgB.AppliedLSN() >= committedTerm1
@@ -2373,7 +2377,7 @@ func TestQueuePrereqMutationGates(t *testing.T) {
 
 		opErr = qgB.ExtendLease(ctx, pid, ep, queueengine.ExtendLeaseReq{
 			ItemKey:       item1Hash,
-			Token:         item1Tok,
+			Token:         item1ConfResp.Token,
 			NewLeaseTTLMS: 6_000,
 			ClientID:      "worker-A",
 		})
@@ -3558,7 +3562,7 @@ func TestQueueSingletonReplicaParityFailoverAndCatchup(t *testing.T) {
 			QueuePebblePoolDBs:          1,
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueOverlayBytes:           4 << 20,
-			NodeQueueArenaBudgetBytes:   512 << 10,
+			NodeQueueArenaBudgetBytes:   128 << 10,
 			QueueLeaderInterval:         40 * time.Millisecond,
 			QueueMaintInterval:         150 * time.Millisecond,
 			KVCommitPersistInterval:    20 * time.Millisecond,

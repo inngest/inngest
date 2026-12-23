@@ -1134,15 +1134,15 @@ func queueLinStep(s queueLinState, in queueLinInput, out queueLinOutput) []any {
 			}
 			return nil
 		default:
-			// a canceled item keeps its tombstone until tombstone GC on the
-			// primary removes it.  the re-enqueue gets ErrCanceled before and
-			// succeeds after.
+			// CancelItem uses a sequence-bounded cancel cutoff (cancels items
+			// with enqueueSeq <= cancelSeq), so a later re-enqueue of the same
+			// item ID succeeds and transitions back to ready.
 			switch {
-			case out.Unknown && in.TombGC:
+			case out.Unknown:
 				return []any{s, ready}
-			case out.Unknown || out.Canceled:
+			case out.Canceled:
 				return []any{s}
-			case in.TombGC && !out.Duplicate:
+			case !out.Duplicate:
 				return []any{ready}
 			}
 			return nil

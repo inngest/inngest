@@ -598,7 +598,9 @@ func TestNodeReclaimSharedWALBatchesCheckpointSyncs(t *testing.T) {
 	require.Equal(t, shards, count)
 	after := fs.Stats()
 	require.LessOrEqual(t, int(after.FdatasyncCount-before.FdatasyncCount), 2)
-	require.LessOrEqual(t, int(after.SyncDirCount-before.SyncDirCount), 4)
+	// WAL reclaim calls SyncDir once per unlinked segment to prevent POSIX
+	// unlink reordering gaps, plus <= 4 directory syncs for the batched wal.ckpt writes.
+	require.LessOrEqual(t, int(after.SyncDirCount-before.SyncDirCount), shards+4)
 }
 
 func TestNodeReclaimSharedWALCheckpointSyncFault(t *testing.T) {

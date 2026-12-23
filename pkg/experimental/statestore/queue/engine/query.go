@@ -931,6 +931,15 @@ func (p *Partition) GetItem(ctx context.Context, itemIDHash queue.ItemKey) (queu
 	if p.Role() != RolePrimary {
 		return queue.StoredItem{}, ErrNotPrimary
 	}
+	return p.GetItemLocal(ctx, itemIDHash)
+}
+
+// GetItemLocal reads an item from local hot/cold/in-progress storage on any
+// replica role (primary, follower, or fenced) without enforcing RolePrimary.
+func (p *Partition) GetItemLocal(ctx context.Context, itemIDHash queue.ItemKey) (queue.StoredItem, error) {
+	if p.closedAtomic.Load() {
+		return queue.StoredItem{}, queue.ErrClosed
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -940,7 +949,7 @@ func (p *Partition) GetItem(ctx context.Context, itemIDHash queue.ItemKey) (queu
 
 	// 1. Check replicated inProg.
 	if entry, ok := p.inProg.Get(itemIDHash); ok {
-		body, err := p.readEntryBodyPrimary(ctx, entry)
+		body, err := p.readEntryBody(ctx, entry, true)
 		if err != nil {
 			return queue.StoredItem{}, err
 		}
@@ -966,7 +975,7 @@ func (p *Partition) GetItem(ctx context.Context, itemIDHash queue.ItemKey) (queu
 		}, nil
 	}
 
-	loc, found, err := p.locateItemPrimary(ctx, itemIDHash, nil, true)
+	loc, found, err := p.locateItemInternal(ctx, itemIDHash, nil, true, true)
 	if err != nil {
 		return queue.StoredItem{}, err
 	}
@@ -1362,9 +1371,15 @@ func (p *Partition) ListPointers(scope queue.ScopePath, level uint8) []queue.Poi
 	if level != 0 && !isValidScopeLevel(level) {
 		return nil
 	}
+	if p.liveQIDsTotal.Load() == 0 {
+		return nil
+	}
 	var out []queue.PointerSummary
 	for i := range p.stripes {
 		st := &p.stripes[i]
+		if st.liveQIDCount.Load() == 0 {
+			continue
+		}
 		st.mu.Lock()
 		for qid := range st.liveQIDs {
 			h, d, ok := st.store.LookupByID(qid)
@@ -1449,7 +1464,7 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 	}
 	numStripes := uint32(len(p.stripes))
 	start := startStripe % numStripes
-	if maxExamined <= 0 || maxOut <= 0 {
+	if maxExamined <= 0 || maxOut <= 0 || p.liveQIDsTotal.Load() == 0 {
 		return nil, start, 0
 	}
 	out := make([]queue.ReadyEvent, 0, min(maxOut, 64))
@@ -1458,6 +1473,9 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 		stripeIdx := (start + step) % numStripes
 		nextStripe = (stripeIdx + 1) % numStripes
 		st := &p.stripes[stripeIdx]
+		if st.liveQIDCount.Load() == 0 {
+			continue
+		}
 		st.mu.Lock()
 		if p.closedAtomic.Load() {
 			st.mu.Unlock()
@@ -1490,9 +1508,15 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 // ReadyPointers returns a snapshot of all currently ready, non-parked,
 // non-paused pointers across all 256 stripes.
 func (p *Partition) ReadyPointers() []queue.ReadyEvent {
+	if p.liveQIDsTotal.Load() == 0 {
+		return nil
+	}
 	var out []queue.ReadyEvent
 	for i := range p.stripes {
 		st := &p.stripes[i]
+		if st.liveQIDCount.Load() == 0 {
+			continue
+		}
 		st.mu.Lock()
 		if p.closedAtomic.Load() {
 			st.mu.Unlock()

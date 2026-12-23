@@ -736,9 +736,10 @@ func TestQueueFanoutBulkTruncationPagination(t *testing.T) {
 	require.Len(t, allPtrs, 4)
 
 	// Header(7) + 1*128 = 135 <= 200 < Header(7) + 2*128 = 263 -> 1 ready event per wire page.
+	// Partition.ReadyPointers reports all non-parked non-empty pointers (ptr0 + 3 newly enqueued).
 	allReady, err := c.QueueReadyPointers(ctx)
 	require.NoError(t, err)
-	require.Len(t, allReady, 3)
+	require.Len(t, allReady, 4)
 }
 
 func TestQueueFanoutAutoPaginationComplete(t *testing.T) {

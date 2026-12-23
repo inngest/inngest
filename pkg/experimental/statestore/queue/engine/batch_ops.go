@@ -43,7 +43,7 @@ func (p *Partition) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeas
 		constraintKeys []byte
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	results := make([]queue.ConfirmLeaseItemResult, n)
 	opCap := n
 	if hasPark {
@@ -275,7 +275,7 @@ func (p *Partition) AckLeaseBatch(ctx context.Context, req queue.AckLeaseBatchRe
 		curClientID string
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	results := make([]queue.AckLeaseItemResult, n)
 	ops := make([]WALOp, 0, n)
 	staged := make([]stagedAck, 0, n)
@@ -375,7 +375,7 @@ func (p *Partition) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndPark
 		return queue.ErrInvalidArg
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	ops := make([]WALOp, 0, len(req.Items)+1)
 	var volItems []queue.AckLeaseReq
 	seen := make(map[queue.ItemKey]struct{}, len(req.Items))
@@ -535,7 +535,7 @@ func (p *Partition) CancelPointer(ctx context.Context, ptr queue.PointerKey) err
 	}
 	op := WALOp{
 		Kind:    OpCancelPointer,
-		NowMS:   p.clock.NowMS(),
+		NowMS:   p.ClampedNowMS(),
 		Pointer: ptr,
 	}
 	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
@@ -564,6 +564,10 @@ type locatedItem struct {
 // locateItemPrimary finds a live item across inProg, hot descriptors, and
 // coldstore on Primary without allocating any hot Arena bytes for cold items.
 func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey, hintPtr *queue.PointerKey, needBody bool) (locatedItem, bool, error) {
+	return p.locateItemInternal(ctx, itemKey, hintPtr, needBody, false)
+}
+
+func (p *Partition) locateItemInternal(ctx context.Context, itemKey queue.ItemKey, hintPtr *queue.PointerKey, needBody bool, allowFollowerProbe bool) (locatedItem, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -584,7 +588,7 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 			isCold:              entry.IsCold,
 		}
 		if needBody {
-			body, err := p.readEntryBodyPrimary(ctx, entry)
+			body, err := p.readEntryBody(ctx, entry, allowFollowerProbe)
 			if err != nil {
 				return locatedItem{}, false, err
 			}
@@ -671,7 +675,16 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 		return locatedItem{}, false, nil
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		ci, ok, err := p.lookupColdExactByItemKey(ctx, itemKey)
+		var (
+			ci  coldstore.ColdItem
+			ok  bool
+			err error
+		)
+		if allowFollowerProbe {
+			ci, ok, err = p.cold.LookupExactByItemKey(ctx, itemKey)
+		} else {
+			ci, ok, err = p.lookupColdExactByItemKey(ctx, itemKey)
+		}
 		if err != nil || !ok {
 			return locatedItem{}, false, err
 		}
@@ -689,7 +702,15 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 			body = p.bodyHeaderFromRow(ptr, ci.QueueID, ci)
 		} else {
 			body, err = func() (itemBody, error) {
-				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+				var (
+					lease *coldstore.PayloadBatchLease
+					rerr  error
+				)
+				if allowFollowerProbe {
+					lease, rerr = p.cold.ReadPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+				} else {
+					lease, rerr = p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+				}
 				if rerr != nil {
 					return itemBody{}, rerr
 				}
@@ -784,7 +805,7 @@ func (p *Partition) MutateItemByID(ctx context.Context, req queue.MutateItemByID
 		return queue.ErrItemLeased
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	op := WALOp{
 		Kind:                OpMutateItemByID,
 		NowMS:               nowMS,

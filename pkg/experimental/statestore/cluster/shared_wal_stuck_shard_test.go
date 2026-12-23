@@ -27,6 +27,7 @@ import (
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -720,8 +721,9 @@ func (n *stuckWALNode) writeRound(skip uint32, flushRuns bool) error {
 	return nil
 }
 
-// applyKV persists the KV commit points and applies every committed record
-// to the KV engines.  a KV checkpoint can only move past applied records.
+// applyKV persists the KV/Queue commit points and applies every committed
+// record to the KV and Queue engines.  a checkpoint can only move past applied
+// records.
 func (n *stuckWALNode) applyKV(skip uint32) {
 	n.t.Helper()
 	require.NoError(n.t, n.node.PersistKVCommitsNow())
@@ -733,6 +735,18 @@ func (n *stuckWALNode) applyKV(skip uint32) {
 		committed := kv.CommittedLSN()
 		require.NoError(n.t, kv.ApplyPersisted(committed))
 		require.Equal(n.t, committed, kv.EngineAppliedLSN(), "kv shard %d did not apply to its commit point", sid)
+	}
+	for _, sid := range n.queues {
+		if sid == skip {
+			continue
+		}
+		qg := n.node.QueueGroup(sid)
+		if qg == nil || qg.NeedsCatchup() {
+			continue
+		}
+		if qg.HasPendingApply() {
+			require.NoError(n.t, qg.FlushPendingReplicatedContext(n.ctx))
+		}
 	}
 }
 
@@ -812,9 +826,19 @@ func (n *stuckWALNode) requireData(src *stuckWALNode, sids []uint32) {
 			}
 		case ShardKindQueue:
 			qs := n.node.QueueGroup(sid)
-			pid, ep := queueGroupPrimaryPart(n.t, qs)
+			srcQG := src.node.QueueGroup(sid)
+			pid, _ := queueGroupPrimaryPart(n.t, srcQG)
 			for itemKey, want := range src.queueItems[sid] {
-				item, err := qs.GetItem(n.ctx, pid, ep, itemKey)
+				var item stqueue.StoredItem
+				err := qs.rt.WithEngine(func(shard.Engine) error {
+					part := qs.partition(pid)
+					if part == nil || part.retired.Load() || part.qv2 == nil {
+						return ErrPartNotFound
+					}
+					var gErr error
+					item, gErr = part.qv2.GetItemLocal(n.ctx, itemKey)
+					return gErr
+				})
 				require.NoError(n.t, err, "queue shard %d lost item %x", sid, itemKey)
 				require.True(n.t, bytes.Equal(want, item.Payload), "queue shard %d changed item payload %x", sid, itemKey)
 			}
@@ -1184,12 +1208,8 @@ func TestNodeSharedWALStuckShardMarkerWriteFault(t *testing.T) {
 					err := n.node.IdemStore(stuck).RebuildFromWAL(1)
 					require.ErrorIs(t, err, ErrNeedCatchup, "rollback below the applied LSN must be refused")
 				case ShardKindQueue:
-					// AbortSnapshotInstall latches NeedsCatchup in memory without
-					// persisting a marker so the subsequent reclaim pass exercises
-					// releaseWALForNeedsCatchup under the active marker fault.
-					_, _, _, err := n.mounted(stuck).mountedStore().Fence()
-					require.NoError(t, err)
-					n.mounted(stuck).snap.AbortSnapshotInstall()
+					err := n.node.QueueGroup(stuck).RebuildFromWAL(1)
+					require.ErrorIs(t, err, ErrNeedCatchup, "rollback below the applied LSN must be refused")
 				}
 				require.True(t, n.mounted(stuck).snap.NeedsCatchup(), "shard %d must need catchup", stuck)
 				n.churn(stuck, 2, bound)
@@ -4510,6 +4530,10 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 	}
 	ack := f.HandleBatch(batch)
 	require.False(t, ack.OK)
+	// QueueGroup requires persisted commit before deferred apply advances to
+	// LSN 2 (which Node's commit-persist loop normally performs).
+	require.NoError(t, w.PersistCommittedLSN(shardID, 2))
+	qs.NotifyPersistedCommit()
 	require.Eventually(t, func() bool {
 		return qs.UnhealthyError() != nil
 	}, 5*time.Second, time.Millisecond, "fatal cold-storage error must latch UnhealthyError")

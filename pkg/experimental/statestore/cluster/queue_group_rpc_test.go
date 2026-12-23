@@ -819,9 +819,9 @@ func TestQueueGroupClaimWorkAndLongPoll(t *testing.T) {
 			// 1. Priority dispatch across hot pointers + cold zero-Arena claim
 			// -----------------------------------------------------------------
 			ptrHigh := makeScopedTestPtr(10, 1, 1, 1, 100)
-			ptrLow := makeScopedTestPtr(11, 1, 1, 2, 200)
+			ptrLow := makeScopedTestPtr(10, 1, 1, 2, 200)
 			ptrColdHigh := makeScopedTestPtr(12, 1, 1, 3, 300)
-			ptrColdLow := makeScopedTestPtr(13, 1, 1, 4, 400)
+			ptrColdLow := makeScopedTestPtr(12, 1, 1, 4, 400)
 
 			require.NoError(t, pri.SetScopePriority(ctx, part1, ep1, stqueue.SetScopePriorityReq{
 				Level:    stqueue.ScopeLevelL4,

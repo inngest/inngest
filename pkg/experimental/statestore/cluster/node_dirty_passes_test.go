@@ -336,20 +336,21 @@ func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
 	_, err = qg.Enqueue(ctx, qPID, qEpoch, stqueue.EnqueueReq{
 		Pointer: ptr,
 		GroupID: gid,
-		ItemID:  []byte("lapse-parked-item"),
-		AtMS:    nowMS,
+		ItemID:  []byte("lapse-cold-item"),
+		AtMS:    nowMS + 120_000, // direct-to-cold (> DefaultDirectColdLeadMS)
 		Payload: []byte("payload"),
 	})
 	require.NoError(t, err)
-	require.NoError(t, qg.ParkBucket(ctx, qPID, qEpoch, stqueue.ParkBucketReq{
-		Pointer:  ptr,
-		WakeAtMS: nowMS + 120_000,
-	}))
 
 	require.NoError(t, node.PersistKVCommitsNow())
 	require.Eventually(t, func() bool {
 		return !node.KVShard(kvSID).HasPendingApply() && !qg.HasPendingApply()
 	}, 5*time.Second, time.Millisecond)
+
+	// Remove ptr from ReadyHub so discovery after the clock advances relies on
+	// runQueueLeaderPass -> PromoteDueColdPointers.
+	qg.ReadyHub().OnPointerEmpty(ptr)
+	require.False(t, qg.ReadyHub().HasDueWork(clk.NowMS(), 0))
 
 	node.mu.RLock()
 	kvRep := node.replicas[kvSID].replica
@@ -393,6 +394,10 @@ func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
 	require.Equal(t, beforeDeleted+1, node.kvMetrics.sweepKeysDeleted.Load(), "KV TTL key must expire after transient lease lapse")
 
 	node.runQueueLeaderPass(ctx)
+	require.NoError(t, node.PersistKVCommitsNow())
+	require.Eventually(t, func() bool {
+		return !qg.HasPendingApply()
+	}, 2*time.Second, time.Millisecond)
 	require.True(t, qg.ReadyHub().HasDueWork(clk.NowMS(), 0), "Queue cold pointer must promote after transient lease lapse")
 
 	// verify snapshot pin unpin marks runtimeDirty -> fans out to queueMaintDirty.

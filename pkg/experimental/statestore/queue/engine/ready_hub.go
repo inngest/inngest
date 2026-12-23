@@ -4331,14 +4331,19 @@ func (h *ReadyHub) ShouldActiveClaimProbe() bool {
 // OnReadyEvent implements ReadyEventObserver, applying Table-owned readiness
 // transitions and authoritative AwaitingConfirm / ProvisionalLeaseUntilMS state.
 func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
-	h.onReadyEvent(ev, true)
+	h.OnReadyEventApplied(ev)
 }
 
 // OnReadyEventApplied applies ev to ReadyHub and reports whether it was
 // accepted (not dropped as stale or closed). Callers that also maintain
 // secondary routing caches (e.g. ptrToPart) can skip caching rejected events.
 func (h *ReadyHub) OnReadyEventApplied(ev queue.ReadyEvent) bool {
-	return h.onReadyEvent(ev, true)
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() {
+		return false
+	}
+	return h.onReadyEventLocked(ev, true)
 }
 
 // OnReadyEventAndDeferIfDue atomically applies an authoritative ReadyEvent and,
@@ -4365,21 +4370,6 @@ func (h *ReadyHub) OnReadyEventAndDeferIfDue(ev queue.ReadyEvent, cutoffMS, defe
 	h.removeSelectableLocked(e)
 	h.addOrUpdateDeferredLocked(e)
 	return applied
-}
-
-// OnReadyEventQuiet applies ev to ReadyHub without waking parked waiters
-// (used when a deferred-apply enqueue already woke a waiter prior to Apply).
-func (h *ReadyHub) OnReadyEventQuiet(ev queue.ReadyEvent) {
-	h.onReadyEvent(ev, false)
-}
-
-func (h *ReadyHub) onReadyEvent(ev queue.ReadyEvent, allowWake bool) bool {
-	h.mu.Lock()
-	defer h.unlockAndNotify()
-	if h.closed.Load() {
-		return false
-	}
-	return h.onReadyEventLocked(ev, allowWake)
 }
 
 func (h *ReadyHub) onReadyEventLocked(ev queue.ReadyEvent, allowWake bool) bool {

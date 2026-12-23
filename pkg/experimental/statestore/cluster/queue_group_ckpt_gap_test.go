@@ -188,6 +188,9 @@ func (r *ckptGapRig) commitWithoutApply(epoch partition.OwnershipEpoch, op qPart
 	}, 5*time.Second, time.Millisecond)
 	return func() {
 		cancel()
+		// Close before resuming apply so abrupt power loss never applies the
+		// paused control op after loseUnsyncedPebble() captured disk state.
+		_ = r.qg.Close()
 		r.qg.rt.ResumeApply()
 		<-done
 	}

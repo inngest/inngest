@@ -1262,7 +1262,7 @@ func (p *Partition) ReleaseSingleton(ctx context.Context, req queue.ReleaseSingl
 	}
 	op := WALOp{
 		Kind:             OpReleaseSingleton,
-		NowMS:            p.clock.NowMS(),
+		NowMS:            p.ClampedNowMS(),
 		ScopeID:          req.ScopeL4,
 		SingletonKeyHash: req.KeyHash,
 		GroupID:          req.ExpectedGroupID,

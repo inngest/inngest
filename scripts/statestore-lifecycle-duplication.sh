@@ -294,7 +294,7 @@ var inventory = []rowSpec{
 		label: "Close",
 		byEngine: map[string][]funcRef{
 			"kv":    {{"cluster/kv_shard.go", "Close"}},
-			"queue": {{"queue/engine/shard.go", "Close"}},
+			"queue": {{"cluster/queue_group.go", "Close"}},
 			"idem":  {{"cluster/idem_shard.go", "Close"}},
 			"runs":  {{"record/engine/engine.go", "Close"}},
 		},
@@ -303,9 +303,7 @@ var inventory = []rowSpec{
 
 var trackedFiles = []string{
 	"cluster/kv_shard.go",
-	"cluster/queue_shard.go",
-	"queue/engine/shard_cluster.go",
-	"queue/engine/shard.go",
+	"cluster/queue_group.go",
 	"cluster/idem_shard.go",
 	"cluster/idem_pebble.go",
 	"cluster/idem_pebble_snapshot.go",

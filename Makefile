@@ -396,7 +396,7 @@ statestore-tla-all: ## Run all statestore TLA+ model checks, shard specs, bug ch
 
 .PHONY: statestore-queue-oracles-long
 statestore-queue-oracles-long: ## Run the randomized queue crash/differential/fuzz soak suite
-	QUEUE_FUZZ_SEEDS=40 QUEUE_FUZZ_STEPS=1000 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestQueueSingleCutFuzz|TestQueueCrashRecoveryFuzz|TestQueueDifferential' ./pkg/experimental/statestore/queue/engine
+	QUEUE_FUZZ_SEEDS=40 QUEUE_FUZZ_STEPS=1000 CGO_ENABLED=0 go test -count=1 -timeout 60m -run 'TestQueueSingleCutCrashFuzzer|TestQueueFuzz_|TestRecoveryOracle|TestCrashReplayRandom|TestReadyHub_DifferentialOracleRandomized' ./pkg/experimental/statestore/queue/engine
 
 .PHONY: statestore-lockrank
 statestore-lockrank: ## Run the statestore KV, queue, idem & run tests with the lock-order checker of pkg/experimental/statestore/internal/lockrank

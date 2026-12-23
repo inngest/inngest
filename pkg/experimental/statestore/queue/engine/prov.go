@@ -136,6 +136,21 @@ func (s *provStore) SetTerm(term uint64) {
 	s.termTag = nextTag
 }
 
+// SetShardTerm pins the volatile provisional lease token's 8-bit term tag to
+// a deterministic non-zero tag derived from the authoritative shard/group Raft
+// term (1..255), so a promoted follower in term T+1 always issues a distinct
+// term tag from the previous primary in term T.
+func (s *provStore) SetShardTerm(term uint64) {
+	if term == 0 {
+		return
+	}
+	tag := uint8((term-1)%255) + 1
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextSeq = 0
+	s.termTag = tag
+}
+
 func (s *provStore) allocVolatileTokenLocked(partID partition.PartitionID, epoch partition.OwnershipEpoch) (queue.LogicalLeaseToken, error) {
 	if s.nextSeq == 0 {
 		s.nextSeq = randomLocalVolatileSeq()

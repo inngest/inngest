@@ -2836,12 +2836,9 @@ func (w *queueGateWorkload) StepLinearizableOp(t *testing.T, ctx context.Context
 			payload = gateDeterministicPayload(w.seed, w.linSeq, 96)
 		}
 		o, exists := w.oracle[key]
-		// a cancel always installs an item tombstone and is applied on the
-		// primary before it is acknowledged.  the primary refuses the
-		// re-enqueue while that tombstone exists.  only tombstone GC on the
-		// primary, which the CanceledItems count shows, lets it succeed.
-		canceled := exists && !o.present && o.canceled
-		gcBefore := canceled && w.tombGCd(t, o)
+		// CancelItem uses a sequence-bounded cancel cutoff (cancels items with
+		// enqueueSeq <= cancelSeq), so a later re-enqueue of the same item ID
+		// with a strictly higher sequence succeeds and revives the item.
 		resp, err := w.gc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
 			Pointer: ptr,
 			ItemID:  []byte(key),
@@ -2849,39 +2846,14 @@ func (w *queueGateWorkload) StepLinearizableOp(t *testing.T, ctx context.Context
 			AtMS:    w.gc.clk.NowMS() - 1_000,
 			Payload: payload,
 		})
-		// maintenance runs tombstone GC on its own timer.  if GC ran during
-		// the request, both answers are correct.
-		gcAfter := canceled && w.tombGCd(t, o)
-		if gcBefore != gcAfter {
-			w.tombGCRace++
-			if errors.Is(err, stqueue.ErrCanceled) {
-				gcAfter = false
-			} else {
-				gcAfter = true
-			}
-		}
 		if exists && o.present {
 			require.ErrorIs(t, err, stqueue.ErrDuplicateItem, "op %d duplicate QueueEnqueue(%s)", op, key)
-		} else if canceled && !gcAfter {
-			w.cancelReEnq++
-			require.ErrorIs(t, err, stqueue.ErrCanceled,
-				"op %d re-enqueue of canceled item(%s) with its tombstone on the primary", op, key)
-		} else if canceled {
-			w.tombGCSeen++
-			require.NoError(t, err, "op %d re-enqueue of canceled item(%s) after tombstone GC", op, key)
-			w.dropLinTomb(w.linShard(t, o.ptr), o.itemKey)
-			o.itemKey = resp.ItemIDHash
-			o.payload = payload
-			o.present = true
-			o.claimed = false
-			o.leaseToken = 0
-			o.clientID = ""
-			o.canceled = false
-			o.acked = false
-			w.byItemKey[resp.ItemIDHash] = o
 		} else if exists && !o.present {
-			// Previously acked item (no seenRing TTL): re-enqueue succeeds and revives with replacement payload.
-			require.NoError(t, err, "op %d re-enqueue acked item(%s)", op, key)
+			// Previously acked or canceled item: re-enqueue succeeds and revives with replacement payload.
+			require.NoError(t, err, "op %d re-enqueue absent item(%s) canceled=%v", op, key, o.canceled)
+			if o.canceled {
+				w.cancelReEnq++
+			}
 			o.itemKey = resp.ItemIDHash
 			o.payload = payload
 			o.present = true
@@ -3028,7 +3000,12 @@ func (w *queueGateWorkload) VerifyLinearizabilityQuiescence(t *testing.T, ctx co
 		o := w.oracle[key]
 		pr, sr, ok := tbl.RouteQueueGroupPartition(o.ptr.Scope.L4)
 		require.True(t, ok)
-		it, err := w.gc.nodes[sr.Primary].QueueGroup(sr.ShardID).GetItem(ctx, pr.PartitionID, pr.OwnershipEpoch, o.itemKey)
+		_ = pr
+		it, err := w.gc.client.QueueGetItem(ctx, stqueue.GetItemReq{
+			ItemIDHash: o.itemKey,
+			Pointer:    &o.ptr,
+			GroupScope: o.ptr.Scope.L4,
+		})
 		if !o.present {
 			require.ErrorIs(t, err, stqueue.ErrNotFound, "queue %s primary %s expected absent", key, sr.Primary)
 		} else {

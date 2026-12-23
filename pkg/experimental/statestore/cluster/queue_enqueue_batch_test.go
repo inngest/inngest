@@ -693,16 +693,32 @@ func TestQueueEnqueueBatch_UnknownOutcomeDoesNotTaintUnattemptedTail(t *testing.
 	ptr0 := makeQueuePointerForGroup(g0, 1, 1)
 	nowMS := tc.clk.NowMS()
 
+	// Seed one committed item before stopping the follower so a batch led by a
+	// pre-WAL duplicate falls back to the per-item enqueue loop, where item 1 is
+	// attempted alone (stalling with ErrMutationOutcomeUnknown) and item 2 is
+	// genuinely unattempted.
+	_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr0,
+		GroupID: testBytes16(0x80),
+		ItemID:  []byte("dup-lead"),
+		AtMS:    nowMS,
+		Payload: []byte("seed"),
+	})
+	require.NoError(t, err)
+
 	// Shut down follower so RF=2 quorum commit stalls until the caller's deadline
-	// expires, causing item 0 to return ErrMutationOutcomeUnknown while items 1
-	// and 2 are never attempted.
+	// expires.
 	tc.stopNode(followerID)
 
-	reqWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{
+	// 1. Per-item fallback path: item 0 fails pre-WAL with ErrDuplicateItem,
+	// item 1 is attempted and stalls with ErrMutationOutcomeUnknown, and
+	// unattempted tail item 2 must receive a retryable non-unknown error via
+	// enqueueBatchUnattemptedTailErr.
+	fallbackReqWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{
 		Header: ClientHeader{ShardID: sid, TableVersion: tbl.Version},
 		Items: []stqueue.EnqueueReq{
-			{Pointer: ptr0, GroupID: testBytes16(0x81), ItemID: []byte("unknown-0"), AtMS: nowMS, Payload: []byte("p0")},
-			{Pointer: ptr0, GroupID: testBytes16(0x82), ItemID: []byte("unattempted-1"), AtMS: nowMS, Payload: []byte("p1")},
+			{Pointer: ptr0, GroupID: testBytes16(0x81), ItemID: []byte("dup-lead"), AtMS: nowMS, Payload: []byte("p0")},
+			{Pointer: ptr0, GroupID: testBytes16(0x82), ItemID: []byte("unknown-1"), AtMS: nowMS, Payload: []byte("p1")},
 			{Pointer: ptr0, GroupID: testBytes16(0x83), ItemID: []byte("unattempted-2"), AtMS: nowMS, Payload: []byte("p2")},
 		},
 	})
@@ -710,7 +726,7 @@ func TestQueueEnqueueBatch_UnknownOutcomeDoesNotTaintUnattemptedTail(t *testing.
 
 	shortCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
-	_, respBytes, err := tc.nodes[sr.Primary].HandleRPC(shortCtx, MsgQueueEnqueueBatch, reqWire)
+	_, respBytes, err := tc.nodes[sr.Primary].HandleRPC(shortCtx, MsgQueueEnqueueBatch, fallbackReqWire)
 	require.NoError(t, err)
 	resp, err := DecodeQueueEnqueueBatchResp(respBytes)
 	require.NoError(t, err)
@@ -721,14 +737,35 @@ func TestQueueEnqueueBatch_UnknownOutcomeDoesNotTaintUnattemptedTail(t *testing.
 	err1 := mapQueueClientErr(DecodeWireError(resp.Results[1].Err))
 	err2 := mapQueueClientErr(DecodeWireError(resp.Results[2].Err))
 
-	require.ErrorIs(t, err0, stqueue.ErrMutationOutcomeUnknown, "attempted item 0 must report ErrMutationOutcomeUnknown")
-	require.ErrorIs(t, err0, engine.ErrMutationOutcomeUnknown)
-	require.Error(t, err1)
-	require.False(t, errors.Is(err1, stqueue.ErrMutationOutcomeUnknown) || errors.Is(err1, engine.ErrMutationOutcomeUnknown),
-		"unattempted tail item 1 must not report ErrMutationOutcomeUnknown (got %v)", err1)
+	require.ErrorIs(t, err0, stqueue.ErrDuplicateItem, "leading duplicate item 0 must report ErrDuplicateItem")
+	require.ErrorIs(t, err1, stqueue.ErrMutationOutcomeUnknown, "attempted item 1 must report ErrMutationOutcomeUnknown")
+	require.ErrorIs(t, err1, engine.ErrMutationOutcomeUnknown)
 	require.Error(t, err2)
 	require.False(t, errors.Is(err2, stqueue.ErrMutationOutcomeUnknown) || errors.Is(err2, engine.ErrMutationOutcomeUnknown),
 		"unattempted tail item 2 must not report ErrMutationOutcomeUnknown (got %v)", err2)
+
+	// 2. Atomic batch fast path: all items are staged in one WAL envelope, so
+	// quorum timeout must report top-level ErrMutationOutcomeUnknown covering
+	// the entire batch.
+	atomicReqWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{
+		Header: ClientHeader{ShardID: sid, TableVersion: tbl.Version},
+		Items: []stqueue.EnqueueReq{
+			{Pointer: ptr0, GroupID: testBytes16(0x84), ItemID: []byte("atomic-unknown-0"), AtMS: nowMS, Payload: []byte("a0")},
+			{Pointer: ptr0, GroupID: testBytes16(0x85), ItemID: []byte("atomic-unknown-1"), AtMS: nowMS, Payload: []byte("a1")},
+			{Pointer: ptr0, GroupID: testBytes16(0x86), ItemID: []byte("atomic-unknown-2"), AtMS: nowMS, Payload: []byte("a2")},
+		},
+	})
+	require.NoError(t, err)
+
+	shortCtx2, cancel2 := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel2()
+	_, atomicRespBytes, err := tc.nodes[sr.Primary].HandleRPC(shortCtx2, MsgQueueEnqueueBatch, atomicReqWire)
+	require.NoError(t, err)
+	atomicResp, err := DecodeQueueEnqueueBatchResp(atomicRespBytes)
+	require.NoError(t, err)
+	atomicErr := mapQueueClientErr(DecodeWireError(atomicResp.Err))
+	require.ErrorIs(t, atomicErr, stqueue.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, atomicErr, engine.ErrMutationOutcomeUnknown)
 }
 
 func TestQueueEnqueueBatch_HandleRPCPooledBorrowedSliceClobber(t *testing.T) {

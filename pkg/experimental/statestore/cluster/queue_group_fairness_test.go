@@ -68,6 +68,76 @@ func openFairnessTestQueueGroup(
 	return qg
 }
 
+type claimScanClock struct {
+	*offsetWallClock
+	remaining  atomic.Int64
+	beforeWait func()
+}
+
+func (c *claimScanClock) MonoNow() time.Duration {
+	// the first read sets the deadline.  the second read follows the
+	// empty scan and precedes waiter registration.
+	if c.remaining.Add(-1) == 0 {
+		c.beforeWait()
+	}
+	return c.offsetWallClock.MonoNow()
+}
+
+func TestQueueGroupDeferredCommitDuringClaimScan(t *testing.T) {
+	ctx := context.Background()
+	clk := &claimScanClock{offsetWallClock: newOffsetWallClock()}
+	g := openFairnessTestQueueGroup(t, clk, 54013, &queueengine.ReadyHubOptions{Clock: clk}, true, 1)
+	ptr := makeTestPtr(201, 1)
+	clk.beforeWait = func() {
+		_, err := g.Enqueue(ctx, 1, 1, makeTestEnqueueReq(ptr, "during-scan", clk.NowMS()-1, []byte("a")))
+		require.NoError(t, err)
+		require.True(t, g.rt.CommittedLSN() > g.rt.AppliedLSN())
+	}
+	clk.remaining.Store(2)
+	start := time.Now()
+	_, got, err := g.ClaimWorkAnyPartition(ctx, stqueue.ClaimWorkReq{
+		MaxItems: 1, ClientID: "w", Provisional: true, MaxWait: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Items, 1)
+	require.Equal(t, ptr, got.Pointer)
+	require.Less(t, time.Since(start), 2*time.Second, "claim must flush without waiting for the poll timeout")
+}
+
+func TestQueueGroupDeferredWakeDoesNotSuppressReadiness(t *testing.T) {
+	ctx := context.Background()
+	clk := newOffsetWallClock()
+	g := openFairnessTestQueueGroup(t, clk, 54014, &queueengine.ReadyHubOptions{Clock: clk}, true, 1, 2)
+	h := newNodeQueueWakeHub(clk)
+	defer h.Close()
+	g.ReadyHub().SetWakeSink(func(wake int) { h.SignalShard(1, wake) })
+	g.ReadyHub().SetExternalWaiterCheck(h.HasWaiters)
+	enqueue := func(pid partition.PartitionID, ptr stqueue.PointerKey, id string) {
+		t.Helper()
+		_, err := g.Enqueue(ctx, pid, 1, makeTestEnqueueReq(ptr, id, clk.NowMS()-1, []byte("a")))
+		require.NoError(t, err)
+	}
+	before := h.Snapshot(nil)
+	enqueue(1, makeTestPtr(201, 1), "first")
+	committed := h.Snapshot(nil)
+	require.Greater(t, committed.globalSeq, before.globalSeq, "commit must prompt a flush")
+	require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+	require.Greater(t, h.Snapshot(nil).globalSeq, committed.globalSeq, "apply must signal workers that missed commit")
+
+	pid, got, err := g.claimWorkAnyPartitionForNode(ctx, stqueue.ClaimWorkReq{
+		MaxItems: 1, ClientID: "w", Provisional: true, LeaseTTLMS: 10000,
+	}, nil)
+	require.NoError(t, err)
+	require.Len(t, got.Items, 1)
+	enqueue(2, makeTestPtr(202, 2), "other")
+	snap := h.Snapshot(nil)
+	g.ReleaseVolatileTokens(pid, got.Items)
+	require.True(t, g.ReadyHub().HasDueWork(clk.NowMS(), 0))
+	sid, err := h.Wait(ctx, snap, nil, clk.NowMS(), 0, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), sid, "a pending enqueue on another partition must not silence release")
+}
+
 func TestQueueGroupFairness_SaturatedReadyHubRotateProbeHotAndCold(t *testing.T) {
 	t.Run("InlineFallbackAdmitsOverflowHotAndCold", func(t *testing.T) {
 		ctx := context.Background()

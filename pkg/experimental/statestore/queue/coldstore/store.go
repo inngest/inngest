@@ -232,7 +232,7 @@ type deferredRecycle struct {
 }
 
 // Store implements the Queue cold storage tier combining placement streams
-// over a shared bounded SpillPool, pebblepool-queue v2 scheduling/exact/meta
+// over a shared bounded SpillPool, pebblepool-queue scheduling/exact/meta
 // indices, bounded pendingDelta with bulk SST ingest, lock-free coldItemBloom,
 // lazy tombstones, grouped primary read assembly, and two-phase relocation.
 //

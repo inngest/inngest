@@ -667,6 +667,21 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 			}
 			pauseSeq := r.applyPauseSeq
 			r.applyStateMu.Unlock()
+			if r.appliedLSN.Load() >= id.LSN {
+				return nil
+			}
+			if err := r.UnhealthyError(); err != nil {
+				return err
+			}
+			if r.closed.Load() || r.closing.Load() {
+				return ErrClosed
+			}
+			if r.needsCatchup.Load() || r.installing.Load() {
+				return ErrNeedsCatchup
+			}
+			if r.resetGen.Load() != startResetGen || r.term.Load() != id.Term {
+				return ErrFenced
+			}
 			progressed, needRetry, err := r.StepApplyUpToWithGen(ctx, id.LSN, startResetGen)
 			if err != nil {
 				return err

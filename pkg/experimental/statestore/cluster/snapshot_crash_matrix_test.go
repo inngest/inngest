@@ -621,16 +621,15 @@ func (n *snapMatrixNode) openWithHooksAfterWAL(postWALHooks matrixSimFSHooks) er
 			ColdLogFSFactory: coldFactory,
 			StartFenced:      n.opts.startFenced,
 			CommitTracking:   n.opts.commitTracking,
-			DeferEngineApply: true,
 			OverlayBytes:     2 << 20,
 		}
-		if n.factory.id == snapFactoryQueuePeb || n.opts.queueForceEvict {
-			cfg.HotHeadMaxItems = 1
-			cfg.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
-				TotalBytes:         4 << 10,
-				PerArenaFloorBytes: 4 << 10,
-			})
-		}
+		// Both queue_mem_cold and queue_pebble_cold exercise cold-spilled
+		// segments (SnapshotFamilyAux) under tight hot-head limits.
+		cfg.HotHeadMaxItems = 1
+		cfg.ArenaBudget = queueengine.NewElasticArenaBudget(queueengine.ArenaBudgetConfig{
+			TotalBytes:         4 << 10,
+			PerArenaFloorBytes: 4 << 10,
+		})
 		qs, err := OpenQueueGroup(cfg)
 		if err != nil {
 			if qPool != nil {
@@ -1103,7 +1102,17 @@ func (n *snapMatrixNode) read(ctx context.Context, idx int) (bool, string, error
 		return found, got, err
 
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
-		it, gErr := n.queueSh.GetItem(ctx, testQueueDefaultPartID, testQueueDefaultEpoch, stqueue.HashItemID([]byte(matrixQueueItemID(idx))))
+		var it stqueue.StoredItem
+		gErr := n.queueSh.rt.WithEngine(func(shard.Engine) error {
+			part := n.queueSh.partition(testQueueDefaultPartID)
+			if part == nil || part.retired.Load() || part.qv2 == nil {
+				return stqueue.ErrNotFound
+			}
+			var err error
+			it, err = part.qv2.GetItemLocal(ctx, stqueue.HashItemID([]byte(matrixQueueItemID(idx))))
+			return err
+		})
+		gErr = mapQueueGroupErr(gErr)
 		if errors.Is(gErr, stqueue.ErrNotFound) {
 			return false, "", nil
 		}
@@ -1283,6 +1292,11 @@ func (n *snapMatrixNode) installCapturedSnapshot(snap capturedSnapshot, chunkSiz
 	if err := n.snap.ResetFromSnapshot(snap.term, snap.snapLSN, snap.prefixHash); err != nil {
 		n.snap.AbortSnapshotInstall()
 		return err
+	}
+	if n.queueSh != nil {
+		if err := syncTestDefaultQueuePartition(n.queueSh); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1828,7 +1842,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 					return nil
 				},
 			})
-		case snapFactoryKVPebble:
+		case snapFactoryKVPebble, snapFactoryQueuePeb:
 			recv.pebbleHook.setHooks(matrixVFSHooks{
 				onCreate: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -1949,7 +1963,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 		// simulate abrupt power loss right before marker removal so no error
 		// cleanup runs before PowerLossDropAll + CrashClone.
 		switch recv.factory.id {
-		case snapFactoryIdemPebble, snapFactoryKVPebble:
+		case snapFactoryIdemPebble, snapFactoryKVPebble, snapFactoryQueuePeb:
 			recv.pebbleHook.setHooks(matrixVFSHooks{
 				onRemove: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -1986,7 +2000,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 		// strictly BEFORE RegisterShard / ClearNeedsCatchup completes in memory.
 		var sawMarkerRemoved atomic.Bool
 		switch recv.factory.id {
-		case snapFactoryIdemPebble, snapFactoryKVPebble:
+		case snapFactoryIdemPebble, snapFactoryKVPebble, snapFactoryQueuePeb:
 			recv.pebbleHook.setHooks(matrixVFSHooks{
 				onRemove: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -2142,7 +2156,7 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 		// written -> Crash #1 mid-quarantine. For factories backed by a KeepFS
 		// (run, idem_mem, kv_mem), pre-write wipe.started so recovery enters the
 		// quarantine-wipe path rather than A1 keep-data preservation.
-		if recv.rawEngFS != nil && (f.id == snapFactoryRun || f.id == snapFactoryIdemMem || f.id == snapFactoryKVMem) {
+		if recv.rawEngFS != nil && (f.id == snapFactoryRun || f.id == snapFactoryIdemMem || f.id == snapFactoryKVMem || f.id == snapFactoryQueueMem || f.id == snapFactoryQueuePeb) {
 			require.NoError(t, installmarker.WriteNamed(recv.rawEngFS, "wipe.started"))
 		}
 		quarantineErr := errors.New("injected crash mid-quarantine")
@@ -2164,7 +2178,7 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 				}
 				return nil
 			}
-		case snapFactoryKVPebble:
+		case snapFactoryKVPebble, snapFactoryQueuePeb:
 			var sawQuarMarker atomic.Bool
 			pebHooks.onCreate = func(name string) error {
 				if isInstallMarkerName(name) {
@@ -2176,7 +2190,7 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 				}
 				return nil
 			}
-		case snapFactoryKVMem:
+		case snapFactoryKVMem, snapFactoryQueueMem:
 			var sawQuarMarker atomic.Bool
 			engHooks.onOpen = func(name string) error {
 				if isInstallMarkerName(name) {
@@ -2185,7 +2199,7 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 				return nil
 			}
 			engHooks.onRemove = func(name string) error {
-				if sawQuarMarker.Load() && name == kvGroupMemSnapName {
+				if sawQuarMarker.Load() && (name == kvGroupMemSnapName || name == qGroupMemSnapName) {
 					return quarantineErr
 				}
 				return nil
@@ -2981,11 +2995,12 @@ func runMatrixScenario9MultiFamilyCutCheck(t *testing.T, f snapMatrixFactory, se
 	_, err := primA.store.AppendTermBarrier(1)
 	require.NoError(t, err)
 	for i := range 5 {
-		require.NoError(t, primA.write(ctx, i))
+		require.NoError(t, primA.writeGen(ctx, i, 1))
 	}
 	snapA := primA.captureSnapshot(t, ctx, 0)
 
-	primB := newSnapMatrixNode(t, f, clk, snapMatrixNodeOpts{
+	clkB := sim.NewSimClock(time.Unix(1_700_000_060, 0))
+	primB := newSnapMatrixNode(t, f, clkB, snapMatrixNodeOpts{
 		shardID:         109,
 		seed:            seed + 100,
 		queueForceEvict: true,
@@ -3117,7 +3132,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 					return nil
 				},
 			})
-		case snapFactoryKVPebble:
+		case snapFactoryKVPebble, snapFactoryQueuePeb:
 			node.pebbleHook.setHooks(matrixVFSHooks{
 				onCreate: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -3195,7 +3210,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 		close(releaseWipe)
 		if res.err == nil {
 			fastFailErr = fmt.Errorf("%w (found=%v)", errReadAllowedDuringWipe, res.found)
-		} else if !errors.Is(res.err, engine.ErrFenced) {
+		} else if !errors.Is(res.err, engine.ErrFenced) && !errors.Is(res.err, ErrNeedCatchup) {
 			fastFailErr = fmt.Errorf("read during wipe returned an unexpected error: %w", res.err)
 		}
 	case <-time.After(50 * time.Millisecond):

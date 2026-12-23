@@ -17,10 +17,12 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -580,8 +582,13 @@ func TestQueueVolatileProvisional_FailoverDropsReservationAndPreventsDoubleConfi
 	})
 
 	// Worker 1 takes a volatile provisional claim on oldPrimary (0 WAL, long TTL so
-	// it would NOT expire on its own).
+	// it would NOT expire on its own). Flush pending deferred apply before
+	// recording AppliedLSN so the prior enqueue apply isn't counted as a claim WAL write.
 	oldPrimaryQG := tc.nodes[oldPrimary].QueueGroup(sid0)
+	require.NoError(t, tc.nodes[oldPrimary].PersistKVCommitsNow())
+	queueTCPWaitUntil(t, 5*time.Second, "oldPrimaryQG applied enqueue before volatile claim", func() bool {
+		return !oldPrimaryQG.HasPendingApply()
+	})
 	lsnBeforeClaim := oldPrimaryQG.AppliedLSN()
 	claim1, err := c.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
 		ClientID:   "vf-worker-1",
@@ -595,7 +602,25 @@ func TestQueueVolatileProvisional_FailoverDropsReservationAndPreventsDoubleConfi
 	require.Equal(t, enq.ItemIDHash, it1.ItemIDHash)
 	require.True(t, it1.Provisional)
 	require.True(t, stqueue.IsVolatileLeaseToken(it1.LeaseToken))
-	require.Equal(t, lsnBeforeClaim, oldPrimaryQG.AppliedLSN(), "volatile ClaimWork must write 0 WAL")
+	// Background leader digest ticks may append OpReplicaDigest while the claim
+	// runs; verify zero claim/mutation WAL records were written after lsnBeforeClaim.
+	if afterLSN := oldPrimaryQG.AppliedLSN(); afterLSN > lsnBeforeClaim {
+		w := tc.nodes[oldPrimary].shardWAL(sid0)
+		require.NotNil(t, w)
+		require.NoError(t, w.ReplayShardRange(sid0, lsnBeforeClaim+1, afterLSN, func(rec wal.Record) error {
+			if rec.Type != wal.RecPartitionBatch {
+				return nil
+			}
+			env, decErr := partition.DecodeEnvelope(rec.Payload, false)
+			require.NoError(t, decErr)
+			ops, decErr := queueengine.DecodeBatchOps(env.Payload)
+			require.NoError(t, decErr)
+			for _, op := range ops {
+				require.Equal(t, queueengine.OpReplicaDigest, op.Kind, "volatile ClaimWork must write 0 non-digest WAL ops (got kind=%d)", op.Kind)
+			}
+			return nil
+		}))
+	}
 
 	// Crash oldPrimary and promote survivingFollower at a higher term.
 	ctrl := NewController(tc.coord, tc.nodes[survivingFollower].ControllerConfig(ControllerConfig{
@@ -1474,9 +1499,9 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 	ptr := findQueuePointersForShard(t, tbl, sid, 1)[0]
 	nowMS := tc.clk.NowMS()
 
-	// Enqueue 10 items of 2.5 MiB each (25 MiB total > 16 MiB ClaimBatch cap).
+	// Enqueue 15 items of 2.5 MiB each (37.5 MiB total > 32 MiB MaxQueueBulkResponseBytes).
 	const (
-		totalItems  = 10
+		totalItems  = 15
 		payloadSize = (2 << 20) + (512 << 10)
 	)
 	for i := range totalItems {
@@ -1539,17 +1564,22 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, batches, 2, "25 MiB payload set must span at least 2 ClaimWork responses")
 
-	// Also verify the defensive node_queue.go response-size guard directly:
-	// when queueBulkResponseMaxBytesOverride is lowered below the encoded response,
-	// MsgQueueClaimWork refuses to emit an oversized wire frame.
-	_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
-		Pointer: ptr,
-		ItemID:  []byte("defensive-cap-item"),
-		GroupID: testBytes16(0xEE),
-		AtMS:    nowMS - 1000,
-		Payload: bytes.Repeat([]byte("X"), 4096),
-	})
-	require.NoError(t, err)
+	// Also verify boundClaimResponse + claimResponseTooLarge:
+	// when queueBulkResponseMaxBytesOverride is lowered to 1024 with two 4 KiB
+	// items, boundClaimResponse limits ClaimWork to 1 item so the single item
+	// still makes forward progress (<= tcp.MaxBulkFrameBytes), while
+	// claimResponseTooLarge rejects multi-item responses over the cap or any
+	// single item exceeding tcp.MaxBulkFrameBytes.
+	for i := range 2 {
+		_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  fmt.Appendf(nil, "defensive-cap-item-%d", i),
+			GroupID: testBytes16(byte(0xEE + i)),
+			AtMS:    nowMS - 1000 + int64(i),
+			Payload: bytes.Repeat([]byte("X"), 4096),
+		})
+		require.NoError(t, err)
+	}
 
 	queueBulkResponseMaxBytesOverride.Store(1024)
 	t.Cleanup(func() { queueBulkResponseMaxBytesOverride.Store(0) })
@@ -1563,7 +1593,7 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 			OwnerID:    testBytes16(0x9A),
 			Seq:        1,
 			ClientID:   "defensive-cap-worker",
-			MaxItems:   1,
+			MaxItems:   2,
 			LeaseTTLMS: 2000,
 			MaxWait:    0,
 		},
@@ -1571,10 +1601,13 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 	require.NoError(t, err)
 	_, rawResp, rpcErr := tc.nodes[sr.Primary].HandleRPC(ctx, MsgQueueClaimWork, reqBytes)
 	require.NoError(t, rpcErr)
-	require.Less(t, len(rawResp), 1024, "defensive guard must return a compact wire error instead of an oversized frame")
 	parsed, decErr := DecodeQueueClaimWorkResp(rawResp)
 	require.NoError(t, decErr)
-	require.ErrorIs(t, DecodeWireError(parsed.Err), engine.ErrMutationOutcomeUnknown)
+	require.Equal(t, WireErrNone, parsed.Err.Code)
+	require.Len(t, parsed.Resp.Items, 1, "boundClaimResponse must split to 1 item when 2 items exceed bulk cap")
+	require.True(t, claimResponseTooLarge(2048, 2), "multi-item response above cap must trigger defensive guard")
+	require.True(t, claimResponseTooLarge(tcp.MaxBulkFrameBytes+1, 1), "single-item response above tcp.MaxBulkFrameBytes must trigger defensive guard")
+	require.False(t, claimResponseTooLarge(4455, 1), "single item below tcp.MaxBulkFrameBytes must make forward progress")
 }
 
 type funcRPCTransport struct {

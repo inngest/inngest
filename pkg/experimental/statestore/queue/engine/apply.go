@@ -238,7 +238,7 @@ func (p *Partition) PrevalidateEnqueue(ctx context.Context, req queue.EnqueueReq
 		}
 	}
 
-	if p.seen.Contains(itemKey, msToSec(p.clock.NowMS())) {
+	if p.seen.Contains(itemKey, msToSec(p.ClampedNowMS())) {
 		return EnqueueResp{ItemKey: itemKey}, queue.ErrIdempotentDuplicate
 	}
 	if req.HasSingletonKey {
@@ -267,7 +267,7 @@ func (p *Partition) prevalidateEnqueueCommitLocked(ctx context.Context, req queu
 	}
 	op := WALOp{
 		Kind:             OpEnqueue,
-		NowMS:            p.clock.NowMS(),
+		NowMS:            p.ClampedNowMS(),
 		Pointer:          req.Pointer,
 		ItemKey:          itemKey,
 		GroupID:          req.GroupID,
@@ -2433,7 +2433,7 @@ func (p *Partition) getOrCreatePointerLocked(st *partitionStripe, ptr queue.Poin
 	if fifo {
 		_ = st.store.SetFlag(h, desc.FlagSequential)
 	}
-	st.liveQIDs[qid] = struct{}{}
+	p.addLiveQIDLocked(st, qid)
 	// WAL replay can lease an item before its pointer exists.  the new pointer
 	// must count that lease, or it is released while an item is still leased.
 	if n := p.inProg.CountByPointer(ptr); n > 0 {
@@ -4409,7 +4409,7 @@ func (p *Partition) maybeReleaseEmptyPointerLocked(st *partitionStripe, h desc.Q
 	ptr, hasPtr := st.store.PointerKeyFor(d)
 	qid := d.QueueID()
 	if err := st.store.Release(h); err == nil {
-		delete(st.liveQIDs, qid)
+		p.deleteLiveQIDLocked(st, qid)
 		if hasPtr {
 			p.tracker.releasePointer(qid, ptr.Scope.L4)
 		}

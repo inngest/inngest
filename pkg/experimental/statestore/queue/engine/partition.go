@@ -298,9 +298,10 @@ type CheckpointInfo struct {
 }
 
 type partitionStripe struct {
-	mu       lockrank.Mutex[lockrank.QueueStripe]
-	store    *desc.Store
-	liveQIDs map[uint64]struct{}
+	mu           lockrank.Mutex[lockrank.QueueStripe]
+	store        *desc.Store
+	liveQIDs     map[uint64]struct{}
+	liveQIDCount atomic.Int64
 
 	// coldMutateGen is incremented whenever a cold item in this stripe is
 	// deleted or rewritten in place (Requeue/Unclaim/MutateItemByID/Ack/Cancel).
@@ -448,13 +449,15 @@ type Partition struct {
 	pendingQueue             []*queuedEnvelope
 	pendingEnqueueCount      atomic.Int32
 	termCounter              uint64
+	shardTerm                uint64
 	lastAppliedNowMS         int64
 	lastAppliedNowMSAtomic   atomic.Int64
 
-	// Lock-free O(1) live state counters for HasLeaderWork and park expiry.
+	// Lock-free O(1) live state counters for HasLeaderWork, park expiry, and O(1) empty-partition probes.
 	liveHotItems       atomic.Int64
 	liveColdItems      atomic.Int64
 	liveParkedPtrs     atomic.Int64
+	liveQIDsTotal      atomic.Int64
 	earliestParkWakeMS atomic.Int64
 
 	// readyEventSeq + readySeqEpoch stamp globally process-monotonic EventSeq
@@ -770,11 +773,45 @@ func (p *Partition) Close() error {
 				}
 			}
 			st.store = desc.NewStore()
-			clear(st.liveQIDs)
+			p.clearLiveQIDsLocked(st)
 			st.mu.Unlock()
 		}
 	}
 	return nil
+}
+
+func (p *Partition) addLiveQIDLocked(st *partitionStripe, qid uint64) {
+	if _, exists := st.liveQIDs[qid]; !exists {
+		st.liveQIDs[qid] = struct{}{}
+		st.liveQIDCount.Store(int64(len(st.liveQIDs)))
+		p.liveQIDsTotal.Add(1)
+	}
+}
+
+func (p *Partition) deleteLiveQIDLocked(st *partitionStripe, qid uint64) {
+	if _, exists := st.liveQIDs[qid]; exists {
+		delete(st.liveQIDs, qid)
+		st.liveQIDCount.Store(int64(len(st.liveQIDs)))
+		p.liveQIDsTotal.Add(-1)
+	}
+}
+
+func (p *Partition) clearLiveQIDsLocked(st *partitionStripe) {
+	prev := len(st.liveQIDs)
+	clear(st.liveQIDs)
+	st.liveQIDCount.Store(0)
+	if prev > 0 {
+		p.liveQIDsTotal.Add(-int64(prev))
+	}
+}
+
+func (p *Partition) resetLiveQIDsLocked(st *partitionStripe) {
+	prev := len(st.liveQIDs)
+	st.liveQIDs = make(map[uint64]struct{})
+	st.liveQIDCount.Store(0)
+	if prev > 0 {
+		p.liveQIDsTotal.Add(-int64(prev))
+	}
 }
 
 func (p *Partition) PartitionID() partition.PartitionID { return p.partID }
@@ -969,7 +1006,11 @@ func (p *Partition) SetOwnershipEpoch(epoch partition.OwnershipEpoch) error {
 		p.epochAtomic.Store(uint64(epoch))
 		p.clearAllProvisionalsLocked()
 		p.termCounter++
-		p.prov.SetTerm(p.termCounter)
+		if p.shardTerm > 0 {
+			p.prov.SetShardTerm(p.shardTerm)
+		} else {
+			p.prov.SetTerm(p.termCounter)
+		}
 		p.markDirtyCheckpointLocked()
 	}
 	return nil
@@ -989,7 +1030,11 @@ func (p *Partition) SetRole(role Role) {
 		p.clearAllProvisionalsLocked()
 		p.inProg.ClearCachedMetaAll()
 		p.termCounter++
-		p.prov.SetTerm(p.termCounter)
+		if p.shardTerm > 0 {
+			p.prov.SetShardTerm(p.shardTerm)
+		} else {
+			p.prov.SetTerm(p.termCounter)
+		}
 		if prev == RoleFollower && role == RolePrimary && p.tracker.hasAnyCancels() {
 			var toSeed []uint64
 			for i := range p.stripes {
@@ -1009,6 +1054,22 @@ func (p *Partition) SetRole(role Role) {
 				p.markDirtyCheckpointLocked()
 			}
 		}
+	}
+}
+
+// SetShardTerm propagates the authoritative shard/group Raft term into this
+// partition's primary-local volatile provisional lease token generator and
+// drops any provisional reservations from an earlier term.
+func (p *Partition) SetShardTerm(term uint64) {
+	if p.closedAtomic.Load() || term == 0 {
+		return
+	}
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	if p.shardTerm != term {
+		p.shardTerm = term
+		p.clearAllProvisionalsLocked()
+		p.prov.SetShardTerm(term)
 	}
 }
 
@@ -1611,6 +1672,10 @@ func tenantIDFromL1(l1 [16]byte) uint64 {
 }
 
 func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry) (itemBody, error) {
+	return p.readEntryBody(ctx, entry, false)
+}
+
+func (p *Partition) readEntryBody(ctx context.Context, entry InProgEntry, allowFollowerProbe bool) (itemBody, error) {
 	overlayMeta := func(body itemBody) itemBody {
 		body.Attempt = entry.Attempt
 		body.Flags = entry.Flags
@@ -1630,7 +1695,16 @@ func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry)
 		return overlayMeta(body), nil
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		ref, ok, err := p.resolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
+		var (
+			ref coldlog.PayloadRef
+			ok  bool
+			err error
+		)
+		if allowFollowerProbe {
+			ref, ok, err = p.cold.ResolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
+		} else {
+			ref, ok, err = p.resolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
+		}
 		if err != nil {
 			return itemBody{}, err
 		}
@@ -1638,7 +1712,15 @@ func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry)
 			return itemBody{}, queue.ErrNotFound
 		}
 		body, err := func() (itemBody, error) {
-			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
+			var (
+				lease *coldstore.PayloadBatchLease
+				rerr  error
+			)
+			if allowFollowerProbe {
+				lease, rerr = p.cold.ReadPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
+			} else {
+				lease, rerr = p.readColdPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
+			}
 			if rerr != nil {
 				return itemBody{}, rerr
 			}
@@ -1737,6 +1819,18 @@ func (p *Partition) observeEnqueueTelemetry(nowMS int64, req queue.EnqueueReq) {
 	p.telemetry.recordEnqueue(nowMS, req.Pointer, rawKeyHash, req.KeySample, depth)
 }
 
+// ClampedNowMS returns the current wall-clock timestamp in milliseconds,
+// clamped monotonically to at least the highest applied WAL NowMS.
+// This prevents lease expiry regressions and premature scavenging after
+// failover onto a replica whose local wall clock lags the previous primary.
+func (p *Partition) ClampedNowMS() int64 {
+	now := p.clock.NowMS()
+	if floor := p.lastAppliedNowMSAtomic.Load(); floor > now {
+		return floor
+	}
+	return now
+}
+
 // Enqueue appends one item onto req.Pointer.
 func (p *Partition) Enqueue(ctx context.Context, req queue.EnqueueReq) (EnqueueResp, error) {
 	if p.closedAtomic.Load() {
@@ -1750,7 +1844,7 @@ func (p *Partition) Enqueue(ctx context.Context, req queue.EnqueueReq) (EnqueueR
 		return EnqueueResp{}, err
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	op := makeEnqueueWALOp(req, itemKey, nowMS)
 	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
 	if err != nil {
@@ -1780,7 +1874,7 @@ func (p *Partition) EnqueueBatch(ctx context.Context, reqs []queue.EnqueueReq) (
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	children := make([]WALOp, len(reqs))
 	seen := make(map[queue.ItemKey]struct{}, len(reqs))
 	for i, req := range reqs {
@@ -1917,7 +2011,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		return ClaimBatchResp{}, nil
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	cutoffMS := nowMS
 	if req.LookaheadMS > 0 {
 		cutoffMS = addClampedMS(nowMS, req.LookaheadMS)
@@ -2971,7 +3065,7 @@ func (p *Partition) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) (Conf
 		if cid == "" {
 			cid = cur.ClientID
 		}
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), cid)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), cid)
 		return ConfirmLeaseResp{}, queue.ErrInvalidLease
 	}
 	if !queue.IsLocalVolatileToken(req.Token.Token) {
@@ -2986,11 +3080,11 @@ func (p *Partition) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) (Conf
 		if cid == "" && ok {
 			cid = pe.ClientID
 		}
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), cid)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), cid)
 		return ConfirmLeaseResp{}, queue.ErrInvalidLease
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	ttlMS := req.LeaseTTLMS
 	if ttlMS <= 0 {
 		ttlMS = p.cfg.DefaultLeaseTTLMS
@@ -3122,11 +3216,11 @@ func (p *Partition) ExtendLeaseWithExpiry(ctx context.Context, req ExtendLeaseRe
 		if !p.inProg.Contains(req.ItemKey) && p.tracker.hasItemCancel(req.ItemKey) {
 			return 0, queue.ErrCanceled
 		}
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), req.ClientID)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), req.ClientID)
 		return 0, queue.ErrInvalidLease
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	ttlMS := req.NewLeaseTTLMS
 	if ttlMS <= 0 {
 		ttlMS = p.cfg.DefaultLeaseTTLMS
@@ -3169,11 +3263,11 @@ func (p *Partition) Requeue(ctx context.Context, req RequeueReq) error {
 	}
 	entry, ok := p.inProg.Validate(req.ItemKey, req.Token)
 	if !ok {
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), req.ClientID)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), req.ClientID)
 		return queue.ErrInvalidLease
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	op := WALOp{
 		Kind:                OpRequeue,
 		NowMS:               nowMS,
@@ -3275,11 +3369,11 @@ func (p *Partition) AckLease(ctx context.Context, req AckLeaseReq) error {
 	}
 	entry, ok := p.inProg.Validate(req.ItemKey, req.Token)
 	if !ok {
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), req.ClientID)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), req.ClientID)
 		return queue.ErrInvalidLease
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	op := WALOp{
 		Kind:             OpAckLease,
 		NowMS:            nowMS,
@@ -3321,11 +3415,11 @@ func (p *Partition) CommitLease(ctx context.Context, req CommitLeaseReq) ([]Enqu
 	}
 	entry, ok := p.inProg.Validate(req.Ack.ItemKey, req.Ack.Token)
 	if !ok {
-		p.telemetry.recordStaleTokenReject(p.clock.NowMS(), req.Ack.ClientID)
+		p.telemetry.recordStaleTokenReject(p.ClampedNowMS(), req.Ack.ClientID)
 		return nil, queue.ErrInvalidLease
 	}
 
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	children := make([]WALOp, len(req.Next))
 	seen := make(map[queue.ItemKey]struct{}, len(req.Next))
 	for i, nextReq := range req.Next {
@@ -3386,7 +3480,7 @@ func (p *Partition) CancelItem(ctx context.Context, req queue.CancelItemReq) err
 	}
 	op := WALOp{
 		Kind:    OpCancelItem,
-		NowMS:   p.clock.NowMS(),
+		NowMS:   p.ClampedNowMS(),
 		Pointer: req.Pointer,
 		ItemKey: req.ItemIDHash,
 		GroupID: req.GroupID,
@@ -3410,7 +3504,7 @@ func (p *Partition) CancelGroup(ctx context.Context, req queue.CancelGroupReq) e
 	}
 	op := WALOp{
 		Kind:    OpCancelGroup,
-		NowMS:   p.clock.NowMS(),
+		NowMS:   p.ClampedNowMS(),
 		GroupID: req.GroupID,
 	}
 	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
@@ -3431,7 +3525,7 @@ func (p *Partition) BulkCancel(ctx context.Context, req queue.BulkCancelReq) err
 	}
 	op := WALOp{
 		Kind:    OpBulkCancel,
-		NowMS:   p.clock.NowMS(),
+		NowMS:   p.ClampedNowMS(),
 		ScopeID: req.GroupScope,
 		StartMS: req.StartMS,
 		EndMS:   req.EndMS,
@@ -3454,7 +3548,7 @@ func (p *Partition) ParkBucket(ctx context.Context, req queue.ParkBucketReq) err
 	if queue.IsFinalizePointer(req.Pointer) {
 		return nil
 	}
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	wakeAt := clampParkWakeAtMS(nowMS, req.WakeAtMS, req.TTLMS, p.cfg.MaxParkTTLMS)
 
 	op := WALOp{
@@ -3482,9 +3576,31 @@ func (p *Partition) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error
 	if p.Role() != RolePrimary {
 		return ErrNotPrimary
 	}
+	// O(1) zero-WAL fast path for scoped/targeted wakes when nothing in this
+	// partition (or the targeted pointer) is currently parked. Fencing, epoch,
+	// and primary lease checks already ran in the caller (QueueGroup /
+	// MsgQueueWakeGroup) and any pending deferred-apply WAL records were flushed
+	// before reaching here. Keep unscoped empty WakeGroupReq{} writing a WAL op
+	// so callers/tests that use an empty WakeGroup to advance lastAppliedNowMS
+	// continue to work.
+	if req.Pointer != nil || req.GroupScope != ([16]byte{}) {
+		if p.liveParkedPtrs.Load() == 0 {
+			return nil
+		}
+		if req.Pointer != nil {
+			st := &p.stripes[req.Pointer.StripeIndex()]
+			st.mu.Lock()
+			_, d, ok := st.store.LookupByPointer(*req.Pointer)
+			parked := ok && d.HasFlag(desc.FlagParked)
+			st.mu.Unlock()
+			if !parked {
+				return nil
+			}
+		}
+	}
 	op := WALOp{
 		Kind:    OpWakeGroup,
-		NowMS:   p.clock.NowMS(),
+		NowMS:   p.ClampedNowMS(),
 		ScopeID: req.GroupScope,
 	}
 	if req.Pointer != nil {
@@ -3640,7 +3756,7 @@ func (p *Partition) UnparkExpiredLimitStats(ctx context.Context, nowMS int64, ma
 		return UnparkExpiredResult{}, ErrNotPrimary
 	}
 	if nowMS <= 0 {
-		nowMS = p.clock.NowMS()
+		nowMS = p.ClampedNowMS()
 	}
 	if err := ctx.Err(); err != nil {
 		return UnparkExpiredResult{HasMore: p.HasExpiredParks(nowMS)}, err
@@ -3721,7 +3837,7 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 	if maxItems <= 0 {
 		maxItems = 256
 	}
-	nowMS := p.clock.NowMS()
+	nowMS := p.ClampedNowMS()
 	var resp queue.ScavengeResp
 
 	// 1. Release expired volatile provisional reservations in DRAM (zero WAL).
@@ -3930,7 +4046,7 @@ func (p *Partition) SetScopePriority(ctx context.Context, req queue.SetScopePrio
 	}
 	op := WALOp{
 		Kind:       OpSetScopePriority,
-		NowMS:      p.clock.NowMS(),
+		NowMS:      p.ClampedNowMS(),
 		ScopeLevel: req.Level,
 		ScopeID:    req.ScopeID,
 		Pointer:    req.Pointer,
@@ -3955,7 +4071,7 @@ func (p *Partition) PauseScope(ctx context.Context, req queue.PauseScopeReq) err
 	}
 	op := WALOp{
 		Kind:       OpPauseScope,
-		NowMS:      p.clock.NowMS(),
+		NowMS:      p.ClampedNowMS(),
 		ScopeLevel: req.Level,
 		ScopeID:    req.ScopeID,
 		Version:    req.Version,
@@ -3977,7 +4093,7 @@ func (p *Partition) UnpauseScope(ctx context.Context, req queue.PauseScopeReq) e
 	}
 	op := WALOp{
 		Kind:       OpUnpauseScope,
-		NowMS:      p.clock.NowMS(),
+		NowMS:      p.ClampedNowMS(),
 		ScopeLevel: req.Level,
 		ScopeID:    req.ScopeID,
 		Version:    req.Version,

@@ -2195,12 +2195,13 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			}
 		}
 		st.store = desc.NewStore()
-		st.liveQIDs = make(map[uint64]struct{})
+		p.resetLiveQIDsLocked(st)
 		st.mu.Unlock()
 	}
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
 	p.liveParkedPtrs.Store(0)
+	p.liveQIDsTotal.Store(0)
 	p.parked.Clear()
 	p.earliestParkWakeMS.Store(math.MaxInt64)
 	p.parkedDigest = logicalDigest{}
@@ -2220,12 +2221,13 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 				st := &p.stripes[i]
 				st.mu.Lock()
 				st.store = desc.NewStore()
-				st.liveQIDs = make(map[uint64]struct{})
+				p.resetLiveQIDsLocked(st)
 				st.mu.Unlock()
 			}
 			p.liveHotItems.Store(0)
 			p.liveColdItems.Store(0)
 			p.liveParkedPtrs.Store(0)
+			p.liveQIDsTotal.Store(0)
 			p.parked.Clear()
 			p.earliestParkWakeMS.Store(math.MaxInt64)
 			p.parkedDigest = logicalDigest{}
@@ -2321,7 +2323,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			st.mu.Unlock()
 			return err
 		}
-		st.liveQIDs[cd.qid] = struct{}{}
+		p.addLiveQIDLocked(st, cd.qid)
 		flags := cd.flags &^ desc.FlagParked
 		if p.tracker.isFIFOAt(cd.ptr, msToSec(lastAppliedNowMS)) {
 			flags |= desc.FlagSequential

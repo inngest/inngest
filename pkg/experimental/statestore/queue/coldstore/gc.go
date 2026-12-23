@@ -471,7 +471,11 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		}
 		ratio := float64(m.LiveBytes) / float64(seg.FileSize)
 		compactDataBytes := m.LiveBytes + uint64(m.LiveCount)*(coldlog.RecordHeaderSize+RecordMetaLen)
-		compactFileSize := coldlog.HeaderSize + alignUpU64(compactDataBytes, coldlog.PageSize) + coldlog.FooterSize
+		compactMetaBytes := uint64(0)
+		if seg.MetaIndexLen > 0 {
+			compactMetaBytes = alignUpU64(uint64(seg.MetaIndexLen), coldlog.PageSize)
+		}
+		compactFileSize := coldlog.HeaderSize + alignUpU64(compactDataBytes, coldlog.PageSize) + compactMetaBytes + coldlog.FooterSize
 		var paddingSavings uint64
 		if seg.FileSize > compactFileSize {
 			paddingSavings = seg.FileSize - compactFileSize

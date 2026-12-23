@@ -820,6 +820,12 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Flush pending deferred apply so ReadyHub reflects the newly enqueued due pointers.
+	require.NoError(t, tc.nodes[origPrimary].PersistKVCommitsNow())
+	queueTCPWaitUntil(t, 5*time.Second, "primaryQG applied enqueues before ReadyHub check", func() bool {
+		return !primaryQG.HasPendingApply()
+	})
+
 	// Verify primary ReadyHub is not resyncing and reports due ready pointers.
 	require.False(t, primaryQG.ReadyHub().IsResyncing())
 	require.True(t, primaryQG.ReadyHub().HasDueWork(tc.clk.NowMS(), 0))
@@ -839,14 +845,16 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 		require.NotZero(t, it.Token)
 	}
 
-	for _, it := range claimed {
-		_, cErr := primaryQG.ConfirmLease(tc.ctx, pid1, ep1, queueengine.ConfirmLeaseReq{
-			ItemKey:    it.ItemKey,
-			Token:      it.Token,
+	activeProvToken := claimed[1].Token
+	for i := range claimed {
+		cResp, cErr := primaryQG.ConfirmLease(tc.ctx, pid1, ep1, queueengine.ConfirmLeaseReq{
+			ItemKey:    claimed[i].ItemKey,
+			Token:      claimed[i].Token,
 			LeaseTTLMS: 30_000,
 			ClientID:   "worker-a",
 		})
 		require.NoError(t, cErr)
+		claimed[i].Token = cResp.Token
 	}
 	// Ack item 0; keep item 1 actively leased across primary crash.
 	require.NoError(t, primaryQG.AckLease(tc.ctx, pid1, ep1, queueengine.AckLeaseReq{
@@ -885,7 +893,7 @@ func TestQueueCluster3NodeLifecycleAndFailover(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, got.InProgress, "active lease must survive failover")
 	require.False(t, got.Provisional, "confirmed lease must remain confirmed after failover")
-	require.Equal(t, activeLease.Token, got.LogicalToken)
+	require.Equal(t, activeProvToken, got.LogicalToken)
 
 	require.NoError(t, newPrimaryQG.ExtendLease(tc.ctx, pid1, ep1, queueengine.ExtendLeaseReq{
 		ItemKey:       activeLease.ItemKey,

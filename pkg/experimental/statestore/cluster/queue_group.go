@@ -1113,7 +1113,6 @@ type QueueGroup struct {
 	readCommitWaiter                engine.ReadCommitWaiter
 	beforeApplyHook                 atomic.Pointer[func()]
 	afterApplyHook                  atomic.Pointer[func()]
-	deferredWakeCredits             atomic.Int64
 	beforeGroupSnapPhase0PartHook   atomic.Pointer[func(partID partition.PartitionID)]
 	beforeGroupSnapExportScanHook   atomic.Pointer[func()]
 	beforePartImportFinishHook      atomic.Pointer[func() error]
@@ -1976,7 +1975,7 @@ func (g *QueueGroup) observeColdErr(err error) error {
 	if err == nil || g == nil {
 		return err
 	}
-	if isRecoverableSpacePressureErr(err) {
+	if isRecoverableSpacePressureErr(err) || errors.Is(err, queueengine.ErrColdSegmentMissing) {
 		return err
 	}
 	if errors.Is(err, coldlog.ErrColdHalted) {
@@ -3710,6 +3709,11 @@ func (g *QueueGroup) buildPartitionEnginesWithColdLog(
 		}
 		return err
 	}
+	if g.rt != nil {
+		if t := g.rt.Term(); t > 0 {
+			qv2.SetShardTerm(t)
+		}
+	}
 
 	sweepOrphanQGroupCkptTmps(partFS)
 	ckptLSN, ckptPartSeq, ckptColdDigest, hasCkptMeta, _ := readQGroupCkptMeta(partFS)
@@ -5306,12 +5310,9 @@ func (g *QueueGroup) stageDeferredQueueOps(
 			return 0, queueengine.EnqueueResp{}, err
 		}
 	} else if g.Role() == queueengine.RolePrimary {
-		// Apply is deferred until persist/flush, so ReadySink.OnPointerReady has
-		// not fired yet. Wake a parked ClaimWork / ClaimWorkNode waiter so it can
-		// flush committed WAL entries and claim newly enqueued due items promptly,
-		// and record a credit so the subsequent Apply does not wake a second waiter.
+		// wake a worker so it can flush the committed WAL records.  apply
+		// must also signal readiness because no worker may be waiting yet.
 		if g.readyHub != nil {
-			g.deferredWakeCredits.Add(1)
 			g.readyHub.WakeOne()
 		}
 		part.signalWake()
@@ -5397,6 +5398,15 @@ func (g *QueueGroup) preparePrimaryWriteWithPostCommit(
 	}, nil
 }
 
+// effectiveNowMS returns the wall-clock timestamp clamped monotonically to at
+// least part's highest applied WAL NowMS when available.
+func (g *QueueGroup) effectiveNowMS(part *queueGroupPartition) int64 {
+	if part != nil && part.qv2 != nil {
+		return part.qv2.ClampedNowMS()
+	}
+	return g.clock.NowMS()
+}
+
 // Enqueue appends one item to partID fenced by epoch. When DeferEngineApply is
 // true, it stages and quorum-commits the WAL record without waiting for Apply.
 func (g *QueueGroup) Enqueue(ctx context.Context, partID partition.PartitionID, epoch partition.OwnershipEpoch, req stqueue.EnqueueReq) (queueengine.EnqueueResp, error) {
@@ -5412,7 +5422,7 @@ func (g *QueueGroup) Enqueue(ctx context.Context, partID partition.PartitionID, 
 		if err != nil {
 			return queueengine.EnqueueResp{}, err
 		}
-		nowMS := g.clock.NowMS()
+		nowMS := g.effectiveNowMS(part)
 		op := buildQueueWALEnqueueOp(req, itemKey, nowMS)
 		seq, rejectResp, err := g.stageDeferredQueueOps(ctx, part, epoch, []queueengine.WALOp{op}, []stqueue.EnqueueReq{req}, []stqueue.ItemKey{itemKey})
 		if err != nil {
@@ -5450,7 +5460,7 @@ func (g *QueueGroup) EnqueueBatch(ctx context.Context, partID partition.Partitio
 		}
 	}
 	if !needsPrimaryPath {
-		nowMS := g.clock.NowMS()
+		nowMS := g.effectiveNowMS(part)
 		children := make([]queueengine.WALOp, len(reqs))
 		resps := make([]queueengine.EnqueueResp, len(reqs))
 		keys := make([]stqueue.ItemKey, len(reqs))
@@ -6566,6 +6576,7 @@ func (g *QueueGroup) SetFenced(fenced bool) {
 
 func (g *QueueGroup) Unfence(newTerm uint64) {
 	if err := g.rt.Unfence(newTerm); err == nil {
+		g.setPartitionShardTerm(newTerm)
 		g.SetRole(queueengine.RolePrimary)
 		if g.Role() == queueengine.RolePrimary {
 			_ = g.SyncReadyHub(context.Background())
@@ -6599,7 +6610,24 @@ func (g *QueueGroup) AppendTermBarrier(term uint64) (uint64, error) {
 	return lsn, mapQueueGroupErr(err)
 }
 
-func (g *QueueGroup) SetTerm(term uint64) { g.rt.SetTerm(term) }
+func (g *QueueGroup) SetTerm(term uint64) {
+	g.rt.SetTerm(term)
+	g.setPartitionShardTerm(term)
+}
+
+func (g *QueueGroup) setPartitionShardTerm(term uint64) {
+	if term == 0 {
+		return
+	}
+	g.roleMu.Lock()
+	parts := g.sortedPartitionsSnapshot()
+	for _, p := range parts {
+		if p.qv2 != nil {
+			p.qv2.SetShardTerm(term)
+		}
+	}
+	g.roleMu.Unlock()
+}
 func (g *QueueGroup) Term() uint64        { return g.rt.Term() }
 
 func (g *QueueGroup) DurableLSN() uint64 {
@@ -7470,22 +7498,7 @@ func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err err
 		}
 		g.advanceAppliedGroupLSN(upTo)
 	}
-	if g.rt != nil && !g.HasPendingApply() {
-		g.deferredWakeCredits.Store(0)
-	}
 	return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
-}
-
-func (g *QueueGroup) consumeDeferredWakeCredit() bool {
-	for {
-		cur := g.deferredWakeCredits.Load()
-		if cur <= 0 {
-			return false
-		}
-		if g.deferredWakeCredits.CompareAndSwap(cur, cur-1) {
-			return true
-		}
-	}
 }
 
 // applyParallelQueueWindow executes a contiguous multi-partition window of

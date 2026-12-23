@@ -3264,22 +3264,8 @@ type qGroupAuxWriter struct {
 	w       *coldlog.ImportSegmentWriter
 	partID  partition.PartitionID
 	segID   uint64
-	tailBuf []byte
-}
-
-func (aw *qGroupAuxWriter) recordTailLocked(data []byte) {
-	if len(data) == 0 {
-		return
-	}
-	if len(data) >= coldlog.FooterSize {
-		aw.tailBuf = append(aw.tailBuf[:0], data[len(data)-coldlog.FooterSize:]...)
-		return
-	}
-	aw.tailBuf = append(aw.tailBuf, data...)
-	if len(aw.tailBuf) > coldlog.FooterSize {
-		copy(aw.tailBuf, aw.tailBuf[len(aw.tailBuf)-coldlog.FooterSize:])
-		aw.tailBuf = aw.tailBuf[:coldlog.FooterSize]
-	}
+	wireCRC uint32
+	written int64
 }
 
 type qGroupDeferredColdLogClose struct {
@@ -3287,6 +3273,12 @@ type qGroupDeferredColdLogClose struct {
 	partID     partition.PartitionID
 	removePart bool
 	removeDir  string
+}
+
+type qGroupAuxFinalized struct {
+	fileSize    uint64
+	wireCRC     uint32
+	fullFileCRC uint32
 }
 
 type qGroupSnapState struct {
@@ -3298,7 +3290,7 @@ type qGroupSnapState struct {
 	installing            bool
 	incoming              map[string][]byte
 	finalized             map[string]bool
-	auxFinalized          map[string]bool
+	auxFinalized          map[string]qGroupAuxFinalized
 	auxStores             map[partition.PartitionID]*coldlog.Store
 	auxWriters            map[string]*qGroupAuxWriter
 }
@@ -3347,6 +3339,31 @@ func pinnedColdFiles(partID partition.PartitionID, pinned []uint64, segs []coldl
 		})
 	}
 	return files, nil
+}
+
+// populateColdFileWireCRCs converts each file's Checksum from coldlog's
+// pre-footer FullFileCRC32C ([0, FileSize-FooterSize)) into the full-file
+// Castagnoli CRC32C ([0, FileSize)) required by SnapshotFile.Checksum by
+// folding in the sealed 4 KiB footer page.
+func populateColdFileWireCRCs(cl *coldlog.Store, files []qGroupSnapColdFile) error {
+	for i := range files {
+		cf := &files[i]
+		if cf.FileSize < coldlog.FooterSize {
+			return fmt.Errorf("%w: sealed coldlog segment %d size %d < footer %d",
+				coldlog.ErrCorruptSegment, cf.SegID, cf.FileSize, coldlog.FooterSize)
+		}
+		footerOff := int64(cf.FileSize - coldlog.FooterSize)
+		footer, _, err := cl.ReadSegmentChunk(cf.SegID, footerOff, coldlog.FooterSize)
+		if err != nil {
+			return err
+		}
+		if len(footer) != coldlog.FooterSize {
+			return fmt.Errorf("%w: short footer read for segment %d: got %d want %d",
+				coldlog.ErrCorruptSegment, cf.SegID, len(footer), coldlog.FooterSize)
+		}
+		cf.Checksum = crc32.Update(cf.Checksum, kvSnapCRC32Table, footer)
+	}
+	return nil
 }
 
 func (g *QueueGroup) removePartColdLogDirIfUnused(partID partition.PartitionID) {
@@ -4091,6 +4108,9 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 					if err != nil {
 						return g.observeColdErr(err)
 					}
+					if err := populateColdFileWireCRCs(p.coldLog, coldFiles); err != nil {
+						return g.observeColdErr(err)
+					}
 					for _, cf := range coldFiles {
 						auxSegs[cf.FileName] = qGroupPinnedColdSeg{coldLog: p.coldLog, segID: cf.SegID}
 					}
@@ -4462,16 +4482,18 @@ func (g *QueueGroup) WriteSnapshotChunk(family SnapshotFileFamily, name string, 
 		g.snap.mu.Unlock()
 
 		// Release g.snap.mu during coldlog disk I/O; per-writer mutex serializes
-		// chunk writes on the same segment. Record only newly appended tail bytes
-		// when Offset strictly advances so retried/overlapping chunks never
-		// corrupt tailBuf.
+		// chunk writes on the same segment. Fold only newly appended contiguous
+		// bytes when Offset strictly advances so retried/overlapping chunks
+		// never double-count into wireCRC.
 		aw.mu.Lock()
 		prevOff := aw.w.Offset()
 		werr := aw.w.WriteChunk(off, data)
 		if werr == nil && aw.w.Offset() > prevOff {
 			skip := prevOff - off
 			if skip >= 0 && skip < int64(len(data)) {
-				aw.recordTailLocked(data[skip:])
+				fresh := data[skip:]
+				aw.wireCRC = crc32.Update(aw.wireCRC, kvSnapCRC32Table, fresh)
+				aw.written += int64(len(fresh))
 			}
 		}
 		aw.mu.Unlock()
@@ -4504,7 +4526,7 @@ func (g *QueueGroup) FinalizeSnapshotFile(family SnapshotFileFamily, name string
 			g.snap.incoming[name] = data
 		}
 		gotCRC := crc32.Checksum(data, kvSnapCRC32Table)
-		if gotCRC != expectedChecksum {
+		if (len(data) > 0 && expectedChecksum == 0) || gotCRC != expectedChecksum {
 			delete(g.snap.incoming, name)
 			delete(g.snap.finalized, name)
 			return fmt.Errorf("%w: queuegroup snapshot %q checksum mismatch (got 0x%08x, want 0x%08x)",
@@ -4529,38 +4551,40 @@ func (g *QueueGroup) FinalizeSnapshotFile(family SnapshotFileFamily, name string
 		g.snap.mu.Unlock()
 
 		// Perform Finalize off g.snap.mu so disk fsync/CRC verification never
-		// blocks concurrent snapshot operations. Check footer FullFileCRC32C
-		// before Finalize commits the segment into coldlog so a checksum
-		// mismatch aborts the temp file cleanly and remains immediately retryable.
+		// blocks concurrent snapshot operations. Verify the full-file wire
+		// Castagnoli CRC32C before Finalize commits the segment into coldlog so
+		// any bit-flip or zero-checksum error aborts the temp file cleanly.
 		aw.mu.Lock()
-		if len(aw.tailBuf) == coldlog.FooterSize {
-			footerCRC := binary.LittleEndian.Uint32(aw.tailBuf[48:52])
-			if footerCRC != expectedChecksum {
-				_ = aw.w.Abort()
-				aw.mu.Unlock()
-				g.snap.mu.Lock()
-				delete(g.snap.auxFinalized, name)
-				g.snap.mu.Unlock()
-				return fmt.Errorf("%w: queuegroup aux %q checksum mismatch (got 0x%08x, want 0x%08x)",
-					ErrInvalidMessage, name, footerCRC, expectedChecksum)
-			}
-		}
-		info, err := aw.w.Finalize()
-		aw.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if info.FullFileCRC32C != expectedChecksum {
+		gotWireCRC := aw.wireCRC
+		written := aw.written
+		if (written > 0 && expectedChecksum == 0) || gotWireCRC != expectedChecksum {
+			_ = aw.w.Abort()
+			aw.mu.Unlock()
 			g.snap.mu.Lock()
 			delete(g.snap.auxFinalized, name)
 			g.snap.mu.Unlock()
 			return fmt.Errorf("%w: queuegroup aux %q checksum mismatch (got 0x%08x, want 0x%08x)",
-				ErrInvalidMessage, name, info.FullFileCRC32C, expectedChecksum)
+				ErrInvalidMessage, name, gotWireCRC, expectedChecksum)
+		}
+		info, err := aw.w.Finalize()
+		aw.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, coldlog.ErrCorruptSegment) {
+				g.snap.mu.Lock()
+				delete(g.snap.auxFinalized, name)
+				g.snap.mu.Unlock()
+				return fmt.Errorf("%w: queuegroup aux %q checksum mismatch: %w", ErrInvalidMessage, name, err)
+			}
+			return err
 		}
 
 		g.snap.mu.Lock()
 		if g.snap.installing {
-			g.snap.auxFinalized[name] = true
+			g.snap.auxFinalized[name] = qGroupAuxFinalized{
+				fileSize:    info.FileSize,
+				wireCRC:     gotWireCRC,
+				fullFileCRC: info.FullFileCRC32C,
+			}
 		}
 		g.snap.mu.Unlock()
 		return nil
@@ -4650,7 +4674,7 @@ func (g *QueueGroup) prepareInstallStaging() {
 	g.snap.installing = true
 	g.snap.incoming = make(map[string][]byte)
 	g.snap.finalized = make(map[string]bool)
-	g.snap.auxFinalized = make(map[string]bool)
+	g.snap.auxFinalized = make(map[string]qGroupAuxFinalized)
 	g.snap.auxStores = make(map[partition.PartitionID]*coldlog.Store)
 	g.snap.auxWriters = make(map[string]*qGroupAuxWriter)
 	g.snap.mu.Unlock()
@@ -4693,8 +4717,9 @@ func (g *QueueGroup) closeAuxInstallLocked() []partition.PartitionID {
 }
 
 type openedQueueGroupSnapshot struct {
-	manifest qGroupSnapManifest
-	blobs    map[string][]byte
+	manifest        qGroupSnapManifest
+	blobs           map[string][]byte
+	auxFullFileCRCs map[string]uint32
 }
 
 func (g *QueueGroup) openStagedGroupSnapshot() (*openedQueueGroupSnapshot, error) {
@@ -4711,6 +4736,8 @@ func (g *QueueGroup) openStagedGroupSnapshot() (*openedQueueGroupSnapshot, error
 		return nil, err
 	}
 	blobs := make(map[string][]byte, len(manifest.Parts)*2)
+	auxFullFileCRCs := make(map[string]uint32, len(g.snap.auxFinalized))
+	expectedAuxCount := 0
 	for _, pr := range manifest.Parts {
 		if !g.snap.finalized[pr.KVFileName] {
 			return nil, fmt.Errorf("cluster: queuegroup snapshot missing finalized %q", pr.KVFileName)
@@ -4719,14 +4746,29 @@ func (g *QueueGroup) openStagedGroupSnapshot() (*openedQueueGroupSnapshot, error
 			return nil, fmt.Errorf("cluster: queuegroup snapshot missing finalized %q", pr.CkptFileName)
 		}
 		for _, cf := range pr.ColdFiles {
-			if !g.snap.auxFinalized[cf.FileName] {
+			gotAux, ok := g.snap.auxFinalized[cf.FileName]
+			if !ok {
 				return nil, fmt.Errorf("cluster: queuegroup snapshot missing finalized aux %q", cf.FileName)
 			}
+			if gotAux.wireCRC != cf.Checksum || gotAux.fileSize != cf.FileSize {
+				return nil, fmt.Errorf("cluster: queuegroup snapshot cut mismatch for aux %q (got crc=0x%08x size=%d, manifest crc=0x%08x size=%d)",
+					cf.FileName, gotAux.wireCRC, gotAux.fileSize, cf.Checksum, cf.FileSize)
+			}
+			auxFullFileCRCs[cf.FileName] = gotAux.fullFileCRC
+			expectedAuxCount++
 		}
 		blobs[pr.KVFileName] = bytes.Clone(g.snap.incoming[pr.KVFileName])
 		blobs[pr.CkptFileName] = bytes.Clone(g.snap.incoming[pr.CkptFileName])
 	}
-	return &openedQueueGroupSnapshot{manifest: manifest, blobs: blobs}, nil
+	if len(g.snap.auxFinalized) != expectedAuxCount {
+		return nil, fmt.Errorf("cluster: queuegroup snapshot cut mismatch: staged %d aux files, manifest expects %d",
+			len(g.snap.auxFinalized), expectedAuxCount)
+	}
+	return &openedQueueGroupSnapshot{
+		manifest:        manifest,
+		blobs:           blobs,
+		auxFullFileCRCs: auxFullFileCRCs,
+	}, nil
 }
 
 func (g *QueueGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN uint64, opened *openedQueueGroupSnapshot) (uint64, error) {
@@ -4819,7 +4861,7 @@ func (g *QueueGroup) commitGroupSnapshotInstall(ctx context.Context, expectedLSN
 			segMetas[i] = qPartSnapSegMeta{
 				SegmentID:      cf.SegID,
 				FileSize:       cf.FileSize,
-				FullFileCRC32C: cf.Checksum,
+				FullFileCRC32C: opened.auxFullFileCRCs[cf.FileName],
 			}
 		}
 		clDigest := computeColdLogManifestDigest(segMetas)
@@ -5036,6 +5078,8 @@ func (g *QueueGroup) removeMemGroupSnap() error {
 	if g.metaFS == nil {
 		return nil
 	}
+	g.memSnapMu.Lock()
+	defer g.memSnapMu.Unlock()
 	for _, name := range []string{qGroupMemSnapName, qGroupMemSnapTmpName} {
 		if err := g.metaFS.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

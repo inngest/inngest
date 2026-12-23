@@ -404,7 +404,8 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, extExp, confExp)
 
-	// 6. Requeue: cross-shard NewPointer rejected with ErrInvalidArg; same-shard succeeds.
+	// 6. Requeue: NewPointer (both cross-shard and same-shard) rejected with
+	// ErrInvalidArg; in-place Requeue on ptr0 succeeds.
 	crossErr := c.QueueRequeue(ctx, stqueue.RequeueReq{
 		ItemIDHash: claimed.ItemIDHash,
 		LeaseToken: claimed.LeaseToken,
@@ -414,13 +415,21 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	})
 	require.ErrorIs(t, crossErr, stqueue.ErrInvalidArg)
 
+	sameShardNewPtrErr := c.QueueRequeue(ctx, stqueue.RequeueReq{
+		ItemIDHash: claimed.ItemIDHash,
+		LeaseToken: claimed.LeaseToken,
+		NewAtMS:    nowMS,
+		NewPointer: &ptr0Alt,
+		ClientID:   "tcp-worker-1",
+	})
+	require.ErrorIs(t, sameShardNewPtrErr, stqueue.ErrInvalidArg)
+
 	newFlags := uint16(9)
 	newAttempt := uint32(2)
 	err = c.QueueRequeue(ctx, stqueue.RequeueReq{
 		ItemIDHash:     claimed.ItemIDHash,
 		LeaseToken:     claimed.LeaseToken,
 		NewAtMS:        tc.clk.NowMS() - 50,
-		NewPointer:     &ptr0Alt,
 		Flags:          &newFlags,
 		Attempt:        &newAttempt,
 		Payload:        []byte("requeued-small-payload"),
@@ -429,9 +438,9 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Re-claim from ptr0Alt and verify updated fields.
+	// Re-claim from ptr0 and verify updated fields.
 	reclaimResp, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
-		Pointer:    ptr0Alt,
+		Pointer:    ptr0,
 		MaxItems:   4,
 		LeaseTTLMS: 15_000,
 		OwnerID:    ownerID,
@@ -445,9 +454,9 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	require.Equal(t, uint32(2), reclaimed.Attempt)
 	require.Equal(t, shardIDs[0], stqueue.ShardIDFromLeaseToken(reclaimed.LeaseToken))
 
-	// 7. UnclaimAndPark returns item and parks ptr0Alt.
+	// 7. UnclaimAndPark returns item and parks ptr0.
 	err = c.QueueUnclaimAndPark(ctx, stqueue.UnclaimAndParkReq{
-		Pointer: ptr0Alt,
+		Pointer: ptr0,
 		Items: []stqueue.AckLeaseReq{
 			{
 				ItemIDHash: reclaimed.ItemIDHash,
@@ -461,7 +470,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 	require.NoError(t, err)
 
 	parkedResp, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
-		Pointer:    ptr0Alt,
+		Pointer:    ptr0,
 		MaxItems:   4,
 		LeaseTTLMS: 15_000,
 		OwnerID:    ownerID,
@@ -474,9 +483,9 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 
 	// Wait until park expires, then reclaim and AckLease (with idempotency TTL).
 	var finalClaim stqueue.ClaimedItem
-	queueTCPWaitUntil(t, 5*time.Second, "ptr0Alt unparked and reclaimable", func() bool {
+	queueTCPWaitUntil(t, 5*time.Second, "ptr0 unparked and reclaimable", func() bool {
 		resp, cErr := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
-			Pointer:    ptr0Alt,
+			Pointer:    ptr0,
 			MaxItems:   4,
 			LeaseTTLMS: 15_000,
 			OwnerID:    ownerID,
@@ -507,7 +516,7 @@ func TestQueueTCPCoreOpsAndFailover(t *testing.T) {
 
 	// Re-enqueuing the same item ID within IdempotencyTTLMS returns ErrIdempotentDuplicate.
 	_, idemErr := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
-		Pointer: ptr0Alt,
+		Pointer: ptr0,
 		ItemID:  []byte("tcp-job-1"),
 		GroupID: origGroupID,
 		AtMS:    tc.clk.NowMS(),

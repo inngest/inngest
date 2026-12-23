@@ -102,11 +102,7 @@ func (s queueGroupReadySink) OnPointerReady(ptr stqueue.PointerKey, minAtMS int6
 		Count:    count,
 		Priority: prio,
 	}
-	if s.group.consumeDeferredWakeCredit() {
-		s.hub.OnReadyEventQuiet(ev)
-	} else {
-		s.hub.OnReadyEvent(ev)
-	}
+	s.hub.OnReadyEvent(ev)
 	s.part.signalWake()
 }
 
@@ -339,11 +335,7 @@ func (s queueGroupReadySink) OnPointerEvent(ev stqueue.ReadyEvent) {
 	}
 	s.group.notePointerPartition(ev.Pointer, s.part.partID)
 	s.group.readyNotifyGen.Add(1)
-	if !ev.AwaitingConfirm && s.group.consumeDeferredWakeCredit() {
-		s.hub.OnReadyEventQuiet(ev)
-	} else {
-		s.hub.OnReadyEvent(ev)
-	}
+	s.hub.OnReadyEvent(ev)
 	if !ev.AwaitingConfirm {
 		s.part.signalWake()
 	}
@@ -2440,6 +2432,10 @@ func (g *QueueGroup) claimWorkLoop(
 		cutoffMS := claimWorkCutoffMS(nowMS, req.LookaheadMS)
 		iterNotifyGen := g.readyNotifyGen.Load()
 		extGen := g.readyHub.ExternalGen()
+		var scanLSN uint64
+		if !noPark && !targetPartID.Valid() && g.deferEngineApply {
+			scanLSN = g.rt.CommittedLSN()
+		}
 
 		ptr, prio, nextWakeMS, snapVer, ok := g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
 		if !ok && !targetPartID.Valid() && g.deferEngineApply && g.rt.AppliedLSN() < g.rt.CommittedLSN() {
@@ -2723,6 +2719,12 @@ func (g *QueueGroup) claimWorkLoop(
 			werr = waitClockWithAbortAndWake(ctx, clk, abortCh, partWakeCh, sleepDur)
 		} else if !filter.IsZero() {
 			werr = g.readyHub.WaitForReadyForScope(ctx, filter, abortCh, nowMS, req.LookaheadMS, nextWakeMS, rem)
+		} else if !targetPartID.Valid() && g.deferEngineApply {
+			// a group waiter has no partition wake channel.  check the WAL
+			// under the hub lock so a commit during the scan cannot miss it.
+			werr = g.readyHub.WaitForReadyWithAbortAtGenCheck(ctx, abortCh, nowMS, req.LookaheadMS, nextWakeMS, rem, extGen, func() bool {
+				return g.rt.CommittedLSN() != scanLSN
+			})
 		} else {
 			werr = g.readyHub.WaitForReadyWithAbortAtGen(ctx, abortCh, nowMS, req.LookaheadMS, nextWakeMS, rem, extGen)
 		}
@@ -3904,7 +3906,7 @@ func (g *QueueGroup) RequeueLogicalWire(
 	defer part.endWrite()
 
 	if req.NewPointer != nil {
-		return stqueue.ScopePath{}, fmt.Errorf("cluster: queue v2 requeue does not support NewPointer: %w", stqueue.ErrInvalidArg)
+		return stqueue.ScopePath{}, fmt.Errorf("cluster: queue requeue does not support NewPointer: %w", stqueue.ErrInvalidArg)
 	}
 	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, req.ItemIDHash, rawTok, logicalTok)
 	if err != nil {

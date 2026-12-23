@@ -6,6 +6,7 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,9 +47,9 @@ func TestQueueWakeGroup_FastPathFencingAndLeaseRecheck(t *testing.T) {
 	require.NoError(t, c.QueueWakeGroup(ctx, stqueue.WakeGroupReq{GroupScope: g0, Pointer: &ptr0}))
 	require.Equal(t, lsnBefore, primaryQG.AppliedLSN(), "idle WakeGroup on healthy primary must write 0 WAL records")
 
-	// 2. Direct QueueGroup.WakeGroup on follower must fail with ErrFenced
+	// 2. Direct QueueGroup.WakeGroup on follower must fail with ErrNotPrimary
 	// (via runtime write gate), never silently return nil.
-	require.ErrorIs(t, followerQG.WakeGroup(ctx, pid0, ep0, stqueue.WakeGroupReq{GroupScope: g0}), stqueue.ErrFenced)
+	require.ErrorIs(t, followerQG.WakeGroup(ctx, pid0, ep0, stqueue.WakeGroupReq{GroupScope: g0}), queueengine.ErrNotPrimary)
 
 	// 3. Direct MsgQueueWakeGroup RPC to follower must reject with *NotPrimaryError.
 	rawReq, err := EncodeQueueWakeGroupReq(QueueWakeGroupReq{

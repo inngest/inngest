@@ -17,6 +17,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -48,10 +50,12 @@ type LocalBackend struct {
 	coldIOPool  *sys.IOPool
 	coldFDCache *coldlog.SharedFDCache
 
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
-	closed   atomic.Bool
+	stopOnce   sync.Once
+	stopCh     chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	wg         sync.WaitGroup
+	closed     atomic.Bool
 }
 
 // LocalOptions sets up the clock, scheduler, and storage for OpenLocal.
@@ -101,16 +105,20 @@ func OpenLocal(ctx context.Context, dir string, o LocalOptions) (*LocalBackend, 
 		RotationDispatchInterval: o.ReadyHubRotationDispatchInterval,
 	})
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	lb := &LocalBackend{
-		clk:     o.Clock,
-		opts:    o,
-		shardID: shardID,
-		hub:     hub,
-		stopCh:  make(chan struct{}),
+		clk:        o.Clock,
+		opts:       o,
+		shardID:    shardID,
+		hub:        hub,
+		stopCh:     make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 	}
 
 	opened := false
 	cleanup := func() {
+		stopCancel()
 		hub.ClearPriorityResolvers()
 		hub.Close()
 		if lb.group != nil {
@@ -317,10 +325,10 @@ func (b *LocalBackend) maintenanceLoop() {
 				return
 			}
 			nowMS := b.clk.NowMS()
-			_, _ = b.group.Scavenge(context.Background(), localPartID, localEpoch, stqueue.ScavengeReq{MaxItems: 128})
-			_, _ = b.group.PromoteDueColdPointers(context.Background(), nowMS)
-			_, _ = b.group.FlushColdPendingSSTIfNeeded(context.Background())
-			_, _ = b.group.RunColdGC(context.Background(), cluster.DefaultQueueColdLogSealIdleAge)
+			_, _ = b.group.Scavenge(b.stopCtx, localPartID, localEpoch, stqueue.ScavengeReq{MaxItems: 128})
+			_, _ = b.group.PromoteDueColdPointers(b.stopCtx, nowMS)
+			_, _ = b.group.FlushColdPendingSSTIfNeeded(b.stopCtx)
+			_, _ = b.group.RunColdGC(b.stopCtx, cluster.DefaultQueueColdLogSealIdleAge)
 			b.hub.ReleaseExpiredDeferrals(nowMS)
 			b.group.PruneClaimReplays(nowMS)
 		}
@@ -531,6 +539,35 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 		ctx = context.Background()
 	}
 
+	leaseTTLMS := b.defaultLeaseTTLMS(req.Provisional, req.LeaseTTLMS)
+	// Fast non-blocking try under the caller's ctx before arming a short
+	// long-poll deadline so claiming already-due work cannot abort an in-flight
+	// WAL commit with ErrMutationOutcomeUnknown under slow/invariant builds.
+	if req.Timeout > 0 {
+		fastResp, fastErr := b.group.ClaimWork(ctx, localPartID, localEpoch, stqueue.ClaimWorkReq{
+			OwnerID:     req.OwnerID,
+			Seq:         req.Seq,
+			ClientID:    req.ClientID,
+			MaxItems:    req.MaxItems,
+			LeaseTTLMS:  leaseTTLMS,
+			Provisional: req.Provisional,
+			LookaheadMS: req.LookaheadMS,
+			MaxWait:     0,
+			ShardID:     b.shardID,
+		})
+		if fastErr != nil {
+			return ClaimWorkResp{}, fastErr
+		}
+		if len(fastResp.Items) > 0 {
+			return ClaimWorkResp{
+				Pointer:        fastResp.Pointer,
+				Items:          fastResp.Items,
+				RemainingCount: fastResp.RemainingCount,
+				NextAtMS:       fastResp.NextAtMS,
+			}, nil
+		}
+	}
+
 	// Use a wall-clock timeout context so ClaimWork returns even when a test
 	// pauses a simulated clock.
 	callCtx := ctx
@@ -545,14 +582,17 @@ func (b *LocalBackend) ClaimWork(ctx context.Context, req ClaimWorkReq) (ClaimWo
 		Seq:         req.Seq,
 		ClientID:    req.ClientID,
 		MaxItems:    req.MaxItems,
-		LeaseTTLMS:  b.defaultLeaseTTLMS(req.Provisional, req.LeaseTTLMS),
+		LeaseTTLMS:  leaseTTLMS,
 		Provisional: req.Provisional,
 		LookaheadMS: req.LookaheadMS,
 		MaxWait:     req.Timeout,
 		ShardID:     b.shardID,
 	})
 	if err != nil {
-		if req.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if req.Timeout > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil &&
+			!errors.Is(err, stqueue.ErrMutationOutcomeUnknown) &&
+			!errors.Is(err, engine.ErrMutationOutcomeUnknown) &&
+			!errors.Is(err, shard.ErrMutationOutcomeUnknown) {
 			return ClaimWorkResp{}, nil
 		}
 		return ClaimWorkResp{}, err
@@ -823,6 +863,9 @@ func (b *LocalBackend) Close() error {
 		return nil
 	}
 	b.stopOnce.Do(func() {
+		if b.stopCancel != nil {
+			b.stopCancel()
+		}
 		close(b.stopCh)
 	})
 	if b.hub != nil {

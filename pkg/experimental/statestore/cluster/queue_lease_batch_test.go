@@ -583,7 +583,7 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 	require.True(t, blocked.Parked)
 	require.Empty(t, blocked.Items)
 
-	// Misrouted Park.Pointer.Scope.L4 (ptr1 sent to sid0) must return WrongShardError.
+	// Misrouted Park.Pointer.Scope.L4 (ptr1 sent to sid0) must return PartitionMovedError pointing to sid1.
 	rawWrong, err := EncodeQueueConfirmLeaseBatchReq(QueueConfirmLeaseBatchReq{
 		Header: ClientHeader{ShardID: sid0, TableVersion: tbl.Version},
 		Req: stqueue.ConfirmLeaseBatchReq{
@@ -595,8 +595,7 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 	require.NoError(t, err)
 	wireResp, err := DecodeQueueConfirmLeaseBatchResp(respBytes)
 	require.NoError(t, err)
-	var wsErr *WrongShardError
-	require.ErrorAs(t, DecodeWireError(wireResp.Err), &wsErr)
-	require.Equal(t, sid0, wsErr.ShardID)
-	require.Equal(t, sid1, wsErr.ExpectedShardID)
+	var pmErr *PartitionMovedError
+	require.ErrorAs(t, DecodeWireError(wireResp.Err), &pmErr)
+	require.Equal(t, sid1, pmErr.OwnerGroupID)
 }
