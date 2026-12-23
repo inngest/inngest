@@ -175,7 +175,11 @@ function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false)
 // How far each level of nesting moves a row in.
 const indent = 27;
 
-const nameWidth = (column = 150, depth: number) => Math.max(column - depth * indent, 69);
+// Wide enough for most names at any depth, so that a live thread's summaries
+// do not shift over when its first nested call arrives.
+const leastColumn = 175;
+
+const nameWidth = (column = leastColumn, depth: number) => Math.max(column - depth * indent, 69);
 
 const callName = (call: ThreadToolCall) =>
   call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
@@ -183,7 +187,7 @@ const callName = (call: ThreadToolCall) =>
 // Where every summary starts: past the longest name there is, at whatever depth,
 // so none is cut off to keep the column.
 function nameColumn(thread: Thread): number {
-  let column = 150;
+  let column = leastColumn;
   const visit = (run: ThreadRun, depth: number) => {
     for (const turn of turnsOf(run)) {
       for (const step of stepsOf(turn.toolCalls)) {
