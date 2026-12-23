@@ -178,8 +178,9 @@ function createController(onChrome: (chrome: Chrome) => void) {
         els.band.style.width = `${Math.min(to as number, width) - left}px`;
       }
     }
+    // An end that sits on the edge is still on screen, however the sums round.
     const inside = (x?: number) =>
-      !off && x !== undefined && x >= 0 && x <= width ? x : undefined;
+      !off && x !== undefined && x >= -0.5 && x <= width + 0.5 ? x : undefined;
     const a = inside(from);
     const b = inside(to);
     show(edgeA, a);

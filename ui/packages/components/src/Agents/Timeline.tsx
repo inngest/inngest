@@ -165,19 +165,19 @@ function Path({ crumbs }: { crumbs: Crumb[] }) {
           {i > 0 && (
             <AgentIcon name="right" className="h-3 w-3 text-[rgb(var(--color-border-muted))]" />
           )}
-          {crumb.go ? (
-            <button
-              type="button"
-              onClick={crumb.go}
-              className={cn(item, focusRing, 'hover:text-basis')}
-            >
-              {crumb.content}
-            </button>
-          ) : (
-            <span aria-current="true" className={cn(item, 'text-basis')}>
-              {crumb.content}
-            </span>
-          )}
+          {/* Always a button, so that the keyboard keeps its place when one becomes current. */}
+          <button
+            type="button"
+            aria-current={crumb.go ? undefined : 'true'}
+            onClick={crumb.go}
+            className={cn(
+              item,
+              focusRing,
+              crumb.go ? 'hover:text-basis' : 'text-basis cursor-default'
+            )}
+          >
+            {crumb.content}
+          </button>
         </Fragment>
       ))}
     </nav>
@@ -241,7 +241,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
         go: () => controller.zoomBlock(parent.id),
       });
     }
-    crumbs.push({ id: 'current', content: blockCrumb(trail.block) });
+    crumbs.push({ id: trail.block.id, content: blockCrumb(trail.block) });
   } else if (run) crumbs.push({ id: run.id, content: runCrumb(run) });
   else if (band && view.mode === 'range') {
     crumbs.push({ id: 'range', content: `${timeLabel(band[0])} to ${timeLabel(band[1])}` });
