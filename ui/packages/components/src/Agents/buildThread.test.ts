@@ -1,23 +1,22 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  advancePlayhead,
   axisTicks,
   buildThread,
   crumbsFor,
   cubicBezier,
+  easeCorrection,
   fitLabel,
-  layoutTimeline,
   measureTimeline,
   panBy,
-  placeAt,
   placesOf,
   planTimeline,
+  playheadDelay,
   runMoments,
   tickStep,
-  timeAt,
   timeLabel,
   zoomTo,
-  type Scale,
 } from './buildThread';
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
 
@@ -110,7 +109,7 @@ describe('buildThread', () => {
   });
 });
 
-describe('layoutTimeline', () => {
+describe('planTimeline', () => {
   const turns = (count: number, gapMs: number) =>
     buildThread(
       'root',
@@ -121,42 +120,82 @@ describe('layoutTimeline', () => {
     );
 
   it('gives waits no room at all', () => {
-    const { blocks, workMs } = layoutTimeline(turns(2, 3_600_000));
-    const [first, second] = blocks.filter((block) => block.kind === 'model');
-    expect(workMs).toBe(200);
-    expect(first).toMatchObject({ left: 0, width: 0.5 });
-    expect(second).toMatchObject({ left: 0.5, width: 0.5 });
-  });
-
-  it('keeps every block on the axis and in order however many waits there are', () => {
-    const { blocks } = layoutTimeline(turns(500, 60_000));
-    const models = blocks.filter((block) => block.kind === 'model');
-    expect(models).toHaveLength(500);
-    models.forEach((block, i) => {
-      expect(block.width).toBeGreaterThan(0);
-      expect(block.left).toBeGreaterThanOrEqual(models[i - 1]?.left ?? 0);
-      expect(block.left + block.width).toBeLessThanOrEqual(1.01);
-    });
+    const plan = planTimeline(turns(2, 3_600_000));
+    expect(measureTimeline(plan, base + 8_000_000).total).toBe(200);
   });
 
   it('is empty for a thread with no steps', () => {
-    const thread = buildThread('root', [run(deskRun, 'desk', 0, 10)], []);
-    expect(layoutTimeline(thread)).toEqual({ blocks: [], rows: 0, workMs: 0 });
+    const plan = planTimeline(buildThread('root', [run(deskRun, 'desk', 0, 10)], []));
+    expect(plan).toMatchObject({ blocks: [], rows: 0 });
   });
 
-  it('grows a running thread with the clock, on the same rows', () => {
+  it('draws no bar for a model call, and tools directly under their agent', () => {
+    const thread = buildThread(
+      'root',
+      [run(deskRun, 'desk', 0, 1000)],
+      [
+        step(deskRun, 'agent:model:1', 0, 500, { toolCalls: [{ name: 'search' }] }),
+        step(deskRun, 'agent:1.0:search', 500, 900),
+      ]
+    );
+    const { blocks, rows } = planTimeline(thread);
+    expect(blocks.map((b) => [b.label, b.depth])).toEqual([
+      ['desk', 0],
+      ['search', 1],
+    ]);
+    expect(rows).toBe(2);
+  });
+
+  it('puts a started agent under its parent, and adds rows only for overlaps', () => {
+    const child = (id: string, n: number, from: number, to: number) => [
+      run(id, 'analyst', from, to, { thread_key: `app/analyst:${deskRun}.${n}.tag.app%2Fdesk` }),
+    ];
+    const depths = (second: number) => {
+      const thread = buildThread(
+        'root',
+        [
+          run(deskRun, 'desk', 0, 1000),
+          ...child('01AAAAAAAAAAAAAAAAAAAAAAB1', 0, 100, 400),
+          ...child('01AAAAAAAAAAAAAAAAAAAAAAB2', 1, second, second + 300),
+        ],
+        [
+          step(deskRun, 'agent:model:1', 0, 1000),
+          step('01AAAAAAAAAAAAAAAAAAAAAAB1', 'agent:model:1', 100, 400),
+          step('01AAAAAAAAAAAAAAAAAAAAAAB2', 'agent:model:1', second, second + 300),
+        ]
+      );
+      return planTimeline(thread).blocks.map((b) => b.depth);
+    };
+    expect(depths(500)).toEqual([0, 1, 1]);
+    expect(depths(200)).toEqual([0, 1, 2]);
+  });
+
+  it('counts a running thread up to the moment asked for, whatever is known after', () => {
+    const open = { status: 'Running', ended_at: null };
+    const plan = planTimeline(
+      buildThread(
+        'root',
+        [run(deskRun, 'desk', 0, 0, open)],
+        [step(deskRun, 'agent:model:1', 0, 1000)]
+      )
+    );
+    expect(measureTimeline(plan, base + 500).total).toBe(500);
+    expect(measureTimeline(plan, base + 5000).total).toBe(5000);
+    expect(plan.blocks).toMatchObject([{ label: 'desk', to: plan.times.length }]);
+  });
+
+  it('grows a tool the model has asked for before its step is recorded', () => {
     const thread = buildThread(
       'root',
       [run(deskRun, 'desk', 0, 0, { status: 'Running', ended_at: null })],
-      [step(deskRun, 'agent:model:1', 0, 1000)]
+      [step(deskRun, 'agent:model:1', 0, 1000, { toolCalls: [{ name: 'draft' }] })],
+      base + 1200
     );
-    const early = layoutTimeline(thread, base + 2000);
-    const later = layoutTimeline(thread, base + 5000);
-    expect(early.workMs).toBe(2000);
-    expect(later.workMs).toBe(5000);
-    const tail = (t: typeof early) => t.blocks.find((block) => block.label === 'Working');
-    expect(tail(early)).toMatchObject({ left: 0.5, width: 0.5 });
-    expect(tail(later)).toMatchObject({ left: 0.2, width: 0.8, depth: tail(early)?.depth });
+    const plan = planTimeline(thread);
+    const tool = plan.blocks.find((b) => b.kind === 'tool');
+    expect(tool).toMatchObject({ label: 'draft', tone: 'running', to: plan.times.length });
+    const { work } = measureTimeline(plan, base + 9000);
+    expect((work[tool?.to ?? 0] ?? 0) - (work[tool?.from ?? 0] ?? 0)).toBe(8000);
   });
 
   it('shows a run that has not started as starting, without counting its wait', () => {
@@ -167,26 +206,21 @@ describe('layoutTimeline', () => {
       [step(deskRun, 'agent:model:1', 0, 1000)],
       base + 61_000
     );
-    const { blocks, workMs } = layoutTimeline(thread, base + 61_000);
-    expect(workMs).toBe(1000);
+    const plan = planTimeline(thread);
+    expect(measureTimeline(plan, base + 61_000).total).toBe(1000);
     expect(thread.runMs).toBe(1000);
-    const starting = blocks.filter((block) => block.starting);
-    expect(starting.map((block) => block.label)).toEqual(['desk', 'Starting...']);
-    for (const block of starting) {
-      expect(block.durationMs).toBe(0);
-      expect(block.left + block.width).toBeCloseTo(1);
-    }
+    expect(plan.blocks.filter((b) => b.starting).map((b) => b.label)).toEqual(['desk (starting)']);
   });
 
   it('keeps blocks that share a row from overlapping', () => {
-    const { blocks } = layoutTimeline(turns(50, 10));
+    const { blocks } = planTimeline(turns(50, 10));
     const rows = new Map<number, Array<[number, number]>>();
-    for (const { depth, left, width } of blocks)
-      rows.set(depth, [...(rows.get(depth) ?? []), [left, left + width]]);
+    for (const { depth, from, to } of blocks)
+      rows.set(depth, [...(rows.get(depth) ?? []), [from, to]]);
     for (const row of rows.values()) {
       row.sort((a, b) => a[0] - b[0]);
-      row.forEach(([left], i) => {
-        if (i > 0) expect(left).toBeGreaterThanOrEqual((row[i - 1]?.[1] ?? 0) - 0.005);
+      row.forEach(([from], i) => {
+        if (i > 0) expect(from).toBeGreaterThanOrEqual(row[i - 1]?.[1] ?? 0);
       });
     }
   });
@@ -201,42 +235,26 @@ describe('layoutTimeline', () => {
 });
 
 describe('timeline view', () => {
-  // Two moments of work; the second is widened to four times its share of time.
-  const scale: Scale = {
-    offsets: Float64Array.from([0, 0.6, 1]),
-    work: Float64Array.from([0, 90_000, 100_000]),
-  };
-
-  it('maps between places and work time both ways', () => {
-    expect(placeAt(scale, 45_000)).toBeCloseTo(0.3);
-    expect(placeAt(scale, 95_000)).toBeCloseTo(0.8);
-    expect(timeAt(scale, 0.8)).toBeCloseTo(95_000);
-    expect(placeAt(scale, 200_000)).toBe(1);
-    expect(timeAt(scale, -1)).toBe(0);
-  });
+  const total = 100_000;
 
   it('has no window when zoomed out to everything, and never an empty one', () => {
-    expect(zoomTo(scale, -0.1, 1.2)).toBeUndefined();
-    expect(zoomTo(scale, 0, 0.6)).toEqual([0, 90_000]);
-    const [a, b] = zoomTo(scale, 0.3, 0.3) as [number, number];
+    expect(zoomTo(total, -0.1, 1.2)).toBeUndefined();
+    expect(zoomTo(total, 0, 0.6)).toEqual([0, 60_000]);
+    const [a, b] = zoomTo(total, 0.3, 0.3) as [number, number];
     expect(b - a).toBeCloseTo(1);
   });
 
   it('pans by screen distance and stops at the ends', () => {
-    const window = zoomTo(scale, 0.2, 0.4) as [number, number];
-    expect(placesOf(scale, panBy(scale, window, 0.1))[0]).toBeCloseTo(0.3);
-    expect(placesOf(scale, panBy(scale, window, -5))).toEqual([0, expect.closeTo(0.2)]);
-    expect(placesOf(scale, panBy(scale, window, 5))).toEqual([expect.closeTo(0.8), 1]);
+    const window = zoomTo(total, 0.2, 0.4) as [number, number];
+    expect(placesOf(total, panBy(total, window, 0.1))[0]).toBeCloseTo(0.3);
+    expect(placesOf(total, panBy(total, window, -5))).toEqual([0, expect.closeTo(0.2)]);
+    expect(placesOf(total, panBy(total, window, 5))).toEqual([expect.closeTo(0.8), 1]);
   });
 
-  it('keeps a window on the same work as live work grows', () => {
-    const grown: Scale = {
-      offsets: Float64Array.from([0, 0.3, 1]),
-      work: Float64Array.from([0, 90_000, 300_000]),
-    };
-    const window = zoomTo(scale, 0, 0.6) as [number, number];
-    expect(placesOf(grown, window)).toEqual([0, 0.3]);
-    expect(placesOf(grown, undefined)).toEqual([0, 1]);
+  it('keeps a window on the same work as live work grows, and follows without one', () => {
+    const window = zoomTo(total, 0, 0.6) as [number, number];
+    expect(placesOf(3 * total, window)).toEqual([0, expect.closeTo(0.2)]);
+    expect(placesOf(3 * total, undefined)).toEqual([0, 1]);
   });
 
   it('chooses tick steps by the length in view', () => {
@@ -248,13 +266,10 @@ describe('timeline view', () => {
     expect(tickStep(3_600_000)).toBe(900_000);
   });
 
-  it('labels ticks in work time, clear of the ends and each other', () => {
-    const ticks = axisTicks(scale, undefined, 1000, 7);
-    expect(ticks[0]).toEqual({ label: '15s', x: 100 });
-    for (let i = 1; i < ticks.length; i++) {
-      expect((ticks[i]?.x ?? 0) - (ticks[i - 1]?.x ?? 0)).toBeGreaterThan(30);
-    }
-    expect(ticks.every((tick) => tick.x > 30 && tick.x < 920)).toBe(true);
+  it('spaces ticks evenly in work time, clear of the ends', () => {
+    const ticks = axisTicks(total, undefined, 1000, 7);
+    expect(ticks.map((t) => t.label)).toEqual(['15s', '30s', '45s', '1m', '1m 15s']);
+    expect(ticks.map((t) => Math.round(t.x))).toEqual([150, 300, 450, 600, 750]);
   });
 
   it('writes times the way the design does', () => {
@@ -305,16 +320,79 @@ describe('timeline view', () => {
       ]
     );
     const plan = planTimeline(thread);
-    const nested = plan.blocks.find((b) => b.kind === 'model' && b.runId.endsWith('B1'));
+    const nested = plan.blocks.find((b) => b.label === 'analyst');
     const trail = crumbsFor(plan, thread.runs, nested?.id ?? '');
     expect(trail?.run.id).toBe(deskRun);
-    expect(trail?.parents.map((b) => b.label)).toEqual(['desk', 'analyst']);
+    expect(trail?.parents.map((b) => b.label)).toEqual(['desk']);
     const moments = runMoments(plan, thread.runs, deskRun) as [number, number];
     expect(moments[0]).toBe(0);
-    // The cut is where the next run starts, which takes no room after this one ends.
-    expect(plan.cuts).toEqual([moments[1] + 1]);
     const { work } = measureTimeline(plan, base + 5000);
-    // 500ms and 300ms of turns, and the 1ms a call without a step is given.
+    // The cut is where the next run starts: after 500ms and 300ms of turns, and
+    // the 1ms a call without a step is given.
     expect(work[plan.cuts[0] as number]).toBe(801);
+  });
+});
+
+describe('playhead', () => {
+  const frames = (head: { at: number; delay: number }, seconds: number, delay: number) => {
+    let now = 10_000;
+    const speeds: number[] = [];
+    for (let i = 0; i < seconds * 60; i++) {
+      now += 1000 / 60;
+      const next = advancePlayhead(head, now, 1 / 60, delay);
+      speeds.push((next.at - head.at) / (1000 / 60));
+      head = next;
+    }
+    return { head, speeds, behind: now - head.at };
+  };
+
+  it('runs at the pace of the clock, a delay behind it', () => {
+    const { speeds, behind } = frames({ at: 8000, delay: 2000 }, 2, 2000);
+    expect(behind).toBeCloseTo(2000);
+    expect(Math.max(...speeds)).toBeCloseTo(1);
+    expect(Math.min(...speeds)).toBeCloseTo(1);
+  });
+
+  it('takes up a new delay without ever changing speed by more than a tenth', () => {
+    const { speeds, behind } = frames({ at: 8000, delay: 2000 }, 60, 3000);
+    expect(behind).toBeCloseTo(3000, -2);
+    expect(Math.min(...speeds)).toBeGreaterThanOrEqual(0.899);
+    expect(Math.max(...speeds)).toBeLessThanOrEqual(1.101);
+  });
+
+  it('jumps only when hopelessly out, as after a tab has slept', () => {
+    const next = advancePlayhead({ at: 0, delay: 2000 }, 60_000, 0.1, 2000);
+    expect(next.at).toBe(58_000);
+  });
+
+  it('covers the latest the reads have recently been, within bounds', () => {
+    expect(playheadDelay([])).toBe(2000);
+    expect(playheadDelay([900, 1600, 1200])).toBe(1900);
+    expect(playheadDelay([100])).toBe(1500);
+    expect(playheadDelay([9000])).toBe(4000);
+  });
+
+  it('eases a correction out slowly, without overshooting', () => {
+    let fix = { x: 2000, v: 0 };
+    let fastest = 0;
+    let steps = 0;
+    for (; fix.x !== 0 && steps < 3000; steps++) {
+      const next = easeCorrection(fix, 1 / 60);
+      expect(next.x).toBeGreaterThanOrEqual(0);
+      expect(next.x).toBeLessThanOrEqual(fix.x);
+      fastest = Math.max(fastest, Math.abs(next.v));
+      fix = next;
+    }
+    expect(fix.x).toBe(0);
+    expect(fastest).toBeLessThanOrEqual(200);
+    expect(steps / 60).toBeGreaterThan(10);
+  });
+
+  it('takes nothing back while a live thread is not growing', () => {
+    expect(easeCorrection({ x: 2000, v: 0 }, 1 / 60, 0)).toEqual({ x: 2000, v: 0 });
+    const [slow, full] = [0.2, 1].map((growth) => easeCorrection({ x: 2000, v: -50 }, 1, growth));
+    expect(slow?.v).toBe(-50);
+    expect(full?.v).toBeGreaterThanOrEqual(-250);
+    expect(easeCorrection({ x: -2000, v: 0 }, 1 / 60, 0).v).toBeGreaterThan(0);
   });
 });

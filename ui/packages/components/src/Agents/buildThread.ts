@@ -316,22 +316,19 @@ export function buildThread(
   };
 }
 
-// A block of the timeline before it has a place on the axis. `from` and `to`
-// index the plan's `times`; one past the end is the present.
+// A bar on the timeline: an agent's run, or a tool call beneath it. `from` and
+// `to` index the plan's `times`; one past the end is the present. Model calls
+// have no bar: they are the part of an agent's with no tool under it.
 export type PlannedBlock = {
   id: string;
   // Key of the item the block selects; a retried tool call has one per attempt.
   key: string;
   label: string;
-  kind: 'agent' | 'model' | 'tool';
+  kind: 'agent' | 'tool';
   tone: 'default' | 'retried' | 'failed' | 'cancelled' | 'running';
   depth: number;
   from: number;
   to: number;
-  // Time worked, without the part of live work that is still growing.
-  durationMs: number;
-  // When the live work in the block began.
-  live?: number;
   // Waiting to start. Its width stands for nothing and it takes no time.
   starting?: boolean;
   runId: string;
@@ -348,28 +345,14 @@ export type TimelinePlan = {
   cuts: number[];
 };
 
-export type TimelineBlock = PlannedBlock & {
-  // Fractions of the packed width.
-  left: number;
-  width: number;
-};
-
-export type Timeline = {
-  blocks: TimelineBlock[];
-  rows: number;
-  // Time spent working, which is what the axis measures.
-  workMs: number;
-};
-
 type Piece = {
+  id: string;
   key: string;
   label: string;
   kind: 'model' | 'tool';
   tone: PlannedBlock['tone'];
   startedAt: number;
   endedAt: number;
-  // Number of the turn the piece belongs to.
-  turn?: number;
   // Still going: it ends whenever now is.
   live?: boolean;
 };
@@ -382,68 +365,78 @@ function tone(status: ItemStatus): PlannedBlock['tone'] {
 }
 
 function recordedPieces(run: ThreadRun): Piece[] {
-  return run.items.flatMap((item) => {
-    if (item.kind !== 'turn') return [];
+  const turns = run.items.filter((item): item is ThreadTurn => item.kind === 'turn');
+  const open = run.status === 'RUNNING';
+  return turns.flatMap((turn, t) => {
     const model: Piece = {
-      key: item.key,
-      label: `Turn ${item.n}`,
+      id: turn.key,
+      key: turn.key,
+      label: `Turn ${turn.n}`,
       kind: 'model',
-      tone: tone(item.status),
-      startedAt: item.startedAt,
-      endedAt: item.endedAt,
-      turn: item.n,
+      tone: tone(turn.status),
+      startedAt: turn.startedAt,
+      endedAt: turn.endedAt,
     };
-    const tools = item.toolCalls.flatMap((call): Piece[] => {
-      if (call.attempts.length === 0) {
-        return [
-          {
-            key: call.key,
-            label: call.name,
-            kind: 'tool',
-            tone: tone(call.status),
-            startedAt: call.startedAt,
-            endedAt: call.endedAt,
-            turn: item.n,
-          },
-        ];
-      }
-      return call.attempts.map((attempt, index) => {
+    const tools = turn.toolCalls.flatMap((call): Piece[] => {
+      const piece = { key: call.key, label: call.name, kind: 'tool' as const };
+      // A call the model has asked for is under way before any step records it.
+      // Only the latest turn can have one: some calls never leave a step.
+      const going = open && call.status === 'RUNNING' && t === turns.length - 1;
+      const done = call.attempts.map((attempt, index): Piece => {
         const last = index === call.attempts.length - 1;
         const failed = attempt.status === 'FAILED';
         return {
-          key: call.key,
-          label: call.name,
-          kind: 'tool',
+          ...piece,
+          id: `${call.key}:${index}`,
           tone: !failed ? 'default' : last && call.status === 'FAILED' ? 'failed' : 'retried',
           startedAt: attempt.startedAt,
           endedAt: attempt.endedAt,
-          turn: item.n,
         };
       });
+      if (going) {
+        const from = done[done.length - 1]?.endedAt ?? call.startedAt;
+        const id = `${call.key}:${done.length}`;
+        return [
+          ...done,
+          { ...piece, id, tone: 'running', startedAt: from, endedAt: Infinity, live: true },
+        ];
+      }
+      if (done.length > 0) return done;
+      return [
+        {
+          ...piece,
+          id: `${call.key}:0`,
+          tone: tone(call.status),
+          startedAt: call.startedAt,
+          endedAt: call.endedAt,
+        },
+      ];
     });
     return [model, ...tools];
   });
 }
 
 // A step is only recorded once it finishes, so a run that is still going has
-// nothing to show for what it is doing now. That work is drawn as a tail from
+// nothing to show for what it is doing now. That time is counted as work from
 // the last thing recorded up to the present.
 function runPieces(run: ThreadRun): Piece[] {
   const recorded = recordedPieces(run);
   if (run.status !== 'RUNNING' || run.queued) return recorded;
-  const from = recorded.reduce((max, piece) => Math.max(max, endOf(piece)), run.startedAt);
-  return [
-    ...recorded,
-    {
-      key: run.key,
-      label: 'Working',
-      kind: 'model',
-      tone: 'running',
-      live: true,
-      startedAt: from,
-      endedAt: Infinity,
-    },
-  ];
+  const from = recorded.reduce(
+    (max, piece) => (piece.live ? max : Math.max(max, endOf(piece))),
+    run.startedAt
+  );
+  const tail: Piece = {
+    id: `${run.key}:live`,
+    key: run.key,
+    label: '',
+    kind: 'model',
+    tone: 'running',
+    live: true,
+    startedAt: from,
+    endedAt: Infinity,
+  };
+  return [...recorded, tail];
 }
 
 const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
@@ -451,39 +444,46 @@ const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 // Rows of intervals that do not overlap, each kept in order.
 function createLanes() {
   const lanes: Array<Array<[number, number]>> = [];
+  // Where in a row an interval starting at `start` belongs.
+  const find = (lane: Array<[number, number]>, start: number) => {
+    let low = 0;
+    let high = lane.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if ((lane[middle] as [number, number])[0] < start) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
   return {
-    count: () => lanes.length,
-    // The first row at or below `from` with room.
-    place(start: number, end: number, from: number): number {
-      for (let depth = from; ; depth++) {
-        const lane = (lanes[depth] ??= []);
-        let low = 0;
-        let high = lane.length;
-        while (low < high) {
-          const middle = (low + high) >> 1;
-          if ((lane[middle] as [number, number])[0] < start) low = middle + 1;
-          else high = middle;
-        }
-        const before = lane[low - 1];
-        const after = lane[low];
-        if ((before && before[1] > start) || (after && after[0] < end)) continue;
-        lane.splice(low, 0, [start, end]);
-        return depth;
-      }
+    free(depth: number, start: number, end: number): boolean {
+      const lane = lanes[depth] ?? [];
+      const at = find(lane, start);
+      const before = lane[at - 1];
+      const after = lane[at];
+      return !((before && before[1] > start) || (after && after[0] < end));
+    },
+    take(depth: number, start: number, end: number) {
+      const lane = (lanes[depth] ??= []);
+      lane.splice(find(lane, start), 0, [start, end]);
     },
   };
 }
 
+// The rows a run and its tools occupy, and when.
+type Footprint = { runId: string; start: number; end: number; top: number; bottom: number };
+
 // Works out everything about the timeline that only changes when a read brings
 // something new: which blocks there are, which row each is on and which moments
-// it spans. Each run is a block, with its turns beneath it, their tool calls
-// beneath those, and then the runs of agents it started.
+// it spans. Each run is a bar with its tool calls directly beneath, and then the
+// runs of agents it started. Rows are only added for work that overlaps.
 export function planTimeline(thread: Thread): TimelinePlan {
   const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
   const changes = new Map<number, number>();
   const change = (time: number, by: number) => changes.set(time, (changes.get(time) ?? 0) + by);
-  for (const own of pieces.values()) {
-    for (const piece of own) {
+  for (const run of thread.runs) {
+    if (run.queued) change(run.queuedAt, 0);
+    for (const piece of pieces.get(run.id) ?? []) {
       change(piece.startedAt, 1);
       if (!piece.live) change(endOf(piece), -1);
     }
@@ -495,88 +495,76 @@ export function planTimeline(thread: Thread): TimelinePlan {
   const at = (time: number) => index.get(time) ?? times.length;
 
   const lanes = createLanes();
+  const footprints: Footprint[] = [];
   const blocks: PlannedBlock[] = [];
   const depths = new Map<string, number>();
+  let rows = 0;
+
   for (const run of thread.runs) {
     const own = pieces.get(run.id) ?? [];
     if (own.length === 0 && !run.queued) continue;
+    const start = own.reduce(
+      (min, p) => Math.min(min, p.startedAt),
+      run.queued ? run.queuedAt : Infinity
+    );
+    const live = run.queued || own.some((piece) => piece.live);
+    const end = own.reduce((max, p) => (p.live ? max : Math.max(max, endOf(p))), start);
+    const until = live ? Infinity : end;
+    const tools = own.filter((piece) => piece.kind === 'tool');
+
+    // Another agent's rows are kept clear, so that nothing reads as its child.
+    const ancestors = new Set(runChain(thread.runs, run.id).map((r) => r.id));
+    const near = footprints.filter(
+      (f) => !ancestors.has(f.runId) && f.start < until && f.end > start
+    );
+    const free = (depth: number, from: number, to: number) =>
+      lanes.free(depth, from, to) && !near.some((f) => depth >= f.top && depth <= f.bottom);
+
     const parent = run.parentRunId ? depths.get(run.parentRunId) : undefined;
-    const top = parent === undefined ? 0 : parent + 3;
-
-    if (run.queued) {
-      let from = times.findIndex((time) => time > run.queuedAt);
-      if (from === -1) from = times.length;
-      const depth = lanes.place(run.queuedAt, Infinity, top);
-      depths.set(run.id, depth);
-      const block = {
-        key: run.key,
-        runId: run.id,
-        tone: 'running',
-        from,
-        to: from,
-        durationMs: 0,
-      } as const;
-      blocks.push(
-        { ...block, id: run.key, label: run.agent, kind: 'agent', depth, starting: true },
-        {
-          ...block,
-          id: `${run.key}:live`,
-          label: 'Starting...',
-          kind: 'model',
-          depth: lanes.place(run.queuedAt, Infinity, depth + 1),
-          starting: true,
-        }
-      );
-      continue;
+    let depth = parent === undefined ? 0 : parent + 1;
+    const first = tools.reduce((min, p) => Math.min(min, p.startedAt), Infinity);
+    const last = tools.reduce((max, p) => Math.max(max, p.live ? Infinity : endOf(p)), 0);
+    while (!free(depth, start, until) || (tools.length > 0 && !free(depth + 1, first, last))) {
+      depth++;
     }
-
-    const start = own.reduce((min, piece) => Math.min(min, piece.startedAt), Infinity);
-    const end = own.reduce((max, piece) => Math.max(max, endOf(piece)), 0);
-    const live = own.find((piece) => piece.live)?.startedAt;
-    const depth = lanes.place(start, end, top);
+    lanes.take(depth, start, until);
     depths.set(run.id, depth);
+
     blocks.push({
-      id: run.key,
+      // Its own element, so that the run's bar takes its place rather than moving.
+      id: run.queued ? `${run.key}:queued` : run.key,
       key: run.key,
       runId: run.id,
-      label: run.agent,
+      label: run.queued ? `${run.agent} (starting)` : run.agent,
       kind: 'agent',
-      tone: tone(run.status),
+      tone: run.queued ? 'running' : tone(run.status),
       depth,
       from: at(start),
-      to: at(end),
-      durationMs: own.reduce(
-        (total, piece) => total + (piece.live ? 0 : piece.endedAt - piece.startedAt),
-        0
-      ),
-      live,
+      to: run.queued ? at(start) : live ? times.length : at(end),
+      starting: run.queued || undefined,
     });
 
-    // A tool call belongs to the turn that made it, so a turn's bar runs from
-    // its model call to the end of its tools, and they sit on the rows beneath.
-    const turnEnds = new Map<number, number>();
-    for (const piece of own) {
-      if (piece.turn === undefined) continue;
-      turnEnds.set(piece.turn, Math.max(turnEnds.get(piece.turn) ?? 0, endOf(piece)));
-    }
-    own.forEach((piece, i) => {
-      const tool = piece.kind === 'tool';
-      const until =
-        tool || piece.turn === undefined ? endOf(piece) : turnEnds.get(piece.turn) ?? endOf(piece);
+    let bottom = depth;
+    for (const piece of tools) {
+      const to = piece.live ? Infinity : endOf(piece);
+      let row = depth + 1;
+      while (!free(row, piece.startedAt, to)) row++;
+      lanes.take(row, piece.startedAt, to);
+      bottom = Math.max(bottom, row);
       blocks.push({
-        id: piece.live ? `${piece.key}:live` : `${piece.key}:${i}`,
+        id: piece.id,
         key: piece.key,
         runId: run.id,
         label: piece.label,
-        kind: piece.kind,
+        kind: 'tool',
         tone: piece.tone,
-        depth: lanes.place(piece.startedAt, until, depth + (tool ? 2 : 1)),
+        depth: row,
         from: at(piece.startedAt),
-        to: at(until),
-        durationMs: piece.live ? 0 : until - piece.startedAt,
-        live: piece.live ? piece.startedAt : undefined,
+        to: piece.live ? times.length : at(to),
       });
-    });
+    }
+    footprints.push({ runId: run.id, start, end: until, top: depth, bottom });
+    rows = Math.max(rows, bottom + 1);
   }
 
   const roots = rootRuns(thread.runs);
@@ -589,7 +577,7 @@ export function planTimeline(thread: Thread): TimelinePlan {
     (moment) => moment > 0 && moment < times.length
   );
 
-  return { blocks, rows: lanes.count(), times, busy, cuts };
+  return { blocks, rows, times, busy, cuts };
 }
 
 // The outermost run of each run.
@@ -609,90 +597,33 @@ export function runChain(runs: ThreadRun[], runId: string): ThreadRun[] {
   return chain;
 }
 
-// Stretches of work narrower than this share are widened to it, so a 1ms tool
-// call still gets space for its name.
-const minShare = 0.06;
-const minWidth = 0.004;
-const startingWidth = 0.12;
-
-// Where each moment of a plan falls on the axis at `now`, as fractions of its
-// width. The axis only advances while something was working: a wait of any
+// How much work had been done by each moment of a plan, as the thread stood at
+// `now`. The axis only advances while something was working: a wait of any
 // length takes no room. This is all that moves as live work grows, so it is
 // kept to a single pass over the moments.
 export function measureTimeline({ times, busy }: TimelinePlan, now: number) {
   const count = times.length;
-  const offsets = new Float64Array(count + 1);
-  // Time actually worked up to each moment, before anything is widened.
   const work = new Float64Array(count + 1);
-  let workMs = 0;
-  const span = (i: number) => {
-    if (!busy[i]) return 0;
-    const start = times[i] as number;
-    return i === count - 1 ? Math.max(now - start, 1) : (times[i + 1] as number) - start;
-  };
-  for (let i = 0; i < count; i++) {
-    workMs += span(i);
-    work[i + 1] = workMs;
-  }
-  const floor = workMs * minShare;
   let total = 0;
   for (let i = 0; i < count; i++) {
-    const ms = span(i);
-    total += ms > 0 ? Math.max(ms, floor) : 0;
-    offsets[i + 1] = total;
+    const end = i === count - 1 ? now : Math.min(times[i + 1] as number, now);
+    if (busy[i]) total += Math.max(end - (times[i] as number), 0);
+    work[i + 1] = total;
   }
-  if (total > 0) for (let i = 1; i <= count; i++) offsets[i] = (offsets[i] as number) / total;
-  return { offsets, work, workMs };
+  return { work, total };
 }
 
-export function blockPosition(block: PlannedBlock, offsets: Float64Array): [number, number] {
-  const left = offsets[block.from] ?? 0;
-  if (block.starting) return [Math.min(left, 1 - startingWidth), startingWidth];
-  return [left, Math.max((offsets[block.to] ?? 0) - left, minWidth)];
-}
-
-export function layoutTimeline(thread: Thread, now: number = Date.now()): Timeline {
-  const plan = planTimeline(thread);
-  const { offsets, workMs } = measureTimeline(plan, now);
-  const blocks = plan.blocks.map((block) => {
-    const [left, width] = blockPosition(block, offsets);
-    return { ...block, left, width };
-  });
-  return { blocks, rows: plan.rows, workMs };
-}
-
-// The view model of the timeline. A place on the axis is a fraction of the whole
-// thread's width; a time is milliseconds of work since the thread began. The
-// window is kept as times, so it stays on the same work while live work grows.
-export type Scale = { offsets: Float64Array; work: Float64Array };
+// The view model of the timeline. A place on the axis is a share of all the
+// work so far; a time is milliseconds of work since the thread began. The window
+// is kept as times, so it stays on the same work while live work grows.
 export type AxisWindow = readonly [number, number];
-
-function interpolate(from: Float64Array, to: Float64Array, value: number): number {
-  let low = 0;
-  let high = from.length - 1;
-  if (value <= (from[0] as number)) return to[0] as number;
-  if (value >= (from[high] as number)) return to[high] as number;
-  while (high - low > 1) {
-    const middle = (low + high) >> 1;
-    if ((from[middle] as number) <= value) low = middle;
-    else high = middle;
-  }
-  const a = from[low] as number;
-  const share = (value - a) / ((from[high] as number) - a || 1);
-  return (to[low] as number) + share * ((to[high] as number) - (to[low] as number));
-}
-
-export const placeAt = (scale: Scale, time: number) => interpolate(scale.work, scale.offsets, time);
-export const timeAt = (scale: Scale, place: number) =>
-  interpolate(scale.offsets, scale.work, place);
 
 const minWindowMs = 1;
 
 // The window covering two places, or undefined when that is the whole thread.
-export function zoomTo(scale: Scale, from: number, to: number): AxisWindow | undefined {
-  const total = scale.work[scale.work.length - 1] ?? 0;
-  let a = timeAt(scale, Math.max(from, 0));
-  let b = timeAt(scale, Math.min(to, 1));
+export function zoomTo(total: number, from: number, to: number): AxisWindow | undefined {
+  let a = Math.max(from, 0) * total;
+  let b = Math.min(to, 1) * total;
   if (b - a < minWindowMs) {
     a = Math.max(0, (a + b) / 2 - minWindowMs / 2);
     b = Math.min(total, a + minWindowMs);
@@ -702,18 +633,18 @@ export function zoomTo(scale: Scale, from: number, to: number): AxisWindow | und
 }
 
 // The places a window covers now. No window is the whole thread.
-export function placesOf(scale: Scale, window: AxisWindow | undefined): [number, number] {
-  if (!window) return [0, 1];
-  const a = placeAt(scale, window[0]);
-  const b = placeAt(scale, window[1]);
-  return b > a ? [a, b] : [0, 1];
+export function placesOf(total: number, window: AxisWindow | undefined): [number, number] {
+  if (!window || total <= 0) return [0, 1];
+  const width = Math.min((window[1] - window[0]) / total, 1);
+  const start = Math.min(window[0] / total, 1 - width);
+  return width > 0 ? [start, start + width] : [0, 1];
 }
 
 // Slides a window along by a share of the whole width, keeping its width.
-export function panBy(scale: Scale, window: AxisWindow, delta: number): AxisWindow {
-  const [a, b] = placesOf(scale, window);
+export function panBy(total: number, window: AxisWindow, delta: number): AxisWindow {
+  const [a, b] = placesOf(total, window);
   const start = Math.min(Math.max(a + delta, 0), 1 - (b - a));
-  return [timeAt(scale, start), timeAt(scale, start + (b - a))];
+  return [start * total, (start + b - a) * total];
 }
 
 // `step` is how close together neighbouring labels are, for enough decimals to
@@ -757,21 +688,21 @@ export type Tick = { label: string; x: number };
 // The labelled gridlines between the two ends of the axis, which are always
 // labelled. Ticks that would run into an end or each other are left out.
 export function axisTicks(
-  scale: Scale,
+  total: number,
   window: AxisWindow | undefined,
   width: number,
   charWidth: number
 ): Tick[] {
-  const [a, b] = placesOf(scale, window);
-  const from = timeAt(scale, a);
-  const to = timeAt(scale, b);
+  const [a, b] = placesOf(total, window);
+  const from = a * total;
+  const to = b * total;
   const step = tickStep(to - from);
   const min = timeLabel(from, step).length * charWidth + 24;
   const max = width - timeLabel(to, step).length * charWidth - 70;
   const ticks: Tick[] = [];
   let clear = min;
   for (let time = Math.ceil(from / step + 1e-9) * step; time < to; time += step) {
-    const x = Math.round(((placeAt(scale, time) - a) / (b - a)) * width);
+    const x = ((time - from) / (to - from)) * width;
     if (x < clear || x > max) continue;
     const label = timeLabel(time, step);
     ticks.push({ label, x });
@@ -865,4 +796,67 @@ export function runMoments(
     own.reduce((min, b) => Math.min(min, b.from), Infinity),
     own.reduce((max, b) => Math.max(max, b.to), 0),
   ];
+}
+
+// The timeline is drawn as the thread stood a moment ago. By then a read has
+// told what happened, so every bar starts, grows at one rate and stops where it
+// should, and nothing has to catch up when a read lands.
+export type Playhead = { at: number; delay: number };
+
+export const startDelayMs = 2000;
+const minDelayMs = 1500;
+const maxDelayMs = 4000;
+
+// The delay that covers how late the recent reads were in telling of things.
+export function playheadDelay(lateness: number[]): number {
+  if (lateness.length === 0) return startDelayMs;
+  return Math.min(maxDelayMs, Math.max(minDelayMs, Math.max(...lateness) + 300));
+}
+
+// Moves the playhead on by one frame. It closes in on its delay by running up to
+// a tenth fast or slow, which cannot be seen, unless it is hopelessly behind.
+export function advancePlayhead(
+  { at, delay }: Playhead,
+  now: number,
+  dt: number,
+  target: number
+): Playhead {
+  const nextDelay = delay + Math.max(-100 * dt, Math.min(100 * dt, target - delay));
+  // How far it would be from its place if it ran this frame at the clock's pace.
+  const error = now - nextDelay - at - dt * 1000;
+  if (Math.abs(error) > 10_000) return { at: now - nextDelay, delay: nextDelay };
+  const rate = 1 + Math.max(-0.1, Math.min(0.1, error / 4000));
+  return { at: at + dt * 1000 * rate, delay: nextDelay };
+}
+
+// A correction still to be eased out: how many milliseconds of work a bar is
+// drawn from where the latest read says it belongs, and how fast that closes.
+export type Correction = { x: number; v: number };
+
+// Closes a correction at no more than 150ms a second (longer ones take ten
+// seconds), so growth barely changes speed however late the news was. While the
+// thread is live, `growth` is how much of the clock's pace it is growing at, and
+// no more than a quarter of that is taken back: the axis never runs backwards.
+export function easeCorrection({ x, v }: Correction, dt: number, growth?: number): Correction {
+  if (x === 0) return { x: 0, v: 0 };
+  let cap = Math.max(150, Math.abs(x) / 10);
+  if (x > 0 && growth !== undefined) cap = Math.min(cap, 250 * Math.max(growth, 0));
+  const target = -Math.sign(x) * Math.min(cap, Math.abs(x) * 1.2);
+  const limit = Math.max(200, cap * 2) * dt;
+  const speed = v + Math.max(-limit, Math.min(limit, target - v));
+  const next = x + speed * dt;
+  if (Math.abs(next) < 1 || Math.sign(next) !== Math.sign(x)) return { x: 0, v: 0 };
+  return { x: next, v: speed };
+}
+
+// When the things a thread records as over ended, for judging how late reads are.
+export function recordedEnds(thread: Thread): number[] {
+  return thread.runs.flatMap((run) => [
+    ...(run.status === 'RUNNING' ? [] : [run.endedAt]),
+    ...run.items.flatMap((item) =>
+      item.kind !== 'turn'
+        ? []
+        : [item.endedAt, ...item.toolCalls.flatMap((c) => c.attempts.map((a) => a.endedAt))]
+    ),
+  ]);
 }

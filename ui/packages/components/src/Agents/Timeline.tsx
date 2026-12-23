@@ -77,10 +77,6 @@ function blockClass({ kind, tone, starting }: PlannedBlock, selected: boolean): 
   if (kind === 'agent') {
     return cn('bg-canvasBase text-basis', selected ? inset.contrast : inset.muted, hoverLine);
   }
-  // A model call is the agent thinking, so it sits quieter than the tools it asks for.
-  if (kind === 'model') {
-    return cn('bg-canvasSubtle text-muted', selected ? inset.contrast : inset.muted, hoverLine);
-  }
   return cn(
     'text-subtle bg-[rgb(var(--color-border-subtle))]',
     selected && inset.contrast,
@@ -88,25 +84,25 @@ function blockClass({ kind, tone, starting }: PlannedBlock, selected: boolean): 
   );
 }
 
-type BlockProps = { block: PlannedBlock; selected: boolean };
+type BlockProps = { block: PlannedBlock; selected: boolean; going: boolean };
 
 // Drawn once and then left alone: the controller places it and writes its label,
 // so a thread that is still going does not render its blocks on every frame.
 const Block = memo(
-  function Block({ block, selected }: BlockProps) {
+  function Block({ block, selected, going }: BlockProps) {
+    // Until the timeline reaches its end a bar is still running, however it ends.
+    const tone = going ? 'running' : block.tone;
     return (
       <button
         type="button"
-        aria-label={`${block.label}${
-          block.starting ? ', starting' : block.tone === 'default' ? '' : `, ${block.tone}`
-        }`}
+        aria-label={`${block.label}${block.starting || tone === 'default' ? '' : `, ${tone}`}`}
         aria-pressed={selected}
         data-block={block.id}
         style={{ top: block.depth * lane, height: blockHeight }}
         className={cn(
           'agents-block absolute cursor-zoom-in overflow-hidden whitespace-nowrap rounded-[5px] p-0 text-left font-mono text-xs leading-[26px]',
           selected && 'z-[1]',
-          blockClass(block, selected)
+          blockClass({ ...block, tone }, selected)
         )}
       >
         <span data-label className="absolute top-0 flex h-full items-center gap-[5px]">
@@ -123,6 +119,7 @@ const Block = memo(
   },
   (a, b) =>
     a.selected === b.selected &&
+    a.going === b.going &&
     a.block.id === b.block.id &&
     a.block.label === b.block.label &&
     a.block.kind === b.block.kind &&
@@ -242,7 +239,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
     });
   }
 
-  const rows = Math.max(plan.rows, 2) * lane - 3;
+  const rows = Math.max(plan.rows * lane - 3, blockHeight);
 
   return (
     <section
@@ -354,6 +351,7 @@ export function Timeline({ thread, selected }: { thread: Thread } & Selection) {
             <Block
               key={block.id}
               block={block}
+              going={chrome.going.has(block.id)}
               selected={chrome.block ? chrome.block === block.id : selected === block.key}
             />
           ))}
