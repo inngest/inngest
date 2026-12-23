@@ -91,3 +91,42 @@ describe('threads SQL', () => {
     expect(fromThreadSearch(toThreadSearch(filters, sort))).toEqual({ filters, sort });
   });
 });
+
+describe('threads another agent started', () => {
+  const own = { ...defaultThreadFilters, agent: 'app-desk', includeAsked: true };
+  const sql = (more: object, scope = devServerThreadsScope) =>
+    threadsSql(scope, { ...own, ...more }, defaultThreadSort, now);
+
+  it("lists both kinds on an agent's own page", () => {
+    expect(sql({})).toContain('UNION ALL');
+    expect(sql({})).toContain("function_slug = 'app-desk'");
+  });
+
+  it('lists one kind when asked for one', () => {
+    expect(sql({ startedBy: 'events' })).not.toContain('UNION ALL');
+    expect(sql({ startedBy: 'events' })).not.toContain('parent_thread, ');
+    expect(sql({ startedBy: 'agent' })).not.toContain('UNION ALL');
+    expect(sql({ startedBy: 'agent' })).toContain('AS parent_thread');
+  });
+
+  it('leaves the main list and Cloud to top-level threads', () => {
+    expect(sql({ includeAsked: false })).not.toContain('parent_thread');
+    expect(sql({}, cloudThreadsScope)).not.toContain('parent_thread');
+  });
+
+  it('keeps the choice in the URL', () => {
+    const filters = { ...defaultThreadFilters, startedBy: 'agent' };
+    const search = toThreadSearch(filters, defaultThreadSort);
+    expect(search.by).toBe('agent');
+    expect(fromThreadSearch(search).filters.startedBy).toBe('agent');
+    expect(fromThreadSearch({ by: 'nonsense' }).filters.startedBy).toBeUndefined();
+  });
+
+  it("says who asked, from the thread's key", () => {
+    const thread = 'app/desk:01MAHY6P0CVFKS17PKE94F9KTA.1.f38328ee22d0c2d9.app%2Flead';
+    const rows = [row({ thread, parent_thread: 'conv_1' }), row({})];
+    const [nested, top] = toThreadSummaries(rows, []);
+    expect(nested).toMatchObject({ askedBy: 'app/lead', parentThread: 'conv_1' });
+    expect(top?.askedBy).toBeUndefined();
+  });
+});
