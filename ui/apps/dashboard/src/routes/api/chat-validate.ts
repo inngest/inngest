@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { auth } from '@clerk/tanstack-react-start/server';
+import { requireInsightsPrompt } from '@/lib/insightsAccess.server';
 import { z } from 'zod/v3';
 import { inngest } from '@/lib/inngest/client';
 
@@ -28,13 +28,9 @@ export const Route = createFileRoute('/api/chat-validate')({
     handlers: {
       POST: async ({ request }) => {
         try {
-          const { userId } = await auth();
-          if (!userId) {
-            return new Response(JSON.stringify({ error: 'Please sign in' }), {
-              status: 401,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
+          const access = await requireInsightsPrompt();
+          if (access instanceof Response) return access;
+          const { userId } = access;
 
           // Malformed JSON is a client error, not a 500: fall into the schema
           // 400 below instead of the catch-all (which echoes error messages).
