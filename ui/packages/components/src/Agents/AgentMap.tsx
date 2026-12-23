@@ -199,7 +199,7 @@ function layoutOf(agent: MapAgent, centre: string, hotRate: number, width: numbe
             left: helperX - 36,
             top: y,
             transform: 'translate(-100%, -50%)',
-            maxWidth: helperX - 36,
+            maxWidth: helperX - 44,
             align: 'items-end' as const,
           },
     tool: (y: number) => after(toolX + (tree ? 34 : 32), y),
