@@ -286,7 +286,10 @@ export function ThreadView({
   const pickTool = ({ keys = [] }: MapTool) => {
     const next = keys[keys.indexOf(selected?.replace(/:attempt:\d+$/, '') ?? '') + 1];
     if (next) {
-      if (!panelOpen) holdPlace('agent-map');
+      // The map is what was clicked, so it is what has to stay put.
+      const map = document.getElementById('agent-map');
+      if (!panelOpen && map)
+        anchor.current = { element: map, top: map.getBoundingClientRect().top };
       show(next);
       setPanelOpen(true);
     }
