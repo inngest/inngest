@@ -313,6 +313,7 @@ describe('timeline view', () => {
     // The cut is where the next run starts, which takes no room after this one ends.
     expect(plan.cuts).toEqual([moments[1] + 1]);
     const { work } = measureTimeline(plan, base + 5000);
-    expect(work[plan.cuts[0] as number]).toBe(800);
+    // 500ms and 300ms of turns, and the 1ms a call without a step is given.
+    expect(work[plan.cuts[0] as number]).toBe(801);
   });
 });
