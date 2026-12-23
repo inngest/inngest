@@ -60,6 +60,7 @@ type View = {
   collapsed: string[];
   openRows: Record<string, boolean>;
   timeline: TimelineView;
+  zoomed?: { id: string; rows: Record<string, boolean> };
   scrollTop: number;
 };
 
@@ -94,7 +95,7 @@ export function ThreadView({
   const scope = useMemo(() => scopeOf(thread, plan, view), [thread, plan, view]);
   // Rows opened and closed while zoomed, so that zooming out finds the
   // conversation as it was left.
-  const [zoomed, setZoomed] = useState<{ id: string; rows: Record<string, boolean> }>();
+  const [zoomed, setZoomed] = useState(saved?.zoomed);
   const zoomedRows = zoomed && zoomed.id === scope?.id ? zoomed.rows : {};
   const scroller = useRef<HTMLDivElement>(null);
   const toggleAllButton = useRef<HTMLButtonElement>(null);
@@ -170,10 +171,11 @@ export function ThreadView({
       filters,
       collapsed,
       openRows,
+      zoomed,
       timeline: view,
       scrollTop: scrollTop.current,
     });
-  }, [entry, selected, panelOpen, filters, collapsed, openRows, view]);
+  }, [entry, selected, panelOpen, filters, collapsed, openRows, zoomed, view]);
   useLayoutEffect(() => {
     const element = scroller.current;
     if (element) element.scrollTop = scrollTop.current;
@@ -224,13 +226,22 @@ export function ThreadView({
   const viewError = (key: string) => {
     setFilters(noFilters);
     setCollapsed([]);
+    // Or what was closed on an earlier visit to this zoom would hide it again.
+    setZoomed(undefined);
     reveal(key);
     // An attempt's block is numbered as its key is; a turn has none, so its run does.
     const id = key.replace(/:attempt:(\d+)$/, ':$1');
     const block = plan.blocks.find((b) => b.id === id || b.id === `${id}:0`);
     const run = thread.runs.find((r) => r.key === key || r.items.some((i) => i.key === key));
-    if (block) controller.zoomBlock(block.id);
-    else if (run) controller.zoomRun(run.id);
+    const to = block
+      ? ({ type: 'block', id: block.id } as const)
+      : run && ({ type: 'run', id: run.id } as const);
+    if (to) {
+      // The zoom is not to pick its own subject: a failed turn has no bar.
+      lastFocus.current = scopeOf(thread, plan, { mode: 'item', item: to })?.focus;
+      if (to.type === 'block') controller.zoomBlock(to.id);
+      else controller.zoomRun(to.id);
+    }
     setSelected(key);
     setPanelOpen(true);
     setScrollTo(key);
@@ -351,7 +362,7 @@ export function ThreadView({
     onReach: reach,
     onClearFilters: (item: Reachable) => {
       // Or the rows the filters had opened would close, some over what was asked for.
-      const kept = Object.fromEntries([...(passing ?? [])].map((key) => [key, true]));
+      const kept = Object.fromEntries([...(matching ?? [])].map((key) => [key, true]));
       if (!scope) setOpenRows((current) => ({ ...kept, ...current }));
       setFilters(noFilters);
       show(item.key);
