@@ -24,8 +24,10 @@ export function percent(part: number, whole: number): string {
   return `${Number(((part / whole) * 100).toFixed(1))}%`;
 }
 
+const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+
 export function cost(usd: number): string {
-  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+  return usd < 0.01 ? '<$0.01' : dollars.format(usd);
 }
 
 // "4m ago", with the exact time on hover.
@@ -235,7 +237,7 @@ export function StatCard({
     >
       <div className="text-basis min-w-0 flex-1 text-sm">
         {label}
-        <div className="mt-0.5 flex items-baseline gap-2">
+        <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
           <b
             className={cn(
               'text-2xl font-normal leading-8',
@@ -244,7 +246,7 @@ export function StatCard({
           >
             {value}
           </b>
-          {detail && <span className="text-muted text-xs">{detail}</span>}
+          {detail && <span className="text-muted whitespace-nowrap text-xs">{detail}</span>}
         </div>
       </div>
       {action && (

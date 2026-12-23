@@ -81,7 +81,7 @@ export const threadColumns: ListColumn<Thread>[] = [
     align: 'right',
     width: 60,
     sortable: true,
-    cell: (row) => row.runs,
+    cell: (row) => row.runs.toLocaleString(),
   },
   {
     id: 'toolCalls',
@@ -89,7 +89,7 @@ export const threadColumns: ListColumn<Thread>[] = [
     dropOrder: 2,
     align: 'right',
     width: 84,
-    cell: (row) => row.toolCalls,
+    cell: (row) => row.toolCalls.toLocaleString(),
   },
   {
     id: 'runMs',
