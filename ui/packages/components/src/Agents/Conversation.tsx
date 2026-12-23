@@ -84,8 +84,12 @@ export function GapRow<T extends Reachable>({
   // What the filters would hide anyway cannot be reached by zooming out.
   const reachable = hidden.filter((item) => !passing || passing.has(item.key));
   const zoomed = reachable.length > 0;
-  const count = zoomed ? reachable.length : hidden.length;
-  const things = `${unit}${count === 1 ? '' : 's'}`;
+  const counted = zoomed ? reachable : hidden;
+  // Messages sit among a run's turns, and must not be counted as turns.
+  const turns = counted.filter((item) => item.kind !== 'message');
+  const count = turns.length || counted.length;
+  const noun = turns.length ? unit : 'message';
+  const things = `${noun}${count === 1 ? '' : 's'}`;
   const nearest = where === 'after' ? reachable[0] : reachable[reachable.length - 1];
   const label = !zoomed
     ? `${count} ${things} hidden by filters`
