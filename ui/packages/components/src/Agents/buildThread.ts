@@ -406,7 +406,8 @@ function recordedPieces(run: ThreadRun): Piece[] {
         {
           ...piece,
           id: `${call.key}:0`,
-          tone: tone(call.status),
+          // Nothing says it is under way, so it is not drawn as if it were.
+          tone: call.status === 'RUNNING' ? 'default' : tone(call.status),
           startedAt: call.startedAt,
           endedAt: call.endedAt,
         },
@@ -824,19 +825,24 @@ export function advancePlayhead(
 // drawn from where the latest read says it belongs, and how fast that closes.
 export type Correction = { x: number; v: number };
 
-// Closes a correction at no more than 150ms a second (longer ones take ten
-// seconds), so growth barely changes speed however late the news was. While the
-// thread is live, `growth` is how much of the clock's pace it is growing at, and
-// no more than a quarter of that is taken back: the axis never runs backwards.
+// Closes a correction. While the thread is live, `growth` is how much of the
+// clock's pace it is growing at: it closes at no more than 150ms a second (longer
+// ones take ten seconds) and takes back no more than a quarter of the growth, so
+// speed barely changes and the axis never runs backwards. Once the thread is over
+// there is nothing to disturb, and it closes in a few seconds.
 export function easeCorrection({ x, v }: Correction, dt: number, growth?: number): Correction {
   if (x === 0) return { x: 0, v: 0 };
+  if (growth === undefined) {
+    const next = x * Math.exp(-2.5 * dt);
+    return Math.abs(next) < 1 ? { x: 0, v: 0 } : { x: next, v: (next - x) / (dt || 1) };
+  }
   let cap = Math.max(150, Math.abs(x) / 10);
-  if (x > 0 && growth !== undefined) cap = Math.min(cap, 250 * Math.max(growth, 0));
+  if (x > 0) cap = Math.min(cap, 250 * Math.max(growth, 0));
   const target = -Math.sign(x) * Math.min(cap, Math.abs(x) * 1.2);
   const limit = Math.max(200, cap * 2) * dt;
   let speed = v + Math.max(-limit, Math.min(limit, target - v));
   // The moment growth stops, so does taking back.
-  if (x > 0 && growth !== undefined) speed = Math.max(speed, -cap);
+  if (x > 0) speed = Math.max(speed, -cap);
   const next = x + speed * dt;
   if (Math.abs(next) < 1 || Math.sign(next) !== Math.sign(x)) return { x: 0, v: 0 };
   return { x: next, v: speed };

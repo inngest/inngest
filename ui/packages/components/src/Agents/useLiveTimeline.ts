@@ -36,7 +36,10 @@ export const zoomMs = 380;
 const ease = cubicBezier(0.2, 0.8, 0.2, 1);
 
 const visiblePx = 0.25;
-const quietMs = 20_000;
+// The thread has to have been over this long for late news to be applied fast.
+const overMs = 1500;
+// Frames further apart than this were not being watched.
+const unwatchedMs = 1000;
 // A starting bar stands for no time, so it is given this much of the width.
 const startingWidth = 0.12;
 const still = (): Correction => ({ x: 0, v: 0 });
@@ -117,7 +120,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
   let loading = false;
   let head: Playhead = { at: 0, delay: startDelayMs };
   let running = false;
-  let lastActivity = 0;
+  // When the playhead passed the end of a thread with nothing open.
+  let overSince: number | undefined;
   let lateness: number[] = [];
   let newestEnd = 0;
   let going: ReadonlySet<string> = new Set();
@@ -302,19 +306,23 @@ function createController(onChrome: (chrome: Chrome) => void) {
 
   function draw(stamp: number): boolean {
     const dt = Math.min(Math.max(stamp - last, 0), 100) / 1000;
+    const unwatched = stamp - last > unwatchedMs;
     last = stamp;
     head = advancePlayhead(head, Date.now(), dt, playheadDelay(lateness));
+    // Back from a hidden tab or an idle spell: show how things stand, at once.
+    if (unwatched) {
+      head = { ...head, at: Math.max(head.at, Date.now() - head.delay) };
+      totalFix = still();
+      for (const item of placed.values()) item.left = item.width = still();
+    }
     const was = measured.total;
     measured = measureTimeline(plan, head.at);
-    // A thread goes quiet between one agent finishing and the next waking, so it
-    // counts as live for a while after it last moved.
-    const live =
-      running ||
-      Date.now() - lastActivity < quietMs ||
-      head.at < (plan.times[plan.times.length - 1] ?? 0);
+    const ended = !running && head.at >= (plan.times[plan.times.length - 1] ?? 0);
+    overSince = ended ? overSince ?? stamp : undefined;
+    const over = overSince !== undefined && stamp - overSince >= overMs;
     growing +=
       ((dt > 0 && !loading ? (measured.total - was) / (dt * 1000) : growing) - growing) * 0.2;
-    const growth = live ? Math.min(growing, 1) : undefined;
+    const growth = over ? undefined : Math.max(Math.min(growing, 1), 0);
     totalFix = easeCorrection(totalFix, dt, growth);
     let moving = totalFix.x !== 0;
     total = measured.total + totalFix.x;
@@ -338,6 +346,8 @@ function createController(onChrome: (chrome: Chrome) => void) {
     } else transform = target;
     if (head.at >= nextEnd) follow();
 
+    // The last frame before coming to rest is written exactly.
+    const exact = over && !moving && !tween;
     for (const item of placed.values()) {
       const { block } = item;
       const [start, end] = drawnSpan(item);
@@ -358,11 +368,12 @@ function createController(onChrome: (chrome: Chrome) => void) {
       if (off) continue;
 
       const duration = block.starting ? '' : timeLabel(length(block));
-      const still =
+      const unmoved =
+        !exact &&
         Math.abs(x - item.drawn.x) < visiblePx &&
         Math.abs(w - item.drawn.width) < visiblePx &&
         duration === item.drawn.label;
-      if (still) continue;
+      if (unmoved) continue;
       item.drawn = { x, width: w, label: duration };
       item.el.style.left = `${x}px`;
       item.el.style.width = `${w}px`;
@@ -400,7 +411,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
       els.chart.dataset.delay = String(Math.round(Date.now() - head.at));
       els.chart.dataset.window = shown ? shown.map((ms) => Math.round(ms)).join(' ') : '';
     }
-    return live || moving;
+    return !over || moving;
   }
 
   function step(stamp: number) {
@@ -619,7 +630,6 @@ function createController(onChrome: (chrome: Chrome) => void) {
       const first = placed.size === 0;
       const now = Date.now();
       running = thread.status === 'RUNNING';
-      lastActivity = thread.lastActivityAt;
       const ends = recordedEnds(thread);
       const fresh = ends.filter((end) => end > newestEnd);
       if (!first && fresh.length > 0) {
@@ -665,7 +675,14 @@ function createController(onChrome: (chrome: Chrome) => void) {
           const [isLeft, isWide] = span(block, after);
           left = carry(old.left, wasLeft, isLeft);
           wide = carry(old.width, wasWide, isWide);
-        } else if (ease && (nextPlan.times[block.from] ?? 0) < head.at - 300) {
+        } else if (ease) {
+          // A new bar shares the correction under way, so that it fits the axis.
+          const from = after.work[block.from] ?? after.total;
+          const share = totalFix.x / (after.total || 1);
+          left = { x: share * from, v: 0 };
+          wide = { x: share * ((after.work[block.to] ?? after.total) - from), v: 0 };
+        }
+        if (!old && ease && (nextPlan.times[block.from] ?? 0) < head.at - 300) {
           // Told of too late to grow in its turn, so it fades in where it is.
           el.animate?.([{ opacity: 0 }, { opacity: 1 }], 500);
         }
@@ -712,6 +729,7 @@ function createController(onChrome: (chrome: Chrome) => void) {
       tween = undefined;
       totalFix = still();
       growing = 0;
+      overSince = undefined;
       head = { at: 0, delay: startDelayMs };
       lateness = [];
       newestEnd = 0;

@@ -380,20 +380,46 @@ describe('playhead', () => {
     expect(playheadDelay([9000])).toBe(4000);
   });
 
-  it('eases a correction out slowly, without overshooting', () => {
-    let fix = { x: 2000, v: 0 };
+  const settle = (x: number, growth?: number) => {
+    let fix = { x, v: 0 };
     let fastest = 0;
     let steps = 0;
     for (; fix.x !== 0 && steps < 3000; steps++) {
-      const next = easeCorrection(fix, 1 / 60);
-      expect(next.x).toBeGreaterThanOrEqual(0);
-      expect(next.x).toBeLessThanOrEqual(fix.x);
+      const next = easeCorrection(fix, 1 / 60, growth);
+      expect(Math.abs(next.x)).toBeLessThanOrEqual(Math.abs(fix.x));
+      expect(next.x * x).toBeGreaterThanOrEqual(0);
       fastest = Math.max(fastest, Math.abs(next.v));
       fix = next;
     }
-    expect(fix.x).toBe(0);
+    return { left: fix.x, fastest, seconds: steps / 60 };
+  };
+
+  it('eases a correction out slowly while live, without overshooting', () => {
+    const { left, fastest, seconds } = settle(2000, 1);
+    expect(left).toBe(0);
     expect(fastest).toBeLessThanOrEqual(200);
-    expect(steps / 60).toBeGreaterThan(10);
+    expect(seconds).toBeGreaterThan(10);
+  });
+
+  it('closes any correction within seconds once the thread is over', () => {
+    for (const x of [300, 3000, 60_000, -3000]) {
+      const { left, seconds } = settle(x);
+      expect(left).toBe(0);
+      expect(seconds).toBeLessThan(8);
+    }
+  });
+
+  it('never draws a call that nothing says is under way as running', () => {
+    const thread = buildThread(
+      'root',
+      [run(deskRun, 'desk', 0, 0, { status: 'Running', ended_at: null })],
+      [
+        step(deskRun, 'agent:model:1', 0, 100, { toolCalls: [{ name: 'read_skill' }] }),
+        step(deskRun, 'agent:model:2', 100, 300),
+      ]
+    );
+    const tool = planTimeline(thread).blocks.find((b) => b.kind === 'tool');
+    expect(tool).toMatchObject({ label: 'read_skill', tone: 'default' });
   });
 
   it('takes nothing back while a live thread is not growing', () => {
