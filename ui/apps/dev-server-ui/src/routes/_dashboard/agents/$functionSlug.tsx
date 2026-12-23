@@ -22,10 +22,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 
-import {
-  useAgentOverview,
-  useHelpers,
-} from '@/components/Agents/useAgentOverview';
+import { useAgentOverview } from '@/components/Agents/useAgentOverview';
 import { useAgents } from '@/components/Agents/useAgents';
 import {
   shortError,
@@ -127,23 +124,21 @@ function AgentPage() {
     const { startedBy: _, ...shared } = fromThreadSearch(search).filters;
     return { ...shared, agent: functionSlug };
   }, [search, functionSlug]);
-  const overview = useAgentOverview(filters, tab === 'overview', !!agent);
-  const helperSlugs = useHelpers(
-    tab === 'overview' ? agent?.address : undefined,
-    filters.time,
-  ).data;
-  const time = search.time ? `?time=${search.time}` : '';
-  const helpers = (helperSlugs ?? []).flatMap((slug) => {
+  const overview = useAgentOverview(
+    filters,
+    agent?.address,
+    tab === 'overview',
+    !!agent,
+  );
+  const getHelper = (slug: string) => {
     const helper = data?.find((a) => a.slug === slug);
-    return helper
-      ? [
-          {
-            name: helper.name,
-            href: `${pathCreator.agent({ functionSlug: slug })}${time}`,
-          },
-        ]
-      : [];
-  });
+    if (!helper) return undefined;
+    const window = search.time ? `?time=${search.time}` : '';
+    return {
+      name: helper.name,
+      href: `${pathCreator.agent({ functionSlug: slug })}${window}`,
+    };
+  };
 
   const show = (nextSearch: AgentSearch, replace = false) =>
     navigate({
@@ -230,7 +225,7 @@ function AgentPage() {
                       }
                       data={overview.data}
                       isLoading={overview.isPending}
-                      helpers={helpers}
+                      getHelper={getHelper}
                       getThreadHref={({ thread }) =>
                         pathCreator.thread({ thread })
                       }

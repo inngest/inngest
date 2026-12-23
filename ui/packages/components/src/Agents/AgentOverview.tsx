@@ -28,6 +28,8 @@ export type AgentOverviewData = {
   recent: ThreadSummary[];
   // The newest failed and cancelled threads.
   attention: ThreadSummary[];
+  // Function slugs of the agents this one asked in the time range.
+  helpers: string[];
 };
 
 export const overviewRows = 5;
@@ -39,8 +41,8 @@ type Props = {
   // Absent until the first answer.
   data: AgentOverviewData | undefined;
   isLoading: boolean;
-  // Agents this one asked in the time range.
-  helpers: Array<{ name: string; href: string }>;
+  // Where a helper's page is, for those that are agents.
+  getHelper: (slug: string) => { name: string; href: string } | undefined;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
   // The Threads tab with these filters and, when given, this status.
@@ -51,7 +53,7 @@ type Props = {
 };
 
 // Whether the environment records cost, so loading holds the card's place.
-let seenCost = false;
+let seenCost = true;
 
 const column = (id: string, patch: Partial<ListColumn<ThreadSummary>>) => ({
   ...(threadColumns.find((c) => c.id === id) as ListColumn<ThreadSummary>),
@@ -120,7 +122,7 @@ export function AgentOverview({
   onFiltersChange,
   data,
   isLoading,
-  helpers,
+  getHelper,
   getThreadHref,
   onOpen,
   threadsHref,
@@ -163,6 +165,8 @@ export function AgentOverview({
   ) : (
     'No threads yet. A thread appears here when this agent takes its first message.'
   );
+
+  const helpers = (data?.helpers ?? []).flatMap((slug) => getHelper(slug) ?? []);
 
   // View all shows the status the rows actually have.
   const attentionStatus = !counts?.Cancelled
@@ -209,7 +213,7 @@ export function AgentOverview({
               value={threads === undefined ? '-' : threads.toLocaleString()}
               detail={counts ? `/ ${counts.Failed.toLocaleString()} failed` : undefined}
             />
-            {(data?.costUsd !== undefined || (!threads && seenCost)) && (
+            {(data?.costUsd !== undefined || (!data && seenCost)) && (
               <StatCard
                 label="Est. cost"
                 value={data?.costUsd === undefined ? '-' : cost(data.costUsd)}
@@ -225,6 +229,7 @@ export function AgentOverview({
             buckets={data?.buckets ?? []}
             step={data?.step ?? { count: 1, unit: 'hour' }}
             empty={data ? empty : undefined}
+            loading={!data}
           />
         </div>
         <div className="flex w-full shrink-0 flex-col gap-4 lg:w-[320px]">
