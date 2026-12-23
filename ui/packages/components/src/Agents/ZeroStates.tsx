@@ -6,31 +6,52 @@ import { Button, IconBox, buttonClass, focusRing, hairline, linkClass } from './
 
 const docs = 'https://www.inngest.com/docs/labs/agents/overview';
 
-const install = 'npm install inngest@agents @anthropic-ai/sdk';
+const install = 'npm install inngest @anthropic-ai/sdk';
 
 const agentSource = `import Anthropic from "@anthropic-ai/sdk";
 import { anthropic, createAgents } from "inngest/experimental/agents";
 import { inngest } from "./client";
 
-const agents = createAgents(inngest);
+export const agents = createAgents(inngest);
 
-export const support = agents.agent({
+agents.agent({
   id: "support",
+  model: anthropic({
+    client: new Anthropic(),
+    model: "claude-sonnet-5-5",
+  }),
+  system: "You help customers with their orders.",
   triggers: {
     event: "support/message.sent",
     thread: (event) => event.data.ticket,
   },
-  model: anthropic({ client: new Anthropic(), model: "claude-sonnet-5-5" }),
-  system: "You help customers with their orders.",
 });`;
 
-const prompt = `Add an Inngest agent to this project: install inngest@agents, define the agent with createAgents from "inngest/experimental/agents", and serve agents.functions(). Docs: ${docs}`;
+const serveSource = `serve({ client: inngest, functions: agents.functions() });
+
+await inngest.send({
+  name: "support/message.sent",
+  data: { ticket: "T-1042", text: "Where is my order?" },
+});`;
+
+const prompt = `Add an Inngest agent to this project.
+
+1. Install inngest and @anthropic-ai/sdk.
+2. Define an agent with createAgents() from "inngest/experimental/agents": give it an id, a model, a system prompt and a trigger whose thread function returns the conversation's key.
+3. Pass agents.functions() to serve() or connect() with any other functions.
+4. Send the trigger's event once to check that it answers.
+
+Docs: ${docs}`;
 
 const features: { icon: AgentIconName; title: string; detail: string }[] = [
-  { icon: 'agent', title: 'Agents that hand off', detail: 'One agent can give work to another' },
-  { icon: 'tool', title: 'Tools in your code', detail: 'The model calls functions you write' },
-  { icon: 'code', title: 'Durable steps', detail: 'Model and tool calls retry on their own' },
-  { icon: 'branch', title: 'Threads', detail: 'Each conversation keeps its history' },
+  { icon: 'agent', title: 'Work as a team', detail: 'Agents find each other and share the work' },
+  { icon: 'tool', title: 'Use your code', detail: 'Tools are your functions, with your data' },
+  {
+    icon: 'code',
+    title: 'Survive failures',
+    detail: 'Every model and tool call is a durable step',
+  },
+  { icon: 'branch', title: 'Remember', detail: 'Each conversation is a thread they pick back up' },
 ];
 
 function DocsLink({ children }: { children: string }) {
@@ -130,7 +151,9 @@ function CodingAgentPrompt() {
         </button>
         <CopyButton text={prompt} small />
       </div>
-      {open && <p className="text-muted py-2 font-mono text-xs">{prompt}</p>}
+      {open && (
+        <p className="text-muted whitespace-pre-wrap py-2 pl-6 font-mono text-xs">{prompt}</p>
+      )}
     </div>
   );
 }
@@ -143,8 +166,8 @@ export function NoAgents() {
         <div className="flex flex-col gap-1.5">
           <h1 className="text-xl font-normal leading-7">Agents</h1>
           <p className="text-muted">
-            An agent is a model with tools that runs as an Inngest function. Agents appear here once
-            an app that defines them syncs.
+            Agents that wake up on your events, use your code as tools and carry on through failures
+            and deploys. Define one and it shows up here.
           </p>
           <DocsLink>Learn more about agents</DocsLink>
         </div>
@@ -164,37 +187,51 @@ export function NoAgents() {
         <Step
           number={1}
           title="Install the SDK"
-          detail="Agents are experimental and ship under the agents tag."
+          detail="Agents are part of the Inngest SDK, and still experimental. Bring any model; this uses Claude."
         >
           <CodeCard title="Terminal" source={install} />
         </Step>
         <Step
           number={2}
           title="Define an agent"
-          detail="The trigger says which event starts it and which thread the event belongs to."
+          detail="Say what it is for and which event wakes it. Events with the same thread share a conversation."
         >
           <CodeCard title="agent.ts" source={agentSource} />
           <CodingAgentPrompt />
         </Step>
         <Step
           number={3}
-          title="Serve and sync"
-          detail="Serve agents.functions() from your app and sync it. The agent then shows up on this page."
-        />
+          title="Say hello"
+          detail="Serve it with your other functions and send its event. Then watch it answer in Threads."
+        >
+          <CodeCard title="app.ts" source={serveSource} />
+        </Step>
       </div>
     </div>
   );
 }
 
-// The threads page when there is no agent that could have started one.
-export function NoThreads({ setupHref, onSetup }: { setupHref: string; onSetup: () => void }) {
+// The threads page before the first thread: with no agent to start one, or with
+// agents that nothing has woken yet.
+export function NoThreads({
+  setupHref,
+  onSetup,
+  hasAgents = false,
+}: {
+  setupHref: string;
+  onSetup: () => void;
+  hasAgents?: boolean;
+}) {
   return (
     <div className="text-basis flex justify-center px-8 pb-14 pt-10 text-sm">
       <div className="flex w-full max-w-[640px] flex-col items-start gap-3">
         <h1 className="text-base font-medium">No threads yet</h1>
         <p className="text-muted">
-          A thread is one conversation with an agent. Threads appear here once an agent receives its
-          first message. This environment has no agents yet.
+          A thread is one conversation with an agent: every message, tool call and helper it brought
+          in.{' '}
+          {hasAgents
+            ? 'Send an event that wakes one of your agents and its thread shows up here.'
+            : 'You need an agent first, and its first message starts one.'}
         </p>
         <div className="py-1">
           <a
@@ -206,7 +243,7 @@ export function NoThreads({ setupHref, onSetup }: { setupHref: string; onSetup: 
               onSetup();
             }}
           >
-            Set up an agent
+            {hasAgents ? 'View your agents' : 'Set up an agent'}
           </a>
         </div>
         <DocsLink>Learn more about threads</DocsLink>

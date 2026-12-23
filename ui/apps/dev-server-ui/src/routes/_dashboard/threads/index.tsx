@@ -84,8 +84,9 @@ function ThreadsPage() {
               tools={toolOptions}
               toolsLoading={agentsLoading}
               setup={
-                agents?.length === 0
+                agents?.every((agent) => agent.threads === 0)
                   ? {
+                      hasAgents: agents.length > 0,
                       href: pathCreator.agents(),
                       onOpen: () => navigate({ to: '/agents' }),
                     }

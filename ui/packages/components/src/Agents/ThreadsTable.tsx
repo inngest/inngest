@@ -144,8 +144,8 @@ type Props = {
   hideAgent?: boolean;
   // Inside a page that already pads its content.
   embedded?: boolean;
-  // Given when there are no agents at all: where to go to add one.
-  setup?: { href: string; onOpen: () => void };
+  // Given when no thread has ever started: where the agents are, or are added.
+  setup?: { href: string; onOpen: () => void; hasAgents?: boolean };
   isLoading: boolean;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
@@ -199,7 +199,7 @@ export function ThreadsTable({
   const hidden = totals ? totals.matching - threads.length : 0;
 
   if (setup && !isLoading && !narrowed && threads.length === 0) {
-    return <NoThreads setupHref={setup.href} onSetup={setup.onOpen} />;
+    return <NoThreads setupHref={setup.href} onSetup={setup.onOpen} hasAgents={setup.hasAgents} />;
   }
 
   return (
