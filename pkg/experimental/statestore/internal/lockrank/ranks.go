@@ -117,112 +117,117 @@ type (
 	// QueueGroupMu is QueueGroup.mu, guarding the partition map, epoch caches,
 	// and per-partition op-lock registry.
 	QueueGroupMu [30]struct{}
+	// QueueGroupReadyPublish is QueueGroup.readyPublishMu, serializing ReadyHub
+	// and ptrToPart publishing against role-stepdown, reset, and partition
+	// eviction. Strictly below QueueGroupMu and strictly above QueueGroupPartMu,
+	// QueueReadyBudget, and QueueReady.
+	QueueGroupReadyPublish [31]struct{}
 	// QueueGroupPartMu is queueGroupPartition.mu, guarding partition lifecycle,
 	// fencing, epoch, and watermark state.
-	QueueGroupPartMu [31]struct{}
+	QueueGroupPartMu [32]struct{}
 
 	// QueueTombLeaf is a strict leaf RWMutex for seenRing, run/singleton
 	// tracking, and observability stores; never acquires any higher lock.
-	QueueTombLeaf [32]struct{}
+	QueueTombLeaf [33]struct{}
 	// QueueReadyBudget is ElasticReadyHubBudget.mu, strictly above QueueReady.
 	// Reclaim passes snapshot borrowers under QueueReadyBudget and release it
 	// before calling into any ReadyHub.
-	QueueReadyBudget [33]struct{}
+	QueueReadyBudget [34]struct{}
 	// QueueReady is ReadyHub.mu (strict leaf; never held while acquiring any
 	// Partition, QueueGroup, or QueueReadyBudget lock).
-	QueueReady [34]struct{}
+	QueueReady [35]struct{}
 	// QueueProv is provStore.mu (strict leaf for primary-local volatile
 	// provisional reservations; acquired under QueueStripe and never acquires
 	// any other lock).
-	QueueProv [35]struct{}
+	QueueProv [36]struct{}
 	// QueueArenaBudget is ElasticArenaBudget.mu, strictly above QueueArena.
-	QueueArenaBudget [36]struct{}
+	QueueArenaBudget [37]struct{}
 	// QueueArena is queue/engine.Arena.mu (strict leaf slab allocator lock; never
 	// held while acquiring QueueArenaBudget or any higher queue lock).
-	QueueArena [37]struct{}
+	QueueArena [38]struct{}
 
 	// Run engine inner/cold/leaf locks (strictly below Band 2 RuntimeStage and
 	// strictly above Band 3 runtime strict leaves).
 	// RunSlab protects off-heap slab allocator state.
-	RunSlab [38]struct{}
+	RunSlab [39]struct{}
 	// RunColdWrite serializes cold block writes for the Runs engine.
-	RunColdWrite [39]struct{}
+	RunColdWrite [40]struct{}
 	// RunColdMeta protects Runs cold block index/metadata state.
-	RunColdMeta [40]struct{}
+	RunColdMeta [41]struct{}
 	// RunColdIO protects Runs cold block file handle I/O cache.
-	RunColdIO [41]struct{}
+	RunColdIO [42]struct{}
 	// RunTombLeaf is a strict leaf lock for Runs tombstones.
-	RunTombLeaf [42]struct{}
+	RunTombLeaf [43]struct{}
 
 	// Shared ColdStore, PebblePool, and ColdLog locks (used by KV, Queue,
 	// and Runs v2, strictly below engine locks and strictly above Runtime Band 3).
 	// ColdStoreWrite serializes queue coldstore spill-buffer writes, flushes,
 	// and heavy-pointer promotions.
-	ColdStoreWrite [43]struct{}
+	ColdStoreWrite [44]struct{}
 
 	// PebblePool locks sit strictly below ColdStoreWrite and all engine/group
 	// locks, and strictly above ColdStoreMeta because queue/coldstore callbacks
 	// passed to PartitionHandle.Apply and IngestSortedSST acquire ColdStoreMeta
 	// while holding PebblePoolApply and PebblePoolInc.
 	// PebblePoolClose serializes Pool.Close and MemPool.Close teardown.
-	PebblePoolClose [44]struct{}
+	PebblePoolClose [45]struct{}
 	// PebblePoolImport serializes PartitionImporter and MemPartitionImporter state.
-	PebblePoolImport [45]struct{}
+	PebblePoolImport [46]struct{}
 	// PebblePoolReclaim serializes DB.RunReclaimOnce physical deletion passes.
-	PebblePoolReclaim [46]struct{}
+	PebblePoolReclaim [47]struct{}
 	// PebblePoolApply serializes PartitionHandle and MemPartitionHandle writes,
 	// hides, ingests, and closes (multi-partition batches lock handles in
 	// strictly ascending PartitionID order).
-	PebblePoolApply [47]struct{}
+	PebblePoolApply [48]struct{}
 	// PebblePoolInc guards DB and MemDB incarnation allocation, handle registry,
 	// and per-incarnation pin counters.
-	PebblePoolInc [48]struct{}
+	PebblePoolInc [49]struct{}
 	// PebblePoolGroupLSN guards DB.groupLSNMu map lookups and per-group
 	// groupLSNState.mu write serialization (never held simultaneously).
-	PebblePoolGroupLSN [49]struct{}
+	PebblePoolGroupLSN [50]struct{}
 	// PebblePoolState guards PartitionHandle and MemPartitionHandle metadata,
 	// hidden/closed state, and reader incarnation pinning.
-	PebblePoolState [50]struct{}
+	PebblePoolState [51]struct{}
 	// PebblePoolMem guards MemDB in-memory live/durable maps and pin counts.
-	PebblePoolMem [51]struct{}
+	PebblePoolMem [52]struct{}
 	// PebblePoolFlush guards DB coalesced flush coordination and close state.
-	PebblePoolFlush [52]struct{}
+	PebblePoolFlush [53]struct{}
 	// PebblePoolBGJob is a strict leaf lock for Pebble EventListener job and
 	// background error tracking.
-	PebblePoolBGJob [53]struct{}
+	PebblePoolBGJob [54]struct{}
 
 	// ColdStoreMeta guards queue coldstore stream metadata, pending-delta index,
 	// and bloom/manifest state.
-	ColdStoreMeta [54]struct{}
+	ColdStoreMeta [55]struct{}
 	// ColdLogWrite serializes coldlog active segment appends, flushes, and seals.
-	ColdLogWrite [55]struct{}
+	ColdLogWrite [56]struct{}
 	// ColdLogMeta guards coldlog segment registry, refcounted read/snap/move/reloc
 	// pins, relocation commits, and physical recycle state.
-	ColdLogMeta [56]struct{}
+	ColdLogMeta [57]struct{}
 	// ColdLogIO protects coldlog open file-descriptor LRU cache.
-	ColdLogIO [57]struct{}
+	ColdLogIO [58]struct{}
 	// ColdLogReadPool guards coldlog bounded read-buffer credit pool waiters.
-	ColdLogReadPool [58]struct{}
+	ColdLogReadPool [59]struct{}
 
 	// Runtime Band 3: strict leaf locks for shard.Runtime, strictly below ALL
 	// engine and cold locks (including QueueTombLeaf, QueueReady, QueueProv,
 	// QueueArena, RunTombLeaf, PebblePoolBGJob, and ColdLogReadPool).
 	// RuntimeApplyState guards apply/op pause counters, in-flight counts, and health errors.
-	RuntimeApplyState [59]struct{}
+	RuntimeApplyState [60]struct{}
 	// RuntimeCommitWait guards the commit-waiter broadcast channel.
-	RuntimeCommitWait [60]struct{}
+	RuntimeCommitWait [61]struct{}
 	// RuntimeUnfence guards fence/unfence transitions and escalation state.
-	RuntimeUnfence [61]struct{}
+	RuntimeUnfence [62]struct{}
 	// RuntimeHook guards the installed ReplicationHook.
-	RuntimeHook [62]struct{}
+	RuntimeHook [63]struct{}
 	// RuntimeWaiter guards the installed ReadCommitWaiter.
-	RuntimeWaiter [63]struct{}
+	RuntimeWaiter [64]struct{}
 	// RuntimeTail guards the attached replication Tail.
-	RuntimeTail [64]struct{}
+	RuntimeTail [65]struct{}
 	// RuntimeSnapPins guards active snapshot pins.
-	RuntimeSnapPins [65]struct{}
+	RuntimeSnapPins [66]struct{}
 	// RuntimeHealth guards the health-change broadcast channel.
-	RuntimeHealth [66]struct{}
+	RuntimeHealth [67]struct{}
 	// RuntimeApplyWait guards the LSN-targeted apply-waiter heap.
-	RuntimeApplyWait [67]struct{}
+	RuntimeApplyWait [68]struct{}
 )

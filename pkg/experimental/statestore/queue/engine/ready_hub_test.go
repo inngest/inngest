@@ -2800,16 +2800,363 @@ func TestReadyHub_BoundedRemovedSeqRingAndReopenEpoch(t *testing.T) {
 		t.Fatalf("reopened partition EventSeq regressed: firstP2=%d <= maxP1=%d", firstP2, maxP1)
 	}
 
-	// SyncReady(nil) clears removedSeq cleanly.
+	// SyncReady(nil) preserves bounded removedSeq tombstones so concurrent
+	// off-lock probes cannot resurrect recently removed pointers.
 	hub.SyncReady(nil)
 	hub.mu.Lock()
 	mapLenAfter := len(hub.removedSeq)
 	ringLenAfter := len(hub.removedSeqRing)
 	hub.mu.Unlock()
-	if mapLenAfter != 0 || ringLenAfter != 0 {
-		t.Fatalf("SyncReady(nil) leaked removedSeq: mapLen=%d ringLen=%d", mapLenAfter, ringLenAfter)
+	if mapLenAfter == 0 || mapLenAfter > readyHubRemovedSeqCap || ringLenAfter > readyHubRemovedSeqCap {
+		t.Fatalf("SyncReady(nil) removedSeq out of bounds: mapLen=%d ringLen=%d cap=%d", mapLenAfter, ringLenAfter, readyHubRemovedSeqCap)
 	}
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants: %v", err)
+	}
+	// Close clears removedSeq cleanly.
+	hub.Close()
+	hub.mu.Lock()
+	mapLenClosed := len(hub.removedSeq)
+	ringLenClosed := len(hub.removedSeqRing)
+	hub.mu.Unlock()
+	if mapLenClosed != 0 || ringLenClosed != 0 {
+		t.Fatalf("Close() leaked removedSeq: mapLen=%d ringLen=%d", mapLenClosed, ringLenClosed)
+	}
+}
+
+func TestReadyHubSeqFencedOpsAndEvictPointers(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1766300000, 0))
+	nowMS := clk.NowMS()
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:      clk,
+		ScopeCap:   4,
+		MaxEntries: 2,
+	})
+	defer hub.Close()
+
+	p1 := testReadyHubPtr(1, 1)
+	p2 := testReadyHubPtr(2, 1)
+	p3 := testReadyHubPtr(3, 1)
+
+	if !hub.OnReadyEventApplied(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  p1,
+		MinAtMS:  nowMS,
+		Count:    2,
+		EventSeq: 10,
+	}) {
+		t.Fatal("admit p1 failed")
+	}
+
+	_, _, _, ver1, ok := hub.SelectNext(nowMS, 0)
+	if !ok {
+		t.Fatal("SelectNext p1 failed")
+	}
+
+	// Stale authSeq < e.authSeq must be rejected by UpdateMinAtIfVersionWithSeq
+	// and EvictIfVersionWithSeq.
+	if hub.UpdateMinAtIfVersionWithSeq(p1, nowMS+1000, 1, ver1, 9) {
+		t.Fatal("UpdateMinAtIfVersionWithSeq accepted stale authSeq < e.authSeq")
+	}
+	if hub.EvictIfVersionWithSeq(p1, ver1, 9) {
+		t.Fatal("EvictIfVersionWithSeq accepted stale authSeq < e.authSeq")
+	}
+
+	// Valid UpdateMinAtIfVersionWithSeq advances authSeq and version.
+	if !hub.UpdateMinAtIfVersionWithSeq(p1, nowMS, 1, ver1, 12) {
+		t.Fatal("UpdateMinAtIfVersionWithSeq failed")
+	}
+	_, _, _, ver2, ok := hub.SelectNext(nowMS, 0)
+	if !ok || ver2 <= ver1 {
+		t.Fatalf("SelectNext after UpdateMinAtIfVersionWithSeq: ok=%v ver2=%d ver1=%d", ok, ver2, ver1)
+	}
+
+	// ParkIfVersionWithSeq evicts p1 and records removedSeq=15 so stale probes
+	// cannot resurrect p1 even after SyncReady(nil).
+	if !hub.ParkIfVersionWithSeq(p1, nowMS+5000, ver2, 15) {
+		t.Fatal("ParkIfVersionWithSeq failed")
+	}
+	if hub.Len() != 0 {
+		t.Fatalf("hub.Len() = %d, want 0", hub.Len())
+	}
+	hub.SyncReady(nil)
+
+	syncGen := hub.SyncGen()
+	seeded, accepted := hub.SeedOverflowReadyAtSyncGen([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS, Count: 1, EventSeq: 15}, // stale after removal
+		{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, EventSeq: 16}, // admitted
+	}, true, nowMS, syncGen)
+	if seeded != 1 || len(accepted) != 1 || accepted[0] != p2 {
+		t.Fatalf("SeedOverflowReadyAtSyncGen = (%d, %v), want (1, [p2])", seeded, accepted)
+	}
+
+	// Confirming an existing live entry includes it in accepted; cap-rejected
+	// entry is excluded from accepted.
+	seeded, accepted = hub.SeedColdReadyAtSyncGen([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, EventSeq: 17},       // existing non-stale
+		{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS + 10, Count: 1, EventSeq: 18},  // admitted (fills MaxEntries=2)
+		{Kind: queue.ReadyEventReady, Pointer: p3, MinAtMS: nowMS + 500, Count: 1, EventSeq: 19}, // cap-rejected (later minAtMS)
+	}, syncGen)
+	if seeded != 1 || len(accepted) != 2 || accepted[0] != p2 || accepted[1] != p1 {
+		t.Fatalf("SeedColdReadyAtSyncGen = (%d, %v), want (1, [p2, p1])", seeded, accepted)
+	}
+
+	// EvictPointers removes specified pointers and bumps syncGen so a probe
+	// started at old syncGen is rejected.
+	beforeEvictGen := hub.SyncGen()
+	hub.EvictPointers([]queue.PointerKey{p1})
+	if hub.SyncGen() == beforeEvictGen {
+		t.Fatal("EvictPointers did not bump syncGen")
+	}
+	if hub.Len() != 1 {
+		t.Fatalf("hub.Len() after EvictPointers = %d, want 1", hub.Len())
+	}
+	seeded, accepted = hub.SeedColdReadyAtSyncGen([]queue.ReadyEvent{
+		{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS, Count: 1, EventSeq: 100},
+	}, beforeEvictGen)
+	if seeded != 0 || len(accepted) != 0 {
+		t.Fatalf("stale syncGen probe was not fenced: seeded=%d accepted=%v", seeded, accepted)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}
+
+type recordingScopeControlSink struct {
+	recordingEventSink
+	prioChanges []struct {
+		level   uint8
+		scopeID [16]byte
+		ptr     queue.PointerKey
+	}
+}
+
+func (s *recordingScopeControlSink) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey) {
+	s.mu.Lock()
+	s.prioChanges = append(s.prioChanges, struct {
+		level   uint8
+		scopeID [16]byte
+		ptr     queue.PointerKey
+	}{level: level, scopeID: scopeID, ptr: ptr})
+	s.mu.Unlock()
+}
+
+func TestReadyHubPartitionScopeControlAndClaimBatchSeq(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1766300000, 0))
+	sink := &recordingScopeControlSink{}
+	pri := newTestReplica(t, 8201, clk, 1, 1, RolePrimary, func(c *Config) {
+		c.ReadySink = sink
+	})
+	p := pri.part
+	nowMS := clk.NowMS()
+
+	ptr1 := testReadyHubPtr(10, 1)
+	ptr2 := testReadyHubPtr(20, 1)
+
+	// Enqueue with PriorityHint triggers OnScopePriorityChanged off-lock.
+	_, err := p.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:            ptr1,
+		ItemID:             []byte("item-1"),
+		AtMS:               nowMS,
+		Payload:            []byte("payload-1"),
+		PriorityHint:       123,
+		PriorityScopeLevel: queue.ScopeLevelL4,
+		PriorityVersion:    1,
+		Sequential:         true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue ptr1: %v", err)
+	}
+	_, err = p.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:    ptr1,
+		ItemID:     []byte("item-2"),
+		AtMS:       nowMS + 10,
+		Payload:    []byte("payload-2"),
+		Sequential: true,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue ptr1 item-2: %v", err)
+	}
+
+	sink.mu.Lock()
+	if len(sink.prioChanges) != 1 || sink.prioChanges[0].level != queue.ScopeLevelL4 || sink.prioChanges[0].scopeID != ptr1.Scope.L4 {
+		t.Fatalf("unexpected priority hint notifications: %+v", sink.prioChanges)
+	}
+	sink.prioChanges = nil
+	sink.mu.Unlock()
+
+	// SetScopePriority triggers OnScopePriorityChanged.
+	if err := p.SetScopePriority(ctx, queue.SetScopePriorityReq{
+		Level:    queue.ScopeLevelL4,
+		ScopeID:  ptr1.Scope.L4,
+		Priority: 456,
+		Version:  2,
+		Explicit: true,
+	}); err != nil {
+		t.Fatalf("SetScopePriority: %v", err)
+	}
+	sink.mu.Lock()
+	if len(sink.prioChanges) != 1 || sink.prioChanges[0].level != queue.ScopeLevelL4 || sink.prioChanges[0].scopeID != ptr1.Scope.L4 {
+		t.Fatalf("unexpected SetScopePriority notifications: %+v", sink.prioChanges)
+	}
+	sink.mu.Unlock()
+
+	// PauseScope emits notifyEmpty for matching live pointers; ClaimBatch on
+	// paused pointer stamps ReadinessSeq > 0.
+	sink.reset()
+	if err := p.PauseScope(ctx, queue.PauseScopeReq{
+		Level:   queue.ScopeLevelL4,
+		ScopeID: ptr1.Scope.L4,
+		Version: 1,
+	}); err != nil {
+		t.Fatalf("PauseScope: %v", err)
+	}
+	sink.mu.Lock()
+	if len(sink.empty) != 1 || sink.empty[0] != ptr1 {
+		t.Fatalf("PauseScope empty notifications = %v, want [%v]", sink.empty, ptr1)
+	}
+	sink.mu.Unlock()
+
+	pausedResp, err := p.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr1, MaxItems: 1})
+	if err != nil {
+		t.Fatalf("ClaimBatch paused: %v", err)
+	}
+	if len(pausedResp.Items) != 0 || pausedResp.ReadinessSeq == 0 {
+		t.Fatalf("ClaimBatch paused resp = %+v, want empty with ReadinessSeq > 0", pausedResp)
+	}
+
+	// UnpauseScope emits ReadyEventReady for matching live pointers.
+	sink.reset()
+	if err := p.UnpauseScope(ctx, queue.PauseScopeReq{
+		Level:   queue.ScopeLevelL4,
+		ScopeID: ptr1.Scope.L4,
+		Version: 2,
+	}); err != nil {
+		t.Fatalf("UnpauseScope: %v", err)
+	}
+	sink.mu.Lock()
+	if len(sink.events) != 1 || sink.events[0].Pointer != ptr1 || sink.events[0].Kind != queue.ReadyEventReady {
+		t.Fatalf("UnpauseScope events = %+v, want 1 ReadyEventReady for ptr1", sink.events)
+	}
+	sink.mu.Unlock()
+
+	// Not-found pointer stamps ReadinessSeq > 0.
+	notFoundResp, err := p.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr2, MaxItems: 1})
+	if err != nil {
+		t.Fatalf("ClaimBatch not-found: %v", err)
+	}
+	if notFoundResp.ReadinessSeq == 0 {
+		t.Fatalf("ClaimBatch not-found ReadinessSeq = 0, want > 0")
+	}
+
+	// Provisional FIFO claim: subsequent ClaimBatch returns AwaitingConfirm=true,
+	// NextAtMS, ProvisionalLeaseUntilMS > 0, and ReadinessSeq > 0.
+	provClaim, err := p.ClaimBatch(ctx, ClaimBatchReq{
+		Pointer:     ptr1,
+		MaxItems:    1,
+		Provisional: true,
+		LeaseTTLMS:  5000,
+	})
+	if err != nil || len(provClaim.Items) != 1 {
+		t.Fatalf("provisional ClaimBatch: resp=%+v err=%v", provClaim, err)
+	}
+	blockedProv, err := p.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr1, MaxItems: 1, Provisional: true})
+	if err != nil {
+		t.Fatalf("blocked provisional ClaimBatch: %v", err)
+	}
+	if !blockedProv.AwaitingConfirm || blockedProv.NextAtMS != nowMS || blockedProv.ProvisionalLeaseUntilMS <= nowMS || blockedProv.ReadinessSeq == 0 {
+		t.Fatalf("blocked provisional FIFO resp = %+v, want AwaitingConfirm=true NextAtMS=%d ProvisionalLeaseUntilMS>%d ReadinessSeq>0", blockedProv, nowMS, nowMS)
+	}
+
+	// Confirmed FIFO lease: subsequent ClaimBatch returns empty with ReadinessSeq > 0
+	// and AwaitingConfirm=false.
+	if _, err := p.ConfirmLease(ctx, ConfirmLeaseReq{
+		ItemKey:    provClaim.Items[0].ItemKey,
+		Token:      provClaim.Items[0].Token,
+		LeaseTTLMS: 10000,
+	}); err != nil {
+		t.Fatalf("ConfirmLease: %v", err)
+	}
+	blockedConf, err := p.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr1, MaxItems: 1})
+	if err != nil {
+		t.Fatalf("blocked confirmed ClaimBatch: %v", err)
+	}
+	if blockedConf.AwaitingConfirm || len(blockedConf.Items) != 0 || blockedConf.ReadinessSeq == 0 {
+		t.Fatalf("blocked confirmed FIFO resp = %+v, want empty non-awaiting with ReadinessSeq > 0", blockedConf)
+	}
+
+	// Parked pointer returns Parked=true with ReadinessSeq > 0.
+	if err := p.ParkBucket(ctx, queue.ParkBucketReq{Pointer: ptr1, TTLMS: 10000}); err != nil {
+		t.Fatalf("ParkBucket: %v", err)
+	}
+	parkedResp, err := p.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr1, MaxItems: 1})
+	if err != nil {
+		t.Fatalf("parked ClaimBatch: %v", err)
+	}
+	if !parkedResp.Parked || parkedResp.ReadinessSeq == 0 {
+		t.Fatalf("parked ClaimBatch resp = %+v, want Parked=true ReadinessSeq>0", parkedResp)
+	}
+}
+
+func TestReadyHubPeekNextWakeMSExpiredDeferralPrefix(t *testing.T) {
+	hub := NewReadyHubWithOptions(ReadyHubOptions{})
+	defer hub.Close()
+
+	now := int64(10_000)
+	// Pointer 1: transiently deferred until now-10 (expired), then minAtMS moved far future.
+	ptr1 := makePtr(1, 1, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind: queue.ReadyEventReady, Pointer: ptr1, MinAtMS: now - 50, Count: 1, Priority: 100, EventSeq: 1,
+	})
+	_, _, _, ver1, ok := hub.SelectNext(now, 0)
+	if !ok {
+		t.Fatal("expected ptr1 selectable")
+	}
+	if !hub.DeferTransientIfVersion(ptr1, now-10, ver1) {
+		t.Fatal("DeferTransientIfVersion failed")
+	}
+	// Move ptr1's minAtMS far into the future while deferred.
+	hub.mu.Lock()
+	hub.ready[ptr1].minAtMS = now + 3_600_000
+	hub.mu.Unlock()
+
+	// Pointer 2: non-expired deferral with a near-term confirmDeadlineMS = now + 100.
+	ptr2 := makePtr(1, 2, 2)
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind: queue.ReadyEventReady, Pointer: ptr2, MinAtMS: now - 50, Count: 1, Priority: 100,
+		AwaitingConfirm: true, ProvisionalLeaseUntilMS: now + 100, EventSeq: 2,
+	})
+
+	selBefore := hub.SelectSeq()
+	wakeMS, hasDue := hub.PeekNextWakeMS(now, 0)
+	if hasDue {
+		t.Fatalf("expected hasDue=false, got true (wakeMS=%d)", wakeMS)
+	}
+	if wakeMS != now+100 {
+		t.Fatalf("PeekNextWakeMS = %d, want %d (must not drop nearer non-expired deferral behind expired non-due deferral)", wakeMS, now+100)
+	}
+	if hub.SelectSeq() != selBefore {
+		t.Fatal("PeekNextWakeMS must not mutate SelectSeq")
+	}
+
+	// Add 33 more expired non-due transient deferrals so heap exceeds prefix limit (32);
+	// PeekNextWakeMS must return (now, true) so SelectNext drains the expired prefix.
+	for i := uint64(3); i <= 36; i++ {
+		p := makePtr(1, i, i)
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind: queue.ReadyEventReady, Pointer: p, MinAtMS: now - 50, Count: 1, Priority: 100, EventSeq: i,
+		})
+		hub.mu.Lock()
+		e := hub.ready[p]
+		e.minAtMS = now + 3_600_000
+		e.confirmDeadlineMS = now - 5
+		hub.removeSelectableLocked(e)
+		hub.addOrUpdateDeferredLocked(e)
+		hub.mu.Unlock()
+	}
+	wakeMS, hasDue = hub.PeekNextWakeMS(now, 0)
+	if !hasDue || wakeMS != now {
+		t.Fatalf("PeekNextWakeMS(>32 expired deferrals) = (%d, %v), want (%d, true)", wakeMS, hasDue, now)
 	}
 }

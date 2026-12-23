@@ -2340,17 +2340,81 @@ func (p *Partition) applyOneOpLocked(
 		return nil
 
 	case OpSetScopePriority:
-		p.tracker.setScopePriority(op.ScopeLevel, op.ScopeID, op.Pointer, op.Priority, op.Version, op.Explicit)
+		if p.tracker.setScopePriority(op.ScopeLevel, op.ScopeID, op.Pointer, op.Priority, op.Version, op.Explicit) &&
+			p.sink != nil && notifications != nil {
+			*notifications = append(*notifications, readyNotification{
+				kind:       notifyScopePriorityChanged,
+				scopeLevel: op.ScopeLevel,
+				scopeID:    op.ScopeID,
+				ptr:        op.Pointer,
+			})
+		}
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
 	case OpPauseScope:
-		p.tracker.setScopePaused(op.ScopeLevel, op.ScopeID, true, op.Version)
+		if p.tracker.setScopePaused(op.ScopeLevel, op.ScopeID, true, op.Version) &&
+			p.sink != nil && notifications != nil && p.liveQIDsTotal.Load() > 0 &&
+			p.tracker.isScopePaused(op.ScopeLevel, op.ScopeID) {
+			for i := range p.stripes {
+				st := &p.stripes[i]
+				if st.liveQIDCount.Load() == 0 {
+					continue
+				}
+				st.mu.Lock()
+				for qid := range st.liveQIDs {
+					_, d, ok := st.store.LookupByID(qid)
+					if !ok {
+						continue
+					}
+					ptr, okPtr := st.store.PointerKeyFor(d)
+					if !okPtr || queue.IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, op.ScopeLevel, op.ScopeID) {
+						continue
+					}
+					if !p.tracker.isPointerPaused(ptr) {
+						continue
+					}
+					*notifications = append(*notifications, readyNotification{
+						kind: notifyEmpty,
+						ptr:  ptr,
+						event: queue.ReadyEvent{
+							Kind:     queue.ReadyEventEmpty,
+							Pointer:  ptr,
+							EventSeq: p.nextReadyEventSeq(),
+						},
+					})
+				}
+				st.mu.Unlock()
+			}
+		}
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
 	case OpUnpauseScope:
-		p.tracker.setScopePaused(op.ScopeLevel, op.ScopeID, false, op.Version)
+		if p.tracker.setScopePaused(op.ScopeLevel, op.ScopeID, false, op.Version) &&
+			p.sink != nil && notifications != nil && p.liveQIDsTotal.Load() > 0 &&
+			!p.tracker.isScopePaused(op.ScopeLevel, op.ScopeID) {
+			nowMS := p.ClampedNowMS()
+			for i := range p.stripes {
+				st := &p.stripes[i]
+				if st.liveQIDCount.Load() == 0 {
+					continue
+				}
+				st.mu.Lock()
+				for qid := range st.liveQIDs {
+					h, d, ok := st.store.LookupByID(qid)
+					if !ok {
+						continue
+					}
+					ptr, okPtr := st.store.PointerKeyFor(d)
+					if !okPtr || queue.IsFinalizePointer(ptr) || !pointerMatchesScope(ptr, op.ScopeLevel, op.ScopeID) {
+						continue
+					}
+					p.recordPointerReadyNotificationAtNowLocked(st, h, d, ptr, nowMS, notifications)
+				}
+				st.mu.Unlock()
+			}
+		}
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
@@ -2443,7 +2507,7 @@ func (p *Partition) getOrCreatePointerLocked(st *partitionStripe, ptr queue.Poin
 	return h, d, true, fifo, nil
 }
 
-func (p *Partition) applyEnqueuePriorityHintLocked(op *WALOp) {
+func (p *Partition) applyEnqueuePriorityHintLocked(op *WALOp, notifications *[]readyNotification) {
 	if op.PriorityHint == 0 {
 		return
 	}
@@ -2451,23 +2515,36 @@ func (p *Partition) applyEnqueuePriorityHintLocked(op *WALOp) {
 	if lvl == 0 {
 		lvl = 4
 	}
+	var (
+		sid         [16]byte
+		ptrForNotif queue.PointerKey
+		changed     bool
+	)
 	if lvl == 5 {
-		p.tracker.setScopePriority(5, [16]byte{}, op.Pointer, op.PriorityHint, op.PriorityVersion, false)
-		return
+		ptrForNotif = op.Pointer
+		changed = p.tracker.setScopePriority(5, [16]byte{}, op.Pointer, op.PriorityHint, op.PriorityVersion, false)
+	} else {
+		switch lvl {
+		case 1:
+			sid = op.Pointer.Scope.L1
+		case 2:
+			sid = op.Pointer.Scope.L2
+		case 3:
+			sid = op.Pointer.Scope.L3
+		default:
+			lvl = 4
+			sid = op.Pointer.Scope.L4
+		}
+		changed = p.tracker.setScopePriority(lvl, sid, queue.PointerKey{}, op.PriorityHint, op.PriorityVersion, false)
 	}
-	var sid [16]byte
-	switch lvl {
-	case 1:
-		sid = op.Pointer.Scope.L1
-	case 2:
-		sid = op.Pointer.Scope.L2
-	case 3:
-		sid = op.Pointer.Scope.L3
-	default:
-		lvl = 4
-		sid = op.Pointer.Scope.L4
+	if changed && p.sink != nil && notifications != nil {
+		*notifications = append(*notifications, readyNotification{
+			kind:       notifyScopePriorityChanged,
+			scopeLevel: lvl,
+			scopeID:    sid,
+			ptr:        ptrForNotif,
+		})
 	}
-	p.tracker.setScopePriority(lvl, sid, queue.PointerKey{}, op.PriorityHint, op.PriorityVersion, false)
 }
 
 func (p *Partition) applyEnqueueOneLocked(
@@ -2779,7 +2856,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 		st.mu.Unlock()
 	}
 
-	p.applyEnqueuePriorityHintLocked(op)
+	p.applyEnqueuePriorityHintLocked(op, notifications)
 
 	undo := p.runs.OnEnqueue(
 		singletonLockKey{ScopeL4: op.Pointer.Scope.L4, KeyHash: op.SingletonKeyHash},
@@ -4040,18 +4117,26 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 	if err == nil {
 		packed = packQID(int(op.Pointer.StripeIndex()), d.QueueID())
 		p.setParkedLocked(st, h, d, op.ParkWakeAtMS)
-		seq := p.nextReadyEventSeq()
-		*notifications = append(*notifications, readyNotification{
-			kind:     notifyParked,
-			ptr:      op.Pointer,
-			wakeAtMS: op.ParkWakeAtMS,
-			event: queue.ReadyEvent{
-				Kind:     queue.ReadyEventParked,
-				Pointer:  op.Pointer,
-				WakeAtMS: op.ParkWakeAtMS,
-				EventSeq: seq,
-			},
-		})
+		nowMS := p.ClampedNowMS()
+		if nowMS >= op.ParkWakeAtMS {
+			// Park is already expired by the time deferred apply runs: publish
+			// authoritative expired-park readiness (preserving AwaitingConfirm
+			// or due work) rather than evicting with a stale ReadyEventParked.
+			p.recordPointerReadyNotificationAtNowLocked(st, h, d, op.Pointer, nowMS, notifications)
+		} else {
+			seq := p.nextReadyEventSeq()
+			*notifications = append(*notifications, readyNotification{
+				kind:     notifyParked,
+				ptr:      op.Pointer,
+				wakeAtMS: op.ParkWakeAtMS,
+				event: queue.ReadyEvent{
+					Kind:     queue.ReadyEventParked,
+					Pointer:  op.Pointer,
+					WakeAtMS: op.ParkWakeAtMS,
+					EventSeq: seq,
+				},
+			})
+		}
 	}
 	st.mu.Unlock()
 	if packed != 0 {
@@ -4300,13 +4385,42 @@ func (p *Partition) pointerReadinessUnparkedLocked(
 	}, pointerReadinessEligible
 }
 
+// pointerReadinessAtNowLocked computes authoritative 3-way readiness for a
+// descriptor at nowMS, treating an expired FlagParked (WakeAtMS <= nowMS) as
+// unparked with MinAtMS clamped to at least WakeAtMS (matching ClaimBatch and
+// ExpiredParkedReadyEvents). Caller must hold st.mu.
+func (p *Partition) pointerReadinessAtNowLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+	nowMS int64,
+) (queue.ReadyEvent, pointerReadinessKind) {
+	if d.HasFlag(desc.FlagParked) {
+		ps, hasPark := st.store.GetParkSide(h)
+		if !hasPark || nowMS < ps.WakeAtMS {
+			return queue.ReadyEvent{}, pointerReadinessParked
+		}
+		ev, state := p.pointerReadinessUnparkedLocked(st, h, d, ptr)
+		if (state == pointerReadinessEligible || state == pointerReadinessAwaitingConfirm) && ps.WakeAtMS > ev.MinAtMS {
+			ev.MinAtMS = ps.WakeAtMS
+		}
+		return ev, state
+	}
+	return p.pointerReadinessUnparkedLocked(st, h, d, ptr)
+}
+
 // PointerReadinessEvent snapshots ptr's authoritative 3-way readiness under
 // st.mu (stamped with monotonic readyEventSeq) for off-lock ReadyHub
 // reconciliation when no ReadyHub snapVer is available (direct selection).
+// Expired parks (FlagParked with WakeAtMS <= ClampedNowMS) are reported as
+// eligible/awaiting rather than parked so direct-claim reconciliation and cold
+// probes never evict claimable expired-park pointers.
 func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEvent, bool) {
 	if p == nil || p.closedAtomic.Load() {
 		return queue.ReadyEvent{}, false
 	}
+	nowMS := p.ClampedNowMS()
 	st := &p.stripes[ptr.StripeIndex()]
 	st.mu.Lock()
 	if p.closedAtomic.Load() {
@@ -4323,7 +4437,7 @@ func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEven
 			EventSeq: seq,
 		}, true
 	}
-	ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+	ev, state := p.pointerReadinessAtNowLocked(st, h, d, ptr, nowMS)
 	seq := p.nextReadyEventSeq()
 	st.mu.Unlock()
 	if state == pointerReadinessParked {
@@ -4335,6 +4449,21 @@ func (p *Partition) PointerReadinessEvent(ptr queue.PointerKey) (queue.ReadyEven
 	}
 	ev.EventSeq = seq
 	return ev, true
+}
+
+func (p *Partition) recordPointerReadyNotificationAtNowLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	d *desc.Descriptor,
+	ptr queue.PointerKey,
+	nowMS int64,
+	notifications *[]readyNotification,
+) {
+	if p.sink == nil || notifications == nil {
+		return
+	}
+	ev, state := p.pointerReadinessAtNowLocked(st, h, d, ptr, nowMS)
+	p.appendReadinessNotificationLocked(ptr, ev, state, false, notifications)
 }
 
 func (p *Partition) recordPointerReadyNotificationLocked(
@@ -4368,7 +4497,17 @@ func (p *Partition) recordReadinessNotificationLocked(
 	if p.sink == nil || notifications == nil {
 		return
 	}
-	ev, state := p.pointerReadinessLocked(st, h, d, ptr)
+	ev, state := p.pointerReadinessAtNowLocked(st, h, d, ptr, p.ClampedNowMS())
+	p.appendReadinessNotificationLocked(ptr, ev, state, unparked, notifications)
+}
+
+func (p *Partition) appendReadinessNotificationLocked(
+	ptr queue.PointerKey,
+	ev queue.ReadyEvent,
+	state pointerReadinessKind,
+	unparked bool,
+	notifications *[]readyNotification,
+) {
 	switch state {
 	case pointerReadinessParked:
 		return
@@ -4480,6 +4619,10 @@ func (p *Partition) dispatchReadyNotifications(notifications []readyNotification
 				evSink.OnPointerEvent(n.event)
 			} else {
 				p.sink.OnPointerUnparked(n.ptr, n.minAtMS, n.count)
+			}
+		case notifyScopePriorityChanged:
+			if scSink, ok := p.sink.(ReadyScopeControlSink); ok {
+				scSink.OnScopePriorityChanged(n.scopeLevel, n.scopeID, n.ptr)
 			}
 		}
 	}

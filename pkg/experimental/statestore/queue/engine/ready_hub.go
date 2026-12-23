@@ -833,6 +833,7 @@ func (h *ReadyHub) clearAllRemovedAuthSeqLocked() {
 var (
 	_ queue.ReadyObserver      = (*ReadyHub)(nil)
 	_ queue.ReadyEventObserver = (*ReadyHub)(nil)
+	_ ReadyScopeControlSink    = (*ReadyHub)(nil)
 )
 
 func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
@@ -4007,6 +4008,13 @@ func (h *ReadyHub) SyncReady(events []queue.ReadyEvent) {
 	h.SyncReadyBounded(events, false, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0)
 }
 
+// SyncReadyReturningPresent replaces ReadyHub's contents with events and
+// atomically returns the exact set of pointers resident in h.ready after
+// applying stale-removal filtering and MaxEntries/per-scope cap eviction.
+func (h *ReadyHub) SyncReadyReturningPresent(events []queue.ReadyEvent) map[queue.PointerKey]struct{} {
+	return h.syncReadyBounded(events, false, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0, false, nil, nil, true)
+}
+
 // SyncReadyBounded replaces ReadyHub's contents with a bounded seed slice and
 // records unfinished DRAM/cold overflow flags, resumable cursors, and wake
 // hints from Table.SyncReadyHubErr.
@@ -4019,7 +4027,7 @@ func (h *ReadyHub) SyncReadyBounded(
 	nextItemWakeAtMS int64,
 	nextConfirmWakeAtMS int64,
 ) {
-	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, false, nil, nil)
+	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, false, nil, nil, false)
 }
 
 // SyncReadyBoundedWithResolvers atomically binds both priority resolvers and
@@ -4036,7 +4044,7 @@ func (h *ReadyHub) SyncReadyBoundedWithResolvers(
 	ptrFn func(queue.PointerKey) uint16,
 	scopeFn func(level uint8, scope queue.ScopePath) uint16,
 ) {
-	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, true, ptrFn, scopeFn)
+	h.syncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, nextItemWakeAtMS, nextConfirmWakeAtMS, true, ptrFn, scopeFn, false)
 }
 
 func (h *ReadyHub) syncReadyBounded(
@@ -4050,11 +4058,12 @@ func (h *ReadyHub) syncReadyBounded(
 	bindResolvers bool,
 	ptrFn func(queue.PointerKey) uint16,
 	scopeFn func(level uint8, scope queue.ScopePath) uint16,
-) {
+	returnPresent bool,
+) map[queue.PointerKey]struct{} {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() {
-		return
+		return nil
 	}
 	if bindResolvers {
 		h.resolvePriority = ptrFn
@@ -4083,9 +4092,6 @@ func (h *ReadyHub) syncReadyBounded(
 				overrides[i] = ov
 			}
 		}
-	}
-	if len(events) == 0 {
-		h.clearAllRemovedAuthSeqLocked()
 	}
 	h.clearRotationQueueLocked()
 	h.releaseAllNodeL1Locked()
@@ -4217,6 +4223,14 @@ func (h *ReadyHub) syncReadyBounded(
 		h.externalGen.Add(1)
 	}
 	h.maybeReturnBudgetCreditsLocked()
+	if !returnPresent || len(h.ready) == 0 {
+		return nil
+	}
+	present := make(map[queue.PointerKey]struct{}, len(h.ready))
+	for ptr := range h.ready {
+		present[ptr] = struct{}{}
+	}
+	return present
 }
 
 type probeCursorSnapshot struct {
@@ -4643,26 +4657,56 @@ func (h *ReadyHub) OnPointerParked(ptr queue.PointerKey, _ int64) {
 // still equals snapVer. If a concurrent ReadyEventReady bumped the pointer's
 // version after SelectNext, this is a clean no-op.
 func (h *ReadyHub) EvictIfVersion(ptr queue.PointerKey, snapVer uint64) bool {
+	return h.EvictIfVersionWithSeq(ptr, snapVer, 0)
+}
+
+// EvictIfVersionWithSeq removes ptr from the ready set only if its current
+// version still equals snapVer and authSeq is not strictly older than
+// e.authSeq. When authSeq > 0, it records authSeq in removedSeq so concurrent
+// stale probes cannot resurrect the evicted pointer.
+func (h *ReadyHub) EvictIfVersionWithSeq(ptr queue.PointerKey, snapVer, authSeq uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return false
+	}
 	e, ok := h.ready[ptr]
 	if !ok || e.ver != snapVer {
 		return false
 	}
+	if authSeq > 0 && e.authSeq > 0 && authSeq < e.authSeq {
+		return false
+	}
 	h.deleteEntryLocked(e)
+	if authSeq > 0 {
+		h.recordRemovedAuthSeqLocked(ptr, authSeq)
+	}
 	h.maybeReturnBudgetCreditsLocked()
 	return true
 }
 
 // ParkIfVersion removes ptr from the ready set only if its current version
 // still equals snapVer.
-func (h *ReadyHub) ParkIfVersion(ptr queue.PointerKey, _ int64, snapVer uint64) bool {
-	return h.EvictIfVersion(ptr, snapVer)
+func (h *ReadyHub) ParkIfVersion(ptr queue.PointerKey, wakeAtMS int64, snapVer uint64) bool {
+	return h.ParkIfVersionWithSeq(ptr, wakeAtMS, snapVer, 0)
+}
+
+// ParkIfVersionWithSeq removes ptr from the ready set only if its current
+// version still equals snapVer, fencing removal with authSeq when > 0.
+func (h *ReadyHub) ParkIfVersionWithSeq(ptr queue.PointerKey, _ int64, snapVer, authSeq uint64) bool {
+	return h.EvictIfVersionWithSeq(ptr, snapVer, authSeq)
 }
 
 // UpdateMinAtIfVersion updates ptr's minAtMS/count only if its current version
 // still equals snapVer.
 func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, count int64, snapVer uint64) bool {
+	return h.UpdateMinAtIfVersionWithSeq(ptr, minAtMS, count, snapVer, 0)
+}
+
+// UpdateMinAtIfVersionWithSeq updates ptr's minAtMS/count only if its current
+// version still equals snapVer and authSeq is not strictly older than
+// e.authSeq, advancing e.authSeq when authSeq > e.authSeq.
+func (h *ReadyHub) UpdateMinAtIfVersionWithSeq(ptr queue.PointerKey, minAtMS, count int64, snapVer, authSeq uint64) bool {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() {
@@ -4672,11 +4716,17 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 	if !ok || e.ver != snapVer {
 		return false
 	}
+	if authSeq > 0 && e.authSeq > 0 && authSeq < e.authSeq {
+		return false
+	}
 	if minAtMS > e.minAtMS {
 		h.entryLossGen++
 	}
 	h.nextVer++
 	e.ver = h.nextVer
+	if authSeq > e.authSeq {
+		e.authSeq = authSeq
+	}
 	e.minAtMS = minAtMS
 	e.count = count
 	if _, isDeferred := h.deferred[ptr]; !isDeferred {
@@ -4690,6 +4740,24 @@ func (h *ReadyHub) UpdateMinAtIfVersion(ptr queue.PointerKey, minAtMS int64, cou
 		}
 	}
 	return true
+}
+
+// EvictPointers removes ptrs from ReadyHub in a single lock acquisition and
+// bumps syncGen so any concurrent off-lock probe started prior to eviction
+// cannot resurrect removed pointers.
+func (h *ReadyHub) EvictPointers(ptrs []queue.PointerKey) {
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() {
+		return
+	}
+	h.syncGen++
+	for _, ptr := range ptrs {
+		if e, ok := h.ready[ptr]; ok {
+			h.deleteEntryLocked(e)
+		}
+	}
+	h.maybeReturnBudgetCreditsLocked()
 }
 
 // AwaitingConfirmIfVersion moves ptr into deferred awaitingConfirm state only
@@ -4972,6 +5040,121 @@ func (h *ReadyHub) effectivePriorityLocked(ptr queue.PointerKey) uint16 {
 	return queue.DefaultScopePriority
 }
 
+// HasPointer reports whether ptr is currently resident in ReadyHub (either
+// selectable or deferred).
+func (h *ReadyHub) HasPointer(ptr queue.PointerKey) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.ready[ptr]
+	return ok
+}
+
+// IndexedPriority returns the actual scheduling weight currently indexed inside
+// ReadyHub's B+Tree / group structures for ptr (without re-evaluating live
+// external priority resolvers). Returns (0, false) if ptr is not resident.
+func (h *ReadyHub) IndexedPriority(ptr queue.PointerKey) (uint16, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e, ok := h.ready[ptr]
+	if !ok {
+		return 0, false
+	}
+	if e.isSelectable() {
+		if e.treeWeight > 0 {
+			return e.treeWeight, true
+		}
+		_, _, _, k4 := scopePathKeys(e.ptr.Scope)
+		if g := h.l4Groups[k4]; g != nil && g.earliestWeight > 0 {
+			return g.earliestWeight, true
+		}
+	}
+	if e.priority > 0 {
+		return e.priority, true
+	}
+	return queue.DefaultScopePriority, true
+}
+
+// PeekNextWakeMS inspects ReadyHub read-only (without mutating selectSeq,
+// rotation queue, RNG state, or deferred entries) and returns (nowMS, true)
+// when due work or an expired deferral is already ready at (nowMS, lookaheadMS),
+// or (earliestWakeMS, false) with the earliest upcoming wake timestamp (0 if none).
+func (h *ReadyHub) PeekNextWakeMS(nowMS, lookaheadMS int64) (int64, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed.Load() || h.resyncing.Load() {
+		return 0, false
+	}
+	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
+	var earliest int64
+	if minL1, hasAny := h.l1Tree.min(); hasAny {
+		if minL1.minAtMS <= cutoffMS {
+			return nowMS, true
+		}
+		earliest = wakeAtFromMinMS(minL1.minAtMS, lookaheadMS)
+	}
+	if len(h.deferredHeap) > 0 {
+		top := h.deferredHeap[0]
+		if top.confirmDeadlineMS <= nowMS {
+			// Bounded O(1) scan over heap prefix when expired deferrals exist.
+			limit := min(len(h.deferredHeap), 32)
+			for i := range limit {
+				d := h.deferredHeap[i]
+				if d.confirmDeadlineMS > nowMS {
+					dMS := d.confirmDeadlineMS
+					if dMS <= 0 {
+						dMS = 1
+					}
+					if earliest == 0 || dMS < earliest {
+						earliest = dMS
+					}
+					continue
+				}
+				if d.awaitingConfirm || d.minAtMS <= cutoffMS {
+					return nowMS, true
+				}
+				w := wakeAtFromMinMS(d.minAtMS, lookaheadMS)
+				if earliest == 0 || w < earliest {
+					earliest = w
+				}
+			}
+			// If more deferrals exist beyond the inspected prefix, wake immediately
+			// so SelectNext can drain expired deferrals and expose any due/nearer entries.
+			if len(h.deferredHeap) > limit {
+				return nowMS, true
+			}
+			if earliest == 0 {
+				earliest = wakeAtFromMinMS(top.minAtMS, lookaheadMS)
+			}
+		} else {
+			dMS := top.confirmDeadlineMS
+			if dMS <= 0 {
+				dMS = 1
+			}
+			if earliest == 0 || dMS < earliest {
+				earliest = dMS
+			}
+		}
+	}
+	if extItem := h.nextExternalProbeAtMS.Load(); extItem > 0 {
+		w := wakeAtFromMinMS(extItem, lookaheadMS)
+		if w <= nowMS {
+			return nowMS, true
+		}
+		if earliest == 0 || w < earliest {
+			earliest = w
+		}
+	}
+	if extConfirm := h.nextExternalConfirmAtMS.Load(); extConfirm > 0 {
+		if extConfirm <= nowMS {
+			return nowMS, true
+		}
+		if earliest == 0 || extConfirm < earliest {
+			earliest = extConfirm
+		}
+	}
+	return earliest, false
+}
+
 // EffectivePriority returns the resolved scheduling weight for ptr
 // (Pointer -> L4 -> L3 -> L2 -> L1 -> DefaultScopePriority).
 func (h *ReadyHub) EffectivePriority(ptr queue.PointerKey) uint16 {
@@ -5150,6 +5333,18 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 	return h.SeedOverflowReady(events, false, 0)
 }
 
+// SeedColdReadyAtSyncGen behaves like SeedColdReady, fencing against any
+// intervening SyncReady or EvictPointers since startSyncGen and returning the
+// pointers admitted or confirmed as live in ReadyHub.
+func (h *ReadyHub) SeedColdReadyAtSyncGen(events []queue.ReadyEvent, startSyncGen uint64) (seeded int, accepted []queue.PointerKey) {
+	return h.seedOverflowReadyGuardedAccepted(events, seedOverflowGuard{
+		rotateAdmit:  false,
+		wakeOnFirst:  false,
+		checkSyncGen: true,
+		startSyncGen: startSyncGen,
+	}, true)
+}
+
 // SeedOverflowReady inserts or refreshes discovered DRAM or cold ready
 // pointers while honoring MaxEntries, MaxEntriesPerScope, and Table-owned
 // AwaitingConfirm state. When rotateAdmit is true, newly admitted due selectable
@@ -5158,6 +5353,24 @@ func (h *ReadyHub) SeedColdReady(events []queue.ReadyEvent) int {
 // selectable pointers added or moved earlier.
 func (h *ReadyHub) SeedOverflowReady(events []queue.ReadyEvent, rotateAdmit bool, cutoffMS int64) int {
 	return h.seedOverflowReady(events, rotateAdmit, cutoffMS, 0, false, 0)
+}
+
+// SeedOverflowReadyAtSyncGen behaves like SeedOverflowReady, fencing against
+// any intervening SyncReady or EvictPointers since startSyncGen and returning
+// the pointers admitted or confirmed as live in ReadyHub.
+func (h *ReadyHub) SeedOverflowReadyAtSyncGen(
+	events []queue.ReadyEvent,
+	rotateAdmit bool,
+	cutoffMS int64,
+	startSyncGen uint64,
+) (seeded int, accepted []queue.PointerKey) {
+	return h.seedOverflowReadyGuardedAccepted(events, seedOverflowGuard{
+		rotateAdmit:  rotateAdmit,
+		wakeOnFirst:  rotateAdmit,
+		cutoffMS:     cutoffMS,
+		checkSyncGen: true,
+		startSyncGen: startSyncGen,
+	}, true)
 }
 
 type seedOverflowGuard struct {
@@ -5195,20 +5408,29 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 	events []queue.ReadyEvent,
 	opts seedOverflowGuard,
 ) int {
+	seeded, _ := h.seedOverflowReadyGuardedAccepted(events, opts, false)
+	return seeded
+}
+
+func (h *ReadyHub) seedOverflowReadyGuardedAccepted(
+	events []queue.ReadyEvent,
+	opts seedOverflowGuard,
+	collectAccepted bool,
+) (int, []queue.PointerKey) {
 	if len(events) == 0 {
-		return 0
+		return 0, nil
 	}
 	h.mu.Lock()
 	defer h.unlockAndNotify()
 	if h.closed.Load() || h.resyncing.Load() {
-		return 0
+		return 0, nil
 	}
 	if opts.checkSyncGen && h.syncGen != opts.startSyncGen {
-		return 0
+		return 0, nil
 	}
 	if opts.checkPauseGen && h.scopePauseGen != opts.startPauseGen {
 		h.overflowed.Store(true)
-		return 0
+		return 0, nil
 	}
 	rotCap := h.rotationQueueCap()
 	maxRotAdd := opts.maxRotAdd
@@ -5218,6 +5440,10 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 	intervenedEvict := opts.checkEvictGen && h.overflowEvictGen != opts.startEvictGen
 	seeded := 0
 	rotAdded := 0
+	var accepted []queue.PointerKey
+	if collectAccepted {
+		accepted = make([]queue.PointerKey, 0, len(events))
+	}
 	for _, ev := range events {
 		if ev.Kind != queue.ReadyEventReady {
 			continue
@@ -5234,6 +5460,9 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 				// Reject stale probe snapshot strictly older than the last
 				// authoritative Table transition applied to this entry.
 				continue
+			}
+			if collectAccepted {
+				accepted = append(accepted, ev.Pointer)
 			}
 			if ev.AwaitingConfirm {
 				if !e.awaitingConfirm && e.deferredIdx < 0 {
@@ -5319,6 +5548,9 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 		if !admitted {
 			continue
 		}
+		if collectAccepted {
+			accepted = append(accepted, ev.Pointer)
+		}
 		if ev.EventSeq > 0 {
 			h.clearRemovedAuthSeqLocked(ev.Pointer)
 		}
@@ -5334,7 +5566,7 @@ func (h *ReadyHub) seedOverflowReadyGuarded(
 	if seeded > 1 || (opts.wakeOnFirst && seeded > 0) {
 		h.wakeOneLocked()
 	}
-	return seeded
+	return seeded, accepted
 }
 
 // ExternalGen returns a monotonically increasing counter bumped under h.mu on

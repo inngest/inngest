@@ -15,12 +15,14 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qgPartGC     Mutex[QueueGroupPartGC]
 		kvQueue      Mutex[KVQueue]
 		qColdGate    Mutex[QueueColdGate]
-		qOrder       Mutex[QueueOrder]
+		qCommit      Mutex[QueueCommit]
 		qgStageOrder Mutex[QueueGroupStageOrder]
 		rtStage      RWMutex[RuntimeStage]
 		qgCtrlApply  Mutex[QueueGroupControlApply]
 		qgOutbox     Mutex[QueueGroupOutbox]
-		qCold        Mutex[QueueCold]
+		qgMu         RWMutex[QueueGroupMu]
+		qgReadyPub   Mutex[QueueGroupReadyPublish]
+		qgPartMu     RWMutex[QueueGroupPartMu]
 		qTombLeaf    RWMutex[QueueTombLeaf]
 		qReadyBudget Mutex[QueueReadyBudget]
 		qReady       Mutex[QueueReady]
@@ -52,13 +54,15 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qgPartGC.Lock()
 	kvQueue.Lock()
 	qColdGate.Lock()
-	qOrder.Lock()
+	qCommit.Lock()
 	qgStageOrder.Lock()
-	// Band 2 sits inside both engines (below KVQueue and QueueOrder) and above QueueCold.
+	// Band 2 sits inside both engines (below KVQueue and QueueCommit) and above QueueGroupControlApply.
 	rtStage.RLock()
 	qgCtrlApply.Lock()
 	qgOutbox.Lock()
-	qCold.Lock()
+	qgMu.RLock()
+	qgReadyPub.Lock()
+	qgPartMu.RLock()
 	qTombLeaf.RLock()
 	qReadyBudget.Lock()
 	qReady.Lock()
@@ -99,12 +103,14 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReady.Unlock()
 	qReadyBudget.Unlock()
 	qTombLeaf.RUnlock()
-	qCold.Unlock()
+	qgPartMu.RUnlock()
+	qgReadyPub.Unlock()
+	qgMu.RUnlock()
 	qgOutbox.Unlock()
 	qgCtrlApply.Unlock()
 	rtStage.RUnlock()
 	qgStageOrder.Unlock()
-	qOrder.Unlock()
+	qCommit.Unlock()
 	qColdGate.Unlock()
 	kvQueue.Unlock()
 	qgPartGC.Unlock()
@@ -157,20 +163,20 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		mustPanic(t, kvQueue.Lock, "lock order", "KVQueue", "RuntimeStage")
 	})
 
-	t.Run("RuntimeStage_before_QueueOrder", func(t *testing.T) {
-		var qOrder Mutex[QueueOrder]
+	t.Run("RuntimeStage_before_QueueCommit", func(t *testing.T) {
+		var qCommit Mutex[QueueCommit]
 		var rtStage RWMutex[RuntimeStage]
 		rtStage.Lock()
 		defer rtStage.Unlock()
-		mustPanic(t, qOrder.Lock, "lock order", "QueueOrder", "RuntimeStage")
+		mustPanic(t, qCommit.Lock, "lock order", "QueueCommit", "RuntimeStage")
 	})
 
-	t.Run("QueueCold_before_RuntimeStage", func(t *testing.T) {
+	t.Run("QueueGroupReadyPublish_before_RuntimeStage", func(t *testing.T) {
 		var rtStage RWMutex[RuntimeStage]
-		var qCold Mutex[QueueCold]
-		qCold.Lock()
-		defer qCold.Unlock()
-		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "QueueCold")
+		var qgReadyPub Mutex[QueueGroupReadyPublish]
+		qgReadyPub.Lock()
+		defer qgReadyPub.Unlock()
+		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "QueueGroupReadyPublish")
 	})
 
 	t.Run("QueueReadyBudget_after_QueueReady", func(t *testing.T) {
@@ -179,6 +185,22 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		qReady.Lock()
 		defer qReady.Unlock()
 		mustPanic(t, qReadyBudget.Lock, "lock order", "QueueReadyBudget", "QueueReady")
+	})
+
+	t.Run("QueueGroupReadyPublish_after_QueueGroupPartMu", func(t *testing.T) {
+		var qgReadyPub Mutex[QueueGroupReadyPublish]
+		var qgPartMu RWMutex[QueueGroupPartMu]
+		qgPartMu.RLock()
+		defer qgPartMu.RUnlock()
+		mustPanic(t, qgReadyPub.Lock, "lock order", "QueueGroupReadyPublish", "QueueGroupPartMu")
+	})
+
+	t.Run("QueueGroupReadyPublish_after_QueueReady", func(t *testing.T) {
+		var qgReadyPub Mutex[QueueGroupReadyPublish]
+		var qReady Mutex[QueueReady]
+		qReady.Lock()
+		defer qReady.Unlock()
+		mustPanic(t, qgReadyPub.Lock, "lock order", "QueueGroupReadyPublish", "QueueReady")
 	})
 
 	t.Run("RuntimeApplyState_before_QueueReady", func(t *testing.T) {

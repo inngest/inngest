@@ -84,7 +84,8 @@ func (s ReadyHubSink) OnPointerEvent(ev stqueue.ReadyEvent) {
 		return
 	}
 	switch ev.Kind {
-	case stqueue.ReadyEventEmpty, stqueue.ReadyEventParked:
+	case stqueue.ReadyEventEmpty, stqueue.ReadyEventParked,
+		stqueue.ReadyEventScopePaused, stqueue.ReadyEventScopeUnpaused:
 		s.Hub.OnReadyEvent(ev)
 	case stqueue.ReadyEventReady:
 		if ev.Count <= 0 && !ev.AwaitingConfirm {
@@ -93,6 +94,14 @@ func (s ReadyHubSink) OnPointerEvent(ev stqueue.ReadyEvent) {
 		s.Hub.OnReadyEvent(ev)
 	}
 }
+
+func (s ReadyHubSink) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr stqueue.PointerKey) {
+	if s.Hub != nil {
+		s.Hub.OnScopePriorityChanged(level, scopeID, ptr)
+	}
+}
+
+var _ queueengine.ReadyScopeControlSink = ReadyHubSink{}
 
 // QueueGroupConfig configures a multi-partition QueueGroup backed by a shared
 // pebblepool.DB (ClassQueue) or pebblepool.MemDB, per-partition coldlog.Store
@@ -1002,6 +1011,13 @@ type QueueGroup struct {
 	primaryChMu sync.Mutex
 	primaryCh   chan struct{}
 
+	// readyPublishMu serializes ReadyHub + ptrToPart publishing against
+	// role-stepdown, reset, and partition eviction. Ranked strictly below
+	// QueueGroupMu and strictly above QueueGroupPartMu, QueueReadyBudget, and
+	// QueueReady; NEVER held across WithEngine, RuntimeApply, QueueGroupMu,
+	// QueueCommit, QueueStripe, or p.qv2 calls.
+	readyPublishMu lockrank.Mutex[lockrank.QueueGroupReadyPublish]
+
 	// ptrPartMu guards ptrToPart, a lightweight routing hint from PointerKey
 	// to owning PartitionID for ReadyHub-backed ClaimWork. Strict leaf lock.
 	ptrPartMu sync.RWMutex
@@ -1415,6 +1431,15 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 	return g, nil
 }
 
+func (g *QueueGroup) refreshPriorityParts() {
+	if g == nil {
+		return
+	}
+	g.mu.RLock()
+	g.refreshPriorityPartsLocked()
+	g.mu.RUnlock()
+}
+
 func (g *QueueGroup) refreshPriorityPartsLocked() {
 	if len(g.partitions) == 0 {
 		g.priorityParts.Store(nil)
@@ -1422,7 +1447,7 @@ func (g *QueueGroup) refreshPriorityPartsLocked() {
 	}
 	ids := make([]partition.PartitionID, 0, len(g.partitions))
 	for pid, p := range g.partitions {
-		if p != nil && p.qv2 != nil {
+		if p != nil && p.qv2 != nil && p.isActiveForReady() {
 			ids = append(ids, pid)
 		}
 	}
@@ -1514,6 +1539,33 @@ func (g *QueueGroup) Role() queueengine.Role {
 	return queueengine.Role(g.role.Load())
 }
 
+// clearReadyHubLocked clears ptrToPart and evicts or wipes this group's
+// entries from ReadyHub. Caller MUST hold g.readyPublishMu.
+func (g *QueueGroup) clearReadyHubLocked() {
+	var snapPtrs []stqueue.PointerKey
+	g.ptrPartMu.Lock()
+	if len(g.ptrToPart) > 0 {
+		if g.readyHub != nil && !g.ownsReadyHub {
+			snapPtrs = make([]stqueue.PointerKey, 0, len(g.ptrToPart))
+			for ptr := range g.ptrToPart {
+				snapPtrs = append(snapPtrs, ptr)
+			}
+		}
+		g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID)
+	}
+	g.ptrPartMu.Unlock()
+
+	if g.readyHub != nil {
+		if g.ownsReadyHub {
+			g.readyHub.SyncReady(nil)
+		} else {
+			// Always invoke EvictPointers on shared hubs (even when snapPtrs is
+			// empty) so syncGen advances and fences any in-flight off-lock probe.
+			g.readyHub.EvictPointers(snapPtrs)
+		}
+	}
+}
+
 // SetRole updates the group role and propagates it to all mounted partitions.
 // Must not be called while holding RuntimeStage or QueueGroupControlApply.
 func (g *QueueGroup) SetRole(role queueengine.Role) {
@@ -1537,10 +1589,19 @@ func (g *QueueGroup) SetRole(role queueengine.Role) {
 			p.qv2.SetRole(role)
 		}
 	}
+	if role == queueengine.RoleFollower {
+		// Clear ReadyHub + ptrToPart while still holding roleMu so a rapid
+		// RoleFollower -> RolePrimary bounce cannot skip eviction on owned or
+		// shared hubs.
+		func() {
+			g.readyPublishMu.Lock()
+			defer g.readyPublishMu.Unlock()
+			g.clearReadyHubLocked()
+		}()
+	}
 	g.roleMu.Unlock()
 
 	if role == queueengine.RoleFollower {
-		g.clearPtrToPart()
 		for _, p := range parts {
 			p.clearClaimReplay()
 			p.signalWake()
@@ -3374,6 +3435,9 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 					}
 					nowActive := created.active && !created.frozen && !created.freezeFencing && created.cpActivatedEpoch >= created.localEpoch
 					created.mu.Unlock()
+					if nowActive != wasActive {
+						g.refreshPriorityParts()
+					}
 					if !wasActive && nowActive && g.Role() == queueengine.RolePrimary && !g.rt.Fenced() {
 						g.syncPartitionReadyIntoHub(created)
 						created.signalWake()
@@ -3454,6 +3518,9 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 			if clearCachedCP {
 				g.clearCPActivatedEpoch(row.PartitionID)
 			}
+			if deactivated || becameActive {
+				g.refreshPriorityParts()
+			}
 			if deactivated {
 				existing.clearClaimReplay()
 				g.evictPartitionFromReadyHub(existing.partID, existing)
@@ -3479,6 +3546,7 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 			}
 			p.mu.Unlock()
 			if deactivated {
+				g.refreshPriorityParts()
 				p.clearClaimReplay()
 				g.evictPartitionFromReadyHub(p.partID, p)
 			}
@@ -4281,7 +4349,11 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 	g.partitions = nextParts
 	g.refreshPriorityPartsLocked()
 	g.mu.Unlock()
-	g.clearPtrToPart()
+	func() {
+		g.readyPublishMu.Lock()
+		defer g.readyPublishMu.Unlock()
+		g.clearReadyHubLocked()
+	}()
 
 	// Sweep any orphaned part-* / part-*.stage-* / part-*.old-* directories on
 	// disk under ColdLogDir left by a crashed/aborted install or reclaim whose
@@ -4466,7 +4538,11 @@ func (g *QueueGroup) resetGroupMemory() {
 	clear(g.cpKnownEpochs)
 	clear(g.knownColdLogParts)
 	g.mu.Unlock()
-	g.clearPtrToPart()
+	func() {
+		g.readyPublishMu.Lock()
+		defer g.readyPublishMu.Unlock()
+		g.clearReadyHubLocked()
+	}()
 
 	g.applyQMu.Lock()
 	g.applyQueue = nil
@@ -6703,10 +6779,17 @@ func (g *QueueGroup) Close() error {
 		p.clearClaimReplay()
 		p.signalWake()
 	}
-	g.clearPtrToPart()
 	err := g.rt.Close()
 	g.notifyApplied()
 	g.priorityParts.Store(nil)
+	// Clear ReadyHub + ptrToPart AFTER g.rt.Close() completes (once g.rt.Closed()
+	// is permanently true and in-flight publishers/appliers have drained) so a
+	// racing publisher can never re-insert entries into a shared ReadyHub.
+	func() {
+		g.readyPublishMu.Lock()
+		defer g.readyPublishMu.Unlock()
+		g.clearReadyHubLocked()
+	}()
 	if g.readyHub != nil {
 		g.readyHub.ClearPriorityResolvers()
 		g.readyHub.WakeAll()
@@ -8075,11 +8158,16 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 			p.committedSeq = seqAtLSN
 		}
 		p.qv2SeqFloor = qv2Floor
+		clearedFreeze := false
 		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed && !pendingFreeze[p.partID] {
 			p.freezeFencing = false
 			p.stateGen.Add(1)
+			clearedFreeze = true
 		}
 		p.mu.Unlock()
+		if clearedFreeze {
+			g.refreshPriorityParts()
+		}
 	}
 	g.notifyApplied()
 }
@@ -8121,11 +8209,16 @@ func (s *queueGroupStaging) Reset(baseLSN uint64) {
 			p.committedSeq = p.lastStagedPartSeq
 		}
 		p.qv2SeqFloor = qv2Floor
+		clearedFreeze := false
 		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed {
 			p.freezeFencing = false
 			p.stateGen.Add(1)
+			clearedFreeze = true
 		}
 		p.mu.Unlock()
+		if clearedFreeze {
+			g.refreshPriorityParts()
+		}
 	}
 	g.notifyApplied()
 }

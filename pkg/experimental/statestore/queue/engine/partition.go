@@ -2012,9 +2012,6 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	if len(req.ClientID) > queue.MaxClientIDBytes {
 		return ClaimBatchResp{}, queue.ErrInvalidArg
 	}
-	if p.tracker.isPointerPaused(req.Pointer) {
-		return ClaimBatchResp{}, nil
-	}
 
 	nowMS := p.ClampedNowMS()
 	cutoffMS := nowMS
@@ -2037,23 +2034,43 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	// mutated locally on Primary alone.
 	st := &p.stripes[req.Pointer.StripeIndex()]
 	st.mu.Lock()
+	if p.tracker.isPointerPaused(req.Pointer) {
+		seq := p.nextReadyEventSeq()
+		st.mu.Unlock()
+		return ClaimBatchResp{ReadinessSeq: seq}, nil
+	}
 	h, d, found := st.store.LookupByPointer(req.Pointer)
 	if !found {
+		seq := p.nextReadyEventSeq()
 		st.mu.Unlock()
-		return ClaimBatchResp{}, nil
+		return ClaimBatchResp{ReadinessSeq: seq}, nil
 	}
 	if d.HasFlag(desc.FlagParked) {
 		ps, hasPark := st.store.GetParkSide(h)
 		assertInvariant(hasPark, "parked descriptor missing ParkSide in ClaimBatch")
 		if !hasPark || nowMS < ps.WakeAtMS {
+			seq := p.nextReadyEventSeq()
 			st.mu.Unlock()
-			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS}, nil
+			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS, ReadinessSeq: seq}, nil
 		}
 	}
 	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(req.Pointer, msToSec(p.lastAppliedNowMSAtomic.Load()))
 	if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
+		if d.InProgCount() == 0 && d.ProvisionalCount() > 0 {
+			minAt := p.pointerMinAtLocked(st, h, d)
+			untilMS := p.prov.MaxExpiryForPointer(req.Pointer)
+			seq := p.nextReadyEventSeq()
+			st.mu.Unlock()
+			return ClaimBatchResp{
+				AwaitingConfirm:         true,
+				NextAtMS:                minAt,
+				ProvisionalLeaseUntilMS: untilMS,
+				ReadinessSeq:            seq,
+			}, nil
+		}
+		seq := p.nextReadyEventSeq()
 		st.mu.Unlock()
-		return ClaimBatchResp{}, nil
+		return ClaimBatchResp{ReadinessSeq: seq}, nil
 	}
 
 	maxItems := req.MaxItems
@@ -2892,6 +2909,26 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 
 		rem, nextAt, awaitingConfirm, provUntil, readSeq := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+		if len(claimed) > 0 && awaitingConfirm && p.sink != nil {
+			minAt := nextAt
+			if minAt == 0 {
+				minAt = nowMS
+			}
+			p.dispatchReadyNotifications([]readyNotification{{
+				kind: notifyAwaitingConfirm,
+				ptr:  req.Pointer,
+				event: queue.ReadyEvent{
+					Kind:                    queue.ReadyEventReady,
+					Pointer:                 req.Pointer,
+					MinAtMS:                 minAt,
+					Count:                   0,
+					Priority:                p.ResolvePriority(req.Pointer),
+					AwaitingConfirm:         true,
+					ProvisionalLeaseUntilMS: provUntil,
+					EventSeq:                readSeq,
+				},
+			}})
+		}
 		return ClaimBatchResp{
 			Items:                   claimed,
 			RemainingCount:          rem,
@@ -3007,7 +3044,14 @@ func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.Poi
 	hotMin, hasHot := d.HotMinAtMS()
 	coldMin, _, hasCold := st.store.ColdMeta(h)
 	total := hotLen + coldCnt
-	if !d.HasFlag(desc.FlagParked) && !p.tracker.isPointerPaused(ptr) {
+	parkedActive := false
+	if d.HasFlag(desc.FlagParked) {
+		ps, hasPark := st.store.GetParkSide(h)
+		if !hasPark || p.ClampedNowMS() < ps.WakeAtMS {
+			parkedActive = true
+		}
+	}
+	if !parkedActive && !p.tracker.isPointerPaused(ptr) {
 		if seq && provCnt > 0 && inProgCnt == 0 && total > 0 {
 			awaitingConfirm = true
 			provUntilMS = p.prov.MaxExpiryForPointer(ptr)

@@ -50,6 +50,14 @@ type ReadyEventSink interface {
 	OnPointerEvent(ev queue.ReadyEvent)
 }
 
+// ReadyScopeControlSink is an optional extension of ReadySink invoked
+// off-lock after Apply commits scope priority mutations (including Enqueue
+// PriorityHint) so ReadyHub weights stay synchronized even on
+// ErrMutationOutcomeUnknown or deferred apply.
+type ReadyScopeControlSink interface {
+	OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey)
+}
+
 type readyNotificationKind uint8
 
 const (
@@ -59,15 +67,18 @@ const (
 	notifyParked
 	notifyUnparked
 	notifyParkExpiredLag
+	notifyScopePriorityChanged
 )
 
 type readyNotification struct {
-	kind     readyNotificationKind
-	ptr      queue.PointerKey
-	minAtMS  int64
-	count    int64
-	wakeAtMS int64
-	event    queue.ReadyEvent
+	kind       readyNotificationKind
+	ptr        queue.PointerKey
+	minAtMS    int64
+	count      int64
+	wakeAtMS   int64
+	scopeLevel uint8
+	scopeID    [16]byte
+	event      queue.ReadyEvent
 }
 
 type scopeKey struct {
@@ -1668,54 +1679,60 @@ func (t *trackerStore) isItemTombstonedForPointer(ptr queue.PointerKey, itemKey 
 	return t.isItemCanceledAt(itemKey, enqueueSeq)
 }
 
-func (t *trackerStore) setScopePriority(level uint8, scopeID [16]byte, ptr queue.PointerKey, priority uint16, version uint64, explicit bool) {
+func (t *trackerStore) setScopePriority(level uint8, scopeID [16]byte, ptr queue.PointerKey, priority uint16, version uint64, explicit bool) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if level == queue.ScopeLevelPointer {
 		cur, exists := t.pointerPriorities[ptr]
 		if exists && version > 0 && version < cur.version {
-			return
+			return false
 		}
 		if exists && cur.explicit && !explicit && version <= cur.version {
-			return
+			return false
 		}
-		ptrHash := ptr.PointerHash()
+		prevPrio := uint16(0)
 		if exists {
+			prevPrio = cur.priority
+			ptrHash := ptr.PointerHash()
 			t.metaDigest.sub(pointerPriorityDigest(ptrHash, cur))
 		}
 		if priority == 0 {
 			delete(t.pointerPriorities, ptr)
 			t.publishPrioritySnapshotLocked()
-			return
+			return prevPrio != 0
 		}
+		ptrHash := ptr.PointerHash()
 		next := scopePriorityEntry{priority: priority, version: version, explicit: explicit}
 		t.pointerPriorities[ptr] = next
 		t.metaDigest.add(pointerPriorityDigest(ptrHash, next))
 		t.publishPrioritySnapshotLocked()
-		return
+		return prevPrio != priority
 	}
 
 	k := scopeKey{level: level, scopeID: scopeID}
 	cur, exists := t.scopePriorities[k]
 	if exists && version > 0 && version < cur.version {
-		return
+		return false
 	}
 	if exists && cur.explicit && !explicit && version <= cur.version {
-		return
+		return false
 	}
+	prevPrio := uint16(0)
 	if exists {
+		prevPrio = cur.priority
 		t.metaDigest.sub(scopePriorityDigest(k, cur))
 	}
 	if priority == 0 {
 		delete(t.scopePriorities, k)
 		t.publishPrioritySnapshotLocked()
-		return
+		return prevPrio != 0
 	}
 	next := scopePriorityEntry{priority: priority, version: version, explicit: explicit}
 	t.scopePriorities[k] = next
 	t.metaDigest.add(scopePriorityDigest(k, next))
 	t.publishPrioritySnapshotLocked()
+	return prevPrio != priority
 }
 
 func (t *trackerStore) publishPrioritySnapshotLocked() {
@@ -1804,27 +1821,29 @@ func (t *trackerStore) resolveScopePriority(level uint8, scope queue.ScopePath) 
 	return defaultPrio
 }
 
-func (t *trackerStore) setScopePaused(level uint8, scopeID [16]byte, paused bool, version uint64) {
+func (t *trackerStore) setScopePaused(level uint8, scopeID [16]byte, paused bool, version uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	k := scopeKey{level: level, scopeID: scopeID}
 	cur, exists := t.scopePauses[k]
 	if exists && version > 0 && version < cur.version {
-		return
+		return false
 	}
+	prevPaused := exists && cur.paused
 	if exists {
 		t.metaDigest.sub(scopePauseDigest(k, cur))
 	}
 	if !paused && version == 0 {
 		delete(t.scopePauses, k)
 		t.refreshAtomicFlagsLocked()
-		return
+		return prevPaused != paused
 	}
 	next := scopePauseEntry{paused: paused, version: version}
 	t.scopePauses[k] = next
 	t.metaDigest.add(scopePauseDigest(k, next))
 	t.refreshAtomicFlagsLocked()
+	return prevPaused != paused
 }
 
 func (t *trackerStore) isScopePaused(level uint8, scopeID [16]byte) bool {

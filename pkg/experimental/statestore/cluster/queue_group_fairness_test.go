@@ -941,12 +941,16 @@ func TestQueueGroupFairness_BoundedProbe10kAndPausedColdLookup(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}
-		require.NoError(t, qg.ParkBucket(ctx, partID, epoch, stqueue.ParkBucketReq{
-			Pointer:  parkedPtr,
-			WakeAtMS: t0 + 500_000,
-		}))
 		_, err := qg.FlushColdPendingSST(ctx)
 		require.NoError(t, err)
+
+		// Advance past the cold due time first, then park parkedPtr with an active
+		// future WakeAtMS (ParkBucket clamps TTL to DefaultMaxParkTTLMS = 60s).
+		clk.AdvanceWall(120 * time.Second)
+		require.NoError(t, qg.ParkBucket(ctx, partID, epoch, stqueue.ParkBucketReq{
+			Pointer: parkedPtr,
+			TTLMS:   30_000,
+		}))
 
 		// Clear qidToPtr cache so PromoteDueColdPointers must resolve each cold
 		// QueueID via O(1) LookupPointerByQueueID rather than scanning ReadyPointers.
@@ -961,7 +965,6 @@ func TestQueueGroupFairness_BoundedProbe10kAndPausedColdLookup(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, pausedPtr, gotPaused)
 
-		clk.AdvanceWall(120 * time.Second)
 		promoted, err := qg.PromoteDueColdPointers(ctx, clk.NowMS())
 		require.NoError(t, err)
 		require.Equal(t, 1, promoted, "only the 1 active cold pointer should be promoted")

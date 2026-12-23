@@ -517,6 +517,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		p.stateGen.Add(1)
 		p.mu.Unlock()
 		g.recordCPActivatedEpoch(ent.partID, c.epoch)
+		g.refreshPriorityParts()
 
 	case qPartOpSnapInstall:
 		p.mu.Lock()
@@ -554,6 +555,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
+		g.refreshPriorityParts()
 
 	case qPartOpFreeze:
 		p.mu.Lock()
@@ -568,6 +570,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
+		g.refreshPriorityParts()
 
 	case qPartOpUnfreeze:
 		wasCPActivated := g.cpActivatedEpochFor(ent.partID) >= c.expectedEpoch
@@ -591,6 +594,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
+		g.refreshPriorityParts()
 
 	case qPartOpActivate:
 		cpEp := g.cpActivatedEpochFor(ent.partID)
@@ -618,6 +622,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
+		g.refreshPriorityParts()
 
 	case qPartOpReclaim:
 		var didReclaim bool
@@ -639,6 +644,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		p.mu.Unlock()
 		if didReclaim {
 			p.resetQueueIDPointerCache()
+			g.refreshPriorityParts()
 		}
 	}
 }
@@ -791,6 +797,8 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 			return err
 		}
 		g.noteUnflushedControlLSN(ent.lsn)
+		p.clearClaimReplay()
+		g.evictPartitionFromReadyHubDirect(ent.partID, p)
 		return nil
 
 	case qPartOpUnfreeze:
@@ -1196,19 +1204,26 @@ func (g *QueueGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (Pa
 	part.mu.Unlock()
 
 	// Evict frozen partition's pointers from ReadyHub, clear its replay cache,
-	// and wake any parked ClaimWork callers immediately so they observe ErrPartFrozen.
+	// exclude it from lock-free priority resolution, and wake any parked
+	// ClaimWork callers immediately so they observe ErrPartFrozen.
+	g.refreshPriorityParts()
 	part.clearClaimReplay()
 	g.evictPartitionFromReadyHub(req.PartitionID, part)
 
 	stagedOrCommitted := false
 	defer func() {
+		rolledBack := false
 		part.mu.Lock()
 		part.freezeInProgress = false
 		if !stagedOrCommitted && !part.frozen && !part.reclaimed {
 			part.freezeFencing = false
 			part.stateGen.Add(1)
+			rolledBack = true
 		}
 		part.mu.Unlock()
+		if rolledBack {
+			g.refreshPriorityParts()
+		}
 	}()
 
 	if drainCh != nil {
@@ -2061,19 +2076,26 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 	part.mu.Unlock()
 
 	// Evict reclaimed partition's pointers from ReadyHub, clear its replay cache,
-	// and wake any parked ClaimWork callers immediately so they observe ErrPartReclaimed.
+	// exclude it from lock-free priority resolution, and wake any parked
+	// ClaimWork callers immediately so they observe ErrPartReclaimed.
+	g.refreshPriorityParts()
 	part.clearClaimReplay()
 	g.evictPartitionFromReadyHub(req.PartitionID, part)
 
 	reclaimStaged := false
 	defer func() {
 		if !reclaimStaged {
+			rolledBack := false
 			part.mu.Lock()
 			if !part.reclaimed {
 				part.reclaimFencing = false
 				part.stateGen.Add(1)
+				rolledBack = true
 			}
 			part.mu.Unlock()
+			if rolledBack {
+				g.refreshPriorityParts()
+			}
 		}
 	}()
 
