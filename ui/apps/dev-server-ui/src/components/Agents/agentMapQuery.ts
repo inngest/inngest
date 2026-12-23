@@ -43,14 +43,32 @@ export function agentMapSql(
   filters: ThreadFilters,
   now: number = Date.now(),
 ): string[] {
-  const rows = listed(scope, { ...filters, includeAsked: true }, true, now);
-  const keys = `(SELECT thread FROM (${rows}\n))`;
-  const inThreads = `(${session} IN ${keys} OR ${thread} IN ${keys})`;
-  // And whom those runs asked: a thread another agent started is listed with its
-  // own runs only. Their keys name the run that asked.
+  const listedBy = (startedBy?: string) =>
+    listed(
+      scope,
+      { ...filters, includeAsked: true, ...(startedBy && { startedBy }) },
+      true,
+      now,
+    );
+  const rows = listedBy();
+  const keys = (startedBy: string) =>
+    `(SELECT thread FROM (${listedBy(startedBy)}\n))`;
+  // A top-level thread is its runs' session, which the agents they asked share.
+  // A thread another agent started is its runs' own key, and those it asked
+  // are found by the run their keys name.
+  const members: string[] = [];
+  if (filters.startedBy !== 'agent') {
+    members.push(`${session} IN ${keys('events')}`);
+  }
+  if (filters.startedBy !== 'events') {
+    const own = `${thread} IN ${keys('agent')}`;
+    members.push(
+      own,
+      `extract(${thread}, ':([0-9A-Z]{26})\\\\.[0-9]+\\\\.') IN (SELECT id ${agentRuns} AND ${own})`,
+    );
+  }
   const runs = `${agentRuns}
-  AND (${inThreads}
-    OR extract(${thread}, ':([0-9A-Z]{26})\\\\.[0-9]+\\\\.') IN (SELECT id ${agentRuns} AND ${inThreads}))`;
+  AND (${members.join('\n    OR ')})`;
   return [
     `
 SELECT 'agent' AS kind, '' AS caller, ${quote(
