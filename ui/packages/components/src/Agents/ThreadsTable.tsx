@@ -134,7 +134,7 @@ const startedByColumn: ListColumn<Thread> = {
   header: 'Started by',
   width: 140,
   cell: (row) => {
-    if (!row.askedBy) return <span className="text-muted text-xs">event or code</span>;
+    if (!row.askedBy) return <span className="text-muted text-xs">Event or code</span>;
     // An agent of the same app goes by its name.
     const name = row.askedBy.startsWith(`${row.app}/`)
       ? row.askedBy.slice(row.app.length + 1)
