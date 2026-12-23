@@ -157,7 +157,7 @@ const dot: Record<ItemStatus, string> = {
   CANCELLED: 'bg-[#a3a3a3] dark:bg-[#7a7a7a]',
 };
 
-type Crumb = { id: string; content: React.ReactNode; go?: () => void };
+type Crumb = { id: string; content: React.ReactNode; go?: (event: React.MouseEvent) => void };
 
 export function Path({ crumbs }: { crumbs: Crumb[] }) {
   const item = 'inline-flex items-center gap-1.5';
