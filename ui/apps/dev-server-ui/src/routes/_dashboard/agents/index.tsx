@@ -20,13 +20,19 @@ import { useLoadError } from '@/components/Agents/useLoadError';
 import { useScrollMemory } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
-type AgentsSearch = { time?: string; q?: string; tool?: string };
+type AgentsSearch = {
+  time?: string;
+  q?: string;
+  tool?: string;
+  sort?: string;
+  dir?: string;
+};
 
 export const Route = createFileRoute('/_dashboard/agents/')({
   component: AgentsPage,
   validateSearch: (search: Record<string, unknown>): AgentsSearch => {
-    const { time, q, tool } = validateThreadSearch(search);
-    return { time, q, tool };
+    const { time, q, tool, sort, dir } = validateThreadSearch(search);
+    return { time, q, tool, sort, dir };
   },
 });
 
@@ -38,6 +44,13 @@ function AgentsPage() {
     return { time, search: q, tool };
   }, [search]);
   const { time } = filters;
+  const sort = useMemo(
+    () =>
+      search.sort
+        ? { id: search.sort, desc: search.dir !== 'asc' }
+        : { id: 'lastActivity', desc: true },
+    [search.sort, search.dir],
+  );
   const query = useAgents(time);
   const { data, isPending } = query;
   const loadError = useLoadError(query);
@@ -47,11 +60,12 @@ function AgentsPage() {
     (next: AgentFilters) =>
       navigate({
         to: '/agents',
-        search: {
+        search: (current) => ({
+          ...current,
           time: timeToSearch(next.time),
           q: next.search || undefined,
           tool: next.tool || undefined,
-        },
+        }),
         replace: true,
       }),
     [navigate],
@@ -75,6 +89,19 @@ function AgentsPage() {
             }
             filters={filters}
             onFiltersChange={setFilters}
+            sort={sort}
+            onSortChange={({ id, desc }) => {
+              const usual = id === 'lastActivity' && desc;
+              navigate({
+                to: '/agents',
+                search: (current) => ({
+                  ...current,
+                  sort: usual ? undefined : id,
+                  dir: desc ? undefined : 'asc',
+                }),
+                replace: true,
+              });
+            }}
             // The agent's page opens on the window its counts were read in.
             getAgentHref={({ slug }) => {
               const href = pathCreator.agent({ functionSlug: slug });
