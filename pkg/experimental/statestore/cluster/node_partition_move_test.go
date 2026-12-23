@@ -2275,9 +2275,8 @@ func TestPartSnapChunkIndexFailClosedWithoutBufferAndOutOfOrder(t *testing.T) {
 		ChunkIndex:    2, // skipped chunk 1!
 	})
 	require.ErrorIs(t, err, ErrCatchupAborted)
-	pri.partMigMu.Lock()
-	require.Empty(t, pri.partSnapInstalls, "out-of-order chunk must detach and abort staging buffer")
-	pri.partMigMu.Unlock()
+	_, installs, _ := pri.partMig.Counts()
+	require.Zero(t, installs, "out-of-order chunk must detach and abort staging buffer")
 
 	// 4. Valid contiguous stream (0 -> dup 0 -> 1 -> dup 1 -> out-of-order 0 fails; then fresh 0 -> 1(Final) succeeds).
 	c0 := PartSnapInstallReq{

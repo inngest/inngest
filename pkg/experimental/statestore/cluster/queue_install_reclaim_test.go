@@ -97,9 +97,8 @@ func (f *installReclaimGroup) requireInstalled(t *testing.T) {
 
 func (f *installReclaimGroup) requireNoStaging(t *testing.T) {
 	t.Helper()
-	f.group.partMigMu.Lock()
-	require.Empty(t, f.group.partSnapInstalls)
-	f.group.partMigMu.Unlock()
+	_, installs, _ := f.group.partMig.Counts()
+	require.Zero(t, installs)
 	require.Equal(t, f.pins, f.group.memDB.PinnedCount(), "the importer pin must be released")
 	entries, err := os.ReadDir(f.coldDir)
 	require.NoError(t, err)
@@ -159,10 +158,7 @@ func TestInstallRemovedWhileInUseIsNotCommitted(t *testing.T) {
 		remove func(g *QueueGroup)
 	}{
 		{"reclaim_of_same_epoch", func(g *QueueGroup) {
-			g.partMigMu.Lock()
-			aborted := g.clearPartSnapInstallsBelowEpochLocked(installReclaimPart, 3)
-			g.partMigMu.Unlock()
-			abortQPartSnapInstallBuffers(aborted)
+			g.partMig.ClearInstallsBelowEpoch(installReclaimPart, 3)
 		}},
 		{"group_reset", func(g *QueueGroup) {
 			g.closeAllMigrationSessions()

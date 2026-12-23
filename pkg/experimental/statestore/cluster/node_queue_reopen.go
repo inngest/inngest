@@ -81,9 +81,7 @@ func (g *QueueGroup) reopenBlocked() bool {
 		return true
 	}
 	g.EvictExpiredMigrationSessions()
-	g.partMigMu.Lock()
-	defer g.partMigMu.Unlock()
-	return len(g.partSnapReads) > 0 || len(g.partSnapInstalls) > 0
+	return g.partMig.HasActiveReadsOrInstalls()
 }
 
 func (n *Node) setQueueReopenStateLocked(sid uint32, r *queueReopen, state string, cause error) {

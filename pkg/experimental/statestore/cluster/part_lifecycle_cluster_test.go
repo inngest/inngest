@@ -347,15 +347,16 @@ func TestSeam60aRegression_QueueGroupReclaimWhenAlreadyReclaimedUnderDeferApply(
 
 	// Register a stagingTargetGen=5 and a stale epoch-2 staging buffer.
 	qg.advanceStagingGen(partID, part, 5, false)
-	qg.partMigMu.Lock()
-	if qg.partSnapInstalls == nil {
-		qg.partSnapInstalls = make(map[qPartSnapInstallKey]*qPartSnapInstallBuffer)
+	staleKey := partSnapInstallKey{partID: partID, snapID: 99}
+	staleBuf := &qPartSnapInstallBuffer{
+		partSnapInstallBase: partSnapInstallBase{
+			epoch:     2,
+			targetGen: 5,
+		},
+		partID: partID,
 	}
-	qg.partSnapInstalls[qPartSnapInstallKey{partID: partID, snapID: 99}] = &qPartSnapInstallBuffer{
-		epoch:     2,
-		targetGen: 5,
-	}
-	qg.partMigMu.Unlock()
+	require.NoError(t, qg.partMig.RegisterInstall(staleKey, staleBuf, qg.clock.MonoNow(), nil))
+	qg.partMig.ReleaseInstall(staleKey, staleBuf, qg.clock.MonoNow(), false)
 
 	// 1) Stale TargetGen=4 MUST be rejected with ErrPartStaleEpoch even though part.reclaimed==true!
 	_, err = qg.ReclaimPartition(ctx, PartReclaimReq{
@@ -376,9 +377,8 @@ func TestSeam60aRegression_QueueGroupReclaimWhenAlreadyReclaimedUnderDeferApply(
 	require.True(t, resp.Reclaimed)
 	require.Equal(t, partition.OwnershipEpoch(3), qg.reclaimedBelowFor(partID))
 
-	qg.partMigMu.Lock()
-	require.Empty(t, qg.partSnapInstalls, "epoch-2 staging buffer must be cleared by ReclaimBelowEpoch=3")
-	qg.partMigMu.Unlock()
+	_, installs, _ := qg.partMig.Counts()
+	require.Zero(t, installs, "epoch-2 staging buffer must be cleared by ReclaimBelowEpoch=3")
 
 	// Verify WAL actually contains the replicated partOpReclaim(3) record.
 	foundReclaim3 := false

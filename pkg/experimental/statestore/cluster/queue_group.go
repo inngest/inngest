@@ -164,10 +164,11 @@ type QueueGroupConfig struct {
 	OnLifecycleChange func()
 	OnParkExpiredLag  func(lagMS int64)
 
-	OverlayBytes         int64
-	OverlayPressureBytes int64
-	OnOverlayPressure    func()
-	OutboxRegistry       *outbox.DestRegistry
+	OverlayBytes               int64
+	OverlayPressureBytes       int64
+	OnOverlayPressure          func()
+	OnMigrationSessionActivity func()
+	OutboxRegistry             *outbox.DestRegistry
 }
 
 type qGroupApplyKind uint8
@@ -881,7 +882,8 @@ type QueueGroup struct {
 	wal              *wal.WAL
 	pebbleDB         *pebblepool.DB
 	memDB            *pebblepool.MemDB
-	markerMgr        *pebblesnap.Manager
+	installMarker    partInstallMarkerHelper
+	memSnap          partMemGroupSnapStore
 	metaFS           sys.FileStore
 	deferEngineApply bool
 
@@ -980,17 +982,10 @@ type QueueGroup struct {
 	persistCommitFlight *qGroupPersistFlight
 
 	// Group-level catchup snapshot state.
-	snap      qGroupSnapState
-	memSnapMu sync.Mutex
+	snap qGroupSnapState
 
 	// Per-partition live migration session state.
-	partMigMu         lockrank.Mutex[lockrank.PartGroupPartMig]
-	snapIDSalt        uint64
-	nextPartSnapID    uint64
-	partSnapReads     map[uint64]*qPartSnapReadSession
-	partSnapInstalls  map[qPartSnapInstallKey]*qPartSnapInstallBuffer
-	partSnapCompleted map[qPartSnapInstallKey]qPartSnapCompletedRecord
-	partStagingGen    map[partition.PartitionID]uint64
+	partMig partSnapSessionTable[*qPartSnapReadSession, *qPartSnapInstallBuffer]
 
 	hookMu                          sync.Mutex
 	repHook                         engine.ReplicationHook
@@ -1174,18 +1169,29 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		scrubBudget = coldlog.DefaultScrubBudgetBytes
 	}
 
+	metaFS := normalizeFileStore(cfg.MetaFS)
 	g := &QueueGroup{
-		cfg:                cfg,
-		groupID:            cfg.GroupID,
-		nodeID:             cfg.NodeID,
-		clock:              clk,
-		logger:             cfg.Logger,
-		walCoord:           cfg.WALCoord,
-		wal:                w,
-		pebbleDB:           cfg.PebbleDB,
-		memDB:              cfg.MemDB,
-		markerMgr:          markerMgr,
-		metaFS:             normalizeFileStore(cfg.MetaFS),
+		cfg:      cfg,
+		groupID:  cfg.GroupID,
+		nodeID:   cfg.NodeID,
+		clock:    clk,
+		logger:   cfg.Logger,
+		walCoord: cfg.WALCoord,
+		wal:      w,
+		pebbleDB: cfg.PebbleDB,
+		memDB:    cfg.MemDB,
+		installMarker: partInstallMarkerHelper{
+			markerMgr: markerMgr,
+			metaFS:    metaFS,
+		},
+		memSnap: partMemGroupSnapStore{
+			groupID: cfg.GroupID,
+			memDB:   cfg.MemDB,
+			metaFS:  metaFS,
+			name:    qGroupMemSnapName,
+			tmpName: qGroupMemSnapTmpName,
+		},
+		metaFS:             metaFS,
 		deferEngineApply:   cfg.DeferEngineApply,
 		arenaBudget:        cfg.ArenaBudget,
 		readPool:           cfg.ReadBufferPool,
@@ -1200,7 +1206,7 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		partGroupMeta:      newPartGroupMeta[*queueGroupPartition](),
 		knownColdLogParts:  make(map[partition.PartitionID]struct{}),
 		pendingApplyByPart: make(map[partition.PartitionID]int),
-		snapIDSalt:         nextPartSnapIDSalt(),
+		partMig:            newPartSnapSessionTable[*qPartSnapReadSession, *qPartSnapInstallBuffer](nextPartSnapIDSalt(), cfg.OnMigrationSessionActivity),
 		scrubInterval:      scrubInterval,
 		scrubBudgetBytes:   scrubBudget,
 	}
@@ -4016,35 +4022,18 @@ func (g *QueueGroup) closeAllPartitions() {
 }
 
 func (g *QueueGroup) closeAllPartSnapReads() {
-	g.partMigMu.Lock()
-	reads := g.partSnapReads
-	g.partSnapReads = nil
-	g.partMigMu.Unlock()
-	for _, s := range reads {
-		s.closeLocked()
-	}
+	g.partMig.CloseAllReads()
 }
 
 func (g *QueueGroup) closeAllMigrationSessions() {
-	g.partMigMu.Lock()
-	reads := g.partSnapReads
-	installs := g.partSnapInstalls
-	g.partSnapReads = nil
-	g.partSnapInstalls = nil
-	g.partSnapCompleted = nil
-	g.partStagingGen = nil
-	idle := make([]*qPartSnapInstallBuffer, 0, len(installs))
-	for _, b := range installs {
-		// the installer of a buffer in use still writes to it and aborts it.
-		if !b.inUse {
-			idle = append(idle, b)
-		}
-	}
-	g.partMigMu.Unlock()
-	for _, s := range reads {
-		s.closeLocked()
-	}
-	abortQPartSnapInstallBuffers(idle)
+	g.partMig.CloseAll()
+}
+
+// HasActiveMigrationSessions reports in O(1) without locking whether any
+// live-move read session, in-flight install buffer, or completed-install
+// record is currently tracked on this QueueGroup.
+func (g *QueueGroup) HasActiveMigrationSessions() bool {
+	return g.partMig.HasActive()
 }
 
 func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
@@ -6652,10 +6641,7 @@ func (e *queueGroupEngine) Close() error {
 	e.group.closeAllMigrationSessions()
 	e.group.clearInstallStaging()
 	e.group.closeAllPartitions()
-	if e.group.markerMgr != nil {
-		return e.group.markerMgr.Close()
-	}
-	return nil
+	return e.group.installMarker.Close()
 }
 
 // -----------------------------------------------------------------------------

@@ -104,9 +104,8 @@ func (f *kvInstallReclaimFixture) reclaim(t *testing.T, below partition.Ownershi
 
 func (f *kvInstallReclaimFixture) requireNoStagingLeak(t *testing.T) {
 	t.Helper()
-	f.dst.partMigMu.Lock()
-	require.Empty(t, f.dst.partSnapInstalls)
-	f.dst.partMigMu.Unlock()
+	_, installs, _ := f.dst.partMig.Counts()
+	require.Zero(t, installs)
 	require.Equal(t, f.pins, f.dst.memDB.PinnedCount(), "importer pin must be released with zero leaks")
 }
 
@@ -208,10 +207,7 @@ func TestKVGroupInstallDetachedWhileInUseAbortsAndReleasesPins(t *testing.T) {
 		{
 			name: "reclaim_above_install_epoch",
 			remove: func(g *KVGroup) {
-				g.partMigMu.Lock()
-				aborted := g.clearPartSnapInstallsBelowEpochLocked(kvInstallReclaimPart, 3)
-				g.partMigMu.Unlock()
-				abortPartSnapInstallBuffers(aborted)
+				g.partMig.ClearInstallsBelowEpoch(kvInstallReclaimPart, 3)
 			},
 		},
 		{
@@ -413,16 +409,16 @@ func TestKVGroupReclaimFollowerDetachesStagingAndPersistsTombstone(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, basePins+1, fol.memDB.PinnedCount())
 
-	fol.partMigMu.Lock()
-	if fol.partSnapInstalls == nil {
-		fol.partSnapInstalls = make(map[partSnapInstallKey]*partSnapInstallBuffer)
-	}
-	fol.partSnapInstalls[partSnapInstallKey{partID: absentPart, snapID: 55}] = &partSnapInstallBuffer{
-		epoch:       2,
-		targetGen:   1,
+	key := partSnapInstallKey{partID: absentPart, snapID: 55}
+	cand := &partSnapInstallBuffer{
+		partSnapInstallBase: partSnapInstallBase{
+			epoch:     2,
+			targetGen: 1,
+		},
 		memImporter: imp,
 	}
-	fol.partMigMu.Unlock()
+	require.NoError(t, fol.partMig.RegisterInstall(key, cand, fol.clock.MonoNow(), nil))
+	fol.partMig.ReleaseInstall(key, cand, fol.clock.MonoNow(), false)
 
 	// Primary reclaims absentPart below epoch 3; wait for follower apply.
 	resp, err := pri.ReclaimPartition(ctx, PartReclaimReq{
@@ -437,9 +433,8 @@ func TestKVGroupReclaimFollowerDetachesStagingAndPersistsTombstone(t *testing.T)
 		return fol.AppliedLSN() >= targetLSN
 	}, 5*time.Second, 10*time.Millisecond, "follower must apply replicated kvPartOpReclaim")
 
-	fol.partMigMu.Lock()
-	require.Empty(t, fol.partSnapInstalls, "follower must detach stale staging buffer on kvPartOpReclaim")
-	fol.partMigMu.Unlock()
+	_, installs, _ := fol.partMig.Counts()
+	require.Zero(t, installs, "follower must detach stale staging buffer on kvPartOpReclaim")
 	require.Equal(t, basePins, fol.memDB.PinnedCount(), "follower must abort importer and release pin")
 	require.Equal(t, partition.OwnershipEpoch(3), fol.reclaimedBelowFor(absentPart))
 

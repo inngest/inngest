@@ -541,26 +541,28 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		isPebble = true
 	}
 
+	sid := sr.ShardID
 	kvGroup, err := OpenKVGroup(KVGroupConfig{
-		GroupID:              sr.ShardID,
-		NodeID:               n.cfg.NodeID,
-		TraceSink:            n.cfg.TraceSink,
-		Clock:                n.clock,
-		WALCoord:             n.WALCoordinatorForShard(sr.ShardID),
-		WAL:                  n.shardWAL(sr.ShardID),
-		DirtySet:             &n.runtimeDirty,
-		PebbleDB:             pebbleDB,
-		MemDB:                memDB,
-		PebbleFS:             pfs,
-		SnapshotDir:          kvDir,
-		MetaFS:               kvFS,
-		CommitTracking:       true,
-		StartFenced:          true,
-		DeferEngineApply:     true,
-		OverlayBytes:         n.cfg.KVOverlayBytes,
-		OverlayPressureBytes: n.cfg.KVOverlayPressureBytes,
-		OnOverlayPressure:    n.signalCommitPersist,
-		Logger:               n.logger,
+		GroupID:                    sr.ShardID,
+		NodeID:                     n.cfg.NodeID,
+		TraceSink:                  n.cfg.TraceSink,
+		Clock:                      n.clock,
+		WALCoord:                   n.WALCoordinatorForShard(sr.ShardID),
+		WAL:                        n.shardWAL(sr.ShardID),
+		DirtySet:                   &n.runtimeDirty,
+		PebbleDB:                   pebbleDB,
+		MemDB:                      memDB,
+		PebbleFS:                   pfs,
+		SnapshotDir:                kvDir,
+		MetaFS:                     kvFS,
+		CommitTracking:             true,
+		StartFenced:                true,
+		DeferEngineApply:           true,
+		OverlayBytes:               n.cfg.KVOverlayBytes,
+		OverlayPressureBytes:       n.cfg.KVOverlayPressureBytes,
+		OnOverlayPressure:          n.signalCommitPersist,
+		OnMigrationSessionActivity: func() { n.partMigDirty.MarkDirty(sid) },
+		Logger:                     n.logger,
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: open kv group %d: %w", sr.ShardID, err)
@@ -582,7 +584,6 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 	ms.store = kvGroup
 	ms.snap = kvGroup
 	repCfg.Store = kvGroup
-	sid := sr.ShardID
 	repCfg.OnPrimaryOpen = func() {
 		if kvGroup.HasSweepableData() {
 			n.sweepDirty.MarkDirty(sid)
@@ -673,6 +674,9 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.kvGroup.HasSweepableData() {
 			n.sweepDirty.MarkDirty(sid)
 		}
+		if ms.kvGroup.HasActiveMigrationSessions() {
+			n.partMigDirty.MarkDirty(sid)
+		}
 		return
 	}
 	if ms.queueGroup != nil {
@@ -687,6 +691,9 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		}
 		if ms.queueGroup.HasMaintenanceWork() {
 			n.queueMaintDirty.MarkDirty(sid)
+		}
+		if ms.queueGroup.HasActiveMigrationSessions() {
+			n.partMigDirty.MarkDirty(sid)
 		}
 	}
 }
@@ -1105,7 +1112,65 @@ func (n *Node) kvSweepLoop(ctx context.Context) {
 	}
 }
 
+// evictExpiredPartMigrationSessions evicts expired live-move read sessions and
+// idle staging install buffers on both Primary and Follower KVGroups and
+// QueueGroups without requiring TTL sweepable data, queue maintenance work, or
+// primary status. Strictly O(1) zero-work when partMigDirty is empty.
+func (n *Node) evictExpiredPartMigrationSessions() {
+	n.partMigEvictMu.Lock()
+	defer n.partMigEvictMu.Unlock()
+
+	var groups []*mountedShard
+	if n.dirtyTrackingEnabled {
+		dirtyIDs := n.partMigDirty.TakeDirty(nil)
+		if len(dirtyIDs) == 0 {
+			return
+		}
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return
+		}
+		groups = make([]*mountedShard, 0, len(dirtyIDs))
+		for _, id := range dirtyIDs {
+			if ms := n.replicas[id]; ms != nil && (ms.kvGroup != nil || ms.queueGroup != nil) {
+				groups = append(groups, ms)
+			}
+		}
+		n.mu.RUnlock()
+	} else {
+		n.mu.RLock()
+		if n.closed {
+			n.mu.RUnlock()
+			return
+		}
+		for _, ms := range n.replicas {
+			if (ms.kvGroup != nil && ms.kvGroup.HasActiveMigrationSessions()) ||
+				(ms.queueGroup != nil && ms.queueGroup.HasActiveMigrationSessions()) {
+				groups = append(groups, ms)
+			}
+		}
+		n.mu.RUnlock()
+	}
+	for _, ms := range groups {
+		stillActive := false
+		if ms.kvGroup != nil {
+			ms.kvGroup.EvictExpiredMigrationSessions()
+			stillActive = stillActive || ms.kvGroup.HasActiveMigrationSessions()
+		}
+		if ms.queueGroup != nil {
+			ms.queueGroup.EvictExpiredMigrationSessions()
+			stillActive = stillActive || ms.queueGroup.HasActiveMigrationSessions()
+		}
+		if n.dirtyTrackingEnabled && stillActive {
+			n.partMigDirty.MarkDirty(ms.shardID)
+		}
+	}
+}
+
 func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]byte, initialized map[uint32]bool) {
+	n.evictExpiredPartMigrationSessions()
+
 	var shards []*mountedShard
 	if n.dirtyTrackingEnabled {
 		n.fanoutRuntimeDirty()

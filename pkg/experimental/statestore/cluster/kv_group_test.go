@@ -2973,9 +2973,7 @@ func TestKVGroupReadSnapSessionReplacesPriorSamePartition(t *testing.T) {
 		require.NotEqual(t, prevSnapID, resp.SnapID)
 		prevSnapID = resp.SnapID
 
-		g.partMigMu.Lock()
-		activeSessions := len(g.partSnapReads)
-		g.partMigMu.Unlock()
+		activeSessions, _, _ := g.partMig.Counts()
 		require.LessOrEqual(t, activeSessions, 1, "active read sessions leaked at iter %d", i)
 		require.LessOrEqual(t, db.PinnedCount(), int64(1), "pebblepool PinnedCount leaked at iter %d", i)
 	}

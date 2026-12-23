@@ -703,16 +703,15 @@ func TestQueueGroupReopenMoveWaitAndPebbleFlushRetry(t *testing.T) {
 		qg := c.nodes[id].QueueGroup(c.sid)
 
 		// Pin an active partition move read session before triggering full disk.
-		const fakeSnapID uint64 = 999
-		qg.partMigMu.Lock()
-		if qg.partSnapReads == nil {
-			qg.partSnapReads = make(map[uint64]*qPartSnapReadSession)
+		fakeSess := &qPartSnapReadSession{
+			partSnapReadBase: partSnapReadBase{
+				partID:     1,
+				epoch:      1,
+				lastAccess: c.clk.MonoNow(),
+			},
 		}
-		qg.partSnapReads[fakeSnapID] = &qPartSnapReadSession{
-			id:         fakeSnapID,
-			lastAccess: c.clk.MonoNow(),
-		}
-		qg.partMigMu.Unlock()
+		fakeSnapID, regErr := qg.partMig.RegisterRead(fakeSess, qg.Term(), c.clk.MonoNow(), nil)
+		require.NoError(t, regErr)
 
 		old := c.stop(ctx, "fsync", id)
 		c.repair()
@@ -722,9 +721,7 @@ func TestQueueGroupReopenMoveWaitAndPebbleFlushRetry(t *testing.T) {
 		require.Equal(t, queueReopenWaiting, c.state(id))
 
 		// Release the move session; reopen proceeds automatically.
-		qg.partMigMu.Lock()
-		delete(qg.partSnapReads, fakeSnapID)
-		qg.partMigMu.Unlock()
+		qg.partMig.CloseRead(fakeSnapID)
 		c.waitReopened(old)
 		c.drain(ctx)
 	})

@@ -8,8 +8,6 @@ import (
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
 // handlePartitionMigrationMessage dispatches all 9 internal partition migration
@@ -117,39 +115,6 @@ func (n *Node) handlePartSnapRead(ctx context.Context, payload []byte) (uint8, [
 	ms, grp, termBefore, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, false)
 	if err != nil {
 		return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{Err: EncodePartError(err)}), nil
-	}
-	if req.CloseOnly {
-		if kv, ok := grp.(*KVGroup); ok {
-			if !req.PartitionID.Valid() {
-				return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{Err: EncodePartError(partition.ErrInvalidPartitionID)}), nil
-			}
-			var closed []*partSnapReadSession
-			kv.partMigMu.Lock()
-			if req.SnapID != 0 {
-				if s := kv.partSnapReads[req.SnapID]; s != nil && s.partID == req.PartitionID &&
-					(!req.OwnershipEpoch.Valid() || s.epoch == req.OwnershipEpoch) {
-					delete(kv.partSnapReads, req.SnapID)
-					closed = append(closed, s)
-				}
-			} else {
-				for id, s := range kv.partSnapReads {
-					if s.partID == req.PartitionID &&
-						(!req.OwnershipEpoch.Valid() || s.epoch == req.OwnershipEpoch) {
-						delete(kv.partSnapReads, id)
-						closed = append(closed, s)
-					}
-				}
-			}
-			kv.partMigMu.Unlock()
-			for _, s := range closed {
-				s.closeLocked()
-			}
-			return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{
-				SnapID:         req.SnapID,
-				OwnershipEpoch: req.OwnershipEpoch,
-				Done:           true,
-			}), nil
-		}
 	}
 	resp, err := grp.ReadPartitionSnapshotChunk(ctx, req)
 	if err = recheckRead(ms, termBefore, err); err != nil {

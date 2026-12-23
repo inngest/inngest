@@ -203,9 +203,7 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 		require.Error(t, err)
 		require.ErrorContains(t, err, fmt.Sprintf("live item references missing coldlog segment %d", missingSegID))
 
-		g.partMigMu.Lock()
-		activeSessions := len(g.partSnapReads)
-		g.partMigMu.Unlock()
+		activeSessions, _, _ := g.partMig.Counts()
 		require.Equal(t, 0, activeSessions, "failed snapshot read must not register or leak a session")
 	})
 
@@ -760,9 +758,7 @@ func TestQueueMoveSafety_MovePinLifetimeAcrossDoneReleaseAndTTLExpiry(t *testing
 				close(stop)
 				wg.Wait()
 
-				g.partMigMu.Lock()
-				remaining := len(g.partSnapReads)
-				g.partMigMu.Unlock()
+				remaining, _, _ := g.partMig.Counts()
 				require.Equal(t, 0, remaining, "no epoch-1 snapshot read session may remain after %s", mode)
 			})
 		}

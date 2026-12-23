@@ -469,6 +469,7 @@ func (n *Node) queueMaintLoop(ctx context.Context) {
 }
 
 func (n *Node) runQueueMaintPass(ctx context.Context) {
+	n.evictExpiredPartMigrationSessions()
 	defer n.maybeRunDormantQueueScrubPass(ctx)
 	shards := n.takeDirtyQueueShards(&n.queueMaintDirty)
 	if len(shards) == 0 {
@@ -1159,6 +1160,7 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		OverlayBytes:                   n.cfg.QueueOverlayBytes,
 		OverlayPressureBytes:           n.cfg.QueueOverlayPressureBytes,
 		OnOverlayPressure:              n.signalCommitPersist,
+		OnMigrationSessionActivity:     func() { n.partMigDirty.MarkDirty(sid) },
 		OnLifecycleChange: func() {
 			if n.queueWakeHub != nil {
 				n.queueWakeHub.NotifyTopologyChange(sid)

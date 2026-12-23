@@ -487,7 +487,7 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
         `TestPartGroupUnifiedRanksOrder`, `TestApplyPurity{KV,Queue}Group`,
         `TestWALLifecycleGuard`, `-race`/`lockrank`/`invariants`,
         `REQUIRE_EVERYSTATE=1`.
-    - [ ] **6.0b — Shared partition snapshot session manager & common snapshot I/O** (~750 LOC deduplicated):
+    - [x] **6.0b — Shared partition snapshot session manager & common snapshot I/O** (~750 LOC deduplicated):
       - `cluster/part_group_snap_sessions.go`: Generic
         `partSnapSessionTable[R, B]` (under `PartGroupPartMig`) + embedded
         `partSnapInstallBase` + `partSnapCompletedMeta` (`NextSnapIDLocked`,

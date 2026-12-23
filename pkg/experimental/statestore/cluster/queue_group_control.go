@@ -512,14 +512,8 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 
 		// Detach any active migration read/install sessions for ent.partID on
 		// both Primary and Followers so movePins and staging handles never leak.
-		g.partMigMu.Lock()
-		detachedReads := g.detachPartSnapReadsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
-		abortedInstalls := g.clearPartSnapInstallsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
-		g.partMigMu.Unlock()
-		for _, rs := range detachedReads {
-			rs.closeLocked()
-		}
-		abortQPartSnapInstallBuffers(abortedInstalls)
+		g.partMig.CloseReadsBelowEpoch(ent.partID, c.reclaimBelowEpoch)
+		g.partMig.ClearInstallsBelowEpoch(ent.partID, c.reclaimBelowEpoch)
 
 		p := g.partition(ent.partID)
 		if p != nil {
@@ -616,12 +610,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 					// Re-detach read sessions strictly after removing p from
 					// g.partitions and setting p.retired so any concurrent Phase 3
 					// registration racing ahead of retired is closed cleanly.
-					g.partMigMu.Lock()
-					lateReads := g.detachPartSnapReadsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
-					g.partMigMu.Unlock()
-					for _, rs := range lateReads {
-						rs.closeLocked()
-					}
+					g.partMig.CloseReadsBelowEpoch(ent.partID, c.reclaimBelowEpoch)
 
 					if p.pebbleHandle != nil {
 						_ = p.pebbleHandle.Close()
@@ -1507,12 +1496,7 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 
 	// Close any active move-snapshot read sessions on this partition now that
 	// the move is being rolled back.
-	g.partMigMu.Lock()
-	detachedReads := g.detachPartSnapReadsForPartitionLocked(req.PartitionID)
-	g.partMigMu.Unlock()
-	for _, rs := range detachedReads {
-		rs.closeLocked()
-	}
+	g.partMig.CloseReadsForPartition(req.PartitionID)
 
 	curSeq := part.currentLastSeq()
 	part.clearClaimReplay()
@@ -1526,12 +1510,7 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 	// Re-detach read sessions strictly after localEpoch advanced to NewEpoch so
 	// any concurrent Phase 3 registration that raced before the epoch bump is
 	// closed cleanly and never leaks movePins.
-	g.partMigMu.Lock()
-	lateReads := g.detachPartSnapReadsBelowEpochLocked(req.PartitionID, req.NewEpoch)
-	g.partMigMu.Unlock()
-	for _, rs := range lateReads {
-		rs.closeLocked()
-	}
+	g.partMig.CloseReadsBelowEpoch(req.PartitionID, req.NewEpoch)
 	part.clearClaimReplay()
 	if err := g.ensureEngineEpochReady(ctx, part); err != nil {
 		return PartUnfreezeResp{}, err
@@ -1595,14 +1574,8 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 				return PartReclaimResp{}, ErrPartStaleEpoch
 			}
 		}
-		g.partMigMu.Lock()
-		aborted := g.clearPartSnapInstallsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
-		detachedReads := g.detachPartSnapReadsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
-		g.partMigMu.Unlock()
-		abortQPartSnapInstallBuffers(aborted)
-		for _, rs := range detachedReads {
-			rs.closeLocked()
-		}
+		g.partMig.ClearInstallsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
+		g.partMig.CloseReadsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
 		if part == nil {
 			_ = g.removePartColdLogDir(req.PartitionID)
 		}
@@ -1681,12 +1654,7 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 	}
 
 	// Detach any active read sessions below ReclaimBelowEpoch on this partition.
-	g.partMigMu.Lock()
-	detachedReads := g.detachPartSnapReadsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
-	g.partMigMu.Unlock()
-	for _, rs := range detachedReads {
-		rs.closeLocked()
-	}
+	g.partMig.CloseReadsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
 
 	curSeq := part.currentLastSeq()
 	keepFenced = true
@@ -1702,10 +1670,7 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 		return PartReclaimResp{}, err
 	}
 	keepFenced = false
-	g.partMigMu.Lock()
-	aborted := g.clearPartSnapInstallsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
-	g.partMigMu.Unlock()
-	abortQPartSnapInstallBuffers(aborted)
+	g.partMig.ClearInstallsBelowEpoch(req.PartitionID, req.ReclaimBelowEpoch)
 
 	if cur := g.partition(req.PartitionID); cur != nil {
 		cur.mu.RLock()

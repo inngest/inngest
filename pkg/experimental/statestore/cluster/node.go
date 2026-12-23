@@ -819,6 +819,8 @@ type Node struct {
 	reclaimDirty             shard.DirtySet
 	commitDirty              shard.DirtySet
 	sweepDirty               shard.DirtySet
+	partMigDirty             shard.DirtySet
+	partMigEvictMu           sync.Mutex
 	queueLeaderDirty         shard.DirtySet
 	queueMaintDirty          shard.DirtySet
 	dirtyFanoutMu            sync.Mutex
@@ -4393,6 +4395,7 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.walUnpinnedShards.Remove(ms.shardID)
 	n.commitDirty.Remove(ms.shardID)
 	n.sweepDirty.Remove(ms.shardID)
+	n.partMigDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
 	if ms.queueGroup != nil {

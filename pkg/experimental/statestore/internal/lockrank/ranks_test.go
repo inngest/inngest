@@ -32,7 +32,9 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qProv        Mutex[QueueProv]
 		qArenaBudget Mutex[QueueArenaBudget]
 		qArena       Mutex[QueueArena]
+		pgMemSnap    Mutex[PartGroupMemSnap]
 		csWrite      Mutex[ColdStoreWrite]
+		ppMem        RWMutex[PebblePoolMem]
 		csMeta       Mutex[ColdStoreMeta]
 		clWrite      Mutex[ColdLogWrite]
 		clMeta       Mutex[ColdLogMeta]
@@ -76,7 +78,9 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qProv.Lock()
 	qArenaBudget.Lock()
 	qArena.Lock()
+	pgMemSnap.Lock()
 	csWrite.Lock()
+	ppMem.RLock()
 	csMeta.Lock()
 	clWrite.Lock()
 	clMeta.Lock()
@@ -103,7 +107,9 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	clMeta.Unlock()
 	clWrite.Unlock()
 	csMeta.Unlock()
+	ppMem.RUnlock()
 	csWrite.Unlock()
+	pgMemSnap.Unlock()
 	qArena.Unlock()
 	qArenaBudget.Unlock()
 	qProv.Unlock()
@@ -431,5 +437,71 @@ func TestPartGroupUnifiedRanksOrder(t *testing.T) {
 		pgOutbox.Lock()
 		defer pgOutbox.Unlock()
 		mustPanic(t, pgCtrlApply.Lock, "lock order", "PartGroupControlApply", "PartGroupOutbox")
+	})
+}
+
+func TestPartGroupMemSnapOrder(t *testing.T) {
+	// Verify valid chain:
+	// RuntimeApply < PartGroupSnapImport < QueueGroupPartGC < PartGroupMemSnap < ColdStoreWrite < PebblePoolMem.
+	var (
+		rtApply      Mutex[RuntimeApply]
+		pgSnapImport RWMutex[PartGroupSnapImport]
+		qgPartGC     Mutex[QueueGroupPartGC]
+		pgMemSnap    Mutex[PartGroupMemSnap]
+		csWrite      Mutex[ColdStoreWrite]
+		ppMem        RWMutex[PebblePoolMem]
+	)
+	rtApply.Lock()
+	pgSnapImport.RLock()
+	qgPartGC.Lock()
+	pgMemSnap.Lock()
+	csWrite.Lock()
+	ppMem.RLock()
+
+	ppMem.RUnlock()
+	csWrite.Unlock()
+	pgMemSnap.Unlock()
+	qgPartGC.Unlock()
+	pgSnapImport.RUnlock()
+	rtApply.Unlock()
+
+	t.Run("PartGroupSnapImport_after_PartGroupMemSnap", func(t *testing.T) {
+		var pgSnapImport RWMutex[PartGroupSnapImport]
+		var pgMemSnap Mutex[PartGroupMemSnap]
+		pgMemSnap.Lock()
+		defer pgMemSnap.Unlock()
+		mustPanic(t, pgSnapImport.RLock, "lock order", "PartGroupSnapImport", "PartGroupMemSnap")
+	})
+
+	t.Run("QueueGroupPartGC_after_PartGroupMemSnap", func(t *testing.T) {
+		var qgPartGC Mutex[QueueGroupPartGC]
+		var pgMemSnap Mutex[PartGroupMemSnap]
+		pgMemSnap.Lock()
+		defer pgMemSnap.Unlock()
+		mustPanic(t, qgPartGC.Lock, "lock order", "QueueGroupPartGC", "PartGroupMemSnap")
+	})
+
+	t.Run("PartGroupMu_after_PartGroupMemSnap", func(t *testing.T) {
+		var pgMu RWMutex[PartGroupMu]
+		var pgMemSnap Mutex[PartGroupMemSnap]
+		pgMemSnap.Lock()
+		defer pgMemSnap.Unlock()
+		mustPanic(t, pgMu.Lock, "lock order", "PartGroupMu", "PartGroupMemSnap")
+	})
+
+	t.Run("PartGroupMemSnap_after_ColdStoreWrite", func(t *testing.T) {
+		var pgMemSnap Mutex[PartGroupMemSnap]
+		var csWrite Mutex[ColdStoreWrite]
+		csWrite.Lock()
+		defer csWrite.Unlock()
+		mustPanic(t, pgMemSnap.Lock, "lock order", "PartGroupMemSnap", "ColdStoreWrite")
+	})
+
+	t.Run("PartGroupMemSnap_after_PebblePoolMem", func(t *testing.T) {
+		var pgMemSnap Mutex[PartGroupMemSnap]
+		var ppMem RWMutex[PebblePoolMem]
+		ppMem.RLock()
+		defer ppMem.RUnlock()
+		mustPanic(t, pgMemSnap.Lock, "lock order", "PartGroupMemSnap", "PebblePoolMem")
 	})
 }

@@ -51,11 +51,12 @@ type KVGroupConfig struct {
 	OverlayBytes         int64
 	OverlayPressureBytes int64
 	ApplyBatchBytes      int
-	CommitTracking       bool
-	StartFenced          bool
-	DeferEngineApply     bool
-	OnOverlayPressure    func()
-	Logger               *slog.Logger
+	CommitTracking             bool
+	StartFenced                bool
+	DeferEngineApply           bool
+	OnOverlayPressure          func()
+	OnMigrationSessionActivity func()
+	Logger                     *slog.Logger
 
 	// Optional package-local test hooks for fault/metrics injection.
 	wrapEngine    func(kvengine.Engine) kvengine.Engine
@@ -184,7 +185,8 @@ type KVGroup struct {
 	memDB                *pebblepool.MemDB
 	wrapEngine           func(kvengine.Engine) kvengine.Engine
 	healthStatsFn        func() kvpebble.PebbleHealthStats
-	markerMgr            *pebblesnap.Manager
+	installMarker        partInstallMarkerHelper
+	memSnap              partMemGroupSnapStore
 	metaFS               sys.FileStore
 	overlayBytes         int64
 	overlayBytesOverride atomic.Int64
@@ -212,13 +214,7 @@ type KVGroup struct {
 	snap kvGroupSnapState
 
 	// Per-partition live migration session state.
-	partMigMu         lockrank.Mutex[lockrank.PartGroupPartMig]
-	snapIDSalt        uint64
-	nextPartSnapID    uint64
-	partSnapReads     map[uint64]*partSnapReadSession
-	partSnapInstalls  map[partSnapInstallKey]*partSnapInstallBuffer
-	partSnapCompleted map[partSnapInstallKey]partSnapCompletedRecord
-	partStagingGen    map[partition.PartitionID]uint64
+	partMig partSnapSessionTable[*partSnapReadSession, *partSnapInstallBuffer]
 
 	// Hook accessors preserved for existing white-box tests.
 	hookMu             sync.Mutex
@@ -289,25 +285,36 @@ func OpenKVGroup(cfg KVGroupConfig) (*KVGroup, error) {
 		}
 	}
 
+	metaFS := normalizeFileStore(cfg.MetaFS)
 	g := &KVGroup{
-		groupID:           cfg.GroupID,
-		nodeID:            cfg.NodeID,
-		traceSink:         cfg.TraceSink,
-		clock:             clk,
-		logger:            cfg.Logger,
-		walCoord:          cfg.WALCoord,
-		wal:               w,
-		pebbleDB:          cfg.PebbleDB,
-		memDB:             cfg.MemDB,
-		wrapEngine:        cfg.wrapEngine,
-		healthStatsFn:     cfg.healthStatsFn,
-		markerMgr:         markerMgr,
-		metaFS:            normalizeFileStore(cfg.MetaFS),
-		overlayBytes:      overlayLimit,
-		applyBatchBytes:   cfg.ApplyBatchBytes,
+		groupID:       cfg.GroupID,
+		nodeID:        cfg.NodeID,
+		traceSink:     cfg.TraceSink,
+		clock:         clk,
+		logger:        cfg.Logger,
+		walCoord:      cfg.WALCoord,
+		wal:           w,
+		pebbleDB:      cfg.PebbleDB,
+		memDB:         cfg.MemDB,
+		wrapEngine:    cfg.wrapEngine,
+		healthStatsFn: cfg.healthStatsFn,
+		installMarker: partInstallMarkerHelper{
+			markerMgr: markerMgr,
+			metaFS:    metaFS,
+		},
+		memSnap: partMemGroupSnapStore{
+			groupID: cfg.GroupID,
+			memDB:   cfg.MemDB,
+			metaFS:  metaFS,
+			name:    kvGroupMemSnapName,
+			tmpName: kvGroupMemSnapTmpName,
+		},
+		metaFS:           metaFS,
+		overlayBytes:     overlayLimit,
+		applyBatchBytes:  cfg.ApplyBatchBytes,
 		deferEngineApply: cfg.DeferEngineApply,
 		partGroupMeta:    newPartGroupMeta[*kvGroupPartition](),
-		snapIDSalt:       nextPartSnapIDSalt(),
+		partMig:          newPartSnapSessionTable[*partSnapReadSession, *partSnapInstallBuffer](nextPartSnapIDSalt(), cfg.OnMigrationSessionActivity),
 	}
 	if cfg.DeferEngineApply {
 		g.maxOverlayBytes.Store(overlayLimit)
@@ -1151,20 +1158,26 @@ func (g *KVGroup) closeAllPartitions() {
 }
 
 func (g *KVGroup) closeAllMigrationSessions() {
-	g.partMigMu.Lock()
-	reads := g.partSnapReads
-	installs := g.partSnapInstalls
-	g.partSnapReads = nil
-	g.partSnapInstalls = nil
-	g.partSnapCompleted = nil
-	g.partStagingGen = nil
-	g.partMigMu.Unlock()
-	for _, s := range reads {
-		s.closeLocked()
-	}
-	for _, b := range installs {
-		b.abort()
-	}
+	g.partMig.CloseAll()
+}
+
+// EvictExpiredMigrationSessions closes any expired live-move read sessions and
+// aborts any expired idle staging install buffers strictly off partMigMu.
+func (g *KVGroup) EvictExpiredMigrationSessions() {
+	g.partMig.EvictExpired(g.clock.MonoNow())
+}
+
+// HasActiveMigrationSessions reports in O(1) without locking whether any
+// live-move read session, in-flight install buffer, or completed-install
+// record is currently tracked on this KVGroup.
+func (g *KVGroup) HasActiveMigrationSessions() bool {
+	return g.partMig.HasActive()
+}
+
+// HasExpiredMigrationSessions reports whether any tracked live-move session on
+// this KVGroup has exceeded its idle TTL.
+func (g *KVGroup) HasExpiredMigrationSessions() bool {
+	return g.partMig.HasExpired(g.clock.MonoNow())
 }
 
 func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
@@ -1589,14 +1602,8 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 		}
 		// Detach & abort stale staging buffers and read sessions < reclaimBelowEpoch
 		// on all replicas (including RF3 followers) outside g.mu using leaf partMigMu.
-		g.partMigMu.Lock()
-		aborted := g.clearPartSnapInstallsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
-		detachedReads := g.detachPartSnapReadsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
-		g.partMigMu.Unlock()
-		abortPartSnapInstallBuffers(aborted)
-		for _, rs := range detachedReads {
-			rs.closeLocked()
-		}
+		g.partMig.ClearInstallsBelowEpoch(ent.partID, c.reclaimBelowEpoch)
+		g.partMig.CloseReadsBelowEpoch(ent.partID, c.reclaimBelowEpoch)
 		if hid {
 			return nil
 		}
@@ -2104,20 +2111,25 @@ func (g *KVGroup) RebuildFromWAL(maxLSN uint64) error {
 
 func (g *KVGroup) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	term, lastLSN, prefixHash, err = g.rt.Fence()
+	g.partMig.CloseAllReads()
 	return term, lastLSN, prefixHash, mapKVShardErr(err)
 }
 
 func (g *KVGroup) SetFenced(fenced bool) {
 	g.rt.SetFenced(fenced)
 	if fenced {
+		g.partMig.CloseAllReads()
 		g.emitKVTrace("KV.Fence", nil, nil)
 	} else if !g.rt.Fenced() {
 		g.emitKVTrace("KV.Unfence", nil, nil)
 	}
 }
 
-func (g *KVGroup) Unfence(newTerm uint64)         { _ = g.rt.Unfence(newTerm) }
-func (g *KVGroup) UnfenceFollower(newTerm uint64) { _ = g.rt.UnfenceFollower(newTerm) }
+func (g *KVGroup) Unfence(newTerm uint64) { _ = g.rt.Unfence(newTerm) }
+func (g *KVGroup) UnfenceFollower(newTerm uint64) {
+	_ = g.rt.UnfenceFollower(newTerm)
+	g.partMig.CloseAllReads()
+}
 func (g *KVGroup) IsFenced() bool {
 	if g.rt == nil {
 		return true
@@ -2171,6 +2183,7 @@ func (g *KVGroup) ReclaimWALContext(ctx context.Context) error {
 	if g.rt.Closed() {
 		return engine.ErrEngineClosed
 	}
+	g.EvictExpiredMigrationSessions()
 	if g.wal == nil || g.walCoord == nil {
 		return nil
 	}
@@ -2458,6 +2471,7 @@ func (e *kvGroupEngine) Staging() shard.Staging { return e.group.staging }
 func (e *kvGroupEngine) SpillForHeadroom(_ context.Context, _ uint64) error { return nil }
 
 func (e *kvGroupEngine) Checkpoint(ctx context.Context, _ uint64, _ func(uint64) (uint64, error)) shard.CheckpointResult {
+	e.group.EvictExpiredMigrationSessions()
 	flushedLSN, err := e.group.flushDBContext(ctx)
 	if err != nil {
 		e.group.recordFlushStats(err)
@@ -2702,10 +2716,7 @@ func (e *kvGroupEngine) Close() error {
 	e.group.snap.incoming = nil
 	e.group.snap.finalized = nil
 	e.group.snap.mu.Unlock()
-	if e.group.markerMgr != nil {
-		return e.group.markerMgr.Close()
-	}
-	return nil
+	return e.group.installMarker.Close()
 }
 
 // -----------------------------------------------------------------------------
