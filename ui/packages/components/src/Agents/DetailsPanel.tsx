@@ -15,7 +15,9 @@ import {
   sender,
   shortId,
   splitError,
+  turnOutcome,
   turnsOf,
+  worstStatus,
 } from './threadShared';
 import type { Thread, ThreadItem, ThreadRun, ThreadToolCall, ThreadTurn } from './threadTypes';
 
@@ -280,7 +282,19 @@ function RunLink({ runId, getRunHref }: { runId: string } & Pick<Hrefs, 'getRunH
   );
 }
 
-function TurnDetails({ turn, run, ...hrefs }: { turn: ThreadTurn; run?: ThreadRun } & Hrefs) {
+function TurnDetails({
+  turn,
+  run,
+  thread,
+  ...hrefs
+}: { turn: ThreadTurn; run?: ThreadRun; thread: Thread } & Hrefs) {
+  const outcome = turnOutcome(thread, turn);
+  // Without calls the turn is the model call, and its duration says it all.
+  const modelTime = turn.toolCalls.length > 0 && (
+    <Pair label="Model time" mono>
+      {duration(turn.endedAt - turn.startedAt)}
+    </Pair>
+  );
   const model = modelName(turn);
   const thought = reasoning(turn);
   return (
@@ -296,16 +310,21 @@ function TurnDetails({ turn, run, ...hrefs }: { turn: ThreadTurn; run?: ThreadRu
       </Two>
       <Two>
         <Pair label="Status">
-          <StatusLabel status={turn.status} />
+          <StatusLabel status={outcome.status} />
         </Pair>
         <Pair label="Duration" mono>
-          {duration(turn.endedAt - turn.startedAt)}
+          {duration(outcome.ms)}
         </Pair>
       </Two>
-      {model && (
-        <Pair label="Model" mono>
-          {model}
-        </Pair>
+      {model ? (
+        <Two>
+          <Pair label="Model" mono>
+            {model}
+          </Pair>
+          {modelTime || <span />}
+        </Two>
+      ) : (
+        modelTime
       )}
       {turn.usage && (
         <Pair label="Tokens">
@@ -494,9 +513,7 @@ function GroupDetails({
   thread: Thread;
 }) {
   const calls = turn.toolCalls.filter((call) => call.agentAddress);
-  const status = (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) =>
-    calls.some((call) => call.status === s)
-  );
+  const status = worstStatus(calls.map((call) => call.status));
   // They run side by side, so the longest is how long the turn waited.
   const ms = Math.max(
     0,
@@ -512,7 +529,7 @@ function GroupDetails({
       <Pair label="Step">Asked {calls.length} agents</Pair>
       <Two>
         <Pair label="Status">
-          <StatusLabel status={status ?? 'COMPLETED'} />
+          <StatusLabel status={status} />
         </Pair>
         <Pair label="Duration" mono>
           {duration(ms)}
@@ -567,7 +584,7 @@ function ItemFields({
   if (item.kind === 'run') return <RunDetailsView run={item} {...hrefs} />;
   if (item.kind === 'turn') {
     if (item.group) return <GroupDetails turn={item} run={run} thread={thread} />;
-    return <TurnDetails turn={item} run={run} {...hrefs} />;
+    return <TurnDetails turn={item} run={run} thread={thread} {...hrefs} />;
   }
   if (item.kind === 'message') {
     return (

@@ -28,6 +28,7 @@ import {
   turnsOf,
   visibleItems,
   visibleTurns,
+  worstStatus,
   type Matching,
   type Selection,
 } from './threadShared';
@@ -337,9 +338,7 @@ function GroupRow({
   first: boolean;
   rows: Rows;
 }) {
-  const status: ItemStatus =
-    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((s) => calls.some((c) => c.status === s)) ??
-    'COMPLETED';
+  const status = worstStatus(calls.map((call) => call.status));
   const { open, toggle } = useOpen(rows, id, status, true);
   return (
     <>

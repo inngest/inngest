@@ -29,6 +29,37 @@ export function StatusLabel({ status }: { status: ItemStatus }) {
   );
 }
 
+// What became of several things: the worst of their statuses.
+export function worstStatus(statuses: ItemStatus[]): ItemStatus {
+  return (
+    (['FAILED', 'RUNNING', 'CANCELLED'] as const).find((status) => statuses.includes(status)) ??
+    'COMPLETED'
+  );
+}
+
+// The whole turn: the model call and everything it called, the agents it
+// started and theirs included.
+export function turnOutcome(thread: Thread, turn: ThreadTurn): { status: ItemStatus; ms: number } {
+  const byId = new Map(thread.runs.map((run) => [run.id, run]));
+  const seen = new Set<string>();
+  let end = turn.endedAt;
+  const reach = (call: ThreadToolCall) => {
+    end = Math.max(end, call.endedAt);
+    for (const id of call.childRunIds) {
+      const run = byId.get(id);
+      if (!run || seen.has(id)) continue;
+      seen.add(id);
+      end = Math.max(end, run.endedAt);
+      turnsOf(run).forEach((child) => child.toolCalls.forEach(reach));
+    }
+  };
+  turn.toolCalls.forEach(reach);
+  return {
+    status: worstStatus([turn.status, ...turn.toolCalls.map((call) => call.status)]),
+    ms: end - turn.startedAt,
+  };
+}
+
 export type Selection = { selected: string | undefined; onSelect: (key: string) => void };
 
 export type Filters = { run: string; status: string; agent: string; tool: string; search: string };
