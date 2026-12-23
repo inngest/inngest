@@ -68,6 +68,10 @@ type SDKFunction struct {
 	// Object is set when the function is an object, fsm, or agent.
 	Object *inngest.Object `json:"object,omitempty"`
 
+	// Metadata is free-form JSON the SDK attaches to the function, e.g. to
+	// mark it as an agent or thread.
+	Metadata map[string]any `json:"metadata,omitempty"`
+
 	Steps map[string]SDKStep `json:"steps"`
 }
 
@@ -86,6 +90,7 @@ func (s SDKFunction) Function() (*inngest.Function, error) {
 		Timeouts:    s.Timeouts,
 		Singleton:   s.Singleton,
 		Object:      s.Object,
+		Metadata:    s.Metadata,
 	}
 	// Ensure we set the slug here if s.ID is nil.  This defaults to using
 	// the slugged version of the function name.

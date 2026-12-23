@@ -8,6 +8,7 @@ import { RunsIcon } from '@inngest/components/icons/sections/Runs';
 import { SandboxesIcon } from '@inngest/components/icons/sections/Sandboxes';
 import { ScoresIcon } from '@inngest/components/icons/sections/Scores';
 import { SessionsIcon } from '@inngest/components/icons/sections/Sessions';
+import { RiNodeTree, RiUserLine } from '@remixicon/react';
 
 export type NavItemConfig = {
   label: string;
@@ -50,6 +51,20 @@ export const sessionsNavItem: NavItemConfig = {
   label: 'Sessions',
   href: '/sessions',
   Icon: SessionsIcon,
+};
+
+// Agents pages read with Insights SQL, so they are gated behind the insights
+// flags -- see Navigation.tsx.
+export const agentsNavItem: NavItemConfig = {
+  label: 'Agents',
+  href: '/agents',
+  Icon: RiUserLine,
+};
+
+export const threadsNavItem: NavItemConfig = {
+  label: 'Threads',
+  href: '/threads',
+  Icon: RiNodeTree,
 };
 
 // Item order matches the cloud dashboard's AI section.

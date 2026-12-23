@@ -11,8 +11,12 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as DashboardRouteImport } from './routes/_dashboard'
+import { Route as DashboardAgentsRouteRouteImport } from './routes/_dashboard/agents/route'
 import { Route as DashboardFunctionsRouteRouteImport } from './routes/_dashboard/functions/route'
 import { Route as DashboardSessionsRouteRouteImport } from './routes/_dashboard/sessions/route'
+import { Route as DashboardThreadsRouteRouteImport } from './routes/_dashboard/threads/route'
+import { Route as DashboardAgentsIndexRouteImport } from './routes/_dashboard/agents/index'
+import { Route as DashboardAgentsFunctionSlugRouteImport } from './routes/_dashboard/agents/$functionSlug'
 import { Route as DashboardAppsIndexRouteImport } from './routes/_dashboard/apps/index'
 import { Route as DashboardAppsOnboardingRouteRouteImport } from './routes/_dashboard/apps/_onboarding/route'
 import { Route as DashboardEventIndexRouteImport } from './routes/_dashboard/event/index'
@@ -22,6 +26,8 @@ import { Route as DashboardRunIndexRouteImport } from './routes/_dashboard/run/i
 import { Route as DashboardRunsIndexRouteImport } from './routes/_dashboard/runs/index'
 import { Route as DashboardSandboxesIndexRouteImport } from './routes/_dashboard/sandboxes/index'
 import { Route as DashboardSessionsIndexRouteImport } from './routes/_dashboard/sessions/index'
+import { Route as DashboardThreadsIndexRouteImport } from './routes/_dashboard/threads/index'
+import { Route as DashboardThreadsThreadRouteImport } from './routes/_dashboard/threads/$thread'
 import { Route as DashboardAiExperimentsIndexRouteImport } from './routes/_dashboard/ai/experiments/index'
 import { Route as DashboardAiScoresIndexRouteImport } from './routes/_dashboard/ai/scores/index'
 import { Route as DashboardAppsOnboardingChooseFrameworkRouteImport } from './routes/_dashboard/apps/_onboarding/choose-framework'
@@ -41,6 +47,11 @@ const DashboardRoute = DashboardRouteImport.update({
   id: '/_dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardAgentsRouteRoute = DashboardAgentsRouteRouteImport.update({
+  id: '/agents',
+  path: '/agents',
+  getParentRoute: () => DashboardRoute,
+} as any)
 const DashboardFunctionsRouteRoute = DashboardFunctionsRouteRouteImport.update({
   id: '/functions',
   path: '/functions',
@@ -51,6 +62,22 @@ const DashboardSessionsRouteRoute = DashboardSessionsRouteRouteImport.update({
   path: '/sessions',
   getParentRoute: () => DashboardRoute,
 } as any)
+const DashboardThreadsRouteRoute = DashboardThreadsRouteRouteImport.update({
+  id: '/threads',
+  path: '/threads',
+  getParentRoute: () => DashboardRoute,
+} as any)
+const DashboardAgentsIndexRoute = DashboardAgentsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => DashboardAgentsRouteRoute,
+} as any)
+const DashboardAgentsFunctionSlugRoute =
+  DashboardAgentsFunctionSlugRouteImport.update({
+    id: '/$functionSlug',
+    path: '/$functionSlug',
+    getParentRoute: () => DashboardAgentsRouteRoute,
+  } as any)
 const DashboardAppsIndexRoute = DashboardAppsIndexRouteImport.update({
   id: '/apps/',
   path: '/apps/',
@@ -96,6 +123,16 @@ const DashboardSessionsIndexRoute = DashboardSessionsIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => DashboardSessionsRouteRoute,
+} as any)
+const DashboardThreadsIndexRoute = DashboardThreadsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => DashboardThreadsRouteRoute,
+} as any)
+const DashboardThreadsThreadRoute = DashboardThreadsThreadRouteImport.update({
+  id: '/$thread',
+  path: '/$thread',
+  getParentRoute: () => DashboardThreadsRouteRoute,
 } as any)
 const DashboardAiExperimentsIndexRoute =
   DashboardAiExperimentsIndexRouteImport.update({
@@ -151,9 +188,14 @@ const DashboardSessionsSessionKeySessionIdIndexRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/agents': typeof DashboardAgentsRouteRouteWithChildren
   '/functions': typeof DashboardFunctionsRouteRouteWithChildren
   '/sessions': typeof DashboardSessionsRouteRouteWithChildren
+  '/threads': typeof DashboardThreadsRouteRouteWithChildren
   '/apps': typeof DashboardAppsOnboardingRouteRouteWithChildren
+  '/agents/$functionSlug': typeof DashboardAgentsFunctionSlugRoute
+  '/threads/$thread': typeof DashboardThreadsThreadRoute
+  '/agents/': typeof DashboardAgentsIndexRoute
   '/apps/': typeof DashboardAppsIndexRoute
   '/event/': typeof DashboardEventIndexRoute
   '/events/': typeof DashboardEventsIndexRoute
@@ -162,6 +204,7 @@ export interface FileRoutesByFullPath {
   '/runs/': typeof DashboardRunsIndexRoute
   '/sandboxes/': typeof DashboardSandboxesIndexRoute
   '/sessions/': typeof DashboardSessionsIndexRoute
+  '/threads/': typeof DashboardThreadsIndexRoute
   '/apps/choose-framework': typeof DashboardAppsOnboardingChooseFrameworkRoute
   '/apps/choose-template': typeof DashboardAppsOnboardingChooseTemplateRoute
   '/ai/experiments/': typeof DashboardAiExperimentsIndexRoute
@@ -176,6 +219,9 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/functions': typeof DashboardFunctionsRouteRouteWithChildren
   '/apps': typeof DashboardAppsIndexRoute
+  '/agents/$functionSlug': typeof DashboardAgentsFunctionSlugRoute
+  '/threads/$thread': typeof DashboardThreadsThreadRoute
+  '/agents': typeof DashboardAgentsIndexRoute
   '/event': typeof DashboardEventIndexRoute
   '/events': typeof DashboardEventsIndexRoute
   '/insights': typeof DashboardInsightsIndexRoute
@@ -183,6 +229,7 @@ export interface FileRoutesByTo {
   '/runs': typeof DashboardRunsIndexRoute
   '/sandboxes': typeof DashboardSandboxesIndexRoute
   '/sessions': typeof DashboardSessionsIndexRoute
+  '/threads': typeof DashboardThreadsIndexRoute
   '/apps/choose-framework': typeof DashboardAppsOnboardingChooseFrameworkRoute
   '/apps/choose-template': typeof DashboardAppsOnboardingChooseTemplateRoute
   '/ai/experiments': typeof DashboardAiExperimentsIndexRoute
@@ -197,9 +244,14 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/_dashboard': typeof DashboardRouteWithChildren
+  '/_dashboard/agents': typeof DashboardAgentsRouteRouteWithChildren
   '/_dashboard/functions': typeof DashboardFunctionsRouteRouteWithChildren
   '/_dashboard/sessions': typeof DashboardSessionsRouteRouteWithChildren
+  '/_dashboard/threads': typeof DashboardThreadsRouteRouteWithChildren
   '/_dashboard/apps/_onboarding': typeof DashboardAppsOnboardingRouteRouteWithChildren
+  '/_dashboard/agents/$functionSlug': typeof DashboardAgentsFunctionSlugRoute
+  '/_dashboard/threads/$thread': typeof DashboardThreadsThreadRoute
+  '/_dashboard/agents/': typeof DashboardAgentsIndexRoute
   '/_dashboard/apps/': typeof DashboardAppsIndexRoute
   '/_dashboard/event/': typeof DashboardEventIndexRoute
   '/_dashboard/events/': typeof DashboardEventsIndexRoute
@@ -208,6 +260,7 @@ export interface FileRoutesById {
   '/_dashboard/runs/': typeof DashboardRunsIndexRoute
   '/_dashboard/sandboxes/': typeof DashboardSandboxesIndexRoute
   '/_dashboard/sessions/': typeof DashboardSessionsIndexRoute
+  '/_dashboard/threads/': typeof DashboardThreadsIndexRoute
   '/_dashboard/apps/_onboarding/choose-framework': typeof DashboardAppsOnboardingChooseFrameworkRoute
   '/_dashboard/apps/_onboarding/choose-template': typeof DashboardAppsOnboardingChooseTemplateRoute
   '/_dashboard/ai/experiments/': typeof DashboardAiExperimentsIndexRoute
@@ -222,9 +275,14 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/agents'
     | '/functions'
     | '/sessions'
+    | '/threads'
     | '/apps'
+    | '/agents/$functionSlug'
+    | '/threads/$thread'
+    | '/agents/'
     | '/apps/'
     | '/event/'
     | '/events/'
@@ -233,6 +291,7 @@ export interface FileRouteTypes {
     | '/runs/'
     | '/sandboxes/'
     | '/sessions/'
+    | '/threads/'
     | '/apps/choose-framework'
     | '/apps/choose-template'
     | '/ai/experiments/'
@@ -247,6 +306,9 @@ export interface FileRouteTypes {
     | '/'
     | '/functions'
     | '/apps'
+    | '/agents/$functionSlug'
+    | '/threads/$thread'
+    | '/agents'
     | '/event'
     | '/events'
     | '/insights'
@@ -254,6 +316,7 @@ export interface FileRouteTypes {
     | '/runs'
     | '/sandboxes'
     | '/sessions'
+    | '/threads'
     | '/apps/choose-framework'
     | '/apps/choose-template'
     | '/ai/experiments'
@@ -267,9 +330,14 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/_dashboard'
+    | '/_dashboard/agents'
     | '/_dashboard/functions'
     | '/_dashboard/sessions'
+    | '/_dashboard/threads'
     | '/_dashboard/apps/_onboarding'
+    | '/_dashboard/agents/$functionSlug'
+    | '/_dashboard/threads/$thread'
+    | '/_dashboard/agents/'
     | '/_dashboard/apps/'
     | '/_dashboard/event/'
     | '/_dashboard/events/'
@@ -278,6 +346,7 @@ export interface FileRouteTypes {
     | '/_dashboard/runs/'
     | '/_dashboard/sandboxes/'
     | '/_dashboard/sessions/'
+    | '/_dashboard/threads/'
     | '/_dashboard/apps/_onboarding/choose-framework'
     | '/_dashboard/apps/_onboarding/choose-template'
     | '/_dashboard/ai/experiments/'
@@ -310,6 +379,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_dashboard/agents': {
+      id: '/_dashboard/agents'
+      path: '/agents'
+      fullPath: '/agents'
+      preLoaderRoute: typeof DashboardAgentsRouteRouteImport
+      parentRoute: typeof DashboardRoute
+    }
     '/_dashboard/functions': {
       id: '/_dashboard/functions'
       path: '/functions'
@@ -323,6 +399,27 @@ declare module '@tanstack/react-router' {
       fullPath: '/sessions'
       preLoaderRoute: typeof DashboardSessionsRouteRouteImport
       parentRoute: typeof DashboardRoute
+    }
+    '/_dashboard/threads': {
+      id: '/_dashboard/threads'
+      path: '/threads'
+      fullPath: '/threads'
+      preLoaderRoute: typeof DashboardThreadsRouteRouteImport
+      parentRoute: typeof DashboardRoute
+    }
+    '/_dashboard/agents/': {
+      id: '/_dashboard/agents/'
+      path: '/'
+      fullPath: '/agents/'
+      preLoaderRoute: typeof DashboardAgentsIndexRouteImport
+      parentRoute: typeof DashboardAgentsRouteRoute
+    }
+    '/_dashboard/agents/$functionSlug': {
+      id: '/_dashboard/agents/$functionSlug'
+      path: '/$functionSlug'
+      fullPath: '/agents/$functionSlug'
+      preLoaderRoute: typeof DashboardAgentsFunctionSlugRouteImport
+      parentRoute: typeof DashboardAgentsRouteRoute
     }
     '/_dashboard/apps/': {
       id: '/_dashboard/apps/'
@@ -386,6 +483,20 @@ declare module '@tanstack/react-router' {
       fullPath: '/sessions/'
       preLoaderRoute: typeof DashboardSessionsIndexRouteImport
       parentRoute: typeof DashboardSessionsRouteRoute
+    }
+    '/_dashboard/threads/': {
+      id: '/_dashboard/threads/'
+      path: '/'
+      fullPath: '/threads/'
+      preLoaderRoute: typeof DashboardThreadsIndexRouteImport
+      parentRoute: typeof DashboardThreadsRouteRoute
+    }
+    '/_dashboard/threads/$thread': {
+      id: '/_dashboard/threads/$thread'
+      path: '/$thread'
+      fullPath: '/threads/$thread'
+      preLoaderRoute: typeof DashboardThreadsThreadRouteImport
+      parentRoute: typeof DashboardThreadsRouteRoute
     }
     '/_dashboard/ai/experiments/': {
       id: '/_dashboard/ai/experiments/'
@@ -453,6 +564,19 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface DashboardAgentsRouteRouteChildren {
+  DashboardAgentsFunctionSlugRoute: typeof DashboardAgentsFunctionSlugRoute
+  DashboardAgentsIndexRoute: typeof DashboardAgentsIndexRoute
+}
+
+const DashboardAgentsRouteRouteChildren: DashboardAgentsRouteRouteChildren = {
+  DashboardAgentsFunctionSlugRoute: DashboardAgentsFunctionSlugRoute,
+  DashboardAgentsIndexRoute: DashboardAgentsIndexRoute,
+}
+
+const DashboardAgentsRouteRouteWithChildren =
+  DashboardAgentsRouteRoute._addFileChildren(DashboardAgentsRouteRouteChildren)
+
 interface DashboardFunctionsRouteRouteChildren {
   DashboardFunctionsConfigIndexRoute: typeof DashboardFunctionsConfigIndexRoute
 }
@@ -487,6 +611,21 @@ const DashboardSessionsRouteRouteWithChildren =
     DashboardSessionsRouteRouteChildren,
   )
 
+interface DashboardThreadsRouteRouteChildren {
+  DashboardThreadsThreadRoute: typeof DashboardThreadsThreadRoute
+  DashboardThreadsIndexRoute: typeof DashboardThreadsIndexRoute
+}
+
+const DashboardThreadsRouteRouteChildren: DashboardThreadsRouteRouteChildren = {
+  DashboardThreadsThreadRoute: DashboardThreadsThreadRoute,
+  DashboardThreadsIndexRoute: DashboardThreadsIndexRoute,
+}
+
+const DashboardThreadsRouteRouteWithChildren =
+  DashboardThreadsRouteRoute._addFileChildren(
+    DashboardThreadsRouteRouteChildren,
+  )
+
 interface DashboardAppsOnboardingRouteRouteChildren {
   DashboardAppsOnboardingChooseFrameworkRoute: typeof DashboardAppsOnboardingChooseFrameworkRoute
   DashboardAppsOnboardingChooseTemplateRoute: typeof DashboardAppsOnboardingChooseTemplateRoute
@@ -506,8 +645,10 @@ const DashboardAppsOnboardingRouteRouteWithChildren =
   )
 
 interface DashboardRouteChildren {
+  DashboardAgentsRouteRoute: typeof DashboardAgentsRouteRouteWithChildren
   DashboardFunctionsRouteRoute: typeof DashboardFunctionsRouteRouteWithChildren
   DashboardSessionsRouteRoute: typeof DashboardSessionsRouteRouteWithChildren
+  DashboardThreadsRouteRoute: typeof DashboardThreadsRouteRouteWithChildren
   DashboardAppsOnboardingRouteRoute: typeof DashboardAppsOnboardingRouteRouteWithChildren
   DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardEventIndexRoute: typeof DashboardEventIndexRoute
@@ -523,8 +664,10 @@ interface DashboardRouteChildren {
 }
 
 const DashboardRouteChildren: DashboardRouteChildren = {
+  DashboardAgentsRouteRoute: DashboardAgentsRouteRouteWithChildren,
   DashboardFunctionsRouteRoute: DashboardFunctionsRouteRouteWithChildren,
   DashboardSessionsRouteRoute: DashboardSessionsRouteRouteWithChildren,
+  DashboardThreadsRouteRoute: DashboardThreadsRouteRouteWithChildren,
   DashboardAppsOnboardingRouteRoute:
     DashboardAppsOnboardingRouteRouteWithChildren,
   DashboardAppsIndexRoute: DashboardAppsIndexRoute,
