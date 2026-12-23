@@ -1,6 +1,6 @@
 import { cn } from '@inngest/components/utils/classNames';
 
-import { messageText } from './buildThread';
+import { messageText, startedKey } from './buildThread';
 import { StatusLabel as BaseStatusLabel } from './primitives';
 import type {
   ItemStatus,
@@ -109,6 +109,11 @@ export function ago(at: number, now = Date.now()): string {
 // A started agent's thread key runs to 100 characters: keep who and which run.
 export function shortThreadKey(key: string): string {
   return key.length > 56 ? `${key.slice(0, 34)}…${key.slice(-14)}` : key;
+}
+
+// The agent a started thread belongs to, out of `<app>/<agent>:<run>.<n>...`.
+export function helperName(key: string): string | undefined {
+  return startedKey.test(key) ? /^[^:/]+\/([^:]+):/.exec(key)?.[1] : undefined;
 }
 
 // ULIDs made close together share a start, so both ends are kept.

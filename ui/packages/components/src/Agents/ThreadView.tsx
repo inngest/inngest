@@ -23,6 +23,7 @@ import {
   StatusLabel,
   errorSummary,
   findFailure,
+  helperName,
   historyKey,
   matchingKeys,
   noFilters,
@@ -383,7 +384,9 @@ export function ThreadView({
         >
           <div className="flex min-w-0 flex-col items-start gap-0.5">
             <StatusLabel status={thread.status} />
-            <h1 className="text-basis break-all font-mono text-base">{thread.key}</h1>
+            <h1 className="text-basis break-all font-mono text-base">
+              {helperName(thread.key) ?? thread.key}
+            </h1>
           </div>
           {failure && (
             <div ref={openIn} className="shrink-0 overflow-hidden">

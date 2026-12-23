@@ -6,7 +6,7 @@ import { AgentIcon } from './AgentIcon';
 import { timeLabel, type CrumbTrail, type PlannedBlock } from './buildThread';
 import { focusRing } from './primitives';
 import { rangeShown } from './scope';
-import { shortId, type Matching } from './threadShared';
+import { helperName, shortId, type Matching } from './threadShared';
 import type { ItemStatus, Thread } from './threadTypes';
 import { zoomMs, type LiveTimeline } from './useLiveTimeline';
 
@@ -236,7 +236,7 @@ export function Timeline({
     content: (
       <>
         <AgentIcon name="branch" className="h-3.5 w-3.5" />
-        {thread.key}
+        {helperName(thread.key) ?? thread.key}
       </>
     ),
     go: trail || run || (band && view.mode === 'range') ? controller.reset : undefined,

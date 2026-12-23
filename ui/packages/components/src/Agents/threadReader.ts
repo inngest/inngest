@@ -18,6 +18,7 @@ type Queries = {
   runs: () => Promise<ThreadRunRow[]>;
   // Steps of the given runs that ended after `after`, or have not ended yet.
   steps: (runIds: string[], after: StepsAfter | undefined) => Promise<ThreadStepRow[]>;
+  parent?: () => string | undefined;
 };
 
 const time = (value: string | number | null): number =>
@@ -45,6 +46,30 @@ export function runsOfThread(key: string, root: string | undefined, rows: Thread
     }
   }
   return rows.filter((row) => kept.has(row.id));
+}
+
+// The thread that started this one: that of the run its key names. A run woken
+// by a reply carries the replier's key, so its own thread is that of the run of
+// the same agent that started the replier. Failing that, the conversation's
+// session, unless that is a thread some agent started: a follow-up run can
+// carry its own key there.
+export function parentThread(key: string, root: string | undefined, rows: ThreadRunRow[]) {
+  const starterOf = (threadKey: string) => startedKey.exec(threadKey)?.[2];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const starter = starterOf(key);
+  if (!starter) return undefined;
+  let run = byId.get(starter);
+  for (let hops = 0; run && hops < 50; hops++) {
+    const threadKey = run.thread_key;
+    const own = threadKey.split(':')[0]?.replace('/', '-') === run.function_slug;
+    if (!starterOf(threadKey) || own) return threadKey === key ? undefined : threadKey;
+    let earlier = byId.get(starterOf(threadKey) ?? '');
+    while (earlier && earlier.function_slug !== run.function_slug && hops++ < 50) {
+      earlier = byId.get(starterOf(earlier.thread_key) ?? '');
+    }
+    run = earlier;
+  }
+  return root && root !== key && !starterOf(root) ? root : undefined;
 }
 
 // Reads one thread again and again, fetching each step once. A finished run
@@ -130,6 +155,7 @@ export function createThreadReader(key: string, queries: Queries) {
     last = {
       ...buildThread(key, runs, ordered, now),
       readAt: now,
+      parent: queries.parent?.(),
       truncated: runs.length >= pageSize || steps.size >= maxSteps,
     };
     return last;
