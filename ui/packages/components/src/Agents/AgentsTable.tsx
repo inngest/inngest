@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn } from './ListTable';
+import { NoAgents } from './ZeroStates';
 import type { AgentSummary } from './agentTypes';
 import {
   Ago,
@@ -147,6 +148,8 @@ export function AgentsTable({
   const totalCost = agents.reduce((sum, a) => sum + (a.costUsd ?? 0), 0);
   const shownColumns = totalCost > 0 ? columns : columns.filter((c) => c.id !== 'cost');
 
+  if (!isLoading && agents.length === 0) return <NoAgents />;
+
   const clear = () => {
     setSearch('');
     setTool('');
@@ -198,16 +201,12 @@ export function AgentsTable({
         isLoading={isLoading}
         defaultSort={{ id: 'lastActivity', desc: true }}
         empty={
-          agents.length === 0 ? (
-            'No agents yet.'
-          ) : (
-            <>
-              No agents match these filters.
-              <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
-                Clear filters
-              </button>
-            </>
-          )
+          <>
+            No agents match these filters.
+            <button type="button" className={cn('ml-2', linkClass)} onClick={clear}>
+              Clear filters
+            </button>
+          </>
         }
       />
     </div>

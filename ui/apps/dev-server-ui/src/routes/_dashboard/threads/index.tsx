@@ -77,6 +77,14 @@ function ThreadsPage() {
               onSortChange={(next) => update(filters, next)}
               agents={agentOptions}
               tools={toolOptions}
+              setup={
+                agents?.length === 0
+                  ? {
+                      href: pathCreator.agents(),
+                      onOpen: () => navigate({ to: '/agents' }),
+                    }
+                  : undefined
+              }
               isLoading={isPending}
               getThreadHref={({ thread }) => pathCreator.thread({ thread })}
               onOpen={({ thread }) =>

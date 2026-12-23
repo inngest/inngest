@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { ListTable, type ListColumn, type ListSort } from './ListTable';
+import { NoThreads } from './ZeroStates';
 import {
   Ago,
   FilterBar,
@@ -130,6 +131,8 @@ type Props = {
   // For a list already scoped to one agent.
   hideStats?: boolean;
   hideAgent?: boolean;
+  // Given when there are no agents at all: where to go to add one.
+  setup?: { href: string; onOpen: () => void };
   isLoading: boolean;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
@@ -146,6 +149,7 @@ export function ThreadsTable({
   tools = [],
   hideStats = false,
   hideAgent = false,
+  setup,
   isLoading,
   getThreadHref,
   onOpen,
@@ -177,6 +181,10 @@ export function ThreadsTable({
     (c) => (hasCost || c.id !== 'cost') && !(hideAgent && c.id === 'agent')
   );
   const hidden = totals ? totals.matching - threads.length : 0;
+
+  if (setup && !isLoading && !narrowed && threads.length === 0) {
+    return <NoThreads setupHref={setup.href} onSetup={setup.onOpen} />;
+  }
 
   return (
     <div className="flex flex-col gap-4 px-8 pb-14 pt-8">
