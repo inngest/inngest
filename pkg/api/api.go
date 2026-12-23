@@ -163,7 +163,6 @@ func (a API) HealthCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	defer r.Body.Close()
 
 	// If self hosting and keys are not defined, error.
