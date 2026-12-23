@@ -279,7 +279,7 @@ function ToolRow({
               onClick={(event: React.MouseEvent) => event.stopPropagation()}
               // A narrow row has no room for it; the details panel links there too.
               className={cn(
-                'shrink-0 whitespace-nowrap no-underline [@container(max-width:440px)]:hidden',
+                'shrink-0 whitespace-nowrap no-underline [@container(max-width:560px)]:hidden',
                 linkClass
               )}
             >
