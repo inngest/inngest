@@ -271,26 +271,30 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 		readPoolInUseBytes int64
 		readPoolWaitsDelta int64
 
-		recycledDelta                  int64
-		relocatedDelta                 int64
-		coldReadsDelta                 int64
-		coldReadBytesDelta             int64
-		readCalls, readBytes           [3]int64
-		sstIngestsDelta                int64
-		sstWriteStallsDelta            int64
-		followerColdReadsDelta         int64
-		followerExactProbesDelta       int64
-		coldSegmentMissingDelta        int64
-		coldCountMismatchDelta         int64
-		digestChecksDelta              int64
-		digestMismatchesDelta          int64
-		applyErrorsDelta               int64
-		rotateProbesDelta              int64
-		parkedPointers                 int64
-		parkOldestOverdueMS            int64
-		parkExpiredDelta               int64
-		parkExpirySupersededDelta      int64
-		parkExpiryBudgetExhaustedDelta int64
+		recycledDelta                   int64
+		relocatedDelta                  int64
+		coldReadsDelta                  int64
+		coldReadBytesDelta              int64
+		readCalls, readBytes            [3]int64
+		sstIngestsDelta                 int64
+		sstWriteStallsDelta             int64
+		followerColdReadsDelta          int64
+		followerExactProbesDelta        int64
+		coldSegmentMissingDelta         int64
+		coldCountMismatchDelta          int64
+		digestChecksDelta               int64
+		digestMismatchesDelta           int64
+		applyErrorsDelta                int64
+		rotateProbesDelta               int64
+		parkedPointers                  int64
+		parkOldestOverdueMS             int64
+		parkExpiredDelta                int64
+		parkExpirySupersededDelta       int64
+		parkExpiryBudgetExhaustedDelta  int64
+		oldestExpiredProvisionalAgeMS   int64
+		oldestExpiredConfirmedAgeMS     int64
+		provisionalBudgetExhaustedDelta int64
+		confirmedBudgetExhaustedDelta   int64
 	)
 
 	if node := s.nodePtr.Load(); node != nil {
@@ -367,6 +371,8 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 					}
 					pendingDelta += vm.PendingDeltaEntries
 					parkedPointers += vm.ParkedPointers
+					oldestExpiredProvisionalAgeMS = max(oldestExpiredProvisionalAgeMS, vm.OldestExpiredProvisionalAgeMS)
+					oldestExpiredConfirmedAgeMS = max(oldestExpiredConfirmedAgeMS, vm.OldestExpiredConfirmedAgeMS)
 					if vm.ParkOldestOverdueMS > parkOldestOverdueMS {
 						parkOldestOverdueMS = vm.ParkOldestOverdueMS
 					}
@@ -414,6 +420,8 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 					digestMismatchesDelta += deltaU64(cur.counters.ReplicaDigestMismatchesTotal, base.ReplicaDigestMismatchesTotal)
 					parkExpiredDelta += deltaU64(cur.counters.ParkExpiredTotal, base.ParkExpiredTotal)
 					parkExpirySupersededDelta += deltaU64(cur.counters.ParkExpirySupersededTotal, base.ParkExpirySupersededTotal)
+					provisionalBudgetExhaustedDelta += deltaU64(cur.counters.ProvisionalBudgetExhaustedTotal, base.ProvisionalBudgetExhaustedTotal)
+					confirmedBudgetExhaustedDelta += deltaU64(cur.counters.ConfirmedBudgetExhaustedTotal, base.ConfirmedBudgetExhaustedTotal)
 				}
 				s.lastQueue.byGroup = samples
 				s.lastQueue.byPart = partSamples
@@ -578,6 +586,26 @@ func (s *Store) flushQueueStorageMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_replica_digest_mismatches_total",
 		Description: "Total Queue runtime enumerable replica digest mismatches detected across mounted Queue groups",
+	})
+	metrics.RecordGaugeMetric(ctx, oldestExpiredProvisionalAgeMS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_oldest_expired_provisional_age_ms",
+		Description: "Milliseconds since the oldest overdue provisional reservation expired across active primary queue partitions",
+	})
+	metrics.RecordGaugeMetric(ctx, oldestExpiredConfirmedAgeMS, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_oldest_expired_confirmed_age_ms",
+		Description: "Milliseconds since the oldest overdue confirmed lease expired across active primary queue partitions",
+	})
+	metrics.RecordCounterMetric(ctx, provisionalBudgetExhaustedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_scavenge_provisional_budget_exhausted_total",
+		Description: "Scavenge passes that ran out of budget with expired provisional reservations remaining",
+	})
+	metrics.RecordCounterMetric(ctx, confirmedBudgetExhaustedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_scavenge_confirmed_budget_exhausted_total",
+		Description: "Scavenge passes that ran out of budget with expired confirmed leases remaining",
 	})
 	metrics.RecordGaugeMetric(ctx, parkedPointers, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,

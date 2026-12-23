@@ -424,26 +424,33 @@ func (s *inProgStore) RemoveByBulkCancel(scopeL4 [16]byte, startMS, endMS int64,
 // HasExpired reports in O(1) time whether at least one confirmed lease has
 // LeaseExpiresAtMS <= nowMS.
 func (s *inProgStore) HasExpired(nowMS int64) bool {
-	if s.count.Load() == 0 {
-		return false
-	}
-	s.mu.Lock()
-	expired := len(s.expHeap) > 0 && s.expHeap[0].entry.LeaseExpiresAtMS <= nowMS
-	s.mu.Unlock()
+	_, expired := s.oldestExpiredAgeMS(nowMS)
 	return expired
 }
 
-// DetectExpired returns up to maxItems leases with LeaseExpiresAtMS <= nowMS
-// in ascending (LeaseExpiresAtMS, ItemKey) order without removing them.
-func (s *inProgStore) DetectExpired(nowMS int64, maxItems int) []InProgEntry {
+func (s *inProgStore) oldestExpiredAgeMS(nowMS int64) (int64, bool) {
+	if s.count.Load() == 0 {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.expHeap) == 0 || s.expHeap[0].entry.LeaseExpiresAtMS > nowMS {
+		return 0, false
+	}
+	return nowMS - s.expHeap[0].entry.LeaseExpiresAtMS, true
+}
+
+// DetectExpired returns the oldest expired leases and reports whether more
+// are due.  keep the leases in the heap until their WAL records apply.
+func (s *inProgStore) DetectExpired(nowMS int64, maxItems int) ([]InProgEntry, bool) {
 	if maxItems <= 0 {
-		return nil
+		return nil, s.HasExpired(nowMS)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if len(s.expHeap) == 0 || s.expHeap[0].entry.LeaseExpiresAtMS > nowMS {
-		return nil
+		return nil, false
 	}
 
 	// Pop expired nodes into result and push them back to preserve O(k log n)
@@ -453,12 +460,13 @@ func (s *inProgStore) DetectExpired(nowMS int64, maxItems int) []InProgEntry {
 		n := heap.Pop(&s.expHeap).(*inProgNode)
 		popped = append(popped, n)
 	}
+	more := len(s.expHeap) > 0 && s.expHeap[0].entry.LeaseExpiresAtMS <= nowMS
 	out := make([]InProgEntry, len(popped))
 	for i, n := range popped {
 		out[i] = n.entry
 		heap.Push(&s.expHeap, n)
 	}
-	return out
+	return out, more
 }
 
 func (s *inProgStore) SnapshotAll() []InProgEntry {

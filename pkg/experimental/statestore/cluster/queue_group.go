@@ -1922,24 +1922,28 @@ type QueueGroupMetrics struct {
 	ParkExpiryLagSumMS             uint64
 	ParkExpiryLagCount             uint64
 	ParkExpiryLagMaxMS             int64
+	OldestExpiredProvisionalAgeMS  int64
+	OldestExpiredConfirmedAgeMS    int64
 }
 
 // QueueGroupPartitionCounters holds monotonic per-partition counters so
 // metrics scrapers can compute deltas per PartitionID without spiking when a
 // partition moves out of a QueueGroup.
 type QueueGroupPartitionCounters struct {
-	ColdLogRecycledTotal         uint64
-	ColdLogRelocatedTotal        uint64
-	SSTIngestsTotal              uint64
-	SSTWriteStallsTotal          uint64
-	FollowerColdPayloadReads     uint64
-	FollowerExactIndexProbes     uint64
-	ColdSegmentMissingTotal      uint64
-	ColdCountMismatchesTotal     uint64
-	ReplicaDigestChecksTotal     uint64
-	ReplicaDigestMismatchesTotal uint64
-	ParkExpiredTotal             uint64
-	ParkExpirySupersededTotal    uint64
+	ColdLogRecycledTotal            uint64
+	ColdLogRelocatedTotal           uint64
+	SSTIngestsTotal                 uint64
+	SSTWriteStallsTotal             uint64
+	FollowerColdPayloadReads        uint64
+	FollowerExactIndexProbes        uint64
+	ColdSegmentMissingTotal         uint64
+	ColdCountMismatchesTotal        uint64
+	ReplicaDigestChecksTotal        uint64
+	ReplicaDigestMismatchesTotal    uint64
+	ParkExpiredTotal                uint64
+	ParkExpirySupersededTotal       uint64
+	ProvisionalBudgetExhaustedTotal uint64
+	ConfirmedBudgetExhaustedTotal   uint64
 }
 
 // SetRotateProbeTrigger installs an async callback invoked when ReadyHub is
@@ -2117,6 +2121,9 @@ func (g *QueueGroup) MetricsSnapshot() QueueGroupMetrics {
 			if isPrimary {
 				if _, active := p.activePrimaryEpoch(); active {
 					out.ParkedPointers += pm.ParkedPointers
+					prov, confirmed := p.qv2.OldestExpiredLeaseAgesMS(nowMS)
+					out.OldestExpiredProvisionalAgeMS = max(out.OldestExpiredProvisionalAgeMS, prov)
+					out.OldestExpiredConfirmedAgeMS = max(out.OldestExpiredConfirmedAgeMS, confirmed)
 					if pm.OldestOverdueMS > out.ParkOldestOverdueMS {
 						out.ParkOldestOverdueMS = pm.OldestOverdueMS
 					}
@@ -2161,6 +2168,7 @@ func (g *QueueGroup) PartitionCountersSnapshot() map[partition.PartitionID]Queue
 			pm := p.qv2.ParkExpiryMetrics(0)
 			c.ParkExpiredTotal = pm.ParkExpiredTotal
 			c.ParkExpirySupersededTotal = pm.ParkExpirySuperseded
+			c.ProvisionalBudgetExhaustedTotal, c.ConfirmedBudgetExhaustedTotal = p.qv2.ScavengeBudgetExhaustions()
 		}
 		out[p.partID] = c
 	}
@@ -6643,7 +6651,7 @@ func (g *QueueGroup) setPartitionShardTerm(term uint64) {
 	}
 	g.roleMu.Unlock()
 }
-func (g *QueueGroup) Term() uint64        { return g.rt.Term() }
+func (g *QueueGroup) Term() uint64 { return g.rt.Term() }
 
 func (g *QueueGroup) DurableLSN() uint64 {
 	if g.wal == nil {

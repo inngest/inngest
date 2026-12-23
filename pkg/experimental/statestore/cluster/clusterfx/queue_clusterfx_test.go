@@ -780,6 +780,10 @@ func TestQueueClusterFXConfigAndE2E(t *testing.T) {
 			"inngest_statestore_queue_cold_count_mismatches_total",
 			"inngest_statestore_queue_ready_hub_overflowed",
 			"inngest_statestore_queue_ready_hub_rotate_probes_total",
+			"inngest_statestore_queue_oldest_expired_provisional_age_ms",
+			"inngest_statestore_queue_oldest_expired_confirmed_age_ms",
+			"inngest_statestore_queue_scavenge_provisional_budget_exhausted_total",
+			"inngest_statestore_queue_scavenge_confirmed_budget_exhausted_total",
 		} {
 			_, ok := gaugeValue(t, gaugeName, nil)
 			require.True(t, ok, "expected Queue metric %s", gaugeName)

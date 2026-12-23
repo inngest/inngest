@@ -325,8 +325,8 @@ type WakeGroupReq struct {
 	Pointer    *PointerKey
 }
 
-// ScavengeReq scans expired active leases and stages explicit requeue/ack WAL
-// records for up to MaxItems expired leases.
+// ScavengeReq limits the total number of expired provisional and confirmed
+// leases per partition.  a nonpositive MaxItems selects 256.
 type ScavengeReq struct {
 	MaxItems       int
 	RequeueDelayMS int64

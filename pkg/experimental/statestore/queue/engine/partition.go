@@ -479,6 +479,11 @@ type Partition struct {
 	parkExpiryLagCount        atomic.Uint64
 	parkExpiryLagMaxMS        atomic.Int64
 
+	// alternate a single slot so neither class can block the other.
+	scavengeSingleTurn         atomic.Uint32
+	provisionalBudgetExhausted atomic.Uint64
+	confirmedBudgetExhausted   atomic.Uint64
+
 	// Observability & invariant counters.
 	followerColdPayloadReads atomic.Uint64
 	followerExactIndexProbes atomic.Uint64
@@ -3647,6 +3652,25 @@ func (p *Partition) HasExpiredLeases(nowMS int64) bool {
 	return p.prov.HasExpired(nowMS) || p.inProg.HasExpired(nowMS)
 }
 
+// OldestExpiredLeaseAgesMS reports how long the oldest reservation and
+// confirmed lease have waited for expiry processing.  use the same clock
+// floor as Scavenge so a clock adjustment cannot hide overdue work.
+func (p *Partition) OldestExpiredLeaseAgesMS(nowMS int64) (provisional, confirmed int64) {
+	if p == nil || p.closedAtomic.Load() {
+		return 0, 0
+	}
+	nowMS = max(nowMS, p.lastAppliedNowMSAtomic.Load())
+	provisional, _ = p.prov.oldestExpiredAgeMS(nowMS)
+	confirmed, _ = p.inProg.oldestExpiredAgeMS(nowMS)
+	return provisional, confirmed
+}
+
+// ScavengeBudgetExhaustions counts full passes that left expired leases
+// outside the budget.  a pass can leave work in both heaps.
+func (p *Partition) ScavengeBudgetExhaustions() (provisional, confirmed uint64) {
+	return p.provisionalBudgetExhausted.Load(), p.confirmedBudgetExhausted.Load()
+}
+
 // HasExpiredParks reports in lock-free O(1) time whether at least one parked
 // pointer has WakeAtMS <= nowMS.
 func (p *Partition) HasExpiredParks(nowMS int64) bool {
@@ -3824,24 +3848,10 @@ func (p *Partition) UnparkExpiredLimitStats(ctx context.Context, nowMS int64, ma
 	return res, nil
 }
 
-// Scavenge expires stale volatile provisional reservations in DRAM and stages
-// replicated OpScavenge mutations for up to req.MaxItems expired confirmed leases.
-func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.ScavengeResp, error) {
-	if p.closedAtomic.Load() {
-		return queue.ScavengeResp{}, queue.ErrClosed
-	}
-	if p.Role() != RolePrimary {
-		return queue.ScavengeResp{}, ErrNotPrimary
-	}
-	maxItems := req.MaxItems
-	if maxItems <= 0 {
-		maxItems = 256
-	}
-	nowMS := p.ClampedNowMS()
-	var resp queue.ScavengeResp
-
-	// 1. Release expired volatile provisional reservations in DRAM (zero WAL).
-	expProv := p.prov.PopExpired(nowMS, maxItems)
+// releaseExpiredProvisionals updates pointer counts and wakes readers.
+// reservations have no WAL records to trigger these updates on apply.
+func (p *Partition) releaseExpiredProvisionals(nowMS int64, limit int) int {
+	expProv := p.prov.PopExpired(nowMS, limit)
 	var notifications []readyNotification
 	for _, pe := range expProv {
 		st := &p.stripes[pe.Pointer.StripeIndex()]
@@ -3864,18 +3874,46 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 		}
 		st.mu.Unlock()
 		p.telemetry.recordScavengeDeath(nowMS, pe.Pointer, pe.ClientID, true)
-		resp.ProvisionalRequeued++
-		resp.Requeued++
 	}
 	p.dispatchReadyNotifications(notifications)
+	return len(expProv)
+}
 
-	rem := maxItems - len(expProv)
-	if rem <= 0 {
-		return resp, nil
+// Scavenge shares MaxItems between expired reservations and confirmed leases.
+// either class can use the other class's unused slots.
+func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.ScavengeResp, error) {
+	if p.closedAtomic.Load() {
+		return queue.ScavengeResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return queue.ScavengeResp{}, ErrNotPrimary
+	}
+	maxItems := req.MaxItems
+	if maxItems <= 0 {
+		maxItems = 256
+	}
+	nowMS := p.ClampedNowMS()
+
+	provLimit := maxItems
+	if p.inProg.HasExpired(nowMS) {
+		provLimit = maxItems / 2
+		if maxItems == 1 && p.prov.HasExpired(nowMS) && p.scavengeSingleTurn.Add(1)%2 == 0 {
+			provLimit = 1
+		}
+	}
+	released := p.releaseExpiredProvisionals(nowMS, provLimit)
+	expired, moreConfirmed := p.inProg.DetectExpired(nowMS, maxItems-released)
+	if spare := maxItems - released - len(expired); spare > 0 && released == provLimit {
+		released += p.releaseExpiredProvisionals(nowMS, spare)
+	}
+	if moreConfirmed {
+		p.confirmedBudgetExhausted.Add(1)
+	}
+	if released+len(expired) == maxItems && p.prov.HasExpired(nowMS) {
+		p.provisionalBudgetExhausted.Add(1)
 	}
 
-	// 2. Detect expired confirmed leases and build replicated OpScavenge ops.
-	expired := p.inProg.DetectExpired(nowMS, rem)
+	resp := queue.ScavengeResp{Requeued: released, ProvisionalRequeued: released}
 	if len(expired) == 0 {
 		return resp, nil
 	}
