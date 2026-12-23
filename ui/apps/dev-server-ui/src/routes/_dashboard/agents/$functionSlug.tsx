@@ -15,7 +15,6 @@ import {
   type ThreadFilters,
   type ThreadSort,
 } from '@inngest/components/Agents/threadsQuery';
-import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import {
   ClientOnly,
@@ -30,11 +29,8 @@ import {
   useNeedsAttention,
 } from '@/components/Agents/useAgentOverview';
 import { useAgents } from '@/components/Agents/useAgents';
-import {
-  shortError,
-  useScrollMemory,
-  useThreads,
-} from '@/components/Agents/useThreads';
+import { useLoadError } from '@/components/Agents/useLoadError';
+import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
 import { InsightsGuard } from '@/components/InsightsGuard';
 import { pathCreator } from '@/utils/pathCreator';
 
@@ -69,7 +65,9 @@ function AgentThreads({
     () => ({ ...filters, agent: functionSlug, includeAsked: true }),
     [filters, functionSlug],
   );
-  const { data, error, isPending, refetch } = useThreads(scoped, sort);
+  const query = useThreads(scoped, sort);
+  const { data, isPending } = query;
+  const loadError = useLoadError(query);
   const update = (nextFilters: ThreadFilters, nextSort: ThreadSort) =>
     navigate({
       to: '/agents/$functionSlug',
@@ -83,12 +81,11 @@ function AgentThreads({
       resetScroll: false,
     });
 
-  if (error && !data)
-    return <ErrorCard error={shortError(error)} reset={() => refetch()} />;
   return (
     <ThreadsTable
       threads={data?.threads ?? []}
-      totals={data?.totals}
+      totals={loadError ? undefined : data?.totals}
+      loadError={loadError}
       filters={filters}
       onFiltersChange={(next) => update(next, sort)}
       sort={sort}
@@ -134,7 +131,9 @@ function AgentPage() {
   const search = Route.useSearch();
   const tab: AgentTab = search.tab ?? 'overview';
   const navigate = useNavigate();
-  const { data, error, isPending, refetch } = useAgents();
+  const agents = useAgents();
+  const { data, isPending } = agents;
+  const agentsError = useLoadError(agents);
   const agent = data?.find((a) => a.slug === functionSlug);
 
   // The overview has no "Started by" filter, so it takes none.
@@ -153,6 +152,7 @@ function AgentPage() {
     filters.time,
     tab === 'configuration',
   );
+  const overviewError = useLoadError(overview);
   const getHelper = (slug: string) => {
     const helper = data?.find((a) => a.slug === slug);
     if (!helper) return undefined;
@@ -210,26 +210,21 @@ function AgentPage() {
       />
       <ClientOnly>
         <div ref={attach} className="bg-canvasBase flex-1 overflow-y-auto">
-          {error && !data ? (
-            <ErrorCard error={shortError(error)} reset={() => refetch()} />
-          ) : isPending ? null : agent ? (
-            <AgentConfiguration
-              agent={agent}
-              functionHref={pathCreator.function({ functionSlug })}
-              threadsHref={pathCreator.threads({ agent: functionSlug })}
-              appHref={agent.appID ? `/apps/app?id=${agent.appID}` : undefined}
-              tab={tab}
-              onTabChange={setTab}
-              needsAttention={needsAttention.data}
-              helpers={helpers.data?.flatMap((slug) => getHelper(slug) ?? [])}
-              overview={
-                <InsightsGuard>
-                  {overview.error && !overview.data ? (
-                    <ErrorCard
-                      error={shortError(overview.error)}
-                      reset={() => overview.refetch()}
-                    />
-                  ) : (
+          {agentsError ??
+            (isPending ? null : agent ? (
+              <AgentConfiguration
+                agent={agent}
+                functionHref={pathCreator.function({ functionSlug })}
+                threadsHref={pathCreator.threads({ agent: functionSlug })}
+                appHref={
+                  agent.appID ? `/apps/app?id=${agent.appID}` : undefined
+                }
+                tab={tab}
+                onTabChange={setTab}
+                needsAttention={needsAttention.data}
+                helpers={helpers.data?.flatMap((slug) => getHelper(slug) ?? [])}
+                overview={
+                  <InsightsGuard>
                     <AgentOverview
                       key={functionSlug}
                       agent={agent}
@@ -249,6 +244,7 @@ function AgentPage() {
                       }
                       data={overview.data}
                       isLoading={overview.isPending}
+                      loadError={overviewError}
                       map={<OverviewMap filters={filters} name={agent.name} />}
                       getHelper={getHelper}
                       getThreadHref={({ thread }) =>
@@ -265,21 +261,20 @@ function AgentPage() {
                         follow({ ...search, tab: 'configuration' })
                       }
                     />
-                  )}
-                </InsightsGuard>
-              }
-              threads={
-                <InsightsGuard>
-                  <AgentThreads
-                    functionSlug={functionSlug}
-                    tools={agent.tools.map((tool) => tool.name)}
-                  />
-                </InsightsGuard>
-              }
-            />
-          ) : (
-            <div className="text-muted p-6 text-sm">Agent not found.</div>
-          )}
+                  </InsightsGuard>
+                }
+                threads={
+                  <InsightsGuard>
+                    <AgentThreads
+                      functionSlug={functionSlug}
+                      tools={agent.tools.map((tool) => tool.name)}
+                    />
+                  </InsightsGuard>
+                }
+              />
+            ) : (
+              <div className="text-muted p-6 text-sm">Agent not found.</div>
+            ))}
         </div>
       </ClientOnly>
     </>

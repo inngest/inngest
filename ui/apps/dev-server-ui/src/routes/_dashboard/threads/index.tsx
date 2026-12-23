@@ -7,7 +7,6 @@ import {
   type ThreadFilters,
   type ThreadSort,
 } from '@inngest/components/Agents/threadsQuery';
-import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import {
   ClientOnly,
@@ -16,11 +15,8 @@ import {
 } from '@tanstack/react-router';
 
 import { useAgents } from '@/components/Agents/useAgents';
-import {
-  shortError,
-  useScrollMemory,
-  useThreads,
-} from '@/components/Agents/useThreads';
+import { useLoadError } from '@/components/Agents/useLoadError';
+import { useScrollMemory, useThreads } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/threads/')({
@@ -32,7 +28,9 @@ function ThreadsPage() {
   const scroller = useScrollMemory();
   const search = Route.useSearch();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
-  const { data, error, isPending, refetch } = useThreads(filters, sort);
+  const query = useThreads(filters, sort);
+  const { data, isPending } = query;
+  const loadError = useLoadError(query);
   const { data: agents, isLoading: agentsLoading } = useAgents();
   const agentOptions = useMemo(
     () =>
@@ -70,38 +68,35 @@ function ThreadsPage() {
       <Header breadcrumb={[{ text: 'Threads' }]} />
       <ClientOnly>
         <div ref={scroller} className="bg-canvasBase flex-1 overflow-y-auto">
-          {error && !data ? (
-            <ErrorCard error={shortError(error)} reset={() => refetch()} />
-          ) : (
-            <ThreadsTable
-              threads={data?.threads ?? []}
-              totals={data?.totals}
-              filters={filters}
-              onFiltersChange={setFilters}
-              sort={sort}
-              onSortChange={(next) => update(filters, next)}
-              agents={agentOptions}
-              tools={toolOptions}
-              toolsLoading={agentsLoading}
-              setup={
-                agents?.every((agent) => agent.threads === 0)
-                  ? {
-                      hasAgents: agents.length > 0,
-                      href: pathCreator.agents(),
-                      onOpen: () => navigate({ to: '/agents' }),
-                    }
-                  : undefined
-              }
-              // Whether an empty list is a new environment waits on the agents.
-              isLoading={
-                isPending || (agentsLoading && data?.threads.length === 0)
-              }
-              getThreadHref={({ thread }) => pathCreator.thread({ thread })}
-              onOpen={({ thread }) =>
-                navigate({ to: '/threads/$thread', params: { thread } })
-              }
-            />
-          )}
+          <ThreadsTable
+            threads={data?.threads ?? []}
+            totals={loadError ? undefined : data?.totals}
+            loadError={loadError}
+            filters={filters}
+            onFiltersChange={setFilters}
+            sort={sort}
+            onSortChange={(next) => update(filters, next)}
+            agents={agentOptions}
+            tools={toolOptions}
+            toolsLoading={agentsLoading}
+            setup={
+              agents?.every((agent) => agent.threads === 0)
+                ? {
+                    hasAgents: agents.length > 0,
+                    href: pathCreator.agents(),
+                    onOpen: () => navigate({ to: '/agents' }),
+                  }
+                : undefined
+            }
+            // Whether an empty list is a new environment waits on the agents.
+            isLoading={
+              isPending || (agentsLoading && data?.threads.length === 0)
+            }
+            getThreadHref={({ thread }) => pathCreator.thread({ thread })}
+            onOpen={({ thread }) =>
+              navigate({ to: '/threads/$thread', params: { thread } })
+            }
+          />
         </div>
       </ClientOnly>
     </>
