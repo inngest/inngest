@@ -28,6 +28,7 @@ type EnableConstraintCacheFn func(ctx context.Context, accountID, envID, functio
 type ShouldCacheConstraintFn func(ci ConstraintItem) bool
 
 type constraintCache struct {
+	SemaphoreOwnershipForwarder
 	manager CapacityManager
 	clock   clockwork.Clock
 
@@ -351,6 +352,7 @@ func NewConstraintCache(
 		opt(cache)
 	}
 
+	cache.SemaphoreOwnershipForwarder.OwnerManager = cache.manager
 	cache.cache = ccache.New(
 		ccache.Configure[*constraintCacheItem]().
 			MaxSize(cache.maxSize).

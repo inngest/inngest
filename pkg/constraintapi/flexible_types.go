@@ -70,3 +70,16 @@ func (f *flexibleCheckConstraintUsageArray) UnmarshalJSON(data []byte) error {
 	*f = flexibleCheckConstraintUsageArray(arr)
 	return nil
 }
+
+// flexibleStoredConstraints also accepts an empty Lua table. An owner-only
+// lease has no item constraints to return in its extend or release response.
+type flexibleStoredConstraints []SerializedConstraintItem
+
+func (f *flexibleStoredConstraints) UnmarshalJSON(data []byte) error {
+	var arr []SerializedConstraintItem
+	if err := unmarshalFlexibleArray(data, &arr); err != nil {
+		return err
+	}
+	*f = arr
+	return nil
+}

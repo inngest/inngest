@@ -415,6 +415,8 @@ type Item struct {
 	// Only present on start jobs for function concurrency, or on all items
 	// for worker concurrency (app-scoped semaphores).
 	Semaphores []constraintapi.Semaphore `json:"sem,omitempty"`
+	// SemaphoreOwner is set on start items that acquire manual slots for a run.
+	SemaphoreOwner *constraintapi.SemaphoreOwner `json:"semOwner,omitempty"`
 
 	// EnqueuedAt is the time this item was enqueued, populated from the outer queue item's EnqueuedAt field
 	EnqueuedAt time.Time `json:"-"`
@@ -520,23 +522,24 @@ func (i Item) IsStepKind() bool {
 
 func (i *Item) UnmarshalJSON(b []byte) error {
 	type kind struct {
-		GroupID               string                    `json:"groupID"`
-		WorkspaceID           uuid.UUID                 `json:"wsID"`
-		Kind                  string                    `json:"kind"`
-		Identifier            state.Identifier          `json:"identifier"`
-		Attempt               int                       `json:"atts"`
-		MaxAttempts           *int                      `json:"maxAtts,omitempty"`
-		Payload               json.RawMessage           `json:"payload"`
-		Metadata              map[string]any            `json:"metadata"`
-		QueueName             *string                   `json:"qn,omitempty"`
-		RunInfo               *RunInfo                  `json:"runinfo,omitempty"`
-		Throttle              *Throttle                 `json:"throttle"`
-		Singleton             *Singleton                `json:"singleton"`
-		CustomConcurrencyKeys []state.CustomConcurrency `json:"cck,omitempty"`
-		PriorityFactor        *int64                    `json:"pf,omitempty"`
-		ParallelMode          enums.ParallelMode        `json:"pm,omitempty"`
-		ParallelCoalesceKey   *string                   `json:"pck,omitempty"`
-		Semaphores            []constraintapi.Semaphore `json:"sem,omitempty"`
+		GroupID               string                        `json:"groupID"`
+		WorkspaceID           uuid.UUID                     `json:"wsID"`
+		Kind                  string                        `json:"kind"`
+		Identifier            state.Identifier              `json:"identifier"`
+		Attempt               int                           `json:"atts"`
+		MaxAttempts           *int                          `json:"maxAtts,omitempty"`
+		Payload               json.RawMessage               `json:"payload"`
+		Metadata              map[string]any                `json:"metadata"`
+		QueueName             *string                       `json:"qn,omitempty"`
+		RunInfo               *RunInfo                      `json:"runinfo,omitempty"`
+		Throttle              *Throttle                     `json:"throttle"`
+		Singleton             *Singleton                    `json:"singleton"`
+		CustomConcurrencyKeys []state.CustomConcurrency     `json:"cck,omitempty"`
+		PriorityFactor        *int64                        `json:"pf,omitempty"`
+		ParallelMode          enums.ParallelMode            `json:"pm,omitempty"`
+		ParallelCoalesceKey   *string                       `json:"pck,omitempty"`
+		Semaphores            []constraintapi.Semaphore     `json:"sem,omitempty"`
+		SemaphoreOwner        *constraintapi.SemaphoreOwner `json:"semOwner,omitempty"`
 	}
 	temp := &kind{}
 	err := json.Unmarshal(b, temp)
@@ -560,6 +563,7 @@ func (i *Item) UnmarshalJSON(b []byte) error {
 	i.ParallelMode = temp.ParallelMode
 	i.ParallelCoalesceKey = temp.ParallelCoalesceKey
 	i.Semaphores = temp.Semaphores
+	i.SemaphoreOwner = temp.SemaphoreOwner
 
 	payload, err := decodePayloadForKind(temp.Kind, temp.Payload)
 	if err != nil {

@@ -142,6 +142,12 @@ func (q *queueProcessor) LeaseItem(ctx context.Context, req LeaseItemRequest, di
 		q.Clock().Now(),
 	)
 	if err != nil {
+		if errors.Is(err, constraintapi.ErrSemaphoreOwnerClosed) {
+			if dequeueErr := q.Shard().Dequeue(ctx, *item); dequeueErr != nil && !errors.Is(dequeueErr, ErrQueueItemNotFound) {
+				return LeaseItemResult{}, fmt.Errorf("dequeue terminal start item: %w", dequeueErr)
+			}
+			return LeaseItemResult{Status: LeaseItemStatusDropped}, nil
+		}
 		if errors.Is(err, constraintapi.ErrConstraintShardNotFound) {
 			if dropErr := q.dropPermanentlyUnroutableItem(ctx, *item, err); dropErr == nil {
 				span.SetAttributes(attribute.String("skip_reason", "constraint_shard_not_found"))
