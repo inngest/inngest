@@ -204,6 +204,9 @@ func (r RateLimit) IsValid(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse time duration: %w", err)
 	}
+	if dur < consts.MinRateLimitPeriod {
+		return fmt.Errorf("period must be at least %s", consts.MinRateLimitPeriod)
+	}
 	if dur > consts.FunctionIdempotencyPeriod {
 		return fmt.Errorf("period must be less than %s", consts.FunctionIdempotencyPeriod)
 	}
@@ -648,6 +651,10 @@ func (f Function) Validate(ctx context.Context) error {
 		if terr := validateOptionalDuration("debounce timeout", f.Debounce.Timeout); terr != nil {
 			err = multierror.Append(err, terr)
 		}
+	}
+
+	if f.Throttle != nil && f.Throttle.Period < consts.MinThrottlePeriod {
+		err = multierror.Append(err, fmt.Errorf("The throttle period of '%s' is less than the min of: %s", f.Throttle.Period, consts.MinThrottlePeriod))
 	}
 
 	// Validate rate limit expression
