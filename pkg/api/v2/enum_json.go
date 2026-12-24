@@ -55,7 +55,7 @@ func (m responseEnumMarshaler) Marshal(v any) ([]byte, error) {
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true
 		m.JSONPb = &marshaler
-	case *apiv2.ListEventsResponse, *apiv2.GetEventResponse, *apiv2.ListAppSyncsResponse, *apiv2.GetAppSyncResponse, *apiv2.GetAccountUsageResponse:
+	case *apiv2.ListEventsResponse, *apiv2.GetEventResponse, *apiv2.ListAppSyncsResponse, *apiv2.GetAppSyncResponse, *apiv2.GetAccountUsageResponse, *apiv2.GetComputeAllowanceResponse:
 		// preserve user strings, empty lists, and zero counts
 		marshaler := *m.JSONPb
 		marshaler.EmitDefaultValues = true

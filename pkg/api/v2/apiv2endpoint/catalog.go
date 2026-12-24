@@ -18,6 +18,8 @@ var pathParamPattern = regexp.MustCompile(`\{([^}=]+)(=[^}]*)?}`)
 var hiddenMethods = map[string]struct{}{
 	"CreatePartnerAccount": {},
 	"FetchPartnerAccounts": {},
+	// Only the dashboard reads the compute allowance, and its shape may change.
+	"GetComputeAllowance": {},
 }
 
 var commandNames = map[string]string{
