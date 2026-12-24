@@ -289,6 +289,14 @@ func TestSessionEndpoints(t *testing.T) {
 		"GET /v1/runs/secret-run",
 		"GET /v2/runs/secret-run",
 		"GET /api/v2/runs/secret-run",
+		"GET /v2/apps/app/functions/fn/experiments",
+		"GET /api/v2/apps/app/functions/fn/experiments",
+		"GET /v2/apps/app/functions/fn/experiments/team/checkout",
+		"GET /api/v2/apps/app/functions/fn/experiments/team%2Fcheckout",
+		"GET /v2/sessions/team/a/b/runs",
+		"GET /api/v2/sessions/team/a%2Fb/runs",
+		"GET /v2/sessions/team/a/b/other",
+		"POST /v2/sessions/team/a/b/runs",
 		"GET /v2/secret-unknown",
 		"GET /assets/index.js",
 		"GET /logo.png",
@@ -304,7 +312,11 @@ func TestSessionEndpoints(t *testing.T) {
 		"GET /dev":              1,
 		"GET /v1/runs/{runID}":  1,
 		"GET /v2/runs/{run_id}": 2,
-		"GET /v2/*":             1,
+		"GET /v2/apps/{app_id}/functions/{function_id}/experiments":                    2,
+		"GET /v2/apps/{app_id}/functions/{function_id}/experiments/{experiment_id=**}": 2,
+		"GET /v2/sessions/{session_key}/{session_id=**}/runs":                          2,
+		"GET /v2/*":  2,
+		"POST /v2/*": 1,
 	}, session.endpoints)
 }
 

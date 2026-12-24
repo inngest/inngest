@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	statev2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/logger"
+	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/inngest/inngestgo"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/oklog/ulid/v2"
@@ -73,7 +75,7 @@ type Session struct {
 	startedAt time.Time
 	interval  time.Duration
 	send      func(context.Context, inngestgo.Event)
-	v2Routes  chi.Router
+	v2Routes  map[string][]sessionRoute
 
 	finish sync.Once
 
@@ -102,24 +104,64 @@ func NewSession() *Session {
 }
 
 func newSession(interval time.Duration, send func(context.Context, inngestgo.Event)) *Session {
-	// the v2 API is one handler on the server's router.  this router has the
-	// route of each v2 endpoint, and only matches paths.
-	v2Routes := chi.NewRouter()
-	for _, endpoint := range apiv2endpoint.Discover() {
-		v2Routes.MethodFunc(endpoint.HTTPMethod, endpoint.Path, func(http.ResponseWriter, *http.Request) {})
-	}
-
 	return &Session{
 		id:         ulid.Make(),
 		startedAt:  time.Now(),
 		interval:   interval,
 		send:       send,
-		v2Routes:   v2Routes,
+		v2Routes:   sessionV2Routes(),
 		scheduled:  map[uuid.UUID]int{},
 		endpoints:  map[string]int{},
 		mcpTools:   map[string]int{},
 		mcpClients: map[string]struct{}{},
 	}
+}
+
+type sessionRoute struct {
+	pattern string
+	match   *regexp.Regexp
+}
+
+// chi sees one handler for the v2 API.  each HTTP binding in service.proto
+// has its own path, including alternate paths for the same RPC.
+func sessionV2Routes() map[string][]sessionRoute {
+	routes := map[string][]sessionRoute{}
+	methods := apiv2.File_api_v2_service_proto.Services().ByName("V2").Methods()
+	for i := range methods.Len() {
+		rpc := methods.Get(i)
+		name := string(rpc.Name())
+		if strings.HasPrefix(name, "_") || apiv2endpoint.Hidden(name) {
+			continue
+		}
+		for _, binding := range apiv2endpoint.HTTPBindings(rpc) {
+			method, path := apiv2endpoint.MethodAndPath(binding)
+			if path == "" {
+				continue
+			}
+			routes[method] = append(routes[method], sessionRoute{
+				pattern: path,
+				match:   sessionPathMatcher(path),
+			})
+		}
+	}
+	return routes
+}
+
+// a parameter with ** can contain slashes.  the rest of the path must
+// still match so that only requests ending in /runs count as session runs.
+func sessionPathMatcher(path string) *regexp.Regexp {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		switch {
+		case strings.HasSuffix(part, "=**}"):
+			parts[i] = ".*"
+		case strings.HasPrefix(part, "{"):
+			parts[i] = "[^/]+"
+		default:
+			parts[i] = regexp.QuoteMeta(part)
+		}
+	}
+	return regexp.MustCompile("^" + strings.Join(parts, "/") + "$")
 }
 
 // start sends an event on every interval until ctx is done.  Finish sends
@@ -487,9 +529,11 @@ func (s *Session) routePattern(method, path, pattern string) string {
 	}
 
 	// the v2 API is served at /v2 and /api/v2.
-	if v2Path, ok := strings.CutPrefix(strings.TrimPrefix(path, "/api"), "/v2/"); ok {
-		if match := s.v2Routes.Find(chi.NewRouteContext(), method, "/"+v2Path); match != "" {
-			return "/v2" + match
+	if v2Path, ok := strings.CutPrefix(strings.TrimPrefix(path, "/api"), "/v2"); ok && strings.HasPrefix(v2Path, "/") {
+		for _, route := range s.v2Routes[method] {
+			if route.match.MatchString(v2Path) {
+				return "/v2" + route.pattern
+			}
 		}
 		return strings.TrimPrefix(pattern, "/api")
 	}
