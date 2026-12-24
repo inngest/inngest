@@ -86,12 +86,26 @@ func (r redisBlockLeaser) Renew(ctx context.Context, index Index, existingLeaseI
 	}
 }
 
-// Revoke drops a lease, allowing any other worker to flush an index.
+// Revoke drops a lease, allowing any other worker to flush an index.  It only
+// drops the lease if leaseID still holds it, so a worker whose lease expired
+// can't drop the lease another worker has taken since.
 func (r redisBlockLeaser) Revoke(ctx context.Context, index Index, leaseID ulid.ULID) (err error) {
-	return r.rc.Do(ctx, r.rc.B().Del().Key(r.indexKey(index)).Build()).Error()
+	return revoke.Exec(
+		ctx,
+		r.rc,
+		[]string{r.indexKey(index)},
+		[]string{leaseID.String()},
+	).Error()
 }
 
 var (
+	revoke = rueidis.NewLuaScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+	`)
+
 	lease = rueidis.NewLuaScript(`
 --[[
 
