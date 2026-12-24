@@ -1,49 +1,49 @@
 ---------------------------- MODULE RunPipeline ----------------------------
 (*
  * Run shard pipeline on the shared shard runtime LSN vocabulary
- * (ShardLSN.tla).
+ * (ShardLSN.tla) under VisibilityCommitOverlay (runOverlay).
  *
- * the run primary changes the index before commit.  followers wait for commit.
- *   - Shared runtime controls (N4-N14, follower ListStaging, fatal shard
- *     health latch vs shared-WAL halt latch).
+ * Both primary and follower stage WAL records into the unified runOverlay
+ * without mutating RunIndex or off-heap slabs before commit:
+ *   - Strict unified watermark ordering on BOTH primary and follower:
+ *       K <= P <= C <= D <= S  and  A <= C  (zero primary pre-commit exception).
  *   - Two tracked runs (Runs == {1, 2}): Run 1 exercises the full lifecycle
- *     (Create, Update, Migrate, Delete, cold tombstones, deferred cold
- *     deletes), while Run 2 enables concurrent multi-run state inside a fuzzy
- *     snapshot cut (e.g., Run 1 installed cold above snapLSN while Run 2 is
- *     applied/flushed inside cutFile.maxFlushed).
- *   - on the primary (~replicaOnly), StageCreate / StageUpdate / StageMigrate / StageDelete
- *     mutate the in-memory run index immediately (recording inFlight,
- *     firstUnflushed, coldDelAwait), advancing primary A <= S while
- *     preserving K <= P <= C <= D <= S, K <= A, and NoUncommittedRead via
- *     commit waits (inFlight <= C).
- *   - On followers (replicaOnly), FollowerAppend stages into ListStaging
- *     without mutating the run index (A_follower <= C strictly), and
- *     FollowerApplyCommitted applies the committed prefix.
- *   - Cold tiering & WAL reclamation: FlushRun (hot -> cold only <= P),
- *     QueueCommittedColdDeletes, FlushTombstones (cold delete only <= P),
- *     ExportSnapshot (with PinWAL(snapLSN + 1)), UnpinSnapshot, and
- *     ReclaimWAL (per-run K clamped by live snapshot WAL pin).
- *   - Fuzzy run snapshots: the cold blocks of a snapshot can contain a run
- *     flushed above snapLSN.  The run.cut file (cutFile) states snapLSN and
- *     a max flushed LSN that bounds the blocks.  The install checks the blocks
- *     against it, and recovery after a WAL tail loss keeps cold data above the
- *     WAL only inside that bound.
- *   - Recovery, fencing, truncation, demoted primary rollback (RebuildFromWAL
- *     when anchor < A, or RefuseRebuildForceReinstall when rollback target
- *     falls below max(persistedCommit, coldMaxLSN, K)), quarantine after an
- *     external WAL loss (marker before wipe), and the split N13 install tail:
+ *     (Create, parallel SaveStep with steps {1, 2}, Update, Migrate, Delete,
+ *     cold tombstones), while Run 2 enables concurrent multi-run state inside
+ *     a fuzzy snapshot cut.
+ *   - Parallel same-run SaveStep commutativity (Plan 011 Stage 5.2 guard):
+ *     StageSaveStep(step \in {1, 2}) may pipeline while another SaveStep for a
+ *     DIFFERENT stepID is uncommitted in overlay, but MUST wait on any
+ *     uncommitted structural op (Create/Migrate/Delete) or uncommitted
+ *     SaveStep with the SAME stepID on that run.
+ *   - Non-blocking committed reads: VisibleRunVal(r) folds committed overlay
+ *     entries (lsn <= commitLSN) on top of RunIndex (run[r]) without blocking
+ *     on uncommitted writes (> commitLSN) or background Apply.
+ *   - Unified ApplyCommitted: drains overlay entries <= commitLSN into
+ *     RunIndex + off-heap slabs with atomic per-record visibility handoff
+ *     (materialize into run[r] and unlink from overlay in the same step).
+ *     Cold deletes (Delete/Migrate of a cold run) are recorded ONLY during
+ *     ApplyCommitted (lsn <= C), never while uncommitted.
+ *   - Non-crash error & live re-entry: StageRejectOverlayFull models transient
+ *     ErrOverlayFull rejection keeping the process alive for subsequent live
+ *     retries; uncommitted staged records in overlay model Finish timeout /
+ *     ErrMutationOutcomeUnknown followed by live commit or fenced truncation.
+ *   - Cold tiering & WAL reclamation: FlushRun (hot -> cold ONLY when
+ *     lastLSN <= persistedCommit AND ~HasOverlay(r)), QueueCommittedColdDeletes,
+ *     FlushTombstones (<= persistedCommit), ExportSnapshot (with PinWAL),
+ *     UnpinSnapshot, and ReclaimWAL (per-run K bounded by persistedCommit and
+ *     clamped by live snapshot WAL pin).
+ *   - Fuzzy run snapshots, recovery, fencing, truncation, RebuildFromWAL,
+ *     RefuseRebuildForceReinstall, quarantine after WAL loss (marker before
+ *     wipe), and the split N13 install tail:
  *       WipeForInstall -> StageInstallFiles -> VerifyInstallCut ->
  *       AppendInstallReset -> ResetCoord -> PersistInstallCommit ->
  *       RemoveInstallMarker -> CompleteInstall
  *     clearing shard-local fatal health latch ONLY at CompleteInstall and
- *     NEVER clearing walHalted.  The WAL of the install ends at snapLSN.
- *     AppendCatchupTail then appends the tail up to the flushed LSN of the
- *     installed cold runs.  A crash before the tail is in the WAL leaves cold
- *     data above the WAL inside the run.cut bound, and recovery keeps it.
+ *     NEVER clearing walHalted.
  *
  * Cross-directory sharing: `ShardLSN == INSTANCE ShardLSN` loads
- * `cluster/spec/ShardLSN.tla -> ../../shard/spec/ShardLSN.tla` (symlink, no
- * generated copy).
+ * `cluster/spec/ShardLSN.tla -> ../../shard/spec/ShardLSN.tla`.
  *
  * ShardLSN watermark mapping:
  *   K = CheckpointCutoff - 1   P = persistedCommit   C = commitLSN
@@ -63,22 +63,22 @@ CONSTANTS
   BugTruncateBelowPersistedCommit, \* AppendShardTruncate allows target < persistedCommit
   BugRebuildRaisesCommit,          \* bounded RebuildFromWAL sets commitLSN = target
   BugFlushAboveCommit,             \* FlushRun writes hot -> cold above persistedCommit
-  BugHotDeleteClearsUnflushed,     \* uncommitted hot Delete clears firstUnflushed on the tombstone
-  BugReplaySkipsInFlight,          \* primary RebuildFromWAL leaves inFlight = 0 on replayed uncommitted suffix
-  BugUncommittedColdDelete,        \* uncommitted cold Delete/Migrate queues cold delete immediately
-  BugDeferColdDeleteOverwrite,     \* second uncommitted cold delete bypasses deferral when map entry exists
+  BugHotDeleteClearsUnflushed,     \* hot Delete applied while delLSN > P clears firstUnflushed on tombstone
   BugReclaimPastUnflushed,         \* ReclaimWAL advances walCkpt past unflushed committed state
   BugQuarantineSkipsMarkerFirst,   \* quarantine wipes cold state before writing installMarker
   BugDoubleCrashClearsMarker,      \* CrashAndRecover clears installMarker before catchup restore finishes
-  BugFollowerApplyUncommitted,     \* follower applies staged records above commitLSN
+  BugFollowerApplyUncommitted,     \* ApplyCommitted applies overlay records above commitLSN
   BugMissingWALPin,                \* ExportSnapshot omits PinWAL(snapLSN + 1) during send
-  BugSkipInstallVerifyCut,         \* N13 bug: VerifyInstallCut skips cold snapshot cut checks (corrupt/unsealed, snapLSN=0 non-empty, LiveRuns=>coldMaxFlushedLSN>0)
+  BugSkipInstallVerifyCut,         \* N13 bug: VerifyInstallCut skips cold snapshot cut checks
   BugSkipInstallPrefixHash,        \* N13 bug: VerifyInstallCut skips non-zero PrefixHash check
-  BugInstallClearsWALHalt,         \* N13 bug: CompleteInstall erroneously clears node-wide shared-WAL halt latch
-  BugSnapshotSkipsUncommittedDelete, \* ExportSnapshot does not wait for an uncommitted Delete of a run with unflushed committed state
-  BugInstallIgnoresCutFile,        \* VerifyInstallCut does not compare the cold blocks with run.cut
-  BugRecoveryCapIgnoresCutBound,   \* recovery keeps cold data above the WAL after an install with no run.cut bound
-  BugRecoveryNoCutCap              \* recovery quarantines cold data above the WAL that the run.cut bound of the install covers
+  BugInstallClearsWALHalt,         \* N13 bug: CompleteInstall erroneously clears shared-WAL halt latch
+  BugInstallIgnoresCutFile,        \* VerifyInstallCut does not compare cold blocks with run.cut
+  BugRecoveryCapIgnoresCutBound,   \* recovery keeps cold data above WAL after install with no run.cut bound
+  BugRecoveryNoCutCap,             \* recovery quarantines cold data above WAL covered by run.cut
+  BugOverlayReadsUncommitted,      \* overlay read folds uncommitted records (lsn > commitLSN)
+  BugOverlayUnlinkBeforeApply,     \* ApplyCommitted unlinks overlay record without materializing into run
+  BugOverlayFlushIgnoresPending,   \* FlushRun flushes a hot run while overlay still holds pending entries for it
+  BugParallelSaveStepIgnoresConflict \* StageSaveStep ignores uncommitted conflict (same stepID or structural op)
 
 VARIABLES
   wal,
@@ -89,7 +89,7 @@ VARIABLES
   persistedCommit,
   appliedLSN,
   replicaOnly,
-  staging,
+  overlay,
   fenced,
   stageGen,
   resetGen,
@@ -101,7 +101,7 @@ VARIABLES
   run,
   coldRun,
   coldTomb,
-  coldDelAwait,
+  coldDelUnqueued,
   coldDelQueued,
   coldUnpersisted,
   coldMaxLSN,
@@ -114,40 +114,40 @@ VARIABLES
   quarPhase,
   installState,
   cutFile,
-  installedLog
+  installedLog,
+  lastStageErr,
+  flushedWithOverlay,
+  parallelConflict
 
 vars == <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN,
-          persistedCommit, appliedLSN, replicaOnly, staging, fenced, stageGen,
+          persistedCommit, appliedLSN, replicaOnly, overlay, fenced, stageGen,
           resetGen, healthLatched, walHalted, walHaltLatched, truncTarget,
-          justRecovered, run, coldRun, coldTomb, coldDelAwait, coldDelQueued,
+          justRecovered, run, coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
           coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
           installMarker, needsCatchup, mustCatchup, quarPhase, installState,
-          cutFile, installedLog>>
+          cutFile, installedLog, lastStageErr, flushedWithOverlay,
+          parallelConflict>>
 
 LSNs == 1..MaxLSN
 Runs == {1, 2}
+Steps == {1, 2}
 
 MinSet(S) == CHOOSE x \in S : \A y \in S : x <= y
 MaxSet(S) == CHOOSE x \in S : \A y \in S : x >= y
 
-NoRec == [r |-> 0, op |-> "none"]
+NoRec == [r |-> 0, op |-> "none", step |-> 0]
 EmptyRun ==
-  [tier |-> "none", val |-> 0, firstUnflushed |-> 0, delLSN |-> 0, inFlight |-> 0, lastLSN |-> 0]
+  [tier |-> "none", val |-> 0, firstUnflushed |-> 0, delLSN |-> 0, lastLSN |-> 0]
 EmptyRuns == [r \in Runs |-> EmptyRun]
 EmptyColdRun == [present |-> FALSE, val |-> 0, lsn |-> 0, fromInstall |-> FALSE]
 EmptyColdRuns == [r \in Runs |-> EmptyColdRun]
 ZeroPerRun == [r \in Runs |-> 0]
 EmptyColdTomb == [present |-> FALSE, target |-> 0, lsn |-> 0]
 EmptyColdDelQ == [present |-> FALSE, target |-> 0, lsn |-> 0]
-EmptyStaging == [i \in LSNs |-> NoRec]
+EmptyOverlay == [i \in LSNs |-> NoRec]
 EmptyResetAnchor == [active |-> FALSE, lsn |-> 0, prefixHash |-> 0]
-\* coldLSN[r] is the flushed LSN of run r in the snapshot blocks (0 if absent).
-\* maxFlushed is the bound that the pin writes into run.cut.  log runs through
-\* max(lsn, max_r coldLSN[r]): the catchup tail that the follower needs for runs
-\* flushed above lsn.
 EmptySnap == [valid |-> FALSE, lsn |-> 0, prefixHash |-> 0, runVal |-> ZeroPerRun,
               coldLSN |-> ZeroPerRun, maxFlushed |-> 0, log |-> <<>>]
-\* run.cut in the cold directory (Go record/engine/snapshot_cut.go).
 EmptyCutFile == [present |-> FALSE, snapLSN |-> 0, maxFlushed |-> 0]
 IdleInstall == [
   phase              |-> "idle",
@@ -160,18 +160,11 @@ IdleInstall == [
   runColdLSN         |-> ZeroPerRun
 ]
 
-\* Go verifyColdSnapshotCutLocked contract (record/engine/replication.go):
-\*   1. No corrupt, uncommitted, or unsealed cold blocks (blocksClean).
-\*   2. snapLSN == 0 rejects any live run, cold block, tombstone, or non-zero coldMaxFlushedLSN.
-\*   3. snapLSN > 0 with LiveRuns > 0 requires coldMaxFlushedLSN > 0.
 InstallBlocksValid ==
   /\ installState.blocksClean
   /\ (installState.manifestLSN = 0 => (~installState.hasData /\ installState.coldFlushedLSN = 0))
   /\ (installState.manifestLSN > 0 /\ installState.hasData => installState.coldFlushedLSN > 0)
 
-\*   4. run.cut is present, names the manifest snapLSN, and its max flushed LSN
-\*      is at or above the flushed LSN of the installed blocks.  The blocks can
-\*      be above snapLSN, so snapLSN alone is not a bound.
 InstallCutFileValid ==
   /\ cutFile.present
   /\ cutFile.snapLSN = installState.manifestLSN
@@ -179,14 +172,11 @@ InstallCutFileValid ==
 
 InstallCutValid == InstallBlocksValid /\ InstallCutFileValid
 
-\* The checks that VerifyInstallCut makes.  BugInstallIgnoresCutFile drops 4.
 InstallCutAccepted ==
   \/ InstallCutValid
   \/ BugSkipInstallVerifyCut
   \/ (BugInstallIgnoresCutFile /\ InstallBlocksValid)
 
-\* Go ResetFromSnapshot / verifyColdSnapshotCutLocked PrefixHash check:
-\*   snapLSN > 0 requires a non-zero PrefixHash for RecShardReset.
 InstallPrefixHashValid ==
   installState.manifestLSN = 0 \/ installState.manifestPrefixHash # 0
 
@@ -196,15 +186,63 @@ FoldRun(log, r, i, n, v) ==
   IF i > n THEN v
   ELSE LET rec == log[i]
            v2 == IF rec.r # r THEN v
-                 ELSE CASE rec.op \in {"Create", "Update", "Migrate"} -> i
+                 ELSE CASE rec.op \in {"Create", "SaveStep", "Update", "Migrate"} -> i
                         [] rec.op = "Delete" -> 0
                         [] OTHER -> v
        IN FoldRun(log, r, i + 1, n, v2)
 
 EvalRun(log, r, n) == FoldRun(log, r, 1, ShardLSN!MinLSN(n, Len(log)), 0)
 
-\* Visible in-memory view of tracked run r.
-VisibleRunVal(r) == IF run[r].tier \in {"hot", "cold"} THEN run[r].val ELSE 0
+\* Overlay helpers for run r.
+HasOverlay(r) == \E i \in LSNs : overlay[i].op # "none" /\ overlay[i].r = r
+HasAnyOverlay == \E i \in LSNs : overlay[i].op # "none"
+
+HasUncommittedOverlay(r) ==
+  \E i \in LSNs : i > commitLSN /\ overlay[i].op # "none" /\ overlay[i].r = r
+
+HasUncommittedStructural(r) ==
+  \E i \in LSNs :
+    /\ i > commitLSN
+    /\ overlay[i].r = r
+    /\ overlay[i].op \in {"Create", "Migrate", "Delete"}
+
+HasUncommittedSameStep(r, s) ==
+  \E i \in LSNs :
+    /\ i > commitLSN
+    /\ overlay[i].r = r
+    /\ overlay[i].op = "SaveStep"
+    /\ overlay[i].step = s
+
+\* Fold overlay entries for run r with LSN <= hi on top of base RunIndex value,
+\* skipping entries already covered by a fuzzy-installed cold run (Go catchupColdFlushedPtr).
+RECURSIVE FoldOverlay(_, _, _, _, _)
+FoldOverlay(ov, r, i, hi, v) ==
+  IF i > hi THEN v
+  ELSE LET rec == ov[i]
+           superseded == coldRun[r].present /\ coldRun[r].lsn >= i
+           v2 == IF rec.op = "none" \/ rec.r # r \/ superseded THEN v
+                 ELSE CASE rec.op \in {"Create", "SaveStep", "Update", "Migrate"} -> i
+                        [] rec.op = "Delete" -> 0
+                        [] OTHER -> v
+       IN FoldOverlay(ov, r, i + 1, hi, v2)
+
+BaseRunVal(r) == IF run[r].tier \in {"hot", "cold"} THEN run[r].val ELSE 0
+
+ColdVisible(r) ==
+  coldRun[r].present /\ (r # 1 \/ ~coldTomb.present \/ coldRun[1].lsn > coldTomb.target)
+
+\* Committed view of run r (strictly <= commitLSN) used by primary validation.
+CommittedRunVal(r) ==
+  FoldOverlay(overlay, r, 1, ShardLSN!MinLSN(commitLSN, MaxLSN), BaseRunVal(r))
+
+\* Reader-visible view of run r (Go LoadSections / LoadItemsByID / RecordExists):
+\* folds overlay <= commitLSN on top of RunIndex; BugOverlayReadsUncommitted
+\* folds through Len(wal) instead of commitLSN.
+ReadCutLSN ==
+  IF BugOverlayReadsUncommitted THEN ShardLSN!MinLSN(Len(wal), MaxLSN)
+  ELSE ShardLSN!MinLSN(commitLSN, MaxLSN)
+
+VisibleRunVal(r) == FoldOverlay(overlay, r, 1, ReadCutLSN, BaseRunVal(r))
 
 \* Per-run WAL cutoff for checkpoint K (bounded by P, A, and D).
 RunPins(r, bound) ==
@@ -228,8 +266,6 @@ ReclaimFloor ==
   THEN ShardLSN!MinLSN(walCkpt, snap.lsn + 1)
   ELSE walCkpt
 
-\* The run.cut of the install that wrote the reset anchor bounds cold data at
-\* LSN n above the WAL w.
 InstallCutCovers(w, n) ==
   /\ walResetAnchor.active
   /\ walResetAnchor.lsn > 0
@@ -238,19 +274,14 @@ InstallCutCovers(w, n) ==
   /\ cutFile.snapLSN = walResetAnchor.lsn
   /\ n <= cutFile.maxFlushed
 
-\* After a fuzzy install, cold data can be above LSN n inside the run.cut bound.
 ColdAheadInCut(n) == coldMaxLSN > n /\ InstallCutCovers(wal, coldMaxLSN)
 
-\* Run r's installed cold block is ahead of LSN n inside the run.cut bound.
 ColdAheadInCutFor(r, n) ==
   /\ coldRun[r].present
   /\ coldRun[r].fromInstall
   /\ coldRun[r].lsn > n
   /\ InstallCutCovers(wal, coldRun[r].lsn)
 
-\* Ground-truth value of an installed cold run ahead of applied/commit LSN:
-\* once the catchup tail is in wal, evaluate wal directly; before then, evaluate
-\* the installed snapshot's committed primary log (installedLog).
 ColdExpectedVal(r) ==
   IF coldRun[r].lsn <= Len(wal)
   THEN EvalRun(wal, r, coldRun[r].lsn)
@@ -278,7 +309,7 @@ Init ==
   /\ persistedCommit = 0
   /\ appliedLSN = 0
   /\ replicaOnly = FALSE
-  /\ staging = EmptyStaging
+  /\ overlay = EmptyOverlay
   /\ fenced = FALSE
   /\ stageGen = 0
   /\ resetGen = 0
@@ -290,7 +321,7 @@ Init ==
   /\ run = EmptyRuns
   /\ coldRun = EmptyColdRuns
   /\ coldTomb = EmptyColdTomb
-  /\ coldDelAwait = {}
+  /\ coldDelUnqueued = {}
   /\ coldDelQueued = EmptyColdDelQ
   /\ coldUnpersisted = {}
   /\ coldMaxLSN = 0
@@ -304,107 +335,119 @@ Init ==
   /\ installState = IdleInstall
   /\ cutFile = EmptyCutFile
   /\ installedLog = <<>>
+  /\ lastStageErr = "none"
+  /\ flushedWithOverlay = FALSE
+  /\ parallelConflict = FALSE
 
 -----------------------------------------------------------------------------
-\* Primary pre-commit mutations (apply-before-commit exception: A <= S,
-\* protected from uncommitted reads by inFlight <= C commit waits).
-\* Canonical creation order: Run 2 is created only once Len(wal) >= 1 (after
-\* Run 1 has started), avoiding trivial 1 <-> 2 symmetry while preserving
-\* multi-run interleavings inside fuzzy snapshot cuts.
+\* Primary overlay staging (VisibilityCommitOverlay: stages into WAL + overlay
+\* ONLY; never mutates RunIndex or advances appliedLSN before commit).
 
 StageCreate ==
   /\ OpenPrimary /\ Len(wal) < MaxLSN
   /\ \E r \in Runs :
-       /\ (r = 1 => (run[1].tier = "none" \/ (run[1].tier = "tomb" /\ run[1].delLSN <= commitLSN)))
-       /\ (r = 2 => (Len(wal) >= 1 /\ run[2].tier = "none"))
-       /\ LET k == Len(wal) + 1 IN
-          /\ wal' = Append(wal, [r |-> r, op |-> "Create"])
-          /\ appliedLSN' = k
-          /\ run' = [run EXCEPT ![r] =
-                       [tier |-> "hot", val |-> k, firstUnflushed |-> k,
-                        delLSN |-> 0, inFlight |-> k, lastLSN |-> k]]
+       /\ ~HasUncommittedOverlay(r)
+       /\ CommittedRunVal(r) = 0
+       /\ (r = 2 => Len(wal) >= 1)
+       /\ LET k == Len(wal) + 1
+              rec == [r |-> r, op |-> "Create", step |-> 0]
+          IN
+          /\ wal' = Append(wal, rec)
+          /\ overlay' = [overlay EXCEPT ![k] = rec]
+          /\ lastStageErr' = "none"
           /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, coldRun, coldTomb, coldDelAwait,
-                 coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
-                 snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installState, cutFile, installedLog>>
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
+                 coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
-StageUpdate ==
+\* Parallel same-run SaveStep (Plan 011 Stage 5.2):
+\* Allowed while another SaveStep for a DIFFERENT stepID is uncommitted on r=1;
+\* waits ONLY on uncommitted structural ops or uncommitted SaveStep with the
+\* SAME stepID (bypassed when BugParallelSaveStepIgnoresConflict = TRUE).
+StageSaveStep ==
   /\ OpenPrimary /\ Len(wal) < MaxLSN
-  /\ run[1].tier = "hot"
-  /\ LET k == Len(wal) + 1 IN
-     /\ wal' = Append(wal, [r |-> 1, op |-> "Update"])
-     /\ appliedLSN' = k
-     /\ run' = [run EXCEPT ![1] =
-                  [tier |-> "hot", val |-> k, firstUnflushed |-> run[1].firstUnflushed,
-                   delLSN |-> 0, inFlight |-> k, lastLSN |-> k]]
-     /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, coldRun, coldTomb, coldDelAwait,
-                 coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
-                 snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installState, cutFile, installedLog>>
+  /\ CommittedRunVal(1) > 0
+  /\ \E s \in Steps :
+       /\ (s = 2 => \E j \in 1..Len(wal) : wal[j].op = "SaveStep" /\ wal[j].step = 1)
+       /\ LET conflict == HasUncommittedStructural(1) \/ HasUncommittedSameStep(1, s) IN
+          /\ (~conflict \/ BugParallelSaveStepIgnoresConflict)
+          /\ LET k == Len(wal) + 1
+                 rec == [r |-> 1, op |-> "SaveStep", step |-> s]
+             IN
+             /\ wal' = Append(wal, rec)
+             /\ overlay' = [overlay EXCEPT ![k] = rec]
+             /\ parallelConflict' = (parallelConflict \/ conflict)
+             /\ lastStageErr' = "none"
+             /\ justRecovered' = FALSE
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
+                 coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay>>
 
 StageMigrate ==
   /\ OpenPrimary /\ Len(wal) < MaxLSN
   /\ run[1].tier = "cold"
+  /\ ~HasOverlay(1)
   /\ LET k == Len(wal) + 1
-         bypassDefer == BugUncommittedColdDelete \/ (BugDeferColdDeleteOverwrite /\ coldDelAwait # {})
+         rec == [r |-> 1, op |-> "Migrate", step |-> 0]
      IN
-     /\ wal' = Append(wal, [r |-> 1, op |-> "Migrate"])
-     /\ appliedLSN' = k
-     /\ run' = [run EXCEPT ![1] =
-                  [tier |-> "hot", val |-> k, firstUnflushed |-> k,
-                   delLSN |-> 0, inFlight |-> k, lastLSN |-> k]]
-     /\ coldDelAwait' = IF ~bypassDefer
-                        THEN coldDelAwait \cup {[target |-> run[1].lastLSN, op |-> k]}
-                        ELSE coldDelAwait
-     /\ coldDelQueued' = IF bypassDefer
-                         THEN [present |-> TRUE, target |-> ShardLSN!MaxLSN(coldDelQueued.target, run[1].lastLSN), lsn |-> k]
-                         ELSE coldDelQueued
-     /\ coldUnpersisted' = coldUnpersisted \cup {k}
+     /\ wal' = Append(wal, rec)
+     /\ overlay' = [overlay EXCEPT ![k] = rec]
+     /\ lastStageErr' = "none"
      /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, coldRun, coldTomb, coldMaxLSN,
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
                  coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile, installedLog>>
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
 StageDelete ==
   /\ OpenPrimary /\ Len(wal) < MaxLSN
-  /\ run[1].tier \in {"hot", "cold"}
+  /\ CommittedRunVal(1) > 0
+  /\ ~HasUncommittedStructural(1)
   /\ LET k == Len(wal) + 1
-         fromCold == run[1].tier = "cold"
-         bypassDefer == fromCold /\ (BugUncommittedColdDelete \/ (BugDeferColdDeleteOverwrite /\ coldDelAwait # {}))
-         firstU == IF fromCold \/ BugHotDeleteClearsUnflushed THEN 0 ELSE run[1].firstUnflushed
+         rec == [r |-> 1, op |-> "Delete", step |-> 0]
      IN
-     /\ wal' = Append(wal, [r |-> 1, op |-> "Delete"])
-     /\ appliedLSN' = k
-     /\ run' = [run EXCEPT ![1] =
-                  [tier |-> "tomb", val |-> 0, firstUnflushed |-> firstU,
-                   delLSN |-> k, inFlight |-> k, lastLSN |-> k]]
-     /\ coldDelAwait' = IF fromCold /\ ~bypassDefer
-                        THEN coldDelAwait \cup {[target |-> run[1].lastLSN, op |-> k]}
-                        ELSE coldDelAwait
-     /\ coldDelQueued' = IF bypassDefer
-                         THEN [present |-> TRUE, target |-> ShardLSN!MaxLSN(coldDelQueued.target, run[1].lastLSN), lsn |-> k]
-                         ELSE coldDelQueued
-     /\ coldUnpersisted' = IF fromCold THEN coldUnpersisted \cup {k} ELSE coldUnpersisted
+     /\ wal' = Append(wal, rec)
+     /\ overlay' = [overlay EXCEPT ![k] = rec]
+     /\ lastStageErr' = "none"
      /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, coldRun, coldTomb, coldMaxLSN,
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
                  coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile, installedLog>>
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
+
+\* Non-crash transient rejection (ErrOverlayFull) keeping process alive for
+\* subsequent live retry without corrupting overlay or WAL watermarks.
+StageRejectOverlayFull ==
+  /\ OpenPrimary
+  /\ HasAnyOverlay
+  /\ lastStageErr = "none"
+  /\ lastStageErr' = "overlay_full"
+  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
+                 healthLatched, walHalted, walHaltLatched, truncTarget,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
+                 coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
 -----------------------------------------------------------------------------
-\* Follower / ListStaging replication (A_follower <= C strictly; also drains
-\* post-recovery staged committed records before primary promotion).
+\* Follower append and unified ApplyCommitted (primary + follower + fenced).
 
-\* Records up to the cold data of a fuzzy install come from AppendCatchupTail.
 FollowerAppend ==
   /\ OpenFollower /\ Len(wal) < MaxLSN
   /\ coldMaxLSN <= Len(wal)
@@ -412,86 +455,116 @@ FollowerAppend ==
          prev1 == EvalRun(wal, 1, Len(wal))
          prev2 == EvalRun(wal, 2, Len(wal))
          recs1 == IF prev1 = 0
-                  THEN {[r |-> 1, op |-> "Create"]}
-                  ELSE {[r |-> 1, op |-> "Update"], [r |-> 1, op |-> "Delete"]}
+                  THEN {[r |-> 1, op |-> "Create", step |-> 0]}
+                  ELSE {[r |-> 1, op |-> "SaveStep", step |-> 1],
+                        [r |-> 1, op |-> "Delete", step |-> 0]}
          recs2 == IF Len(wal) >= 1 /\ prev2 = 0
-                  THEN {[r |-> 2, op |-> "Create"]}
+                  THEN {[r |-> 2, op |-> "Create", step |-> 0]}
                   ELSE {}
      IN
      \E rec \in recs1 \cup recs2 :
        /\ wal' = Append(wal, rec)
-       /\ staging' = [staging EXCEPT ![k] = rec]
+       /\ overlay' = [overlay EXCEPT ![k] = rec]
        /\ justRecovered' = FALSE
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, appliedLSN,
-                 replicaOnly, fenced, stageGen, resetGen, healthLatched,
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
-                 coldDelAwait, coldDelQueued, coldUnpersisted, coldMaxLSN,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
                  coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile, installedLog>>
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 lastStageErr, flushedWithOverlay, parallelConflict>>
 
-FollowerApplyLimit ==
-  IF BugFollowerApplyUncommitted /\ replicaOnly THEN Len(wal) ELSE ShardLSN!MinLSN(commitLSN, Len(wal))
+ApplyLimit ==
+  IF BugFollowerApplyUncommitted THEN Len(wal) ELSE ShardLSN!MinLSN(commitLSN, Len(wal))
 
-\* Apply skips a record at or under the flushed LSN of the cold run for that
-\* run ID, matching Go applyDecodedWALRecord (coldFlushedLSN[runID]).
-FollowerApplyOne(rec, k) ==
+\* Apply one committed overlay record into RunIndex + unqueued cold deletes
+\* (matches Go Engine.applyOverlayRec + atomic sp.overlay unlink under sp.mu).
+ApplyOne(rec, k) ==
   LET r == rec.r
       op == rec.op
   IN
-  IF coldRun[r].present /\ coldRun[r].lsn >= k
-  THEN UNCHANGED <<run, coldDelAwait, coldUnpersisted>>
+  IF BugOverlayUnlinkBeforeApply THEN
+    UNCHANGED <<run, coldDelUnqueued, coldUnpersisted>>
+  ELSE IF coldRun[r].present /\ coldRun[r].lsn >= k THEN
+    UNCHANGED <<run, coldDelUnqueued, coldUnpersisted>>
   ELSE
   CASE op = "Create" ->
+         LET firstU == IF run[r].tier = "tomb" /\ run[r].delLSN > persistedCommit /\ run[r].firstUnflushed > 0
+                       THEN run[r].firstUnflushed ELSE k
+         IN
          /\ run' = [run EXCEPT ![r] =
-                      [tier |-> "hot", val |-> k, firstUnflushed |-> k,
-                       delLSN |-> 0, inFlight |-> 0, lastLSN |-> k]]
-         /\ UNCHANGED <<coldDelAwait, coldUnpersisted>>
-    [] op \in {"Update", "Migrate"} ->
+                      [tier |-> "hot", val |-> k, firstUnflushed |-> firstU,
+                       delLSN |-> 0, lastLSN |-> k]]
+         /\ UNCHANGED <<coldDelUnqueued, coldUnpersisted>>
+    [] op \in {"SaveStep", "Update"} ->
          IF run[r].tier = "cold" THEN
            /\ run' = [run EXCEPT ![r] =
                         [tier |-> "hot", val |-> k, firstUnflushed |-> k,
-                         delLSN |-> 0, inFlight |-> 0, lastLSN |-> k]]
-           /\ coldDelAwait' = IF r = 1
-                              THEN coldDelAwait \cup {[target |-> run[1].lastLSN, op |-> k]}
-                              ELSE coldDelAwait
-           /\ coldUnpersisted' = IF r = 1 THEN coldUnpersisted \cup {k} ELSE coldUnpersisted
-         ELSE
+                         delLSN |-> 0, lastLSN |-> k]]
+           /\ UNCHANGED <<coldDelUnqueued, coldUnpersisted>>
+         ELSE IF run[r].tier = "hot" THEN
            /\ run' = [run EXCEPT ![r] =
                         [tier |-> "hot", val |-> k,
                          firstUnflushed |-> IF run[r].firstUnflushed > 0 THEN run[r].firstUnflushed ELSE k,
-                         delLSN |-> 0, inFlight |-> 0, lastLSN |-> k]]
-           /\ UNCHANGED <<coldDelAwait, coldUnpersisted>>
-    [] op = "Delete" ->
+                         delLSN |-> 0, lastLSN |-> k]]
+           /\ UNCHANGED <<coldDelUnqueued, coldUnpersisted>>
+         ELSE
+           UNCHANGED <<run, coldDelUnqueued, coldUnpersisted>>
+    [] op = "Migrate" ->
          IF run[r].tier = "cold" THEN
            /\ run' = [run EXCEPT ![r] =
-                        [tier |-> "tomb", val |-> 0, firstUnflushed |-> 0,
-                         delLSN |-> k, inFlight |-> 0, lastLSN |-> k]]
-           /\ coldDelAwait' = IF r = 1
-                              THEN coldDelAwait \cup {[target |-> run[1].lastLSN, op |-> k]}
-                              ELSE coldDelAwait
-           /\ coldUnpersisted' = IF r = 1 THEN coldUnpersisted \cup {k} ELSE coldUnpersisted
+                        [tier |-> "hot", val |-> k, firstUnflushed |-> k,
+                         delLSN |-> 0, lastLSN |-> k]]
+           /\ coldDelUnqueued' = IF r = 1
+                                 THEN coldDelUnqueued \cup {[target |-> run[1].lastLSN, op |-> k]}
+                                 ELSE coldDelUnqueued
+           /\ coldUnpersisted' = IF r = 1
+                                 THEN coldUnpersisted \cup {k}
+                                 ELSE coldUnpersisted
          ELSE
+           LET firstU == IF run[r].tier = "tomb" /\ run[r].delLSN > persistedCommit /\ run[r].firstUnflushed > 0
+                         THEN run[r].firstUnflushed
+                         ELSE IF run[r].tier = "hot" /\ run[r].firstUnflushed > 0
+                              THEN run[r].firstUnflushed
+                              ELSE k
+           IN
            /\ run' = [run EXCEPT ![r] =
-                        [tier |-> "tomb", val |-> 0, firstUnflushed |-> run[r].firstUnflushed,
-                         delLSN |-> k, inFlight |-> 0, lastLSN |-> k]]
-           /\ UNCHANGED <<coldDelAwait, coldUnpersisted>>
+                        [tier |-> "hot", val |-> k, firstUnflushed |-> firstU,
+                         delLSN |-> 0, lastLSN |-> k]]
+           /\ UNCHANGED <<coldDelUnqueued, coldUnpersisted>>
+    [] op = "Delete" ->
+         IF run[r].tier \in {"hot", "cold"} THEN
+           LET hasCold == r = 1 /\ ColdVisible(1)
+               firstU == IF run[r].tier = "cold" \/ BugHotDeleteClearsUnflushed THEN 0 ELSE run[r].firstUnflushed
+           IN
+           /\ run' = [run EXCEPT ![r] =
+                        [tier |-> "tomb", val |-> 0, firstUnflushed |-> firstU,
+                         delLSN |-> k, lastLSN |-> k]]
+           /\ coldDelUnqueued' = IF hasCold
+                                 THEN coldDelUnqueued \cup {[target |-> coldRun[1].lsn, op |-> k]}
+                                 ELSE coldDelUnqueued
+           /\ coldUnpersisted' = IF hasCold THEN coldUnpersisted \cup {k} ELSE coldUnpersisted
+         ELSE
+           UNCHANGED <<run, coldDelUnqueued, coldUnpersisted>>
     [] OTHER ->
-         UNCHANGED <<run, coldDelAwait, coldUnpersisted>>
+         UNCHANGED <<run, coldDelUnqueued, coldUnpersisted>>
 
-FollowerApplyCommitted ==
-  /\ (replicaOnly \/ fenced) /\ Usable
-  /\ appliedLSN < FollowerApplyLimit
+ApplyCommitted ==
+  /\ Usable
+  /\ appliedLSN < ApplyLimit
   /\ LET k == appliedLSN + 1 IN
-     /\ staging[k].op # "none"
-     /\ FollowerApplyOne(staging[k], k)
-     /\ staging' = [staging EXCEPT ![k] = NoRec]
+     /\ overlay[k].op # "none"
+     /\ ApplyOne(overlay[k], k)
+     /\ overlay' = [overlay EXCEPT ![k] = NoRec]
      /\ appliedLSN' = k
+     /\ lastStageErr' = "none"
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
                  replicaOnly, fenced, stageGen, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, justRecovered, coldRun,
                  coldTomb, coldDelQueued, coldMaxLSN, coldCorrupt, snap,
                  snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installState, cutFile, installedLog>>
+                 quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
 -----------------------------------------------------------------------------
 \* Commit advancement and persistence.
@@ -503,70 +576,75 @@ AdvanceCommit ==
      /\ quorumCommit' = nextQ
      /\ commitLSN' = ShardLSN!MaxLSN(commitLSN, nextQ)
      /\ justRecovered' = FALSE
+     /\ lastStageErr' = "none"
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, persistedCommit, appliedLSN, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
+                 overlay, fenced, stageGen, resetGen, healthLatched, walHalted,
                  walHaltLatched, truncTarget, run, coldRun, coldTomb,
-                 coldDelAwait, coldDelQueued, coldUnpersisted, coldMaxLSN,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
                  coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile, installedLog>>
+                 mustCatchup, quarPhase, installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
 PersistCommit ==
   /\ Usable
   /\ persistedCommit < commitLSN
   /\ persistedCommit' = commitLSN
-  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, appliedLSN, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, justRecovered, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
-                 coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installState, cutFile,
-                 installedLog>>
+  /\ lastStageErr' = "none"
+  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, appliedLSN,
+                 replicaOnly, overlay, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, justRecovered, run,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
+                 coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
+                 installMarker, needsCatchup, mustCatchup, quarPhase,
+                 installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
 -----------------------------------------------------------------------------
 \* Cold tiering, snapshot export/pin, and WAL reclamation.
 
-\* Hot -> cold flush only for runs at or below persistedCommit (P).
-\* Locally flushed cold runs always set fromInstall = FALSE so a flush above
-\* persistedCommit inside an active fuzzy snapshot cutFile bound cannot hide
-\* behind the installed-cut exception.
+\* Hot -> cold flush ONLY for runs at or below persistedCommit (P) AND with
+\* zero pending overlay entries (~HasOverlay(r)).
 FlushRun ==
   /\ Normal
   /\ \E r \in Runs :
        /\ run[r].tier = "hot"
        /\ (run[r].lastLSN <= persistedCommit \/ BugFlushAboveCommit)
+       /\ (~HasOverlay(r) \/ BugOverlayFlushIgnoresPending)
        /\ coldRun' = [coldRun EXCEPT ![r] =
                         [present |-> TRUE, val |-> run[r].val,
                          lsn |-> run[r].lastLSN, fromInstall |-> FALSE]]
        /\ coldMaxLSN' = ShardLSN!MaxLSN(coldMaxLSN, run[r].lastLSN)
        /\ run' = [run EXCEPT ![r].tier = "cold", ![r].firstUnflushed = 0]
+       /\ flushedWithOverlay' = (flushedWithOverlay \/ HasOverlay(r))
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, coldTomb, coldDelAwait, coldDelQueued,
+                 justRecovered, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldCorrupt, snap, snapPinActive,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog, lastStageErr,
+                 parallelConflict>>
 
 QueueCommittedColdDeletes ==
   /\ Normal
-  /\ LET ready == {d \in coldDelAwait : d.op <= persistedCommit} IN
+  /\ LET ready == {d \in coldDelUnqueued : d.op <= persistedCommit} IN
      /\ ready # {}
      /\ LET maxOp == MaxSet({d.op : d \in ready})
             maxTgt == MaxSet({d.target : d \in ready})
         IN
-        /\ coldDelAwait' = coldDelAwait \ ready
+        /\ coldDelUnqueued' = coldDelUnqueued \ ready
         /\ coldDelQueued' = [present |-> TRUE,
                              target |-> ShardLSN!MaxLSN(coldDelQueued.target, maxTgt),
                              lsn |-> ShardLSN!MaxLSN(coldDelQueued.lsn, maxOp)]
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
                  justRecovered, run, coldRun, coldTomb, coldUnpersisted,
                  coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
                  needsCatchup, mustCatchup, quarPhase, installState, cutFile,
-                 installedLog>>
+                 installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
-\* Cold tombstone flush only for queued deletes at or below persistedCommit (P).
 FlushTombstones ==
   /\ Normal
   /\ coldDelQueued.present
@@ -578,20 +656,13 @@ FlushTombstones ==
   /\ coldDelQueued' = EmptyColdDelQ
   /\ coldUnpersisted' = {x \in coldUnpersisted : x > coldDelQueued.lsn}
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldDelAwait, coldCorrupt, snap,
-                 snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installState, cutFile, installedLog>>
+                 justRecovered, run, coldRun, coldDelUnqueued, coldCorrupt,
+                 snap, snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-ColdVisible(r) ==
-  coldRun[r].present /\ (r # 1 \/ ~coldTomb.present \/ coldRun[1].lsn > coldTomb.target)
-
-\* A fuzzy snapshot LSN s is strictly below the flushed LSN of at least one
-\* live cold run.  Go FlushDirtyForSnapshot(s) flushes every run whose
-\* firstUnflushed <= s before pinning, so any remaining hot run must have
-\* firstUnflushed > s (created/mutated after s), and the WAL pin at s + 1 must
-\* still be possible (>= walCkpt).
 FuzzySnapLSNs ==
   LET maxLiveCold ==
         MaxSet({0} \cup {coldRun[r].lsn : r \in {x \in Runs : ColdVisible(x)}})
@@ -605,20 +676,15 @@ FuzzySnapLSNs ==
                /\ (run[r].tier = "tomb" => ~(run[r].delLSN > s /\ run[r].firstUnflushed > 0 /\ run[r].firstUnflushed <= s))}
   ELSE {}
 
-\* Export committed snapshot and pin WAL at snapLSN + 1 (N12).  The pin
-\* writes run.cut with maxFlushed at or above every flushed LSN in the blocks.
+\* Export committed snapshot and pin WAL at snapLSN + 1 (N12).
 ExportSnapshot ==
   /\ Normal
   /\ commitLSN > 0
   /\ appliedLSN >= commitLSN
   /\ (~snap.valid \/ snap.lsn < commitLSN)
   /\ ~snapPinActive
-  /\ \A r \in Runs : ~(run[r].tier = "hot" /\ run[r].firstUnflushed <= commitLSN /\ run[r].lastLSN > commitLSN)
-  /\ (BugSnapshotSkipsUncommittedDelete \/
-      ~(run[1].tier = "tomb" /\ run[1].delLSN > commitLSN /\ run[1].firstUnflushed > 0 /\ run[1].firstUnflushed <= commitLSN))
-  /\ ~(\E d \in coldDelAwait : d.op <= commitLSN)
+  /\ ~(\E d \in coldDelUnqueued : d.op <= commitLSN)
   /\ ~coldDelQueued.present
-  \* A node with cold data above its commit LSN waits for the catchup tail.
   /\ coldMaxLSN <= commitLSN
   /\ \E sLSN \in {commitLSN} \cup FuzzySnapLSNs :
        LET fuzzy == sLSN < commitLSN
@@ -643,28 +709,32 @@ ExportSnapshot ==
                    maxFlushed |-> ShardLSN!MaxLSN(coldMaxLSN, maxSnapCold),
                    log |-> SubSeq(wal, 1, ShardLSN!MaxLSN(sLSN, maxSnapCold))]
        /\ snapPinActive' = TRUE
-  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, appliedLSN, replicaOnly,
-                 staging, fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, justRecovered, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
-                 coldMaxLSN, coldCorrupt, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile, installedLog>>
+  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, appliedLSN,
+                 replicaOnly, overlay, fenced, stageGen, resetGen, healthLatched,
+                 walHalted, walHaltLatched, truncTarget, justRecovered, run,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
+                 coldUnpersisted, coldMaxLSN, coldCorrupt, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, installState, cutFile,
+                 installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
 UnpinSnapshot ==
   /\ snapPinActive
   /\ snapPinActive' = FALSE
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldTomb, coldDelAwait,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-\* Advance WAL checkpoint up to per-run K + 1, clamped by live snapshot WAL pin.
+\* Advance WAL checkpoint up to per-run K + 1 (bounded by persistedCommit,
+\* appliedLSN, Len(wal), and clamped by live snapshot WAL pin).
 ReclaimWAL ==
   /\ Normal
-  /\ LET sLSN == ShardLSN!MinLSN(ShardLSN!MinLSN(Len(wal), commitLSN), appliedLSN)
+  /\ LET sLSN == ShardLSN!MinLSN(ShardLSN!MinLSN(Len(wal), persistedCommit), appliedLSN)
          rawCutoff == IF BugReclaimPastUnflushed THEN sLSN + 1 ELSE CutoffAt(sLSN)
          clamped == IF snapPinActive /\ snap.valid /\ ~BugMissingWALPin
                     THEN ShardLSN!MinLSN(rawCutoff, snap.lsn + 1)
@@ -672,14 +742,14 @@ ReclaimWAL ==
      IN
      /\ clamped > walCkpt
      /\ walCkpt' = clamped
-     /\ persistedCommit' = ShardLSN!MaxLSN(persistedCommit, sLSN)
-  /\ UNCHANGED <<wal, walResetAnchor, quorumCommit, commitLSN, appliedLSN, replicaOnly, staging,
-                 fenced, stageGen, resetGen, healthLatched, walHalted,
-                 walHaltLatched, truncTarget, justRecovered, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
-                 coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, installState, cutFile,
-                 installedLog>>
+  /\ UNCHANGED <<wal, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
+                 healthLatched, walHalted, walHaltLatched, truncTarget,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
+                 coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
+                 snapPinActive, installMarker, needsCatchup, mustCatchup,
+                 quarPhase, installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
 -----------------------------------------------------------------------------
 \* WAL replay helper shared by CrashAndRecover and RebuildFromWAL.
@@ -689,119 +759,119 @@ InitReplayState ==
         LET coldLive == coldRun[r].present /\ (r # 1 \/ ~coldTomb.present \/ coldRun[1].lsn > coldTomb.target) IN
         IF coldLive
         THEN [tier |-> "cold", val |-> coldRun[r].val, firstUnflushed |-> 0,
-              delLSN |-> 0, inFlight |-> 0, lastLSN |-> coldRun[r].lsn]
+              delLSN |-> 0, lastLSN |-> coldRun[r].lsn]
         ELSE EmptyRun]
-  IN [run |-> rInit, coldDelAwait |-> {}, coldDelQueued |-> EmptyColdDelQ,
+  IN [run |-> rInit, coldDelUnqueued |-> {}, coldDelQueued |-> EmptyColdDelQ,
       coldUnpersisted |-> {}]
 
-ReplayOne(st, rec, i, cLSN) ==
+ReplayOne(st, rec, i) ==
   LET r == rec.r
       op == rec.op
-      inFl == IF i > cLSN THEN (IF BugReplaySkipsInFlight THEN 0 ELSE i) ELSE 0
   IN
   CASE op = "Create" ->
          IF coldRun[r].present /\ coldRun[r].lsn >= i THEN st
          ELSE
-           LET firstU == IF i > cLSN
-                            /\ st.run[r].tier = "tomb" /\ st.run[r].delLSN > cLSN /\ st.run[r].firstUnflushed > 0
+           LET firstU == IF st.run[r].tier = "tomb" /\ st.run[r].delLSN > persistedCommit /\ st.run[r].firstUnflushed > 0
                          THEN st.run[r].firstUnflushed ELSE i
            IN [st EXCEPT !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> firstU,
-                                     delLSN |-> 0, inFlight |-> inFl, lastLSN |-> i]]
-    [] op \in {"Update", "Migrate"} ->
+                                     delLSN |-> 0, lastLSN |-> i]]
+    [] op \in {"SaveStep", "Update"} ->
          IF coldRun[r].present /\ coldRun[r].lsn >= i THEN st
          ELSE IF st.run[r].tier = "cold" THEN
-           LET uncomm == i > cLSN
-               toQueue == uncomm /\ BugUncommittedColdDelete
-           IN [st EXCEPT
-                 !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> i,
-                             delLSN |-> 0, inFlight |-> inFl, lastLSN |-> i],
-                 !.coldDelAwait = IF r = 1 /\ ~toQueue THEN @ \cup {[target |-> st.run[1].lastLSN, op |-> i]} ELSE @,
-                 !.coldDelQueued = IF r = 1 /\ toQueue
-                                   THEN [present |-> TRUE, target |-> ShardLSN!MaxLSN(@.target, st.run[1].lastLSN), lsn |-> i]
-                                   ELSE @,
-                 !.coldUnpersisted = IF r = 1 THEN @ \cup {i} ELSE @]
-         ELSE
+           [st EXCEPT !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> i,
+                                  delLSN |-> 0, lastLSN |-> i]]
+         ELSE IF st.run[r].tier = "hot" THEN
            LET firstU == IF st.run[r].firstUnflushed > 0
                          THEN st.run[r].firstUnflushed ELSE i
            IN [st EXCEPT !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> firstU,
-                                     delLSN |-> 0, inFlight |-> inFl, lastLSN |-> i]]
-    [] op = "Delete" ->
-         IF (coldRun[r].present /\ coldRun[r].lsn >= i) \/ (r = 1 /\ coldTomb.present /\ coldTomb.lsn >= i) THEN st
+                                     delLSN |-> 0, lastLSN |-> i]]
+         ELSE st
+    [] op = "Migrate" ->
+         IF coldRun[r].present /\ coldRun[r].lsn >= i THEN st
          ELSE IF st.run[r].tier = "cold" THEN
-           LET uncomm == i > cLSN
-               toQueue == uncomm /\ BugUncommittedColdDelete
-           IN [st EXCEPT
-                 !.run[r] = [tier |-> "tomb", val |-> 0, firstUnflushed |-> 0,
-                             delLSN |-> i, inFlight |-> inFl, lastLSN |-> i],
-                 !.coldDelAwait = IF r = 1 /\ ~toQueue THEN @ \cup {[target |-> st.run[1].lastLSN, op |-> i]} ELSE @,
-                 !.coldDelQueued = IF r = 1 /\ toQueue
-                                   THEN [present |-> TRUE, target |-> ShardLSN!MaxLSN(@.target, st.run[1].lastLSN), lsn |-> i]
-                                   ELSE @,
-                 !.coldUnpersisted = IF r = 1 THEN @ \cup {i} ELSE @]
-         ELSE IF st.run[r].tier = "hot" THEN
-           LET firstU == IF BugHotDeleteClearsUnflushed THEN 0 ELSE st.run[r].firstUnflushed IN
-           [st EXCEPT !.run[r] = [tier |-> "tomb", val |-> 0, firstUnflushed |-> firstU,
-                                  delLSN |-> i, inFlight |-> inFl, lastLSN |-> i]]
+           [st EXCEPT
+              !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> i,
+                          delLSN |-> 0, lastLSN |-> i],
+              !.coldDelUnqueued = IF r = 1
+                                  THEN @ \cup {[target |-> st.run[1].lastLSN, op |-> i]}
+                                  ELSE @,
+              !.coldUnpersisted = IF r = 1 THEN @ \cup {i} ELSE @]
+         ELSE
+           LET firstU == IF st.run[r].tier = "tomb" /\ st.run[r].delLSN > persistedCommit /\ st.run[r].firstUnflushed > 0
+                         THEN st.run[r].firstUnflushed
+                         ELSE IF st.run[r].tier = "hot" /\ st.run[r].firstUnflushed > 0
+                              THEN st.run[r].firstUnflushed
+                              ELSE i
+           IN [st EXCEPT !.run[r] = [tier |-> "hot", val |-> i, firstUnflushed |-> firstU,
+                                     delLSN |-> 0, lastLSN |-> i]]
+    [] op = "Delete" ->
+         IF coldRun[r].present /\ coldRun[r].lsn >= i THEN st
+         ELSE IF st.run[r].tier \in {"hot", "cold"} THEN
+           LET hasCold == r = 1 /\ ColdVisible(1)
+               firstU == IF st.run[r].tier = "cold" \/ BugHotDeleteClearsUnflushed THEN 0 ELSE st.run[r].firstUnflushed
+           IN
+           [st EXCEPT
+              !.run[r] = [tier |-> "tomb", val |-> 0, firstUnflushed |-> firstU,
+                          delLSN |-> i, lastLSN |-> i],
+              !.coldDelUnqueued = IF hasCold THEN @ \cup {[target |-> coldRun[1].lsn, op |-> i]} ELSE @,
+              !.coldUnpersisted = IF hasCold THEN @ \cup {i} ELSE @]
          ELSE st
     [] OTHER -> st
 
-RECURSIVE ReplayRange(_, _, _, _, _)
-ReplayRange(st, log, i, endIdx, cLSN) ==
+RECURSIVE ReplayRange(_, _, _, _)
+ReplayRange(st, log, i, endIdx) ==
   IF i > endIdx THEN st
-  ELSE ReplayRange(ReplayOne(st, log[i], i, cLSN), log, i + 1, endIdx, cLSN)
+  ELSE ReplayRange(ReplayOne(st, log[i], i), log, i + 1, endIdx)
 
 -----------------------------------------------------------------------------
-\* Fencing, role transitions, truncation, demoted primary rollback, recovery,
-\* quarantine, health/WAL-halt latches, and split N13 install tail.
+\* Fencing, role transitions, truncation, rebuild, recovery, quarantine,
+\* health/WAL-halt latches, and split N13 install tail.
 
 Fence ==
   /\ ~fenced /\ Usable
   /\ fenced' = TRUE
   /\ stageGen' = 1
+  /\ lastStageErr' = "none"
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, resetGen, healthLatched,
+                 appliedLSN, replicaOnly, overlay, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, justRecovered, run,
-                 coldRun, coldTomb, coldDelAwait, coldDelQueued,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog,
+                 flushedWithOverlay, parallelConflict>>
 
-\* A node without the catchup tail of its install does not become primary.
-\* Enforced in Go by shard.Runtime.Unfence (shard/runtime_fence.go) calling
-\* primaryUnfenceGuard.CanUnfencePrimary(walLastLSN) on runShardAdapter
-\* (record/engine/shard_adapter.go), rejecting unfence when coldMaxFlushedLSN > walLastLSN.
 UnfencePrimary ==
   /\ fenced /\ Usable
-  /\ appliedLSN = Len(wal)
+  /\ appliedLSN = ShardLSN!MinLSN(commitLSN, Len(wal))
   /\ coldMaxLSN <= Len(wal)
   /\ fenced' = FALSE
   /\ replicaOnly' = FALSE
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, staging, stageGen, resetGen, healthLatched,
+                 appliedLSN, overlay, stageGen, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, justRecovered, run,
-                 coldRun, coldTomb, coldDelAwait, coldDelQueued,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-\* Enforced in Go by shard.Runtime.UnfenceFollower (shard/runtime_fence.go:223)
-\* rejecting follower unfence when appliedLSN > committedLSN.
 UnfenceFollower ==
   /\ fenced /\ Usable
-  /\ (~replicaOnly => appliedLSN <= commitLSN)
+  /\ appliedLSN <= commitLSN
   /\ fenced' = FALSE
   /\ replicaOnly' = TRUE
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, staging, stageGen, resetGen, healthLatched,
+                 appliedLSN, overlay, stageGen, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, justRecovered, run,
-                 coldRun, coldTomb, coldDelAwait, coldDelQueued,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-\* Enforced in Go by shard.Runtime.TruncateWAL (shard/runtime_follower.go:863)
-\* using minNonTruncatableExceptAppliedLSN(), which includes persistedCommit,
-\* commitLSN, checkpointLSN (K), and mp.MaxPersistedLSN() (coldMaxLSN).
+\* Under VisibilityCommitOverlay, appliedLSN <= commitLSN on BOTH primary and
+\* follower, so TruncateWAL truncates the unapplied overlay suffix cleanly.
 TruncateWAL ==
   /\ fenced /\ Usable
   /\ Len(wal) > 0
@@ -810,7 +880,7 @@ TruncateWAL ==
              ShardLSN!MaxLSN(
                ShardLSN!MaxLSN(persistedCommit, commitLSN),
                ShardLSN!MaxLSN(coldMaxLSN, K)),
-             IF replicaOnly THEN appliedLSN ELSE 0)
+             appliedLSN)
      IN
      \E target \in 0..(Len(wal) - 1) :
        /\ (target >= minAllowed \/ BugTruncateBelowPersistedCommit)
@@ -819,26 +889,19 @@ TruncateWAL ==
        /\ walResetAnchor' = IF walResetAnchor.active /\ target < walResetAnchor.lsn
                             THEN EmptyResetAnchor ELSE walResetAnchor
        /\ quorumCommit' = ShardLSN!MinLSN(quorumCommit, target)
-       /\ staging' = [i \in LSNs |-> IF i > target THEN NoRec ELSE staging[i]]
+       /\ overlay' = [i \in LSNs |-> IF i > target THEN NoRec ELSE overlay[i]]
        /\ stageGen' = 1
        /\ resetGen' = 1
        /\ truncTarget' = target
        /\ justRecovered' = FALSE
+       /\ lastStageErr' = "none"
   /\ UNCHANGED <<commitLSN, persistedCommit, appliedLSN, replicaOnly, fenced,
                  healthLatched, walHalted, walHaltLatched, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
+                 coldTomb, coldDelUnqueued, coldDelQueued, coldUnpersisted,
                  coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
                  needsCatchup, mustCatchup, quarPhase, installState, cutFile,
-                 installedLog>>
+                 installedLog, flushedWithOverlay, parallelConflict>>
 
-\* Bounded rebuild after TruncateWAL (handles demoted primary rollback when
-\* truncTarget < appliedLSN; primary replays up to targetLSN with inFlight
-\* tracking for uncommitted suffix, follower replays up to newCommit and keeps
-\* uncommitted suffix staged).  Matching Go shard.Runtime.rebuildFromWAL
-\* (shard/runtime_follower.go:1035-1043) and Engine.replayRebuildRecords
-\* (record/engine/replication.go:2482-2489), if target < max(persistedCommit,
-\* coldMaxLSN, K), Go refuses the rebuild by writing installMarker and latching
-\* needsCatchup to force a full snapshot reinstall.
 RebuildFromWAL ==
   /\ fenced /\ quarPhase = "none" /\ truncTarget >= 0
   /\ LET target == truncTarget
@@ -853,38 +916,34 @@ RebuildFromWAL ==
        /\ justRecovered' = FALSE
        /\ installedLog' = <<>>
        /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                      appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                      appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                       healthLatched, walHalted, walHaltLatched, run, coldRun,
-                      coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
-                      coldMaxLSN, coldCorrupt, snap, quarPhase, installState, cutFile>>
+                      coldTomb, coldDelUnqueued, coldDelQueued, coldUnpersisted,
+                      coldMaxLSN, coldCorrupt, snap, quarPhase, installState,
+                      cutFile, lastStageErr, flushedWithOverlay,
+                      parallelConflict>>
      ELSE
        LET newCommit == IF BugRebuildRaisesCommit THEN target ELSE ShardLSN!MinLSN(commitLSN, target)
-           replayEnd == IF replicaOnly THEN newCommit ELSE target
-           st == ReplayRange(InitReplayState, wal, walCkpt, replayEnd, newCommit)
+           st == ReplayRange(InitReplayState, wal, walCkpt, newCommit)
        IN
        /\ commitLSN' = newCommit
-       /\ appliedLSN' = replayEnd
-       /\ staging' = IF replicaOnly
-                     THEN [i \in LSNs |-> IF i > newCommit /\ i <= target THEN wal[i] ELSE NoRec]
-                     ELSE EmptyStaging
+       /\ appliedLSN' = newCommit
+       /\ overlay' = [i \in LSNs |-> IF i > newCommit /\ i <= target THEN wal[i] ELSE NoRec]
        /\ run' = st.run
-       /\ coldDelAwait' = st.coldDelAwait
+       /\ coldDelUnqueued' = st.coldDelUnqueued
        /\ coldDelQueued' = st.coldDelQueued
        /\ coldUnpersisted' = st.coldUnpersisted
        /\ truncTarget' = -1
        /\ justRecovered' = TRUE
-       /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, persistedCommit, replicaOnly,
-                      fenced, stageGen, resetGen, healthLatched, walHalted,
-                      walHaltLatched, coldRun, coldTomb, coldMaxLSN,
+       /\ lastStageErr' = "none"
+       /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, persistedCommit,
+                      replicaOnly, fenced, stageGen, resetGen, healthLatched,
+                      walHalted, walHaltLatched, coldRun, coldTomb, coldMaxLSN,
                       coldCorrupt, snap, snapPinActive, installMarker,
                       needsCatchup, mustCatchup, quarPhase, installState,
-                      cutFile, installedLog>>
+                      cutFile, installedLog, flushedWithOverlay,
+                      parallelConflict>>
 
-\* Direct bounded RebuildFromWAL refusal (Go shard/runtime_follower.go:1002-1043):
-\* after a fuzzy snapshot install, coldMaxLSN > commitLSN until catchup commits
-\* through the installed cold blocks.  A rollback request to target <= Len(wal)
-\* below max(persistedCommit, coldMaxLSN, K) is refused by writing installMarker
-\* and latching needsCatchup to force a snapshot reinstall instead of rebuilding.
 RefuseRebuildForceReinstall ==
   /\ fenced /\ Usable
   /\ coldMaxLSN > commitLSN
@@ -895,15 +954,13 @@ RefuseRebuildForceReinstall ==
   /\ justRecovered' = FALSE
   /\ installedLog' = <<>>
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget, run,
-                 coldRun, coldTomb, coldDelAwait, coldDelQueued,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldMaxLSN, coldCorrupt, snap, quarPhase,
-                 installState, cutFile>>
+                 installState, cutFile, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
-\* The recovery cap of Go runShardAdapter.MaxPersistedLSN.  After an install,
-\* cold data above the WAL counts as covered by the RecShardReset anchor only
-\* inside the run.cut bound of that install.
 RecoveryColdLSN(w) ==
   IF /\ ~BugRecoveryNoCutCap
      /\ coldMaxLSN > Len(w)
@@ -915,11 +972,6 @@ RecoveryColdLSN(w) ==
   THEN Len(w)
   ELSE coldMaxLSN
 
-\* Crash and restart aligned with Go shard.Runtime.recoverOnOpen + ListStaging:
-\* computes durable coverage purely from durable disk state (never volatile K),
-\* replays committed prefix 1..initC into run, and keeps the uncommitted tail
-\* (initC, Len(w)] in staging regardless of role.  w is the WAL that the
-\* restart finds on disk.
 CrashRecoverWith(w) ==
   /\ snapPinActive' = FALSE
   /\ stageGen' = 0
@@ -928,9 +980,8 @@ CrashRecoverWith(w) ==
   /\ walHalted' = FALSE
   /\ walHaltLatched' = FALSE
   /\ installState' = IdleInstall
+  /\ lastStageErr' = "none"
   /\ IF installMarker THEN
-       \* Interrupted install or refused rollback: wipe cold/hot, reset WAL,
-       \* keep needsCatchup latched (BugDoubleCrashClearsMarker drops marker).
        /\ wal' = <<>>
        /\ walCkpt' = 1
        /\ walResetAnchor' = EmptyResetAnchor
@@ -938,14 +989,14 @@ CrashRecoverWith(w) ==
        /\ commitLSN' = 0
        /\ persistedCommit' = 0
        /\ appliedLSN' = 0
-       /\ staging' = EmptyStaging
+       /\ overlay' = EmptyOverlay
        /\ fenced' = TRUE
        /\ truncTarget' = -1
        /\ justRecovered' = FALSE
        /\ run' = EmptyRuns
        /\ coldRun' = EmptyColdRuns
        /\ coldTomb' = EmptyColdTomb
-       /\ coldDelAwait' = {}
+       /\ coldDelUnqueued' = {}
        /\ coldDelQueued' = EmptyColdDelQ
        /\ coldUnpersisted' = {}
        /\ coldMaxLSN' = 0
@@ -956,18 +1007,14 @@ CrashRecoverWith(w) ==
        /\ mustCatchup' = TRUE
        /\ installMarker' = ~BugDoubleCrashClearsMarker
        /\ quarPhase' = "none"
-       /\ UNCHANGED <<replicaOnly, snap>>
+       /\ UNCHANGED <<replicaOnly, snap, flushedWithOverlay, parallelConflict>>
      ELSE
-       \* Go recovery quarantines when K or the cold data is above D.  Only
-       \* WALTailLoss and WALExternalLoss put cold state ahead of the WAL.
-       \* walCkpt never passes Len(wal) + 1 and the reset anchor never passes
-       \* Len(wal) otherwise.
        LET durableK ==
              ShardLSN!MaxLSN(
                IF walCkpt > 1 THEN walCkpt - 1 ELSE 0,
                IF walResetAnchor.active THEN walResetAnchor.lsn ELSE 0)
            initC == ShardLSN!InitialRecoveryCommit(0, persistedCommit, durableK, walCkpt, Len(w))
-           st == ReplayRange(InitReplayState, w, walCkpt, initC, initC)
+           st == ReplayRange(InitReplayState, w, walCkpt, initC)
        IN
        IF ShardLSN!MaxLSN(durableK, RecoveryColdLSN(w)) > Len(w) THEN
          /\ wal' = <<>>
@@ -977,12 +1024,12 @@ CrashRecoverWith(w) ==
          /\ commitLSN' = 0
          /\ persistedCommit' = 0
          /\ appliedLSN' = 0
-         /\ staging' = EmptyStaging
+         /\ overlay' = EmptyOverlay
          /\ fenced' = TRUE
          /\ truncTarget' = -1
          /\ justRecovered' = FALSE
          /\ run' = EmptyRuns
-         /\ coldDelAwait' = {}
+         /\ coldDelUnqueued' = {}
          /\ coldDelQueued' = EmptyColdDelQ
          /\ coldUnpersisted' = {}
          /\ mustCatchup' = TRUE
@@ -991,21 +1038,22 @@ CrashRecoverWith(w) ==
          /\ snap' = EmptySnap
          /\ installedLog' = <<>>
          /\ UNCHANGED <<replicaOnly, coldRun, coldTomb, coldMaxLSN, coldCorrupt,
-                        installMarker, cutFile>>
+                        installMarker, cutFile, flushedWithOverlay,
+                        parallelConflict>>
        ELSE
          /\ wal' = w
          /\ quorumCommit' = ShardLSN!MinLSN(quorumCommit, Len(w))
          /\ persistedCommit' = ShardLSN!MinLSN(persistedCommit, Len(w))
          /\ commitLSN' = initC
          /\ appliedLSN' = initC
-         /\ staging' = [i \in LSNs |->
+         /\ overlay' = [i \in LSNs |->
                           IF i > initC /\ i >= walCkpt /\ i <= Len(w)
                           THEN w[i] ELSE NoRec]
          /\ fenced' = TRUE
          /\ truncTarget' = -1
          /\ justRecovered' = TRUE
          /\ run' = st.run
-         /\ coldDelAwait' = st.coldDelAwait
+         /\ coldDelUnqueued' = st.coldDelUnqueued
          /\ coldDelQueued' = st.coldDelQueued
          /\ coldUnpersisted' = st.coldUnpersisted
          /\ needsCatchup' = FALSE
@@ -1013,25 +1061,19 @@ CrashRecoverWith(w) ==
          /\ snap' = IF Len(snap.log) <= Len(w) THEN snap ELSE EmptySnap
          /\ UNCHANGED <<walCkpt, walResetAnchor, replicaOnly, coldRun, coldTomb,
                         coldMaxLSN, coldCorrupt, installMarker, mustCatchup,
-                        cutFile, installedLog>>
+                        cutFile, installedLog, flushedWithOverlay,
+                        parallelConflict>>
 
 CrashAndRecover ==
   /\ quarPhase \in {"none", "marked", "wiped"}
   /\ CrashRecoverWith(wal)
 
-\* Fault: a crash loses fsynced WAL records after an install.  The reset anchor
-\* and the cold files stay on disk.  The lost records are above the checkpoint
-\* walCkpt, so only cold flushes can contain their effects.  The model keeps t
-\* at or above the run.cut bound.  A loss under the bound is the KNOWN
-\* LIMITATION at Go runShardAdapter.MaxPersistedLSN, and the model does not
-\* check it.
 WALTailLoss ==
   /\ quarPhase = "none" /\ ~mustCatchup /\ ~installMarker /\ installState.phase = "idle"
   /\ walResetAnchor.active /\ walResetAnchor.lsn > 0
   /\ \E t \in ShardLSN!MaxLSN(ShardLSN!MaxLSN(walResetAnchor.lsn, cutFile.maxFlushed), walCkpt)..(Len(wal) - 1) :
        CrashRecoverWith(SubSeq(wal, 1, t))
 
-\* Fault: WAL is lost/reset externally while durable cold state exists.
 WALExternalLoss ==
   /\ quarPhase = "none" /\ ~mustCatchup /\ ~installMarker /\ installState.phase = "idle"
   /\ coldMaxLSN > 0
@@ -1042,14 +1084,14 @@ WALExternalLoss ==
   /\ commitLSN' = 0
   /\ persistedCommit' = 0
   /\ appliedLSN' = 0
-  /\ staging' = EmptyStaging
+  /\ overlay' = EmptyOverlay
   /\ fenced' = TRUE
   /\ stageGen' = 0
   /\ resetGen' = 0
   /\ truncTarget' = -1
   /\ justRecovered' = FALSE
   /\ run' = EmptyRuns
-  /\ coldDelAwait' = {}
+  /\ coldDelUnqueued' = {}
   /\ coldDelQueued' = EmptyColdDelQ
   /\ coldUnpersisted' = {}
   /\ snapPinActive' = FALSE
@@ -1057,11 +1099,12 @@ WALExternalLoss ==
   /\ needsCatchup' = FALSE
   /\ quarPhase' = "pending"
   /\ installedLog' = <<>>
+  /\ lastStageErr' = "none"
   /\ UNCHANGED <<replicaOnly, healthLatched, walHalted, walHaltLatched,
                  coldRun, coldTomb, coldMaxLSN, coldCorrupt, snap,
-                 installMarker, installState, cutFile>>
+                 installMarker, installState, cutFile, flushedWithOverlay,
+                 parallelConflict>>
 
-\* Quarantine order: marker first, then wipe cold state (inverted by bug).
 QuarantineStep1 ==
   /\ quarPhase = "pending"
   /\ IF ~BugQuarantineSkipsMarkerFirst THEN
@@ -1078,11 +1121,12 @@ QuarantineStep1 ==
        /\ quarPhase' = "wiped"
        /\ UNCHANGED <<installMarker, needsCatchup>>
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldDelAwait, coldDelQueued,
+                 justRecovered, run, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, snap, snapPinActive, mustCatchup,
-                 installState, installedLog>>
+                 installState, installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
 QuarantineStep2 ==
   /\ quarPhase \in {"marked", "wiped"}
@@ -1100,27 +1144,25 @@ QuarantineStep2 ==
        /\ quarPhase' = "none"
        /\ UNCHANGED <<coldRun, coldTomb, coldMaxLSN, coldCorrupt, cutFile>>
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldDelAwait, coldDelQueued,
+                 justRecovered, run, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, snap, snapPinActive, mustCatchup,
-                 installState, installedLog>>
+                 installState, installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
-\* Shard-local fatal health latch (cleared ONLY at CompleteInstall).
 LatchShardHealth ==
   /\ fenced /\ Usable
   /\ healthLatched' = TRUE
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  walHalted, walHaltLatched, truncTarget, justRecovered, run,
-                 coldRun, coldTomb, coldDelAwait, coldDelQueued,
+                 coldRun, coldTomb, coldDelUnqueued, coldDelQueued,
                  coldUnpersisted, coldMaxLSN, coldCorrupt, snap, snapPinActive,
                  installMarker, needsCatchup, mustCatchup, quarPhase,
-                 installState, cutFile, installedLog>>
+                 installState, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-\* Shared-WAL fatal halt latch (NEVER cleared by shard install).
-\* Can occur while fenced/idle (blocking AppendInstallReset/PersistInstallCommit)
-\* or concurrently from another shard sharing the WAL right before CompleteInstall.
 LatchWALHalt ==
   /\ ~walHalted
   /\ ( (fenced /\ Usable)
@@ -1128,18 +1170,16 @@ LatchWALHalt ==
   /\ walHalted' = TRUE
   /\ walHaltLatched' = TRUE
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, truncTarget, justRecovered, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
+                 coldTomb, coldDelUnqueued, coldDelQueued, coldUnpersisted,
                  coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
                  needsCatchup, mustCatchup, quarPhase, installState, cutFile,
-                 installedLog>>
+                 installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
 -----------------------------------------------------------------------------
-\* Split N13 install tail:
-\*   WipeForInstall -> StageInstallFiles -> VerifyInstallCut ->
-\*   AppendInstallReset -> ResetCoord -> PersistInstallCommit ->
-\*   RemoveInstallMarker -> CompleteInstall
+\* Split N13 install tail.
 
 WipeForInstall ==
   /\ fenced /\ quarPhase = "none" /\ truncTarget = -1 /\ installState.phase = "idle"
@@ -1147,22 +1187,24 @@ WipeForInstall ==
   /\ needsCatchup' = TRUE
   /\ mustCatchup' = TRUE
   /\ snapPinActive' = FALSE
-  /\ staging' = EmptyStaging
+  /\ overlay' = EmptyOverlay
   /\ run' = EmptyRuns
   /\ coldRun' = EmptyColdRuns
   /\ coldTomb' = EmptyColdTomb
-  /\ coldDelAwait' = {}
+  /\ coldDelUnqueued' = {}
   /\ coldDelQueued' = EmptyColdDelQ
   /\ coldUnpersisted' = {}
   /\ coldMaxLSN' = 0
   /\ coldCorrupt' = FALSE
   /\ cutFile' = EmptyCutFile
   /\ installedLog' = <<>>
+  /\ lastStageErr' = "none"
   /\ installState' = [IdleInstall EXCEPT !.phase = "wiped"]
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
                  appliedLSN, replicaOnly, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, snap, quarPhase>>
+                 justRecovered, snap, quarPhase, flushedWithOverlay,
+                 parallelConflict>>
 
 StageInstallFiles ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "wiped"
@@ -1176,9 +1218,6 @@ StageInstallFiles ==
          validCand == IF mLSN = 0 THEN <<0, TRUE, FALSE, 0, ZeroPerRun, ZeroPerRun>>
                       ELSE <<snap.prefixHash, TRUE, sHasRun, sColdMax, sRunVal, sRunColdLSN>>
          badZeroVal == [ZeroPerRun EXCEPT ![1] = 1]
-         \* Candidate staged snapshots: valid cut plus the real Go VerifyCut
-         \* fault classes (corrupt/unsealed block, snapLSN=0 non-empty data,
-         \* LiveRuns>0 with coldMaxFlushedLSN=0, and snapLSN>0 with PrefixHash=0).
          choices ==
            IF mLSN = 0 THEN
              {<<0, TRUE,  FALSE, 0, ZeroPerRun, ZeroPerRun>>,
@@ -1191,7 +1230,6 @@ StageInstallFiles ==
              \cup (IF sHasRun
                    THEN {<<snap.prefixHash, TRUE, TRUE, 0, sRunVal, ZeroPerRun>>}
                    ELSE {})
-         \* Blocks from a later cut: run 1 is flushed above the bound in run.cut.
          laterLSN == goodCut.maxFlushed + 1
          laterBlocks ==
            IF sHasRun /\ goodCut.maxFlushed < MaxLSN
@@ -1199,7 +1237,6 @@ StageInstallFiles ==
                    [sRunVal EXCEPT ![1] = laterLSN],
                    [sRunColdLSN EXCEPT ![1] = laterLSN]>>}
            ELSE {}
-         \* run.cut faults: missing, or written for a different snapLSN.
          badCuts == {EmptyCutFile, [goodCut EXCEPT !.snapLSN = mLSN + 1]}
          staged == {<<c, goodCut>> : c \in choices \cup laterBlocks}
                    \cup {<<validCand, bc>> : bc \in badCuts}
@@ -1217,12 +1254,13 @@ StageInstallFiles ==
           ]
        /\ cutFile' = st[2]
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldTomb, coldDelAwait,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
                  snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installedLog>>
+                 quarPhase, installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
 VerifyInstallCut ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "staged"
@@ -1230,15 +1268,14 @@ VerifyInstallCut ==
   /\ (InstallPrefixHashValid \/ BugSkipInstallPrefixHash)
   /\ installState' = [installState EXCEPT !.phase = "verified"]
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldTomb, coldDelAwait,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
                  snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, cutFile, installedLog>>
+                 quarPhase, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
-\* Matching Go runShardAdapter.AbortSnapshotInstall (record/engine/shard_adapter.go),
-\* aborting a bad install removes run.cut (cutFile) alongside cold blocks.
 AbortBadInstall ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "staged"
   /\ ( ~InstallCutAccepted
@@ -1246,15 +1283,14 @@ AbortBadInstall ==
   /\ installState' = [IdleInstall EXCEPT !.phase = "wiped"]
   /\ cutFile' = EmptyCutFile
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldTomb, coldDelAwait,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
                  snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, installedLog>>
+                 quarPhase, installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
-\* The WAL ends at the RecShardReset record at snapLSN.  The catchup tail of a
-\* fuzzy snapshot comes after the install through AppendCatchupTail.
 AppendInstallReset ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "verified"
   /\ ~walHalted
@@ -1267,11 +1303,12 @@ AppendInstallReset ==
   /\ resetGen' = 1
   /\ installState' = [installState EXCEPT !.phase = "wal_reset"]
   /\ UNCHANGED <<walCkpt, quorumCommit, commitLSN, persistedCommit, appliedLSN,
-                 replicaOnly, staging, fenced, healthLatched, walHalted,
+                 replicaOnly, overlay, fenced, healthLatched, walHalted,
                  walHaltLatched, truncTarget, justRecovered, run, coldRun,
-                 coldTomb, coldDelAwait, coldDelQueued, coldUnpersisted,
+                 coldTomb, coldDelUnqueued, coldDelQueued, coldUnpersisted,
                  coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
-                 needsCatchup, mustCatchup, quarPhase, cutFile>>
+                 needsCatchup, mustCatchup, quarPhase, cutFile, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
 ResetCoord ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "wal_reset"
@@ -1280,12 +1317,13 @@ ResetCoord ==
      /\ quorumCommit' = Len(wal)
      /\ commitLSN' = Len(wal)
      /\ installState' = [installState EXCEPT !.phase = "coord_reset"]
-  /\ UNCHANGED <<wal, walResetAnchor, persistedCommit, appliedLSN, replicaOnly, staging, fenced,
-                 stageGen, resetGen, healthLatched, walHalted, walHaltLatched,
-                 truncTarget, justRecovered, run, coldRun, coldTomb,
-                 coldDelAwait, coldDelQueued, coldUnpersisted, coldMaxLSN,
-                 coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, cutFile, installedLog>>
+  /\ UNCHANGED <<wal, walResetAnchor, persistedCommit, appliedLSN, replicaOnly,
+                 overlay, fenced, stageGen, resetGen, healthLatched, walHalted,
+                 walHaltLatched, truncTarget, justRecovered, run, coldRun,
+                 coldTomb, coldDelUnqueued, coldDelQueued, coldUnpersisted,
+                 coldMaxLSN, coldCorrupt, snap, snapPinActive, installMarker,
+                 needsCatchup, mustCatchup, quarPhase, cutFile, installedLog,
+                 lastStageErr, flushedWithOverlay, parallelConflict>>
 
 PersistInstallCommit ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "coord_reset"
@@ -1302,15 +1340,16 @@ PersistInstallCommit ==
   /\ run' = [r \in Runs |->
                IF installState.hasData /\ installState.runVal[r] > 0
                THEN [tier |-> "cold", val |-> installState.runVal[r], firstUnflushed |-> 0,
-                     delLSN |-> 0, inFlight |-> 0, lastLSN |-> installState.runColdLSN[r]]
+                     delLSN |-> 0, lastLSN |-> installState.runColdLSN[r]]
                ELSE EmptyRun]
   /\ installState' = [installState EXCEPT !.phase = "commit_persisted"]
-  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, replicaOnly, staging,
-                 fenced, stageGen, resetGen, healthLatched, walHalted,
+  /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, replicaOnly,
+                 overlay, fenced, stageGen, resetGen, healthLatched, walHalted,
                  walHaltLatched, truncTarget, justRecovered, coldTomb,
-                 coldDelAwait, coldDelQueued, coldUnpersisted, snap,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, snap,
                  snapPinActive, installMarker, needsCatchup, mustCatchup,
-                 quarPhase, cutFile, installedLog>>
+                 quarPhase, cutFile, installedLog, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
 RemoveInstallMarker ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "commit_persisted"
@@ -1318,14 +1357,13 @@ RemoveInstallMarker ==
   /\ mustCatchup' = FALSE
   /\ installState' = [installState EXCEPT !.phase = "marker_removed"]
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, replicaOnly, staging, fenced, stageGen, resetGen,
+                 appliedLSN, replicaOnly, overlay, fenced, stageGen, resetGen,
                  healthLatched, walHalted, walHaltLatched, truncTarget,
-                 justRecovered, run, coldRun, coldTomb, coldDelAwait,
+                 justRecovered, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
-                 snapPinActive, needsCatchup, quarPhase, cutFile, installedLog>>
+                 snapPinActive, needsCatchup, quarPhase, cutFile, installedLog,
+                 lastStageErr, flushedWithOverlay, parallelConflict>>
 
-\* Clears shard-local fatal health latch ONLY here; NEVER clears walHalted
-\* (unless BugInstallClearsWALHalt = TRUE).
 CompleteInstall ==
   /\ needsCatchup /\ quarPhase = "none" /\ installState.phase = "marker_removed"
   /\ needsCatchup' = FALSE
@@ -1336,15 +1374,13 @@ CompleteInstall ==
   /\ justRecovered' = FALSE
   /\ installState' = IdleInstall
   /\ UNCHANGED <<wal, walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
-                 appliedLSN, staging, stageGen, resetGen, walHaltLatched,
-                 truncTarget, run, coldRun, coldTomb, coldDelAwait,
+                 appliedLSN, overlay, stageGen, resetGen, walHaltLatched,
+                 truncTarget, run, coldRun, coldTomb, coldDelUnqueued,
                  coldDelQueued, coldUnpersisted, coldMaxLSN, coldCorrupt, snap,
                  snapPinActive, installMarker, mustCatchup, quarPhase, cutFile,
-                 installedLog>>
+                 installedLog, lastStageErr, flushedWithOverlay,
+                 parallelConflict>>
 
-\* The catchup stream appends the committed primary records between snapLSN and
-\* the flushed LSN of the installed cold runs.  A crash before the stream ends
-\* leaves cold data above the WAL inside the run.cut bound.
 AppendCatchupTail ==
   /\ OpenFollower /\ Len(wal) < MaxLSN
   /\ ColdAheadInCut(Len(wal))
@@ -1353,23 +1389,25 @@ AppendCatchupTail ==
          rec == installedLog[k]
      IN
      /\ wal' = Append(wal, rec)
-     /\ staging' = [staging EXCEPT ![k] = rec]
+     /\ overlay' = [overlay EXCEPT ![k] = rec]
      /\ justRecovered' = FALSE
      /\ installedLog' = IF k >= Len(installedLog) THEN <<>> ELSE installedLog
-  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit, appliedLSN,
-                 replicaOnly, fenced, stageGen, resetGen, healthLatched,
+  /\ UNCHANGED <<walCkpt, walResetAnchor, quorumCommit, commitLSN, persistedCommit,
+                 appliedLSN, replicaOnly, fenced, stageGen, resetGen, healthLatched,
                  walHalted, walHaltLatched, truncTarget, run, coldRun, coldTomb,
-                 coldDelAwait, coldDelQueued, coldUnpersisted, coldMaxLSN,
+                 coldDelUnqueued, coldDelQueued, coldUnpersisted, coldMaxLSN,
                  coldCorrupt, snap, snapPinActive, installMarker, needsCatchup,
-                 mustCatchup, quarPhase, installState, cutFile>>
+                 mustCatchup, quarPhase, installState, cutFile, lastStageErr,
+                 flushedWithOverlay, parallelConflict>>
 
 Next ==
   \/ StageCreate
-  \/ StageUpdate
+  \/ StageSaveStep
   \/ StageMigrate
   \/ StageDelete
+  \/ StageRejectOverlayFull
   \/ FollowerAppend
-  \/ FollowerApplyCommitted
+  \/ ApplyCommitted
   \/ AdvanceCommit
   \/ PersistCommit
   \/ FlushRun
@@ -1407,40 +1445,23 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* Invariants.
 
-\* 1. Shared shard runtime LSN ordering from ShardLSN.tla with the primary
-\*    primary pre-commit exception (replicaOnly => A <= C; ~replicaOnly => A <= S).
+\* 1. Unified ShardLSN ordering on BOTH primary and follower (strict A <= C <= D <= S).
 RunLSNOrderInv ==
   (~mustCatchup /\ ~needsCatchup /\ quarPhase = "none" /\ truncTarget = -1 /\ installState.phase = "idle") =>
     /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal))
-    /\ IF replicaOnly THEN
-         ShardLSN!LSNOrder(
-           K,
-           persistedCommit,
-           commitLSN,
-           Len(wal),
-           Len(wal),
-           appliedLSN,
-           walCkpt,
-           ReclaimFloor)
-       ELSE
-         /\ ShardLSN!LSNOrder(
-              K,
-              persistedCommit,
-              commitLSN,
-              Len(wal),
-              Len(wal),
-              ShardLSN!MinLSN(appliedLSN, commitLSN),
-              walCkpt,
-              ReclaimFloor)
-         /\ K <= appliedLSN
-         /\ appliedLSN <= Len(wal)
+    /\ ShardLSN!LSNOrder(
+         K,
+         persistedCommit,
+         commitLSN,
+         Len(wal),
+         Len(wal),
+         appliedLSN,
+         walCkpt,
+         ReclaimFloor)
 
 \* 2. No durable external tier outside the WAL ever persists a record above
-\*    persistedCommit or beyond the WAL tip.  Only cold blocks materialized by
-\*    a verified fuzzy snapshot install (fromInstall = TRUE) may be above
-\*    persistedCommit or Len(wal) inside the run.cut bound until the catchup
-\*    tail arrives; a local FlushRun above persistedCommit is ALWAYS caught
-\*    even when its LSN falls inside cutFile.maxFlushed.
+\*    persistedCommit or beyond the WAL tip (except verified fuzzy install cold
+\*    blocks inside run.cut).
 NothingOutsideWALAbovePersistedCommit ==
   (~mustCatchup /\ installState.phase = "idle") =>
     /\ \A r \in Runs :
@@ -1451,8 +1472,7 @@ NothingOutsideWALAbovePersistedCommit ==
     /\ (coldDelQueued.present => coldDelQueued.lsn <= persistedCommit /\ coldDelQueued.lsn <= Len(wal))
     /\ (snap.valid => snap.lsn <= persistedCommit /\ snap.lsn <= Len(wal))
 
-\* 3. Local commit never exceeds the cluster quorum commit point
-\*    (outside the fenced TruncateWAL -> RebuildFromWAL window).
+\* 3. Local commit never exceeds quorum commit.
 CommitNeverExceedsQuorum ==
   (~mustCatchup /\ truncTarget = -1 /\ installState.phase = "idle") =>
     /\ ShardLSN!PrimaryQuorumOrder(commitLSN, quorumCommit, Len(wal))
@@ -1462,10 +1482,8 @@ CommitNeverExceedsQuorum ==
 TruncateNeverBelowPersistedCommit ==
   (~mustCatchup /\ installState.phase = "idle") => Len(wal) >= persistedCommit
 
-\* 5. After crash recovery or bounded rebuild with no uncommitted tail,
-\*    every run's recovered state matches the committed WAL prefix — or, for
-\*    an installed fuzzy cold run ahead of commitLSN inside the cut, matches
-\*    the independent ground-truth fold of installedLog.
+\* 5. After crash recovery or bounded rebuild with no uncommitted tail, every
+\*    run's recovered state matches the committed WAL prefix.
 RecoveredEqualsCommittedPrefix ==
   (justRecovered /\ ~needsCatchup /\ ~mustCatchup /\ quarPhase = "none" /\ Len(wal) = commitLSN) =>
     \A r \in Runs :
@@ -1474,8 +1492,7 @@ RecoveredEqualsCommittedPrefix ==
       ELSE VisibleRunVal(r) = EvalRun(wal, r, commitLSN)
 
 \* 6. Any exported snapshot equals the deterministic evaluation of its
-\*    committed WAL prefix through its catchup tail (snap.lsn for an exact
-\*    snapshot), and matches the local WAL prefix.
+\*    committed WAL prefix through its catchup tail.
 SnapshotEqualsCommittedPrefix ==
   (snap.valid /\ ~mustCatchup /\ installState.phase = "idle") =>
     /\ snap.lsn <= Len(wal)
@@ -1485,46 +1502,36 @@ SnapshotEqualsCommittedPrefix ==
             /\ SubSeq(snap.log, 1, Len(wal)) = wal
        ELSE SubSeq(wal, 1, Len(snap.log)) = snap.log
 
-\* 7. commit waits: an unfenced primary read (inFlight <= commitLSN)
-\*    never observes uncommitted state; a follower read sees committed state
-\*    only (matching installedLog for installed fuzzy cold runs ahead of A).
+\* 7. VisibilityCommitOverlay read safety: BOTH primary and follower reads
+\*    observe the exact committed WAL prefix (never uncommitted overlay records
+\*    and never losing a committed record across ApplyCommitted handoff).
 NoUncommittedRead ==
-  /\ (Normal /\ ~replicaOnly) =>
-       \A r \in Runs :
-         run[r].inFlight <= commitLSN =>
-           VisibleRunVal(r) = EvalRun(wal, r, quorumCommit)
-  /\ (Normal /\ replicaOnly) =>
-       /\ appliedLSN <= commitLSN
-       /\ \A r \in Runs :
-            IF ColdAheadInCutFor(r, appliedLSN)
-            THEN VisibleRunVal(r) = ColdExpectedVal(r)
-            ELSE VisibleRunVal(r) = EvalRun(wal, r, appliedLSN)
+  Normal =>
+    /\ appliedLSN <= commitLSN
+    /\ \A r \in Runs :
+         IF ColdAheadInCutFor(r, commitLSN)
+         THEN VisibleRunVal(r) = ColdExpectedVal(r)
+         ELSE VisibleRunVal(r) = EvalRun(wal, r, commitLSN)
 
-\* 8. Once local durable state diverged or install started, repeated crashes
-\*    never clear needsCatchup until install durably completes.
+\* 8. Install marker survives repeated crashes until install completes.
 InstallMarkerSurvivesCrash ==
   /\ (mustCatchup /\ quarPhase = "none") => needsCatchup
   /\ (installState.phase \in {"wiped", "staged", "verified", "wal_reset", "coord_reset", "commit_persisted"}) =>
        (installMarker /\ needsCatchup)
 
-\* 9. N12: While a snapshot send is pinned, WAL reclamation never advances
-\*    walCkpt past snap.lsn + 1.
+\* 9. N12: Live snapshot WAL pin is respected by ReclaimWAL.
 SnapshotWALPinRespected ==
   (snapPinActive /\ snap.valid /\ ~mustCatchup /\ installState.phase = "idle") =>
     walCkpt <= snap.lsn + 1
 
-\* 10. N13: Go VerifyCut contract (no corrupt/unsealed cold blocks, snapLSN = 0
-\*     has no cold data or flushed LSN, LiveRuns > 0 => coldMaxFlushedLSN > 0)
-\*     must be true before AppendInstallReset and in durable installed cold state.
+\* 10. N13: VerifyInstallCut contract enforced before AppendInstallReset.
 InstallCutVerifiedBeforeReset ==
   /\ ~coldCorrupt
   /\ (\A r \in Runs : coldRun[r].present => coldRun[r].lsn > 0 /\ coldMaxLSN >= coldRun[r].lsn)
   /\ (installState.phase \in {"wal_reset", "coord_reset", "commit_persisted", "marker_removed"} =>
         InstallCutValid)
 
-\* 11. N13: Non-empty snapshot install must verify non-zero PrefixHash strictly
-\*     before AppendInstallReset, so durable RecShardReset never records a zero
-\*     PrefixHash for a non-zero snapshot LSN.
+\* 11. N13: Non-zero PrefixHash verified before AppendInstallReset.
 InstallPrefixHashVerifiedBeforeReset ==
   /\ (walResetAnchor.active /\ walResetAnchor.lsn > 0 => walResetAnchor.prefixHash # 0)
   /\ (installState.phase \in {"wal_reset", "coord_reset", "commit_persisted", "marker_removed"} =>
@@ -1534,9 +1541,7 @@ InstallPrefixHashVerifiedBeforeReset ==
 WALHaltNeverClearedByInstall ==
   walHaltLatched => walHalted
 
-\* 13. After recovery, cold data above the WAL is inside the run.cut bound of
-\*     the install that wrote the reset anchor.  Other cold data above the WAL
-\*     is quarantined.
+\* 13. Cold data above WAL is covered by run.cut of the install reset anchor.
 ColdAboveWALWithinCut ==
   (quarPhase = "none" /\ ~mustCatchup /\ installState.phase = "idle" /\ coldMaxLSN > Len(wal)) =>
     /\ walResetAnchor.active
@@ -1544,8 +1549,13 @@ ColdAboveWALWithinCut ==
     /\ cutFile.snapLSN = walResetAnchor.lsn
     /\ coldMaxLSN <= cutFile.maxFlushed
 
-\* 14. A crash that loses no WAL record never quarantines the shard.  Cold data
-\*     above the WAL inside the run.cut bound of an install is not a loss.
+\* 14. FlushRun never flushes a run while overlay still holds pending entries for it.
+OverlayFlushConsistency == ~flushedWithOverlay
+
+\* 15. Parallel same-run SaveStep never stages a conflicting uncommitted step/structural op.
+ParallelSaveStepCommutativityInv == ~parallelConflict
+
+\* 16. A crash that loses no WAL record never quarantines the shard.
 CrashWithoutWALLossNeverQuarantines ==
   [][CrashAndRecover => quarPhase' = "none"]_vars
 

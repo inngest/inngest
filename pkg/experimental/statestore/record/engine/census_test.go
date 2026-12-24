@@ -66,6 +66,7 @@ func TestLiveRunCensusBytes(t *testing.T) {
 	var scan liveRunScan
 	check := func(coldBytes int64) {
 		t.Helper()
+		require.NoError(t, e.FlushPendingReplicatedContext(h.ctx))
 		before := h.coldFS.Stats().BytesRead
 		scan.step(e)
 		require.Equal(t, before, h.coldFS.Stats().BytesRead)

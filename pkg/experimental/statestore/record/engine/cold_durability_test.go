@@ -501,12 +501,16 @@ func TestDeleteWaitsAtTombstoneCap(t *testing.T) {
 			}
 			deleted.Add(1)
 		}
-		done <- nil
+		// Under VisibilityCommitOverlay, DeleteRecord commits into runOverlay
+		// immediately while background Apply queues cold tombstones and pauses
+		// at coldTombHardCap; wait for Apply drain so the test observes the cap
+		// pause and Close() unblock cleanly.
+		done <- h.eng.FlushPendingReplicatedContext(h.ctx)
 	}()
 	select {
 	case <-gate.entered:
 	case err := <-done:
-		t.Fatalf("all Delete calls returned (err=%v) while the cold Fdatasync was parked", err)
+		t.Fatalf("all Delete+Apply calls returned (err=%v) while the cold Fdatasync was parked", err)
 	case <-time.After(10 * time.Second):
 		t.Fatalf("no cold Fdatasync started")
 	}
@@ -515,11 +519,11 @@ func TestDeleteWaitsAtTombstoneCap(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		t.Fatalf("all Delete calls returned (err=%v) while the flusher was parked", err)
+		t.Fatalf("Apply returned (err=%v) while the flusher was parked at tombstone cap", err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	if n := deleted.Load(); n < coldTombHardCap-1 || n >= int64(len(ids)) {
-		t.Fatalf("%d Delete calls returned, want the call at the cap of %d to wait", n, coldTombHardCap)
+	if a, c := h.eng.AppliedLSN(), h.eng.CommittedLSN(); a >= c {
+		t.Fatalf("Apply did not pause at tombstone cap while flusher was parked: A=%d C=%d", a, c)
 	}
 
 	closed := make(chan error, 1)
@@ -580,6 +584,9 @@ func TestFlushAgedRunsOnePass(t *testing.T) {
 		}
 		if _, err := engAppendItem(h.ctx, h.eng, deltas[i], "s2", []byte(`"delta"`), 0); err != nil {
 			t.Fatalf("AppendItem: %v", err)
+		}
+		if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext: %v", err)
 		}
 		if ent, _ := h.eng.IndexLookup(deltas[i]); ent.TierState() != TierColdWithHotDelta {
 			t.Fatalf("woken run tier = %d, want TierColdWithHotDelta", ent.TierState())

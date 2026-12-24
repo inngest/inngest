@@ -403,14 +403,17 @@ func TestColdFlushedLSNFilteredDuringRecovery(t *testing.T) {
 			t.Fatalf("ShardMinRetainedLSN = %d, want > %d", got, wantMaxFlushed)
 		}
 
+		h.eng.Runtime().PauseAndDrainApply()
 		h.eng.lifecycleMu.LockAll()
 		if err := h.eng.resetInMemoryStateAllLocked(); err != nil {
 			h.eng.lifecycleMu.UnlockAll()
+			h.eng.Runtime().ResumeApply()
 			t.Fatalf("resetInMemoryStateAllLocked 2: %v", err)
 		}
 		h.eng.coldMaxFlushedLSN.Store(0)
 		coldFlushed, _, err = h.eng.recoverFromCold()
 		h.eng.lifecycleMu.UnlockAll()
+		h.eng.Runtime().ResumeApply()
 		if err != nil {
 			t.Fatalf("recoverFromCold (retained WAL strictly newer): %v", err)
 		}

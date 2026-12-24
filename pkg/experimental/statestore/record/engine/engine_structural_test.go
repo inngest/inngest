@@ -538,6 +538,9 @@ func TestTombFlushPassReleasesWaitersBeforeRecycleFreedBlocks(t *testing.T) {
 	if err := engDelete(ctx, eng, id); err != nil {
 		t.Fatalf("Delete(jumbo): %v", err)
 	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext(jumbo): %v", err)
+	}
 
 	// Start a foreground waiter in waitTombFlushPass(). It MUST return promptly
 	// once tombstones flush, EVEN WHILE RecycleFreedBlocks() is still parked on

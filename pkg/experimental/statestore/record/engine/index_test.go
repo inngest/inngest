@@ -250,7 +250,6 @@ func TestRunIndexSparseMetaPackedTombLinksAndFootprint(t *testing.T) {
 			DeleteLSN:         88,
 			FirstUnflushedLSN: 42,
 			LastMutLSN:        99,
-			InFlightLSN:       101,
 		}
 		sp.setTombMetaLocked(slot1, wantMeta1)
 		if got := sp.tombMetaLocked(slot1); got != wantMeta1 {

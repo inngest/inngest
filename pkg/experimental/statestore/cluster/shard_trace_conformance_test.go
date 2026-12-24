@@ -7694,12 +7694,14 @@ func TestShardEverystateConform(t *testing.T) {
 		})
 
 		t.Run("Run", func(t *testing.T) {
-			// Run primary CreateRecord/DeleteRecord mutations can take effect before
-			// commit (A <= S, modeled by RunPipeline.tla),
-			// whereas follower ListStaging replication and primary fence/barrier/
-			// escalate lifecycle paths strictly preserve ShardCommit.tla's A <= C.
+			// Under VisibilityCommitOverlay, BOTH primary runOverlay writes AND
+			// follower runOverlay replication strictly preserve ShardCommit.tla's
+			// A <= C <= D <= S watermark invariant.
 			obsFollower, bFollower := recordShardCommitRunFollowerTrace(t, 14001)
 			requireShardConform(t, everystateBin, "ShardCommit", nil, bFollower, nil, "commit_run_follower", obsFollower)
+
+			obsPrimaryWrite, bPrimaryWrite := recordShardCommitRunPrimaryWriteTrace(t, 14051)
+			requireShardConform(t, everystateBin, "ShardCommit", shardKVVisibility(), bPrimaryWrite, nil, "commit_run_primary_write", obsPrimaryWrite)
 
 			obsPrimary, bPrimary := recordShardCommitRunPrimaryLifecycleTrace(t, 14101)
 			requireShardConform(t, everystateBin, "ShardCommit", nil, bPrimary, nil, "commit_run_primary_lifecycle", obsPrimary)
@@ -8841,6 +8843,115 @@ func recordShardCommitRunFollowerTrace(t *testing.T, seed uint64) ([]shardTraceO
 		}
 	}
 	require.GreaterOrEqual(t, len(obs), 8)
+	return obs, bundled
+}
+
+// recordShardCommitRunPrimaryWriteTrace drives real primary CreateRecord +
+// AppendItem (SaveStep) writes through runOverlay (VisibilityCommitOverlay,
+// strictly preserving A <= C <= D <= S), quorum commit, apply, persist commit,
+// fence, unfence, term barrier, and stuck-fence escalation.
+func recordShardCommitRunPrimaryWriteTrace(t *testing.T, seed uint64) ([]shardTraceObs, shardBundledSteps) {
+	t.Helper()
+	ctx := context.Background()
+	const shardID uint32 = 1
+	clk := sim.NewSimClock(time.Unix(1_770_120_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	coldFS := sim.NewSimFS(sim.NewRand(seed + 1))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	eng := newRunConformEngine(t, clk, shardID, coord, coldFS, false)
+	defer func() { _ = eng.Close() }()
+	eng.SetTerm(1)
+
+	getRecs, detach := attachRunRuntimeCollector(eng, coldFS)
+	defer detach()
+
+	obs := []shardTraceObs{{State: runCommitStateFromRT(eng.Runtime(), "primary")}}
+	bundled := shardBundledSteps{}
+
+	eng.SetReplicationHook(runRecordHookFunc(func(_ context.Context, rec wal.Record) error {
+		eng.Runtime().PauseAndDrainApply()
+		eng.SetCommittedLSN(rec.LSN)
+		eng.Runtime().ResumeApply()
+		return nil
+	}))
+
+	id := runConformID(seed*10 + 1)
+	_, err = eng.CreateRecord(ctx, record.CreateRecordReq{
+		ID:     id,
+		Meta:   record.RecordMeta{ID: id, Body: []byte(`{"v":1}`)},
+		Events: [][]byte{[]byte(`{"e":1}`)},
+	})
+	require.NoError(t, err)
+	_, _, err = eng.Runtime().StepApplyUpTo(ctx, 1)
+	require.NoError(t, err)
+	require.NoError(t, eng.Runtime().PersistCommit(1))
+
+	_, err = eng.AppendItem(ctx, record.AppendItemReq{
+		ID:     id,
+		ItemID: "step-1",
+		Data:   []byte(`{"ok":true}`),
+	})
+	require.NoError(t, err)
+	_, _, err = eng.Runtime().StepApplyUpTo(ctx, 2)
+	require.NoError(t, err)
+
+	require.NoError(t, eng.Runtime().PersistCommit(2))
+
+	_, _, _, err = eng.Fence()
+	require.NoError(t, err)
+	eng.Unfence(2)
+	_, err = eng.AppendTermBarrier(3)
+	require.NoError(t, err)
+	_, _, _, err = eng.Fence()
+	require.NoError(t, err)
+	escalated, err := eng.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated)
+
+	detach()
+	recs := getRecs()
+	require.NotEmpty(t, recs)
+
+	for _, r := range recs {
+		action := r.ev.Action
+		var hidden []string
+		switch action {
+		case "PrimaryFinishStage":
+			hidden = []string{"PrimaryStartStage"}
+		case "PrimaryLocalFsync":
+			st := runCommitStateFromRec(r, "primary")
+			st["peerDurable"] = r.ev.Watermarks.D - 1
+			obs = append(obs, shardTraceObs{Action: action, State: st})
+			continue
+		case "PrimaryPublishStoreCommit":
+			hidden = []string{"PrimaryPeerDurableAck", "PrimaryDecideQuorumCommit"}
+		case "PrimaryAckWrite":
+			hidden = []string{"PrimaryWakeCommitWaiters"}
+		case "ApplyCompleteHead":
+			action = "EnvApply"
+		case "PersistCommit", "UnfencePrimary":
+		case "CompleteFence":
+			hidden = []string{"StartFence"}
+		case "AppendTermBarrier":
+			hidden = []string{"FlushForBarrier"}
+		case "ReleaseFloorForgetShard":
+			action = "EnvReleaseWALFloor"
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup",
+			"KeepCopyPrivateWAL", "KeepWriteKeptMeta":
+			continue
+		default:
+			t.Fatalf("unexpected TraceSink action in Run primary write ShardCommit trace: %q", action)
+		}
+		obs = append(obs, shardTraceObs{Action: action, State: runCommitStateFromRec(r, "primary")})
+		if len(hidden) > 0 {
+			bundled[len(obs)] = hidden
+		}
+	}
+	require.GreaterOrEqual(t, len(obs), 10)
 	return obs, bundled
 }
 

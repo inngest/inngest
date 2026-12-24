@@ -281,8 +281,6 @@ func requireFault(t *testing.T, h ShardHarness, path FaultPath, class FaultClass
 	require.Positive(t, fault.Hits(), "%s/%s/%s fault did not fire", h.FactoryName(), path, class)
 	want := faultErrorForClass(h.EngineKind(), class)
 	switch {
-	case class == FaultTransient && path == PathApply && h.EngineKind() == EngineRun:
-		want = engine.ErrIndexFull
 	case class == FaultFatalStorage && h.EngineKind() == EngineRun && (path == PathCheckpoint || path == PathReclaim):
 		want = runcold.ErrColdHalted
 	case class == FaultFatalStorage:
@@ -916,9 +914,10 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 					require.False(t, ok)
 				}
 			}
-			// On Run, verify record 1 is applied and readable, MidBatchAppliedLSNs()
-			// recorded ONLY record 1, and unapplied records 2..3 are NOT visible
-			// during the active transient fault.
+			// On Run (VisibilityCommitOverlay), verify record 1 is applied,
+			// MidBatchAppliedLSNs() recorded ONLY record 1, and committed records
+			// 2..3 are already readable from the committed overlay while Apply is
+			// stalled on transient ErrIndexFull.
 			if factory.Kind == EngineRun {
 				got1, ok1, rErr := h.Read(ctx, spec.Effects[0].Key)
 				require.NoError(t, rErr)
@@ -927,10 +926,11 @@ func TestMidBatchPartialApplyRetainsStaged(t *testing.T) {
 				require.Equal(t, []uint64{spec.Records[0].LSN}, h.MidBatchAppliedLSNs(),
 					"Run engine must have applied only record 1 before fault clears")
 				for _, eff := range spec.Effects[1:] {
-					_, ok, rErr := h.Read(ctx, eff.Key)
-					require.ErrorIs(t, rErr, engine.ErrIndexFull,
-						"run primary read of staged unapplied record %q during transient fault must surface transient error", eff.Key)
-					require.False(t, ok)
+					got, ok, rErr := h.Read(ctx, eff.Key)
+					require.NoError(t, rErr,
+						"run committed overlay read of %q during transient apply fault must succeed", eff.Key)
+					require.True(t, ok)
+					require.Equal(t, eff.Val, got)
 				}
 			}
 

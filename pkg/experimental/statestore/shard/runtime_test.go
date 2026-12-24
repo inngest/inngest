@@ -6156,3 +6156,108 @@ func TestRuntimeTermUpdateWakesApplyWaiterAcrossPaths(t *testing.T) {
 		}
 	})
 }
+
+// TestWALDelayDropTransientFlushFailureRetry verifies that a Flush failure
+// during SetWALDelay(0) keeps walDelayDropping latched while C > D (preserving
+// CheckLSNOrder) and that a subsequent SetWALDelay(0) retry clears
+// walDelayDropping once Flush catches DurableLSN up to CommittedLSN.
+func TestWALDelayDropTransientFlushFailureRetry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FailedFlushKeepsWalDelayDroppingLatched", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_504_000, 0))
+		fs := sim.NewSimFS(sim.NewRand(4625))
+		w, err := wal.Open(fs,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithWALDelay(time.Hour),
+		)
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+
+		eng := newMapEngine(mapEngineConfig{
+			FS:   sim.NewSimFS(sim.NewRand(4626)),
+			Mode: VisibilityCommitOverlay,
+		})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:                       4625,
+			RecordType:                    wal.RecRunOp,
+			VisibilityMode:                VisibilityCommitOverlay,
+			AllowPrimaryApplyBeforeCommit: false,
+			LocalCommitPolicy:             LocalCommitDeferred,
+			Engine:                        eng,
+			WAL:                           w,
+			Clock:                         clk,
+			Term:                          1,
+			CommitTracking:                false,
+			ApplyMode:                     ApplyModeManual,
+		})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+
+		require.True(t, rt.isBufferedPrimaryWAL())
+		st, err := rt.Stage(encodeMapOps(mapOp{Key: "k1", Val: "v1"}))
+		require.NoError(t, err)
+		rt.AdvanceCommit(st.ID.LSN)
+		require.Greater(t, rt.CommittedLSN(), rt.DurableLSN(), "expected C > D before flush")
+
+		fs.InjectSyncError(errors.New("simulated EIO"), 1)
+		rt.SetWALDelay(0)
+		require.Equal(t, time.Duration(0), w.WALDelay())
+		require.True(t, rt.walDelayDropping.Load(), "walDelayDropping must stay latched while C > D")
+		require.True(t, rt.isBufferedPrimaryWAL(), "isBufferedPrimaryWAL must remain true while C > D")
+		rt.assertLSNOrder()
+	})
+
+	t.Run("RetrySetWALDelayZeroClearsWalDelayDropping", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_504_100, 0))
+		fs := sim.NewSimFS(sim.NewRand(4627))
+		w, err := wal.Open(fs,
+			wal.WithClock(clk),
+			wal.WithPerShardLSN(true),
+			wal.WithWALDelay(time.Hour),
+		)
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+
+		eng := newMapEngine(mapEngineConfig{
+			FS:   sim.NewSimFS(sim.NewRand(4628)),
+			Mode: VisibilityCommitOverlay,
+		})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:                       4627,
+			RecordType:                    wal.RecRunOp,
+			VisibilityMode:                VisibilityCommitOverlay,
+			AllowPrimaryApplyBeforeCommit: false,
+			LocalCommitPolicy:             LocalCommitDeferred,
+			Engine:                        eng,
+			WAL:                           w,
+			Clock:                         clk,
+			Term:                          1,
+			CommitTracking:                false,
+			ApplyMode:                     ApplyModeManual,
+		})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+
+		st, err := rt.Stage(encodeMapOps(mapOp{Key: "k1", Val: "v1"}))
+		require.NoError(t, err)
+		rt.AdvanceCommit(st.ID.LSN)
+		require.Greater(t, rt.CommittedLSN(), rt.DurableLSN())
+
+		// Simulate exact state left after a transient Flush error during
+		// SetWALDelay(0): WALDelay is already 0, C > D, and walDelayDropping == true.
+		rt.walDelayDropping.Store(true)
+		w.SetWALDelay(0)
+		require.True(t, rt.isBufferedPrimaryWAL())
+		rt.assertLSNOrder()
+
+		// Retrying SetWALDelay(0) must still recognize walDelayDropping, flush
+		// buffered records to catch D up to C, and clear walDelayDropping.
+		rt.SetWALDelay(0)
+		require.GreaterOrEqual(t, rt.DurableLSN(), rt.CommittedLSN())
+		require.False(t, rt.walDelayDropping.Load(), "retry SetWALDelay(0) must clear walDelayDropping once D >= C")
+		require.False(t, rt.isBufferedPrimaryWAL())
+		rt.assertLSNOrder()
+	})
+}

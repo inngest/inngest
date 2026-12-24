@@ -35,10 +35,10 @@ func stagedTailForApplyWaitTest(t *testing.T, seed uint64) (*markerTestEngine, u
 	return m, id, tailLSN
 }
 
-// a read that waits for a committed staged tail during an apply pause does not
-// spin.  each pass of the wait copies the staged entries, so the number of
-// heap allocations counts the passes.
-func TestStagedTailWaitDoesNotSpinDuringApplyPause(t *testing.T) {
+// Under VisibilityCommitOverlay, a read of a committed record in the overlay
+// serves immediately without blocking or spinning even while background apply
+// is paused.
+func TestOverlayReadServesImmediatelyDuringApplyPause(t *testing.T) {
 	ctx := context.Background()
 	m, id, tailLSN := stagedTailForApplyWaitTest(t, 9160)
 	m.eng.Runtime().PauseAndDrainApply()
@@ -47,32 +47,37 @@ func TestStagedTailWaitDoesNotSpinDuringApplyPause(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	_, _, err := engLoadMeta(readCtx, m.eng, id)
+	md, _, err := engLoadMeta(readCtx, m.eng, id)
 	cancel()
 	runtime.ReadMemStats(&after)
-	m.eng.Runtime().ResumeApply()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, err)
+	require.Equal(t, int64(77), md.AuxVersion)
 	mallocs := after.Mallocs - before.Mallocs
-	t.Logf("heap allocations during a 100ms apply pause: %d", mallocs)
-	require.Less(t, mallocs, uint64(5_000), "the staged tail wait spins during an apply pause")
+	t.Logf("heap allocations for committed overlay read during apply pause: %d", mallocs)
+	require.Less(t, mallocs, uint64(5_000), "overlay read must not spin during an apply pause")
 
-	md, _, err := engLoadMeta(ctx, m.eng, id)
+	m.eng.Runtime().ResumeApply()
+	require.NoError(t, m.eng.FlushPendingReplicatedContext(ctx))
+
+	md, _, err = engLoadMeta(ctx, m.eng, id)
 	require.NoError(t, err)
 	require.Equal(t, int64(77), md.AuxVersion)
 }
 
-// a staged tail wait that started before a truncate or reset of the shard
-// returns ErrFenced.  the LSN it waits for can name a record that only a later
-// write commits.
-func TestStagedTailWaitFailsAfterReset(t *testing.T) {
+// An overlay commit wait that observes a stale ResetGen (as after a truncate
+// or reset between sampling ResetGen and entering the wait) returns ErrFenced.
+func TestOverlayCommitWaitFailsAfterReset(t *testing.T) {
 	ctx := context.Background()
-	m, _, tailLSN := stagedTailForApplyWaitTest(t, 9170)
-	// the wait gets a ResetGen that is not the current one, as after a reset
-	// between the read of ResetGen and the wait.
-	stale := m.eng.Runtime().ResetGen() + 1
+	m, id, tailLSN := stagedTailForApplyWaitTest(t, 9170)
+	stale := m.eng.overlayResetGen() + 1
+	hint := uint32(m.eng.index.SprigFor(id))
+	m.eng.lifecycleMu.RLock(hint)
+	defer m.eng.lifecycleMu.RUnlock(hint)
+	sp, _, ok := m.eng.index.tryLockSprig(id)
+	require.True(t, ok)
 	waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
-	err := m.eng.waitStagedTailLSNApplied(waitCtx, tailLSN, stale)
+	err := m.eng.waitOverlayCommittedSinceReset(waitCtx, hint, sp, tailLSN, stale)
 	require.ErrorIs(t, err, ErrFenced)
 }
 
@@ -147,13 +152,12 @@ func TestFlushPendingReplicatedWaitsForApplyPause(t *testing.T) {
 	require.Equal(t, recs[0].LSN, foll.AppliedLSN())
 }
 
-// TestWaitStagedTailAppliedDoesNotHangOnConcurrentTruncate proves that
-// waitStagedTailApplied captures resetGen before reading PendingEntries and
-// passes it into waitSlotLSNCommitted so a concurrent truncate deleting the
-// staged target LSN returns ErrFenced promptly instead of hanging forever.
-func TestWaitStagedTailAppliedDoesNotHangOnConcurrentTruncate(t *testing.T) {
+// TestOverlayCommitWaitDoesNotHangOnConcurrentTruncate proves that a writer
+// waiting for an uncommitted overlay conflict returns ErrFenced promptly when
+// a concurrent truncate removes the uncommitted suffix instead of hanging.
+func TestOverlayCommitWaitDoesNotHangOnConcurrentTruncate(t *testing.T) {
 	ctx := context.Background()
-	m, _, tailLSN := stagedTailForApplyWaitTest(t, 9180)
+	m, id, tailLSN := stagedTailForApplyWaitTest(t, 9180)
 	createLSN := m.eng.CommittedLSN()
 	require.Less(t, createLSN, tailLSN)
 
@@ -169,30 +173,22 @@ func TestWaitStagedTailAppliedDoesNotHangOnConcurrentTruncate(t *testing.T) {
 	}))
 	require.NotZero(t, anchorHash)
 
-	var truncErr error
-	var truncated bool
-	hook := func() {
-		if truncated {
-			return
-		}
-		truncated = true
-		_, _, _, truncErr = m.eng.Fence()
-		if truncErr == nil {
-			truncErr = m.eng.TruncateUnappliedSuffix(createLSN, anchorTerm, anchorHash)
-		}
-		if truncErr == nil {
-			m.eng.Unfence(2)
-		}
-	}
-	m.eng.beforeWaitStagedTailCommitForTest.Store(&hook)
-	defer m.eng.beforeWaitStagedTailCommitForTest.Store(nil)
+	errCh := make(chan error, 1)
+	go func() {
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		// MigrateRecord waits on any uncommitted op (tailLSN) on id.
+		errCh <- m.eng.migrateInternal(waitCtx, makeFenceTestCreateState(id, "after-trunc"), migrateIdem{})
+	}()
 
-	waitCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	err := m.eng.waitStagedTailApplied(waitCtx)
+	time.Sleep(10 * time.Millisecond)
+	_, _, _, truncErr := m.eng.Fence()
 	require.NoError(t, truncErr)
-	require.True(t, truncated)
-	require.ErrorIs(t, err, ErrFenced, "waitStagedTailApplied must return ErrFenced on concurrent truncate instead of hanging until deadline")
+	require.NoError(t, m.eng.TruncateUnappliedSuffix(createLSN, anchorTerm, anchorHash))
+	m.eng.Unfence(2)
+
+	err := <-errCh
+	require.ErrorIs(t, err, ErrFenced, "overlay commit wait must return ErrFenced on concurrent truncate instead of hanging until deadline")
 }
 
 // TestFlushPendingReplicatedDoesNotSleepWhenApplierAlreadyApplied verifies the

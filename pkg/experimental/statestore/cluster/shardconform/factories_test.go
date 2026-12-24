@@ -1,6 +1,7 @@
 package shardconform_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -69,7 +70,7 @@ func faultErrorForClass(kind EngineKind, class FaultClass) error {
 		case EngineIdem:
 			return cluster.ErrIdemOverlayFull
 		default:
-			return engine.ErrOutOfMemory
+			return engine.ErrOverlayFull
 		}
 	case FaultCallerValidation:
 		switch kind {
@@ -312,6 +313,7 @@ func (h *runHarness) open() error {
 		engine.WithArenaBytes(4<<20),
 		engine.WithNumSprigs(1),
 		engine.WithMaxRuns(32),
+		engine.WithOverlayMaxBytes(8<<10),
 		engine.WithTombstoneTTL(time.Second),
 		engine.WithColdStore(h.coldFS, runcold.WithSyncIO(true)),
 		engine.WithSharedWAL(coord),
@@ -430,7 +432,7 @@ func (h *runHarness) PutWithOutcome(ctx context.Context, key, val string) (PutOu
 		},
 	})
 	if err != nil {
-		if h.transientActive.Load() && errors.Is(err, engine.ErrIndexFull) {
+		if h.transientActive.Load() && (errors.Is(err, engine.ErrIndexFull) || errors.Is(err, engine.ErrOverlayFull)) {
 			h.transientHits.Add(1)
 		}
 		return PutOutcome{}, err
@@ -636,34 +638,38 @@ func (h *runHarness) InjectFault(path FaultPath, class FaultClass, count int) (F
 				Hits:  func() int { return h.walFS.writeFault.Hits() },
 			}, true
 		case FaultTransient:
-			// Exhaust the single RunIndex sprig with temporary filler runs so
-			// CreateRecord genuinely returns ErrIndexFull without halting WAL.
+			// Hold the apply loop paused and fill runOverlay to its byte cap
+			// so subsequent primary writes genuinely return ErrOverlayFull
+			// without halting the WAL.
+			h.eng.Runtime().PauseAndDrainApply()
+			ctx := context.Background()
+			fillOverlay := func(prefix string, body []byte) {
+				for i := 0; i < 64; i++ {
+					fk := fmt.Sprintf("run-transient-%s-%d", prefix, i)
+					id := deterministicULID("run-fill", fk)
+					_, cErr := h.eng.CreateRecord(ctx, record.CreateRecordReq{
+						ID: id,
+						Meta: record.RecordMeta{
+							ID:           id,
+							Body:         body,
+							AuxVersion:   1,
+							StartedAtSet: true,
+							StartedAtMS:  h.opts.Clock.NowMS(),
+						},
+						Events: [][]byte{[]byte(`{}`)},
+						Keys: record.RecordKeys{
+							LocalKeys: []record.Key128{h.runKey128(fk)},
+						},
+					})
+					if cErr != nil {
+						break
+					}
+				}
+			}
+			fillOverlay("big", bytes.Repeat([]byte("f"), 512))
+			fillOverlay("small", []byte("f"))
 			h.transientHits.Store(0)
 			h.transientActive.Store(true)
-			var fillerIDs []ulid.ULID
-			ctx := context.Background()
-			for i := 0; i < 64; i++ {
-				fk := fmt.Sprintf("run-transient-fill-%d", i)
-				id := deterministicULID("run-fill", fk)
-				_, cErr := h.eng.CreateRecord(ctx, record.CreateRecordReq{
-					ID: id,
-					Meta: record.RecordMeta{
-						ID:           id,
-						Body:         []byte("f"),
-						AuxVersion:   1,
-						StartedAtSet: true,
-						StartedAtMS:  h.opts.Clock.NowMS(),
-					},
-					Events: [][]byte{[]byte(`{}`)},
-					Keys: record.RecordKeys{
-						LocalKeys: []record.Key128{h.runKey128(fk)},
-					},
-				})
-				if cErr != nil {
-					break
-				}
-				fillerIDs = append(fillerIDs, id)
-			}
 			var once sync.Once
 			clearFn := func() {
 				once.Do(func() {
@@ -674,13 +680,9 @@ func (h *runHarness) InjectFault(path FaultPath, class FaultClass, count int) (F
 					if h.closed || h.eng == nil {
 						return
 					}
-					for _, id := range fillerIDs {
-						_ = h.eng.DeleteRecord(context.Background(), record.DeleteRecordReq{ID: id})
-					}
-					if len(fillerIDs) > 0 {
-						// Advance clock past TombstoneTTL so deleted filler slots are immediately recyclable.
-						h.opts.Clock.Advance(2 * time.Second)
-					}
+					h.eng.Runtime().ResumeApply()
+					_, dur, _, _ := h.eng.WALState()
+					_ = h.AdvanceAndApply(context.Background(), dur)
 				})
 			}
 			h.mu.Lock()
@@ -757,9 +759,6 @@ func (h *runHarness) SupportsMidBatchApplyFault() bool { return true }
 
 func (h *runHarness) InjectMidBatchApplyFault(class FaultClass, failAfterRecords int, count int) FaultHandle {
 	err := faultErrorForClass(EngineRun, class)
-	if class == FaultTransient {
-		err = engine.ErrIndexFull
-	}
 	h.midMu.Lock()
 	h.midErr = err
 	h.midFailAfter = failAfterRecords

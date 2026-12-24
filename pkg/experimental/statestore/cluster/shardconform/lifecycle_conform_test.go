@@ -19,14 +19,7 @@ import (
 // lifecycleExpectedFailures lists named pre-commit architectural exceptions in the
 // lifecycle conformance suite. Every entry MUST fail with its exact typed
 // violationCode; any unexpected pass fails the suite loudly.
-var lifecycleExpectedFailures = map[string]ExpectedFailure{
-	"lifecycle/run/primary-lsn-order-before-commit": {
-		Scope:             "run primary",
-		ExpectedCode:      ViolPrimaryApplyBeforeCommit,
-		ExpectedSubstring: "A(",
-		Reason:            "the run primary mutates off-heap hot slabs before commit (A <= S on primary; followers strictly enforce A <= C via ListStaging)",
-	},
-}
+var lifecycleExpectedFailures = map[string]ExpectedFailure{}
 
 // isAmbiguousWriteErr reports whether err is a genuine post-stage ambiguous
 // reply (ErrMutationOutcomeUnknown, ErrFenced, or context cancellation/timeout).

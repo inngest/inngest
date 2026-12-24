@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -25,7 +26,8 @@ const (
 	// aligned-I/O filesystems (e.g. SimFS with SetRequireAlignedIO(4096)).
 	runCkptFileSize = 4096
 
-	runCkptVersion   = 1
+	runCkptVersionV1 = 1
+	runCkptVersion   = 2
 	runCkptHeaderLen = 18
 )
 
@@ -34,10 +36,11 @@ var runCkptMagic = [4]byte{'R', 'C', 'K', 'P'}
 // errRunCkptMissing reports that the cold directory has no run.ckpt file.
 var errRunCkptMissing = errors.New("engine: run checkpoint file is missing")
 
-// runCheckpoint records the engine-local covered LSN persisted in coldFS.
+// runCheckpoint records the engine-local covered LSN and PartitionSeq persisted in coldFS.
 type runCheckpoint struct {
 	ShardID    uint32
 	CoveredLSN uint64
+	CoveredSeq partition.PartitionSeq
 }
 
 func runCkptChecksum(buf []byte) uint32 {
@@ -51,6 +54,7 @@ func encodeRunCheckpoint(c runCheckpoint) []byte {
 	binary.LittleEndian.PutUint16(buf[4:6], runCkptVersion)
 	binary.LittleEndian.PutUint32(buf[6:10], c.ShardID)
 	binary.LittleEndian.PutUint64(buf[10:18], c.CoveredLSN)
+	binary.LittleEndian.PutUint64(buf[22:30], uint64(c.CoveredSeq))
 	binary.LittleEndian.PutUint32(buf[18:22], runCkptChecksum(buf))
 	return buf
 }
@@ -62,15 +66,21 @@ func decodeRunCheckpoint(buf []byte) (runCheckpoint, error) {
 	if [4]byte(buf[0:4]) != runCkptMagic {
 		return runCheckpoint{}, fmt.Errorf("%w: run checkpoint file has a bad magic", cold.ErrCorruptData)
 	}
-	if v := binary.LittleEndian.Uint16(buf[4:6]); v != runCkptVersion {
+	v := binary.LittleEndian.Uint16(buf[4:6])
+	if v != runCkptVersionV1 && v != runCkptVersion {
 		return runCheckpoint{}, fmt.Errorf("%w: run checkpoint file version %d", cold.ErrCorruptData, v)
 	}
 	if got, want := runCkptChecksum(buf), binary.LittleEndian.Uint32(buf[18:22]); got != want {
 		return runCheckpoint{}, fmt.Errorf("%w: run checkpoint file checksum 0x%08x != 0x%08x", cold.ErrCorruptData, got, want)
 	}
+	var coveredSeq partition.PartitionSeq
+	if v >= runCkptVersion {
+		coveredSeq = partition.PartitionSeq(binary.LittleEndian.Uint64(buf[22:30]))
+	}
 	return runCheckpoint{
 		ShardID:    binary.LittleEndian.Uint32(buf[6:10]),
 		CoveredLSN: binary.LittleEndian.Uint64(buf[10:18]),
+		CoveredSeq: coveredSeq,
 	}, nil
 }
 

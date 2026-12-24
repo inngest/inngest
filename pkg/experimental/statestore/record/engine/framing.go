@@ -24,9 +24,10 @@ const (
 	hotHdrOffColdLoc           = 184
 	hotHdrOffFirstUnflushedLSN = 192
 	hotHdrOffLastMutLSN        = 200
-	hotHdrOffInFlightLSN       = 208
+	hotHdrOffLastMutSeq        = 208
 	hotHdrOffLastTouchSec      = 216
 	hotHdrOffColdBlockVer      = 220
+	hotHdrOffQueueRoutingKey   = 224
 
 	// inlineMaxSteps caps how many framed steps may reside inline inside a
 	// run's 4 KB HeadChunk before promoting to external StepHead/StepDir/Stack
@@ -45,6 +46,7 @@ const (
 	hdrFlagColdDelta         uint16 = 1 << 2
 	hdrFlagColdHasStepInputs uint16 = 1 << 3
 	hdrFlagHasLiveIdem       uint16 = 1 << 4
+	hdrFlagHasQueueRoute     uint16 = 1 << 5
 
 	// Common 16-byte header for linked slab chunks:
 	//   [nextHandle:8][usedBytes:4][meta:4]
@@ -138,9 +140,10 @@ type hotRunHeader struct {
 	ColdLoc           uint64
 	FirstUnflushedLSN uint64
 	LastMutLSN        uint64
-	InFlightLSN       uint64
+	LastMutSeq        uint64
 	LastTouchSec      uint32
 	ColdBlockVer      uint32
+	QueueRoutingKey   [16]byte
 }
 
 func (h *hotRunHeader) inlineStepsStart() int {
@@ -199,10 +202,11 @@ func (h *hotRunHeader) encode(dst []byte) {
 	le.PutUint64(dst[184:192], h.ColdLoc)
 	le.PutUint64(dst[192:200], h.FirstUnflushedLSN)
 	le.PutUint64(dst[200:208], h.LastMutLSN)
-	le.PutUint64(dst[208:216], h.InFlightLSN)
+	le.PutUint64(dst[208:216], h.LastMutSeq)
 	le.PutUint32(dst[216:220], h.LastTouchSec)
 	le.PutUint32(dst[220:224], h.ColdBlockVer)
-	clear(dst[224:256])
+	copy(dst[224:240], h.QueueRoutingKey[:])
+	clear(dst[240:256])
 }
 
 func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
@@ -250,9 +254,10 @@ func decodeHotRunHeader(src []byte) (hotRunHeader, error) {
 	h.ColdLoc = le.Uint64(src[184:192])
 	h.FirstUnflushedLSN = le.Uint64(src[192:200])
 	h.LastMutLSN = le.Uint64(src[200:208])
-	h.InFlightLSN = le.Uint64(src[208:216])
+	h.LastMutSeq = le.Uint64(src[208:216])
 	h.LastTouchSec = le.Uint32(src[216:220])
 	h.ColdBlockVer = le.Uint32(src[220:224])
+	copy(h.QueueRoutingKey[:], src[224:240])
 
 	if h.StepDirHandle != InvalidHandle {
 		sz := h.StepDirHandle.Size()
@@ -327,18 +332,26 @@ func setHotHeadLastMutLSN(headChunk []byte, lsn uint64) {
 	binary.LittleEndian.PutUint64(headChunk[hotHdrOffLastMutLSN:hotHdrOffLastMutLSN+8], lsn)
 }
 
-func hotHeadInFlightLSN(headChunk []byte) uint64 {
+func hotHeadLastMutSeq(headChunk []byte) uint64 {
 	if len(headChunk) < hotRunHeaderSize {
 		return 0
 	}
-	return binary.LittleEndian.Uint64(headChunk[hotHdrOffInFlightLSN : hotHdrOffInFlightLSN+8])
+	return binary.LittleEndian.Uint64(headChunk[hotHdrOffLastMutSeq : hotHdrOffLastMutSeq+8])
 }
 
-func setHotHeadInFlightLSN(headChunk []byte, lsn uint64) {
+func setHotHeadLastMutSeq(headChunk []byte, seq uint64) {
 	if len(headChunk) < hotRunHeaderSize {
 		return
 	}
-	binary.LittleEndian.PutUint64(headChunk[hotHdrOffInFlightLSN:hotHdrOffInFlightLSN+8], lsn)
+	binary.LittleEndian.PutUint64(headChunk[hotHdrOffLastMutSeq:hotHdrOffLastMutSeq+8], seq)
+}
+
+func hotHeadQueueRoutingKey(headChunk []byte) [16]byte {
+	var key [16]byte
+	if len(headChunk) >= hotRunHeaderSize {
+		copy(key[:], headChunk[hotHdrOffQueueRoutingKey:hotHdrOffQueueRoutingKey+16])
+	}
+	return key
 }
 
 func hotHeadLastTouchSec(headChunk []byte) uint32 {

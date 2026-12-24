@@ -398,6 +398,7 @@ type Runtime struct {
 	hasHealthErr         atomic.Bool
 	hasHook              atomic.Bool
 	hookDetaching        atomic.Bool
+	walDelayDropping     atomic.Bool
 	hasTraceSink         atomic.Bool
 	hasTail              atomic.Bool
 	rebuildingFlag       atomic.Bool
@@ -727,9 +728,34 @@ func (r *Runtime) SetWALDelay(d time.Duration) {
 	if r.closed.Load() || r.closing.Load() || r.wal == nil {
 		return
 	}
-	r.wal.SetWALDelay(d)
-	if d == 0 {
-		_ = r.wal.Flush()
+	if d > 0 {
+		r.wal.SetWALDelay(d)
+		r.walDelayDropping.Store(false)
+		return
+	}
+	// Dropping WALDelay to 0 transitions out of buffered primary WAL mode.
+	// Keep isBufferedPrimaryWAL() true (via walDelayDropping) while blocking
+	// new buffered AdvanceCommit calls until WAL Flush catches DurableLSN up
+	// to CommittedLSN, so CheckLSNOrder never sees C > D with
+	// BufferedPrimaryWAL=false.
+	wasBuffered := r.wal.WALDelay() > 0 || r.walDelayDropping.Load()
+	if wasBuffered {
+		r.walDelayDropping.Store(true)
+	}
+	r.wal.SetWALDelay(0)
+	for range 2 {
+		if err := r.wal.Flush(); err != nil {
+			if Classify(err) == ClassFatalStorage {
+				r.latchHealthErr(err)
+			}
+			break
+		}
+		if r.committedLSN.Load() <= r.DurableLSN() {
+			break
+		}
+	}
+	if wasBuffered && (r.closed.Load() || r.committedLSN.Load() <= r.DurableLSN()) {
+		r.walDelayDropping.Store(false)
 	}
 }
 
@@ -1021,13 +1047,13 @@ func (r *Runtime) CommitTracking() bool {
 // isBufferedPrimaryWAL reports when follower syncs (or standalone pre-commit
 // group-commit buffering) can advance primary commit ahead of local WAL fsync.
 func (r *Runtime) isBufferedPrimaryWAL() bool {
-	if r.replicaOnly.Load() || r.wal == nil || r.wal.WALDelay() <= 0 {
+	if r.replicaOnly.Load() || r.wal == nil || (r.wal.WALDelay() <= 0 && !r.walDelayDropping.Load()) {
 		return false
 	}
 	if r.walCoord != nil {
 		return r.hasHook.Load() && !r.walCoord.IsAutoSync(r.shardID)
 	}
-	return r.allowPrimaryApplyBeforeCommit && !r.commitTracking.Load()
+	return (!r.autoPersist || r.allowPrimaryApplyBeforeCommit) && !r.commitTracking.Load()
 }
 
 // Watermarks reads the shard's progress without stopping writes.  the values
@@ -1086,6 +1112,12 @@ func (r *Runtime) visibleLSN() uint64 {
 		return r.committedLSN.Load()
 	}
 	return r.appliedLSN.Load()
+}
+
+// Rebuilding reports whether RebuildFromWAL / RebuildFromWALAll is currently
+// active on this runtime.
+func (r *Runtime) Rebuilding() bool {
+	return r.rebuildingFlag.Load()
 }
 
 // clientWritesBlocked checks the fence, follower, and rebuild flags.
@@ -1162,7 +1194,7 @@ func (r *Runtime) recordDurableCommitInWAL() {
 	if r.wal == nil || r.closed.Load() || r.installing.Load() || r.wipedForInstall.Load() || r.resetting.Load() {
 		return
 	}
-	if r.allowPrimaryApplyBeforeCommit && !r.commitTracking.Load() {
+	if (!r.autoPersist || r.allowPrimaryApplyBeforeCommit) && !r.commitTracking.Load() {
 		return
 	}
 	if target := min(r.committedLSN.Load(), r.DurableLSN()); target > 0 {

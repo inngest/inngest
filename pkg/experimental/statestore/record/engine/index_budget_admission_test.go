@@ -1127,7 +1127,23 @@ func admissionNeedsGrowth(e *Engine, runID ulid.ULID) (needsGrowth, full bool) {
 		return false, false
 	}
 	defer sp.mu.RUnlock()
-	if int64(sp.slotCap.Load()) > int64(sp.liveCount.Load())+int64(sp.tombCount.Load()) {
+	pendingCreates := int64(0)
+	for ovID, ovChain := range sp.overlay {
+		if ovChain == nil || ovChain.structCount == 0 {
+			continue
+		}
+		biOv := sp.bucketForID(ovID)
+		if _, _, inIdx := sp.findLocked(biOv, ovID); inIdx {
+			continue
+		}
+		for r := ovChain.head; r != nil; r = r.runNext {
+			if r.subOp == runWALOpCreate || r.subOp == runWALOpMigrateRun {
+				pendingCreates++
+				break
+			}
+		}
+	}
+	if int64(sp.slotCap.Load()) > int64(sp.liveCount.Load())+int64(sp.tombCount.Load())+pendingCreates {
 		return false, false
 	}
 	nowSec := uint32(max(e.clock.NowMS()/1000, 0))

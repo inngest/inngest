@@ -270,4 +270,95 @@ func TestGoldenEngineWALCodecs(t *testing.T) {
 			t.Fatalf("encodeWALMigrateRun drift:\ngot:  %x\nwant: %x", encoded, frozen)
 		}
 	})
+
+	t.Run("RecCreateRun_QueueRoutingKey", func(t *testing.T) {
+		var routeKey [16]byte
+		for i := range routeKey {
+			routeKey[i] = 0xa0 + byte(i)
+		}
+		metaAux, err := encodeMetaAux([]byte(`{"fn":"create-route"}`), metaAuxKeys{})
+		if err != nil {
+			t.Fatalf("encodeMetaAux: %v", err)
+		}
+		encEvents, err := encodeEvents(nil)
+		if err != nil {
+			t.Fatalf("encodeEvents: %v", err)
+		}
+		hdr := &hotRunHeader{
+			Flags:           hdrFlagHasQueueRoute,
+			UserFlags:       0x01,
+			AuxVersion:      1,
+			MetadataSize:    32,
+			QueueRoutingKey: routeKey,
+		}
+		encoded, err := encodeWALCreateRun(1_700_000_004_000, runID, hdr, metaAux, encEvents, nil, nil, 1)
+		if err != nil {
+			t.Fatalf("encodeWALCreateRun: %v", err)
+		}
+		if err := validateRunWALPayloadFast(encoded); err != nil {
+			t.Fatalf("validateRunWALPayloadFast: %v", err)
+		}
+		got, err := decodeWALCreateRun(encoded)
+		if err != nil {
+			t.Fatalf("decodeWALCreateRun: %v", err)
+		}
+		if got.Req.Meta.QueueRoutingKey != routeKey {
+			t.Fatalf("QueueRoutingKey mismatch: got %x want %x", got.Req.Meta.QueueRoutingKey, routeKey)
+		}
+		// Truncated trailing QueueRoutingKey must return ErrCorruptFrame.
+		truncated := encoded[:len(encoded)-1]
+		if _, err := decodeWALCreateRun(truncated); err == nil {
+			t.Fatalf("expected error decoding truncated QueueRoutingKey")
+		}
+		if err := validateRunWALPayloadFast(truncated); err == nil {
+			t.Fatalf("expected validateRunWALPayloadFast error on truncated QueueRoutingKey")
+		}
+	})
+
+	t.Run("RecMigrateRun_QueueRoutingKey", func(t *testing.T) {
+		var routeKey [16]byte
+		for i := range routeKey {
+			routeKey[i] = 0xb0 + byte(i)
+		}
+		req := record.CreateRecordReq{
+			ID: runID,
+			Meta: record.RecordMeta{
+				ID:              runID,
+				Body:            []byte(`{"fn":"mig-route"}`),
+				MetaSize:        64,
+				QueueRoutingKey: routeKey,
+			},
+			Events:          [][]byte{},
+			ReplaceIfExists: true,
+		}
+		metaAux, err := encodeMetaAux(req.Meta.Body, metaAuxKeys{})
+		if err != nil {
+			t.Fatalf("encodeMetaAux: %v", err)
+		}
+		encEvents, err := encodeEvents(req.Events)
+		if err != nil {
+			t.Fatalf("encodeEvents: %v", err)
+		}
+		encoded, err := encodeWALMigrateRun(1_700_000_005_000, req, metaAux, encEvents, nil, 0, 2)
+		if err != nil {
+			t.Fatalf("encodeWALMigrateRun: %v", err)
+		}
+		if err := validateRunWALPayloadFast(encoded); err != nil {
+			t.Fatalf("validateRunWALPayloadFast: %v", err)
+		}
+		got, err := decodeWALMigrateRun(encoded)
+		if err != nil {
+			t.Fatalf("decodeWALMigrateRun: %v", err)
+		}
+		if got.Req.Meta.QueueRoutingKey != routeKey {
+			t.Fatalf("QueueRoutingKey mismatch: got %x want %x", got.Req.Meta.QueueRoutingKey, routeKey)
+		}
+		truncated := encoded[:len(encoded)-4]
+		if _, err := decodeWALMigrateRun(truncated); err == nil {
+			t.Fatalf("expected error decoding truncated QueueRoutingKey in RecMigrateRun")
+		}
+		if err := validateRunWALPayloadFast(truncated); err == nil {
+			t.Fatalf("expected validateRunWALPayloadFast error on truncated RecMigrateRun QueueRoutingKey")
+		}
+	})
 }

@@ -472,29 +472,29 @@ func TestDemotedPrimaryTruncateAndRebuild(t *testing.T) {
 	_, err = eng.ReclaimWAL(0)
 	require.NoError(t, err)
 
-	// Apply runs 2 & 3 on run primary WITHOUT advancing commit (A == 3 > C == 1).
-	// each write returns ErrMutationOutcomeUnknown and leaves its record in
-	// the WAL.
+	// Stage runs 2 & 3 on run primary WITHOUT advancing commit (A == C == 1 < S == 3).
+	// Each write times out waiting for commit, returning ErrMutationOutcomeUnknown
+	// while leaving its uncommitted record in WAL + runOverlay.
 	noCommit.Store(true)
-	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run2, "uncommitted-2"))
+	uncommCtx, cancelUncomm := context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err = eng.CreateRecord(uncommCtx, makeFenceTestCreateState(run2, "uncommitted-2"))
+	cancelUncomm()
 	require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
-	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run3, "uncommitted-3"))
+	uncommCtx2, cancelUncomm2 := context.WithTimeout(ctx, 50*time.Millisecond)
+	_, err = eng.CreateRecord(uncommCtx2, makeFenceTestCreateState(run3, "uncommitted-3"))
+	cancelUncomm2()
 	require.ErrorIs(t, err, ErrMutationOutcomeUnknown)
 	require.Equal(t, rec1.LSN, eng.CommittedLSN())
-	require.Greater(t, eng.AppliedLSN(), rec1.LSN)
+	require.Equal(t, rec1.LSN, eng.AppliedLSN())
 
-	// Demote primary (fence). TruncateUnappliedSuffix must return ErrSuffixAlreadyApplied.
+	// Demote primary (fence). Under VisibilityCommitOverlay (A <= C),
+	// TruncateUnappliedSuffix drops the uncommitted overlay suffix cleanly!
 	_, _, _, err = eng.Fence()
 	require.NoError(t, err)
-	err = eng.TruncateUnappliedSuffix(rec1.LSN, rec1.Term, rec1.PrefixHash)
-	require.ErrorIs(t, err, ErrSuffixAlreadyApplied)
-	require.ErrorIs(t, err, shard.ErrSuffixAlreadyApplied)
-
-	// TruncateWAL + RebuildFromWAL(rec1.LSN) restores exact [1..rec1.LSN] state.
-	require.NoError(t, eng.TruncateWAL(rec1.Term, rec1.LSN, rec1.PrefixHash))
-	require.NoError(t, eng.RebuildFromWAL(rec1.LSN))
+	require.NoError(t, eng.TruncateUnappliedSuffix(rec1.LSN, rec1.Term, rec1.PrefixHash))
 	require.Equal(t, rec1.LSN, eng.AppliedLSN())
 	require.Equal(t, rec1.LSN, eng.DurableLSN())
+	require.Equal(t, int64(0), eng.OverlayBytes())
 
 	eng.UnfenceFollower(2)
 	ok1, err := eng.RecordExists(ctx, run1)
@@ -826,8 +826,9 @@ func TestUncommittedColdDeleteDeferredInDeleteAndMigrate(t *testing.T) {
 				}
 				if commitNext.Load() {
 					eng.SetCommittedLSN(rec.LSN)
+					return nil
 				}
-				return nil
+				return context.Canceled
 			}),
 		)
 		require.NoError(t, err)
@@ -864,32 +865,28 @@ func TestUncommittedColdDeleteDeferredInDeleteAndMigrate(t *testing.T) {
 		require.Equal(t, lsn1, eng.CommittedLSN(), "delete/migrate must still be uncommitted")
 		require.Greater(t, eng.DurableLSN(), lsn1)
 
-		// Cold delete MUST be deferred to coldDeletesAwaitingCommit and NOT
-		// written/queued into e.cold while uncommitted.
-		eng.tombMu.Lock()
-		deferred := len(eng.coldDeletesAwaitingCommit[run1])
-		eng.tombMu.Unlock()
-		require.Equal(t, 1, deferred, "uncommitted %s cold delete must be deferred to coldDeletesAwaitingCommit", op)
+		// Under VisibilityCommitOverlay, an uncommitted delete/migrate lives
+		// ONLY in the overlay and MUST NOT write a tombstone to e.cold.
+		require.True(t, eng.HasPendingOverlay(), "uncommitted %s must stay in overlay", op)
 		require.Equal(t, 0, eng.cold.PendingTombstones(), "uncommitted %s must NOT write tombstone to cold store", op)
 
-		// Once commit advances, checkpoint/tombstone flush drains the deferred delete.
+		// Once commit advances, apply + checkpoint/tombstone flush drains the
+		// committed delete cleanly.
 		eng.SetCommittedLSN(eng.DurableLSN())
+		require.NoError(t, eng.FlushPendingReplicatedContext(ctx))
 		_, err = eng.ReclaimWAL(0)
 		require.NoError(t, err)
-		eng.tombMu.Lock()
-		deferredAfter := len(eng.coldDeletesAwaitingCommit[run1])
-		eng.tombMu.Unlock()
-		require.Equal(t, 0, deferredAfter, "deferred cold delete must drain once committed")
+		require.False(t, eng.HasPendingOverlay(), "overlay must drain once committed and applied")
+		require.Equal(t, uint64(0), eng.unpersistedColdDeleteLSN(run1), "cold delete pin must clear after ReclaimWAL")
 	}
 
 	t.Run("DeleteRecord", func(t *testing.T) { runCase(t, "delete") })
 	t.Run("MigrateReplaceIfExists", func(t *testing.T) { runCase(t, "migrate") })
 }
 
-// TestSecondUncommittedColdDeleteStaysDeferred checks that a cold delete
-// waits for its WAL record to commit also when an earlier cold delete of the
-// same run still waits in coldDeletesAwaitingCommit.  without this the cold
-// store gets a tombstone that a truncate of the Delete record cannot undo.
+// TestSecondUncommittedColdDeleteStaysDeferred checks that an uncommitted
+// Delete after a committed Migrate stays in the overlay and never writes a
+// cold tombstone until committed and applied.
 func TestSecondUncommittedColdDeleteStaysDeferred(t *testing.T) {
 	ctx := context.Background()
 	m := newMarkerTestEngine(t, 5910)
@@ -900,40 +897,34 @@ func TestSecondUncommittedColdDeleteStaysDeferred(t *testing.T) {
 	require.NoError(t, m.eng.FlushRun(id))
 	require.NoError(t, m.eng.SealActiveColdBlock())
 
-	// the Migrate replaces the first cold record.  its cold delete waits.
+	// the Migrate replaces the first cold record while uncommitted.
 	m.commit.Store(false)
 	mig := cs
 	mig.ReplaceIfExists = true
 	_, err = m.eng.CreateRecord(ctx, mig)
 	requireOutcomeUnknown(t, "Migrate", err)
 	_, migLSN, _, _ := m.eng.WALState()
-
-	// the Migrate commits.  nothing drains coldDeletesAwaitingCommit yet, so
-	// the first cold delete is still in the map when the second one starts.
-	m.eng.SetCommittedLSN(migLSN)
-	require.NoError(t, m.eng.FlushRun(id))
-	m.eng.tombMu.Lock()
-	deferred := len(m.eng.coldDeletesAwaitingCommit[id])
-	m.eng.tombMu.Unlock()
-	require.Equal(t, 1, deferred, "the committed Migrate cold delete must still wait in coldDeletesAwaitingCommit")
+	require.True(t, m.eng.HasPendingOverlay())
 	require.Equal(t, 0, m.eng.cold.PendingTombstones())
 
+	// Commit the Migrate, apply & flush the migrated run to cold.
+	m.eng.SetCommittedLSN(migLSN)
+	require.NoError(t, m.eng.FlushRun(id))
+	pendingAfterMig := m.eng.cold.PendingTombstones()
+
+	// Next Delete is uncommitted: must remain in overlay and MUST NOT queue
+	// a cold tombstone before commit.
 	requireOutcomeUnknown(t, "Delete", engDelete(ctx, m.eng, id))
 	_, delLSN, _, _ := m.eng.WALState()
 	require.Greater(t, delLSN, m.eng.CommittedLSN())
 
-	m.eng.tombMu.Lock()
-	deferred = len(m.eng.coldDeletesAwaitingCommit[id])
-	m.eng.tombMu.Unlock()
-	require.Equal(t, 2, deferred, "both cold deletes must wait in coldDeletesAwaitingCommit")
-	require.Equal(t, 0, m.eng.cold.PendingTombstones(), "an uncommitted Delete must not queue a cold tombstone")
+	require.True(t, m.eng.HasPendingOverlay(), "uncommitted Delete must stay in overlay")
+	require.Equal(t, pendingAfterMig, m.eng.cold.PendingTombstones(), "an uncommitted Delete must not queue a cold tombstone")
 
 	m.eng.SetCommittedLSN(delLSN)
+	require.NoError(t, m.eng.FlushPendingReplicatedContext(ctx))
 	require.NoError(t, m.eng.FlushTombstones())
-	m.eng.tombMu.Lock()
-	deferred = len(m.eng.coldDeletesAwaitingCommit[id])
-	m.eng.tombMu.Unlock()
-	require.Equal(t, 0, deferred, "committed cold deletes must drain")
+	require.False(t, m.eng.HasPendingOverlay(), "committed overlay must drain")
 	require.Equal(t, uint64(0), m.eng.unpersistedColdDeleteLSN(id))
 }
 
@@ -958,14 +949,13 @@ func TestRebuiltUncommittedSuffixBlocksReads(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.eng.RebuildFromWAL(tailLSN))
 	require.Equal(t, createLSN, m.eng.CommittedLSN())
-	require.Equal(t, tailLSN, m.eng.AppliedLSN(), "a primary rebuild replays the uncommitted suffix into DRAM")
+	require.Equal(t, createLSN, m.eng.AppliedLSN(), "VisibilityCommitOverlay keeps uncommitted suffix in overlay (A == C)")
 	m.eng.Unfence(1)
 
-	readCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	md, _, err := engLoadMeta(readCtx, m.eng, id)
-	cancel()
-	require.ErrorIs(t, err, context.DeadlineExceeded,
-		"LoadMeta before LSN %d commits returned AuxVersion=%d, want a wait", tailLSN, md.AuxVersion)
+	// Non-blocking committed read observes committed AuxVersion=2 (never uncommitted 77).
+	md, _, err := engLoadMeta(ctx, m.eng, id)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), md.AuxVersion, "LoadMeta before LSN %d commits must observe committed state", tailLSN)
 
 	m.eng.SetCommittedLSN(tailLSN)
 	md, _, err = engLoadMeta(ctx, m.eng, id)
@@ -1106,48 +1096,54 @@ func TestPromotedFollowerDrainsStagedTailBeforePrimaryWrite(t *testing.T) {
 	})
 	follower.Unfence(2)
 
-	// Issue primary CreateRecord(run3) while LSN 2 is still uncommitted in
-	// ListStaging. It MUST wait for LSN 2 to commit and apply rather than
-	// advancing AppliedLSN to 3 and stranding run2.
+	// Issue primary UpdateRecordMeta(run2) while LSN 2 (Create run2) is still
+	// uncommitted in runOverlay. Same-run writes MUST wait for LSN 2 to commit,
+	// while unrelated run3 can pipeline without stranding run2.
 	writeDone := make(chan error, 1)
-	req3 := makeFenceTestCreateState(run3, "prom-r3")
-	req3.Meta.Body = []byte("body-3")
 	go func() {
-		_, wErr := follower.CreateRecord(ctx, req3)
-		writeDone <- wErr
+		writeDone <- follower.UpdateRecordMeta(ctx, run2, record.MetaPatch{
+			Body:        []byte("body-2-updated"),
+			ReplaceBody: true,
+		})
 	}()
 
 	select {
 	case wErr := <-writeDone:
-		t.Fatalf("CreateRecord(run3) completed prematurely before staged LSN 2 committed (err=%v, applied=%d, stagedBytes=%d)",
+		t.Fatalf("UpdateRecordMeta(run2) completed prematurely before staged LSN 2 committed (err=%v, applied=%d, stagedBytes=%d)",
 			wErr, follower.AppliedLSN(), follower.StagedBytes())
 	case <-time.After(30 * time.Millisecond):
 	}
 
-	// Now advance commit to LSN 2: CreateRecord(run3) must drain LSN 2 first
-	// and then succeed.
+	// Now advance commit to LSN 2: UpdateRecordMeta(run2) wakes and commits LSN 3,
+	// and CreateRecord(run3) succeeds cleanly.
 	follower.SetCommittedLSN(recs[1].LSN)
 	select {
 	case wErr := <-writeDone:
 		require.NoError(t, wErr)
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for CreateRecord(run3) after committing staged LSN 2")
+		t.Fatal("timed out waiting for UpdateRecordMeta(run2) after committing staged LSN 2")
 	}
 
+	req3 := makeFenceTestCreateState(run3, "prom-r3")
+	req3.Meta.Body = []byte("body-3")
+	_, err = follower.CreateRecord(ctx, req3)
+	require.NoError(t, err)
+	require.NoError(t, follower.FlushPendingReplicatedContext(ctx))
+
 	require.Equal(t, int64(0), follower.StagedBytes(), "promoted follower must drain all staged records")
-	require.GreaterOrEqual(t, follower.AppliedLSN(), uint64(3))
+	require.GreaterOrEqual(t, follower.AppliedLSN(), uint64(4))
 
 	for _, tc := range []struct {
 		id   ulid.ULID
 		body string
 	}{
 		{run1, "body-1"},
-		{run2, "body-2"},
+		{run2, "body-2-updated"},
 		{run3, "body-3"},
 	} {
 		sec, lErr := follower.LoadSections(ctx, tc.id, record.SectionMeta)
-		require.NoError(t, lErr, "run %s must be applied and readable", tc.id)
-		require.Equal(t, tc.body, string(sec.Meta.Body))
+		require.NoError(t, lErr, "run %s", tc.id)
+		require.Equal(t, tc.body, string(sec.Meta.Body), "run %s", tc.id)
 	}
 }
 
@@ -1565,10 +1561,10 @@ func (c *countingErrCtx) Err() error {
 	return c.Context.Err()
 }
 
-// TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause verifies that
-// waitStagedTailApplied sleeps between idle passes via waitApplyRetry during an
-// apply pause instead of busy-spinning.
-func TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
+// TestFlushPendingOverlayDoesNotSpinDuringApplyPause verifies that
+// FlushPendingReplicatedContext sleeps via waitApplyRetry during an apply
+// pause on a primary with a committed overlay tail instead of busy-spinning.
+func TestFlushPendingOverlayDoesNotSpinDuringApplyPause(t *testing.T) {
 	ctx := context.Background()
 	m, _, tailLSN := stagedTailForApplyWaitTest(t, 9260)
 	m.eng.Runtime().PauseAndDrainApply()
@@ -1578,13 +1574,13 @@ func TestWaitStagedTailAppliedDoesNotSpinDuringApplyPause(t *testing.T) {
 	defer cancel()
 	cctx := &countingErrCtx{Context: baseCtx}
 
-	err := m.eng.waitStagedTailApplied(cctx)
+	err := m.eng.FlushPendingReplicatedContext(cctx)
 	m.eng.Runtime().ResumeApply()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, cctx.polls.Load(), int64(500),
-		"waitStagedTailApplied must sleep via waitApplyRetry during an apply pause instead of spinning (polls=%d)", cctx.polls.Load())
+		"FlushPendingReplicatedContext must sleep via waitApplyRetry during an apply pause instead of spinning (polls=%d)", cctx.polls.Load())
 
-	require.NoError(t, m.eng.waitStagedTailApplied(ctx))
+	require.NoError(t, m.eng.FlushPendingReplicatedContext(ctx))
 	require.Equal(t, int64(0), m.eng.StagedBytes())
 }
 

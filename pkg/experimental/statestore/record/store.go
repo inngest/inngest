@@ -120,6 +120,10 @@ type RecordMeta struct {
 	// StepCount counts saved item payloads such as step results and mailbox
 	// messages.
 	StepCount int
+	// QueueRoutingKey is an immutable 16-byte routing key set on creation
+	// (preserved across UpdateRecordMeta and across MigrateRecord when the
+	// replacement leaves QueueRoutingKey zero).
+	QueueRoutingKey [16]byte
 }
 
 // MetaPatch specifies an atomic partial update to a record's metadata.

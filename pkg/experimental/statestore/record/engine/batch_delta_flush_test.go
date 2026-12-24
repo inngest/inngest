@@ -44,6 +44,11 @@ func TestFlushAgedRunsManyDeltasBatchedFdatasync(t *testing.T) {
 		if _, err := engAppendItem(h.ctx, h.eng, id, "s2", []byte(fmt.Sprintf(`"delta-%d"`, i)), 0); err != nil {
 			t.Fatalf("AppendItem(%d): %v", i, err)
 		}
+	}
+	if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
+	for i, id := range ids {
 		if ent, ok := h.eng.IndexLookup(id); !ok || ent.TierState() != TierColdWithHotDelta {
 			t.Fatalf("run %d tier = %d (ok=%v), want TierColdWithHotDelta", i, ent.TierState(), ok)
 		}
@@ -131,6 +136,9 @@ func TestFlushForWALBudgetPreservesTrueLSNOrderMixedHotAndDelta(t *testing.T) {
 		if _, err := engAppendItem(h.ctx, h.eng, deltaIDs[i], "s2", []byte(fmt.Sprintf(`"d-wake-%d"`, i)), 0); err != nil {
 			t.Fatalf("wake delta %d: %v", i, err)
 		}
+		if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext(delta %d): %v", i, err)
+		}
 		if ent, _ := h.eng.IndexLookup(deltaIDs[i]); ent.TierState() != TierColdWithHotDelta {
 			t.Fatalf("delta %d tier = %d, want TierColdWithHotDelta", i, ent.TierState())
 		}
@@ -138,6 +146,9 @@ func TestFlushForWALBudgetPreservesTrueLSNOrderMixedHotAndDelta(t *testing.T) {
 
 		hotIDs[i] = h.newID()
 		h.create(hotIDs[i], "", []byte(fmt.Sprintf(`"h-new-%d"`, i)))
+		if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext(hot %d): %v", i, err)
+		}
 		if ent, _ := h.eng.IndexLookup(hotIDs[i]); ent.TierState() != TierHot {
 			t.Fatalf("hot %d tier = %d, want TierHot", i, ent.TierState())
 		}
@@ -511,6 +522,9 @@ func TestFlushForPressureWithWokenDeltasAndOOMAccounting(t *testing.T) {
 		dirtyDelta := h.newID()
 		h.create(cleanDelta, "", []byte(`"c1"`))
 		h.create(dirtyDelta, "", []byte(`"d1"`))
+		if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext(init): %v", err)
+		}
 		if _, err := h.eng.flushRunsBatch([]ulid.ULID{cleanDelta, dirtyDelta}, false, 0, 0); err != nil {
 			t.Fatalf("initial flush: %v", err)
 		}
@@ -544,6 +558,9 @@ func TestFlushForPressureWithWokenDeltasAndOOMAccounting(t *testing.T) {
 		// and applyOOMCount resets to 0.
 		if _, err := engAppendItem(h.ctx, h.eng, dirtyDelta, "s2", []byte(`"d2"`), 0); err != nil {
 			t.Fatalf("AppendItem(dirtyDelta): %v", err)
+		}
+		if err := h.eng.FlushPendingReplicatedContext(h.ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext(dirtyDelta): %v", err)
 		}
 		flushed, dirtyFlushed, err = h.eng.flushRunsBatchWithStop([]ulid.ULID{dirtyDelta}, false, 0, false, nil, &h.eng.flushBytes.other)
 		if err != nil {

@@ -474,7 +474,12 @@ func TestTinyLimitAndDynamicShrink(t *testing.T) {
 		if flushedAfter == 0 {
 			t.Fatal("expected FlushForPressure after shrink to flush hot runs")
 		}
-		eng.alloc.DrainLocalCaches()
+		// Drain committed overlay so seed run is materialized in slabs before
+	// snapshotting pre-overload SlabStats.
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
+	eng.alloc.DrainLocalCaches()
 
 		if got := eng.alloc.AllocatedBytes(); got > 8<<20 {
 			t.Fatalf("AllocatedBytes after shrink+flush = %d, want <= %d", got, 8<<20)
@@ -577,6 +582,11 @@ func TestPreMutationAdmissionCheck(t *testing.T) {
 	// Capture exact pre-overload state (including SlabStats so any transient
 	// slab class assignment inside CreateRecord/AppendItem before stageWAL is
 	// immediately caught even without DrainLocalCaches).
+	// Drain committed overlay so seed run is materialized in slabs before
+	// snapshotting pre-overload SlabStats.
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
 	eng.alloc.DrainLocalCaches()
 	slabStatsBefore := eng.SlabStats()
 	chunksBefore := eng.alloc.AllocatedChunks()

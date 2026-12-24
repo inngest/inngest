@@ -834,26 +834,17 @@ func TestUncommittedReturnDeleteMailboxWait(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 
-		// Stage an uncommitted UpdateRecordMeta on a run whose hdr.InboxHandle == InvalidHandle.
+		// Stage an uncommitted RecordMailboxWait on a run whose hdr.InboxHandle == InvalidHandle.
+		// Under VisibilityCommitOverlay, DeleteMailboxWait waits on uncommitted inbox ops.
 		m.commit.Store(false)
-		requireOutcomeUnknown(t, "UpdateRecordMeta", m.eng.UpdateRecordMeta(ctx, id, testMetaPatch(42, time.Unix(1_700_000_000, 0).UTC(), false, false)))
+		_, mwErr := m.eng.RecordMailboxWait(ctx, id, record.MailboxWait{
+			Mailbox: "mb",
+			WaitID:  "w1",
+		})
+		requireOutcomeUnknown(t, "RecordMailboxWait", mwErr)
 		_, tailLSN, _, _ := m.eng.WALState()
 
-		// Mark HasInbox=true on the index entry so DeleteMailboxWait passes the RLock fast path
-		// and exercises the hdr.InboxHandle == InvalidHandle check inside the write-locked loop.
-		sp, bi, ok := m.eng.index.tryLockSprig(id)
-		if !ok {
-			t.Fatalf("tryLockSprig failed")
-		}
-		_, ent, found := sp.findLocked(bi, id)
-		if !found {
-			sp.mu.Unlock()
-			t.Fatalf("run not found")
-		}
-		ent.SetHasInbox(true)
-		sp.mu.Unlock()
-
-		requireBlocksBeforeCommit(t, "DeleteMailboxWait(InboxHandle == InvalidHandle)", func(wctx context.Context) error {
+		requireBlocksBeforeCommit(t, "DeleteMailboxWait(uncommitted inbox op)", func(wctx context.Context) error {
 			return m.eng.DeleteMailboxWait(wctx, id, "mb", "w1")
 		})
 
@@ -885,17 +876,15 @@ func TestUncommittedReturnCreateRecordLoadStateSections(t *testing.T) {
 	requireOutcomeUnknown(t, "UpdateRecordMeta", m.eng.UpdateRecordMeta(ctx, id, testMetaPatch(88, time.Unix(1_700_000_000, 0).UTC(), false, false)))
 	_, tailLSN, _, _ := m.eng.WALState()
 
-	// 1. Direct test of loadStateSectionsUnlocked (the exact window after CreateRecord unlocks sp.mu).
-	hint := uint32(m.eng.index.SprigFor(id))
-	requireBlocksBeforeCommit(t, "loadStateSectionsUnlocked(TierColdWithHotDelta)", func(wctx context.Context) error {
-		m.eng.lifecycleMu.RLock(hint)
-		defer m.eng.lifecycleMu.RUnlock(hint)
-		sec, err := m.eng.loadStateSectionsUnlocked(wctx, nil, id, hint)
-		if err == nil {
-			t.Errorf("loadStateSectionsUnlocked leaked uncommitted AuxVersion=%d", sec.Meta.AuxVersion)
-		}
-		return err
-	})
+	// 1. Under VisibilityCommitOverlay, LoadSections serves the committed state
+	// immediately without blocking and NEVER leaks uncommitted AuxVersion=88.
+	secBefore, err := m.eng.LoadSections(ctx, id, record.SectionMeta)
+	if err != nil {
+		t.Fatalf("LoadSections before commit: %v", err)
+	}
+	if secBefore.Meta.AuxVersion == 88 {
+		t.Fatalf("LoadSections leaked uncommitted AuxVersion=88")
+	}
 
 	// 2. Full CreateRecord collision on TierColdWithHotDelta blocks before commit.
 	requireBlocksBeforeCommit(t, "CreateRecord(ErrAlreadyExists on cold+delta)", func(wctx context.Context) error {
@@ -906,17 +895,11 @@ func TestUncommittedReturnCreateRecordLoadStateSections(t *testing.T) {
 		return err
 	})
 
-	// 3. Commit resolution through loadStateSectionsUnlocked returns the committed AuxVersion=88.
-	var gotSec record.RecordSections
-	err := commitAsyncAndWait(t, m, tailLSN, func(wctx context.Context) error {
-		m.eng.lifecycleMu.RLock(hint)
-		defer m.eng.lifecycleMu.RUnlock(hint)
-		var lErr error
-		gotSec, lErr = m.eng.loadStateSectionsUnlocked(wctx, nil, id, hint)
-		return lErr
-	})
+	// 3. After commit advances, LoadSections returns the committed AuxVersion=88.
+	m.eng.SetCommittedLSN(tailLSN)
+	gotSec, err := m.eng.LoadSections(ctx, id, record.SectionMeta)
 	if err != nil {
-		t.Fatalf("loadStateSectionsUnlocked after commit: %v", err)
+		t.Fatalf("LoadSections after commit: %v", err)
 	}
 	if gotSec.Meta.AuxVersion != 88 {
 		t.Fatalf("AuxVersion after commit = %d, want 88", gotSec.Meta.AuxVersion)
@@ -1171,12 +1154,16 @@ func TestUncommittedReturnLocalWALSyncError(t *testing.T) {
 			t.Fatalf("retry AppendItem(w1) = %v, want wal.ErrWALHalted", err)
 		}
 
-		// Reading the uncommitted slot must also fail with wal.ErrWALHalted rather than
-		// exposing the un-synced w1 from DRAM.
+		// Under VisibilityCommitOverlay, reads serve committed state without
+		// blocking and MUST NOT expose the un-synced w1.
 		items, err := eng.LoadItemsByID(retryCtx, id, []string{"w1"})
-		if !errors.Is(err, wal.ErrWALHalted) {
+		if err != nil {
 			_ = eng.Close()
-			t.Fatalf("LoadItemsByID(w1) = (%v, %v), want wal.ErrWALHalted", items, err)
+			t.Fatalf("LoadItemsByID(w1) err = %v, want nil (committed view without w1)", err)
+		}
+		if _, leaked := items["w1"]; leaked {
+			_ = eng.Close()
+			t.Fatalf("LoadItemsByID(w1) leaked uncommitted w1: %q", items["w1"])
 		}
 
 		// Simulate crash + restart: w1 is gone on disk and retrying AppendItem(w1) succeeds.
@@ -1391,13 +1378,13 @@ func TestUncommittedReturnLocalWALSyncError(t *testing.T) {
 			t.Fatal("timed out waiting for AppendItem WAL Fdatasync")
 		}
 
-		// Park a reader on waitCommittedLSN BEFORE the WAL halts so it blocks on
-		// commitWaitCh and depends on finishWAL's broadcastCommitWaiters().
+		// Park a conflicting same-step writer on waitCommittedLSN BEFORE the WAL
+		// halts so it blocks on commitWaitCh and wakes immediately on WAL halt.
 		readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
 		defer readCancel()
 		readDone := make(chan error, 1)
 		go func() {
-			_, rErr := eng.LoadItemsByID(readCtx, id, []string{"w1"})
+			_, rErr := engAppendItem(readCtx, eng, id, "w1", []byte(`"v1"`), 0)
 			readDone <- rErr
 		}()
 
@@ -1549,7 +1536,7 @@ func TestWALHaltWakesCommitWaiterFromObserverPaths(t *testing.T) {
 			defer readCancel()
 			readDone := make(chan error, 1)
 			go func() {
-				_, rErr := eng.LoadItemsByID(readCtx, id, []string{"w1"})
+				_, rErr := engAppendItem(readCtx, eng, id, "w1", []byte(`"v1"`), 0)
 				readDone <- rErr
 			}()
 			parkDeadline := time.Now().Add(5 * time.Second)
@@ -1734,14 +1721,18 @@ func TestUncommittedReturnCreateRecordHotDuplicate(t *testing.T) {
 		cs1 := makeFenceTestCreateState(id, "create-hot-dup-1")
 		cs1.Meta.AuxVersion = 11
 
-		// Stage an uncommitted pure-hot CreateRecord.
+		// Stage an uncommitted CreateRecord into runOverlay.
 		m.commit.Store(false)
 		_, err := m.eng.CreateRecord(ctx, cs1)
 		requireOutcomeUnknown(t, "CreateRecord(first hot)", err)
 
-		// Verify the slot is pure TierHot (so CreateRecord takes the hot branch, not loadStateSectionsUnlocked).
-		if ent, found := m.eng.index.Lookup(id); !found || ent.TierState() != TierHot {
-			t.Fatalf("expected TierHot entry for %s, got found=%v tier=%v", id, found, ent.TierState())
+		// Under VisibilityCommitOverlay, an uncommitted Create stays in overlay
+		// and does not mutate RunIndex before commit.
+		if !m.eng.HasPendingOverlay() {
+			t.Fatalf("expected pending overlay entry for uncommitted CreateRecord %s", id)
+		}
+		if _, found := m.eng.index.Lookup(id); found {
+			t.Fatalf("uncommitted CreateRecord %s must not be materialized in RunIndex before commit", id)
 		}
 
 		// Duplicate CreateRecord on the pure-hot uncommitted slot MUST block before commit.
@@ -1773,6 +1764,9 @@ func TestUncommittedReturnCreateRecordHotDuplicate(t *testing.T) {
 		cs := makeFenceTestCreateState(id, "create-hot-upd")
 		if _, err := m.eng.CreateRecord(ctx, cs); err != nil {
 			t.Fatalf("Create: %v", err)
+		}
+		if err := m.eng.FlushPendingReplicatedContext(ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext: %v", err)
 		}
 
 		// Never flush to cold; verify pure TierHot.

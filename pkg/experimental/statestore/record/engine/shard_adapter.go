@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -18,15 +19,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
-)
-
-const (
-	// defaultRunListStagingMaxBytes bounds follower uncommitted staged WAL
-	// payloads held in ListStaging before Admit sheds new batches.
-	defaultRunListStagingMaxBytes int64 = 64 << 20
-	// defaultRunListStagingMaxItems bounds follower uncommitted staged WAL
-	// item count held in ListStaging.
-	defaultRunListStagingMaxItems = 131072
 )
 
 func init() {
@@ -72,6 +64,7 @@ func classifyRunError(err error) (shard.ErrorClass, bool) {
 	if errors.Is(err, ErrIndexFull) ||
 		errors.Is(err, ErrIndexBudgetSoftLimit) ||
 		errors.Is(err, ErrOutOfMemory) ||
+		errors.Is(err, ErrOverlayFull) ||
 		errors.Is(err, cold.ErrInvalidColdLoc) ||
 		errors.Is(err, cold.ErrBlockDefragging) ||
 		errors.Is(err, cold.ErrDefragAborted) {
@@ -156,7 +149,7 @@ type runOpenedSnapshot struct {
 // durability, health, and install-completion interfaces.
 type runShardAdapter struct {
 	eng     *Engine
-	staging *shard.ListStaging
+	staging *runOverlayStaging
 
 	// Populated once by OnWALOpened during shard.OpenRuntime before Recover runs.
 	hasWALInit   bool
@@ -177,7 +170,9 @@ type runShardAdapter struct {
 	ckptMu               sync.Mutex
 	hasPersistedCkpt     bool
 	lastPersistedCkptLSN uint64
+	lastPersistedCkptSeq partition.PartitionSeq
 	recoveredCoveredLSN  uint64
+	recoveredCoveredSeq  partition.PartitionSeq
 }
 
 // runMarkerShardAdapter wraps *runShardAdapter with shard.InstallMarkerStore
@@ -200,18 +195,7 @@ var (
 
 func newRunShardAdapter(eng *Engine) *runShardAdapter {
 	a := &runShardAdapter{eng: eng}
-	a.staging = shard.NewListStaging(shard.ListStagingConfig{
-		MaxBytes:   defaultRunListStagingMaxBytes,
-		MaxItems:   defaultRunListStagingMaxItems,
-		Validate:   validateRunWALPayload,
-		ApplyBatch: a.applyBatch,
-		OnReset: func(_ uint64) {
-			if !eng.inWALRecovery.Load() {
-				eng.catchupColdFlushedLSN = nil
-				eng.catchupColdMaxFlushedLSN = 0
-			}
-		},
-	})
+	a.staging = newRunOverlayStaging(eng)
 	return a
 }
 
@@ -222,14 +206,6 @@ func (a *runShardAdapter) asShardEngine() shard.Engine {
 	return a
 }
 
-func validateRunWALPayload(payload []byte) error {
-	_, err := decodeWALRecord(wal.Record{
-		Type:    wal.RecRunOp,
-		Payload: payload,
-	})
-	return err
-}
-
 func (a *runShardAdapter) Staging() shard.Staging {
 	return a.staging
 }
@@ -238,110 +214,12 @@ func (a *runShardAdapter) ClassifyError(err error) (shard.ErrorClass, bool) {
 	return classifyRunError(err)
 }
 
-func (a *runShardAdapter) applyBatch(entries []shard.ListEntry) shard.ListApplyResult {
-	e := a.eng
-	if len(entries) == 0 {
-		return shard.ListApplyResult{}
-	}
-	if e.closed.Load() {
-		return shard.ListApplyResult{Err: ErrEngineClosed}
-	}
-	if e.rt != nil && e.rt.Installing() {
-		return shard.ListApplyResult{Err: ErrFenced}
-	}
-
-	term := uint64(0)
-	if e.rt != nil {
-		term = e.rt.Term()
-	}
-
-	decoded := make([]decodedWALRecord, 0, len(entries))
-	for i := range entries {
-		rec := wal.Record{
-			Type:    wal.RecRunOp,
-			ShardID: e.shardID,
-			Term:    term,
-			LSN:     entries[i].LSN,
-			Payload: entries[i].Payload,
-		}
-		d, err := decodeWALRecord(rec)
-		if err != nil {
-			return shard.ListApplyResult{Err: err}
-		}
-		decoded = append(decoded, d)
-	}
-
-	e.beginApplyingDecodedBatch(decoded, nil, entries[len(entries)-1].LSN)
-	defer e.finishApplyingBatch()
-
-	e.replayActive.Add(1)
-	defer e.replayActive.Add(-1)
-
-	inRecovery := e.inWALRecovery.Load()
-	ctx := context.Background()
-	var appliedThrough uint64
-
-	for i := range decoded {
-		if e.closed.Load() {
-			return shard.ListApplyResult{
-				AppliedThrough: appliedThrough,
-				Err:            ErrEngineClosed,
-			}
-		}
-		if e.rt != nil && e.rt.Installing() {
-			return shard.ListApplyResult{
-				AppliedThrough: appliedThrough,
-				Err:            ErrFenced,
-			}
-		}
-		if hook := e.getApplyHook(); hook != nil {
-			hookRec := decoded[i].rec
-			hookRec.Payload = entries[i].Payload
-			if err := hook(hookRec); err != nil {
-				return shard.ListApplyResult{
-					AppliedThrough: appliedThrough,
-					Err:            err,
-				}
-			}
-		}
-		if inRecovery {
-			e.recovery.walRecords++
-			e.recovery.peakHotBytes = max(e.recovery.peakHotBytes, e.alloc.AllocatedBytes())
-		}
-		if err := e.applyDecodedWALRecord(ctx, &decoded[i], e.catchupColdFlushedLSN, inRecovery, false); err != nil {
-			res := shard.ListApplyResult{
-				AppliedThrough: appliedThrough,
-				Err:            err,
-			}
-			// the runtime persists the commit and calls SpillForHeadroom
-			// before it retries this record.  without cold storage the
-			// record stays staged and the background applier retries it.
-			if e.cold != nil && (errors.Is(err, ErrOutOfMemory) || errors.Is(err, ErrIndexFull)) {
-				res.NeedPersistedCommit = entries[len(entries)-1].LSN
-			}
-			return res
-		}
-		if e.catchupColdFlushedLSN != nil && decoded[i].rec.LSN > e.catchupColdMaxFlushedLSN {
-			e.catchupColdFlushedLSN = nil
-			e.catchupColdMaxFlushedLSN = 0
-		}
-		appliedThrough = entries[i].LSN
-		// Allow deterministic interleaving tests to run background work between
-		// two records of a single batch.
-		sim.BuggifyYield("engine.apply.after_record")
-	}
-	if inRecovery {
-		e.recovery.peakHotBytes = max(e.recovery.peakHotBytes, e.alloc.AllocatedBytes())
-	}
-	return shard.ListApplyResult{AppliedThrough: appliedThrough}
-}
-
 func (a *runShardAdapter) SpillForHeadroom(_ context.Context, _ uint64) error {
 	e := a.eng
 	if e.cold == nil {
 		return nil
 	}
-	_, err := e.FlushForPressure()
+	_, err := e.flushForPressureNoDrain()
 	return err
 }
 
@@ -356,7 +234,7 @@ func (a *runShardAdapter) Checkpoint(_ context.Context, upTo uint64, persistComm
 		if hErr := e.cold.HaltErr(); hErr != nil {
 			return shard.CheckpointResult{Err: hErr}
 		}
-		if e.hasUnpersistedColdDeletes() || e.hasColdDeletesAwaitingCommit() {
+		if e.hasUnpersistedColdDeletes() {
 			if persistCommit != nil && upTo > 0 {
 				if _, err := persistCommit(upTo); err != nil {
 					return shard.CheckpointResult{Err: err}
@@ -376,13 +254,17 @@ func (a *runShardAdapter) Checkpoint(_ context.Context, upTo uint64, persistComm
 	if minLSN > 1 {
 		covered = min(minLSN-1, upTo)
 	}
-	if err := a.persistRunCheckpoint(covered, false); err != nil {
+	var coveredSeq partition.PartitionSeq
+	if covered > 0 {
+		coveredSeq = e.AppliedPartSeq()
+	}
+	if err := a.persistRunCheckpoint(covered, coveredSeq, false); err != nil {
 		return shard.CheckpointResult{Err: err}
 	}
 	return shard.CheckpointResult{CoveredLSN: covered}
 }
 
-func (a *runShardAdapter) persistRunCheckpoint(covered uint64, force bool) error {
+func (a *runShardAdapter) persistRunCheckpoint(covered uint64, coveredSeq partition.PartitionSeq, force bool) error {
 	e := a.eng
 	if e.coldFS == nil {
 		return nil
@@ -391,24 +273,33 @@ func (a *runShardAdapter) persistRunCheckpoint(covered uint64, force bool) error
 	defer a.ckptMu.Unlock()
 
 	target := covered
+	targetSeq := coveredSeq
 	if !force {
 		if target < a.recoveredCoveredLSN {
 			target = a.recoveredCoveredLSN
 		}
-		if a.hasPersistedCkpt && target <= a.lastPersistedCkptLSN {
+		if targetSeq < a.recoveredCoveredSeq {
+			targetSeq = a.recoveredCoveredSeq
+		}
+		if a.hasPersistedCkpt && target <= a.lastPersistedCkptLSN && targetSeq <= a.lastPersistedCkptSeq {
 			return nil
 		}
 	}
 	if err := writeRunCheckpoint(e.coldFS, runCheckpoint{
 		ShardID:    e.shardID,
 		CoveredLSN: target,
+		CoveredSeq: targetSeq,
 	}); err != nil {
 		return err
 	}
 	a.hasPersistedCkpt = true
 	a.lastPersistedCkptLSN = target
+	a.lastPersistedCkptSeq = targetSeq
 	if force || target > a.recoveredCoveredLSN {
 		a.recoveredCoveredLSN = target
+	}
+	if force || targetSeq > a.recoveredCoveredSeq {
+		a.recoveredCoveredSeq = targetSeq
 	}
 	return nil
 }
@@ -417,7 +308,9 @@ func (a *runShardAdapter) resetRunCheckpointCache() {
 	a.ckptMu.Lock()
 	a.hasPersistedCkpt = false
 	a.lastPersistedCkptLSN = 0
+	a.lastPersistedCkptSeq = 0
 	a.recoveredCoveredLSN = 0
+	a.recoveredCoveredSeq = 0
 	a.ckptMu.Unlock()
 }
 
@@ -426,7 +319,9 @@ func (a *runShardAdapter) removeRunCheckpoint() error {
 	defer a.ckptMu.Unlock()
 	a.hasPersistedCkpt = false
 	a.lastPersistedCkptLSN = 0
+	a.lastPersistedCkptSeq = 0
 	a.recoveredCoveredLSN = 0
+	a.recoveredCoveredSeq = 0
 	return removeRunCheckpoint(a.eng.coldFS)
 }
 
@@ -501,16 +396,20 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 				maxFlushed = v
 			}
 		}
-		e.catchupColdFlushedLSN = coldFlushedLSN
-		e.catchupColdMaxFlushedLSN = maxFlushed
+		e.setCatchupColdFlushed(coldFlushedLSN, maxFlushed)
 	}
 
 	if hasCkpt {
 		a.ckptMu.Lock()
 		a.hasPersistedCkpt = true
 		a.lastPersistedCkptLSN = ckpt.CoveredLSN
+		a.lastPersistedCkptSeq = ckpt.CoveredSeq
 		a.recoveredCoveredLSN = ckpt.CoveredLSN
+		a.recoveredCoveredSeq = ckpt.CoveredSeq
 		a.ckptMu.Unlock()
+		if ckpt.CoveredSeq.Valid() {
+			e.AdvancePartitionSeqFloor(ckpt.CoveredSeq)
+		}
 		return ckpt.CoveredLSN, nil
 	}
 
@@ -734,7 +633,7 @@ func (a *runShardAdapter) VerifyCut(_ context.Context, manifest shard.SnapshotCu
 		e.coldMaxFlushedLSN.Store(0)
 		return 0, err
 	}
-	if err := a.persistRunCheckpoint(manifest.SnapLSN, true); err != nil {
+	if err := a.persistRunCheckpoint(manifest.SnapLSN, e.AppliedPartSeq(), true); err != nil {
 		_ = e.resetInMemoryStateAllLocked()
 		e.coldMaxFlushedLSN.Store(0)
 		return 0, err
@@ -803,8 +702,8 @@ func (a *runShardAdapter) Close() error {
 	if e.closed.Swap(true) {
 		return nil
 	}
+	e.drainOverlayAllLocked()
 	e.releaseAllSnapshotPins()
-	e.notifySnapshotPauseChanged()
 	e.notifyFlushDone()
 	e.notifyColdDeleteDone()
 	e.notifyApplyBatchDone()

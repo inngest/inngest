@@ -1057,7 +1057,7 @@ func (r *Runtime) advanceCommitGuardedFull(
 		durable     uint64
 		durableRead bool
 	)
-	buffered := r.isBufferedPrimaryWAL() && !r.hookDetaching.Load()
+	buffered := r.isBufferedPrimaryWAL() && !r.hookDetaching.Load() && !r.walDelayDropping.Load()
 	if !buffered || target > r.stagedLSN.Load() {
 		durable, durableRead = r.DurableLSN(), true
 		capLSN := durable
@@ -1090,7 +1090,7 @@ func (r *Runtime) advanceCommitGuardedFull(
 		r.engine.Staging().AdvanceCommit(target)
 		r.advanceQuorumLSN(target)
 		raised = r.advanceCommittedLSN(target)
-		if r.wal != nil && (r.commitTracking.Load() || !r.allowPrimaryApplyBeforeCommit) {
+		if r.wal != nil && (r.commitTracking.Load() || (r.autoPersist && !r.allowPrimaryApplyBeforeCommit)) {
 			if !durableRead {
 				durable = r.DurableLSN()
 			}

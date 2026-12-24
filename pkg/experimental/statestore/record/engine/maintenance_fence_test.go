@@ -104,6 +104,9 @@ func TestFencedMaintenance_SkipsColdAuxTombstonesDefragAndReclaim(t *testing.T) 
 	if err := engDelete(ctx, eng, coldToDelete); err != nil {
 		t.Fatalf("Delete coldToDelete: %v", err)
 	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
 
 	// Fence BEFORE advancing time past flushAge so background
 	// maintenance sees eligible hot runs, pending cold
@@ -529,8 +532,9 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	hook := fenceTestRepHook(func(_ context.Context, rec wal.Record) error {
 		if commitEnabled {
 			eng1.SetCommittedLSN(rec.LSN)
+			return nil
 		}
-		return nil
+		return ErrMutationOutcomeUnknown
 	})
 
 	var err error
@@ -601,9 +605,10 @@ func TestPersistedCommitPoint_RestoresAcrossTwoRestartsWithPinnedCheckpointAndUn
 	if _, err := eng1.CreateRecord(ctx, makeFenceTestCreateState(runC, "uncommitted-run-c")); !errors.Is(err, ErrMutationOutcomeUnknown) {
 		t.Fatalf("Create runC (LSN 501) err=%v, want ErrMutationOutcomeUnknown", err)
 	}
-	// LSN 502: uncommitted SaveStep on Run C.
-	if _, err := engAppendItem(ctx, eng1, runC, "s-uncommitted", []byte(`"draft"`), 0); !errors.Is(err, ErrMutationOutcomeUnknown) {
-		t.Fatalf("AppendItem runC (LSN 502) err=%v, want ErrMutationOutcomeUnknown", err)
+	// LSN 502: uncommitted SaveStep on committed Run A (distinct from
+	// uncommitted Run C so SaveStep does not block waiting for Create(runC)).
+	if _, err := engAppendItem(ctx, eng1, runA, "s-uncommitted", []byte(`"draft"`), 0); !errors.Is(err, ErrMutationOutcomeUnknown) {
+		t.Fatalf("AppendItem runA (LSN 502) err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 	// LSN 503: uncommitted Delete of cold Run B (queues pending cold tombstone).
 	if err := engDelete(ctx, eng1, runB); !errors.Is(err, ErrMutationOutcomeUnknown) {

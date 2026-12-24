@@ -662,8 +662,11 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.rt.WAL().PersistCommittedLSN(1, delALSN); err != nil {
 		t.Fatalf("PersistCommittedLSN(delALSN): %v", err)
 	}
-	if err := eng.queueCommittedColdDeletesLocked(); err != nil {
-		t.Fatalf("queueCommittedColdDeletesLocked(A): %v", err)
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext(A): %v", err)
+	}
+	if err := eng.queueUnqueuedColdDeletesLocked(); err != nil {
+		t.Fatalf("queueUnqueuedColdDeletesLocked(A): %v", err)
 	}
 	if !eng.hasUnpersistedColdDeletes() || eng.cold.PendingTombstones() == 0 {
 		t.Fatalf("expected queued unpersisted cold delete for idA before PinCatchupSnapshotUpTo (hasUnpersisted=%v pending=%d)",
@@ -698,8 +701,11 @@ func TestPinCatchupSnapshotClearsFlushedColdDeletesAndUnblocksWALReclaim(t *test
 	if err := eng.rt.WAL().PersistCommittedLSN(1, delBLSN); err != nil {
 		t.Fatalf("PersistCommittedLSN(delBLSN): %v", err)
 	}
-	if err := eng.queueCommittedColdDeletesLocked(); err != nil {
-		t.Fatalf("queueCommittedColdDeletesLocked(B): %v", err)
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext(B): %v", err)
+	}
+	if err := eng.queueUnqueuedColdDeletesLocked(); err != nil {
+		t.Fatalf("queueUnqueuedColdDeletesLocked(B): %v", err)
 	}
 	if !eng.hasUnpersistedColdDeletes() {
 		t.Fatal("expected unpersisted cold delete for idB before SealActiveBlockUpTo")

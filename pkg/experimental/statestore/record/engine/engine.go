@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -115,6 +116,7 @@ type engineConfig struct {
 	highWaterMark           float64
 	walCheckpointBudget     int64
 	walCheckpointBudgetSet  bool
+	overlayMaxBytes         int64
 	onWALCheckpointAdvance  func()
 	maintInterval           time.Duration
 	maintErrHandler         func(error)
@@ -131,6 +133,7 @@ type engineConfig struct {
 	startFenced        bool
 	diskFullFlag       *atomic.Bool
 	maxWALPendingBytes int64
+	partHost           PartitionHost
 }
 
 // WithClock injects a deterministic or real Clock (defaults to sys.NewRealClock()).
@@ -415,6 +418,16 @@ func WithWALCheckpointBudget(bytes int64) Option {
 	}
 }
 
+// WithOverlayMaxBytes configures the in-memory runOverlay byte budget before
+// new primary mutations fail closed with ErrOverlayFull (default 64 MiB).
+func WithOverlayMaxBytes(bytes int64) Option {
+	return func(c *engineConfig) {
+		if bytes > 0 {
+			c.overlayMaxBytes = bytes
+		}
+	}
+}
+
 // WithOnWALCheckpointAdvance registers a non-blocking callback invoked when
 // WAL checkpoint advancement raises this shard's durable CheckpointLSN.
 func WithOnWALCheckpointAdvance(fn func()) Option {
@@ -465,7 +478,15 @@ type Engine struct {
 	lifecycleMu lifecycleStripedRWMutex
 	rt          *shard.Runtime
 	adapter     *runShardAdapter
-	clock       sys.Clock
+	partHost    PartitionHost
+	applyQ      *runApplyQueue
+	// stageOrderMu serializes WAL staging + applyQ enqueue across concurrent
+	// primary writers so applyQ remains strictly ordered by GroupLSN.
+	stageOrderMu     lockrank.Mutex[lockrank.PartGroupStageOrder]
+	partSeq          partition.Sequencer // guarded by applyQ.mu
+	appliedPartSeq   atomic.Uint64
+	committedPartSeq atomic.Uint64
+	clock            sys.Clock
 	logger      *slog.Logger
 	initCfg     engineConfig
 	alloc       *SlabAllocator
@@ -503,23 +524,26 @@ type Engine struct {
 	mutObserver                       MutationObserver
 	readCommitWaiter                  ReadCommitWaiter
 	reclaimHookWithLSN                ReclaimWithLSNFunc
-	applyHookMu                       sync.RWMutex
-	applyHook                         func(wal.Record) error
-	beforeWaitStagedTailCommitForTest atomic.Pointer[func()]
-	applyOOMLSN                       atomic.Uint64
+	applyHookMu         sync.RWMutex
+	applyHook           func(wal.Record) error
+	applyOOMLSN         atomic.Uint64
 	applyOOMCount                     atomic.Int32
 	applyOOMStartNS                   atomic.Int64
 	applyOOMNeedSpill                 atomic.Bool
 	applyOOMSpillEmpty                atomic.Bool
 	inFlightColdFlushes               atomic.Int32
 	replayActive                      atomic.Int32
+	inApplyCallback                   atomic.Int32
 	inWALRecovery                     atomic.Bool
 	recentDelMu                       sync.Mutex
 	recentDeletes                     recentDeleteRing
 
 	// Catchup cold-dedup state preserved across ResetFromColdSnapshot -> ApplyReplicated
-	// (serialized by Runtime Band 1 applyMu).
+	// (serialized by Runtime Band 1 applyMu). catchupColdFlushedPtr publishes an
+	// immutable read-only pointer so concurrent lock-free overlay readers skip
+	// superseded LSNs <= coldFlushedLSN[runID] after fuzzy snapshot install.
 	catchupColdFlushedLSN    map[ulid.ULID]uint64
+	catchupColdFlushedPtr    atomic.Pointer[map[ulid.ULID]uint64]
 	catchupColdMaxFlushedLSN uint64
 
 	// Run age at Delete histogram buckets for canary FlushAge tuning, striped
@@ -591,12 +615,6 @@ type Engine struct {
 	// signalColdClosing (before stopMaintenance) and AbandonAfterCrash's detach.
 	coldCloseMu sync.Mutex
 
-	// Brief write-pause coordination used only when FlushDirtyForSnapshot sees
-	// repeated concurrent uncommitted mutations on a run it must flush.
-	snapshotPauseWrites atomic.Int32
-	snapshotPauseMu     sync.Mutex
-	snapshotPauseCond   *sync.Cond
-
 	// In-flight cold-delete registration coordination so FlushDirtyForSnapshot
 	// waits for all committed cold deletes <= snapLSN to register with cold
 	// before flushing tombstones and sealing.
@@ -615,12 +633,6 @@ type Engine struct {
 	userCanReclaimTomb     func(slotIdx uint32, ent *RunIndexEntry) bool
 	tombMu                 lockrank.Mutex[lockrank.RunTombLeaf]
 	unpersistedColdDeletes map[ulid.ULID][]unpersistedColdDelete
-	// coldDeletesAwaitingCommit contains the cold deletes of Delete and Migrate
-	// records above the commit point, from calls that returned before the
-	// commit and from a restart or rebuild replay.  tombMu guards it.  a
-	// rebuild clears it, and each record that the rebuild replays does its
-	// own cold delete.
-	coldDeletesAwaitingCommit map[ulid.ULID][]coldDeleteAwaitingCommit
 }
 
 var (
@@ -855,8 +867,14 @@ func New(opts ...Option) (*Engine, error) {
 		keepFS = coldFS
 	}
 
+	overlayMaxBytes := cfg.overlayMaxBytes
+	if overlayMaxBytes <= 0 {
+		overlayMaxBytes = defaultRunOverlayMaxBytes
+	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	e := &Engine{
+		partHost:                  cfg.partHost,
+		applyQ:                    newRunApplyQueue(overlayMaxBytes, defaultRunOverlayMaxItems),
 		clock:                     cfg.clock,
 		logger:                    cfg.logger,
 		initCfg:                   cfg,
@@ -888,7 +906,6 @@ func New(opts ...Option) (*Engine, error) {
 	e.flushCond = sync.NewCond(&e.flushMu)
 	e.applyBatchCond = sync.NewCond(&e.applyBatchMu)
 	e.coldDelCond = sync.NewCond(&e.coldDelMu)
-	e.snapshotPauseCond = sync.NewCond(&e.snapshotPauseMu)
 	e.walCheckpointBudget.Store(cfg.walCheckpointBudget)
 	e.walDelayNS.Store(int64(cfg.walDelay))
 	e.lastPressureKickNS.Store(-1)
@@ -914,8 +931,8 @@ func New(opts ...Option) (*Engine, error) {
 	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
 		ShardID:                       cfg.shardID,
 		RecordType:                    wal.RecRunOp,
-		VisibilityMode:                shard.VisibilityPrimaryPreCommit,
-		AllowPrimaryApplyBeforeCommit: true,
+		VisibilityMode:                shard.VisibilityCommitOverlay,
+		AllowPrimaryApplyBeforeCommit: false,
 		ApplyNeedsPersistedCommit:     false,
 		Engine:                        adapter.asShardEngine(),
 		WALCoord:                      cfg.walCoord,
@@ -1241,199 +1258,9 @@ func (e *Engine) signalClosing() {
 	if e.closeCancel != nil {
 		e.closeCancel()
 	}
-	e.notifySnapshotPauseChanged()
 	e.notifyFlushDone()
 	e.notifyColdDeleteDone()
 	e.notifyApplyBatchDone()
-}
-
-// waitStagedTailLSNApplied blocks until target (if still unapplied in
-// ListStaging on a primary) commits and finishes applying to DRAM.  resetGen
-// is the shard.Runtime ResetGen read before target was chosen.  a truncate or
-// reset after that read returns ErrFenced, because target can then name a
-// record that only a later write commits.
-// the caller must not own lifecycleMu or any sprig lock.
-func (e *Engine) waitStagedTailLSNApplied(ctx context.Context, target, resetGen uint64) error {
-	idle := false
-	for e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&
-		e.adapter.staging.Bytes() > 0 {
-		entries := e.adapter.staging.PendingEntries()
-		if len(entries) == 0 || entries[0].LSN > target {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if e.isClosing() {
-			return ErrEngineClosed
-		}
-		if e.isWipingOrInstalling() {
-			return ErrFenced
-		}
-		if e.isCommitTracking() && e.isFenced() {
-			return ErrFenced
-		}
-		if err := e.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if e.rt.ResetGen() != resetGen {
-			return ErrFenced
-		}
-		if idle {
-			if err := e.waitApplyRetry(ctx); err != nil {
-				return err
-			}
-			idle = false
-			continue
-		}
-		if target > e.rt.CommittedLSN() {
-			if err := e.waitSlotLSNCommitted(ctx, target, resetGen); err != nil {
-				return err
-			}
-		}
-		stepTarget := min(target, e.rt.CommittedLSN())
-		progressed := false
-		if stepTarget >= entries[0].LSN {
-			var err error
-			if progressed, _, err = e.rt.StepApplyUpToWithGen(ctx, stepTarget, resetGen); err != nil {
-				return mapRunShardErr(err)
-			}
-		}
-		if e.rt.ResetGen() != resetGen {
-			return ErrFenced
-		}
-		if e.rt.StagedLSN() < target {
-			// Tail was truncated below target while waiting.
-			return nil
-		}
-		if e.rt.AppliedLSN() >= target {
-			idle = false
-			continue
-		}
-		idle = !progressed
-	}
-	return nil
-}
-
-// stagedTailLSNForRun returns the highest unapplied staged WAL LSN touching
-// runID on a primary (e.g. post-restart or post-promotion tail held in
-// ListStaging), or 0 if no pending staged record references runID.
-func (e *Engine) stagedTailLSNForRun(runID ulid.ULID) uint64 {
-	if e.adapter == nil || e.rt == nil || e.rt.ReplicaOnly() {
-		return 0
-	}
-	if e.adapter.staging.Bytes() == 0 {
-		return 0
-	}
-	var maxLSN uint64
-	for _, entry := range e.adapter.staging.PendingEntries() {
-		d, err := decodeWALRecord(wal.Record{
-			Type:    wal.RecRunOp,
-			ShardID: e.shardID,
-			LSN:     entry.LSN,
-			Payload: entry.Payload,
-		})
-		if err != nil {
-			if entry.LSN > maxLSN {
-				maxLSN = entry.LSN
-			}
-			continue
-		}
-		if d.hasRun && d.runID == runID && entry.LSN > maxLSN {
-			maxLSN = entry.LSN
-		}
-	}
-	return maxLSN
-}
-
-// waitStagedTailApplied blocks until any unapplied records sitting in
-// ListStaging (from startup recovery or pre-promotion follower replication)
-// commit and finish applying to DRAM.
-// Fast-paths in O(1) when no staged tail remains.
-// the caller must not own lifecycleMu or any sprig lock.
-func (e *Engine) waitStagedTailApplied(ctx context.Context) error {
-	idle := false
-	for e.adapter != nil && e.rt != nil && !e.rt.ReplicaOnly() &&
-		e.adapter.staging.Bytes() > 0 {
-		resetGen := e.rt.ResetGen()
-		entries := e.adapter.staging.PendingEntries()
-		if len(entries) == 0 {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if e.isClosing() {
-			return ErrEngineClosed
-		}
-		if e.isWipingOrInstalling() {
-			return ErrFenced
-		}
-		if e.isCommitTracking() && e.isFenced() {
-			return ErrFenced
-		}
-		if err := e.rt.UnhealthyError(); err != nil {
-			return err
-		}
-		if e.rt.ResetGen() != resetGen {
-			return ErrFenced
-		}
-		if idle {
-			if err := e.waitApplyRetry(ctx); err != nil {
-				return err
-			}
-			idle = false
-			continue
-		}
-		target := entries[len(entries)-1].LSN
-		if fn := e.beforeWaitStagedTailCommitForTest.Load(); fn != nil && *fn != nil {
-			(*fn)()
-		}
-		if target > e.rt.CommittedLSN() {
-			if err := e.waitSlotLSNCommitted(ctx, target, resetGen); err != nil {
-				return err
-			}
-		}
-		stepTarget := min(target, e.rt.CommittedLSN())
-		progressed := false
-		if stepTarget >= entries[0].LSN {
-			var err error
-			if progressed, _, err = e.rt.StepApplyUpToWithGen(ctx, stepTarget, resetGen); err != nil {
-				return mapRunShardErr(err)
-			}
-		}
-		if e.rt.ResetGen() != resetGen {
-			return ErrFenced
-		}
-		if e.rt.AppliedLSN() >= target {
-			idle = false
-			continue
-		}
-		idle = !progressed
-	}
-	return nil
-}
-
-// checkPrimaryWriteReady validates write permission/health and drains any
-// staged post-restart or post-promotion WAL tail before mutating DRAM.
-// the caller read-locks e.lifecycleMu at hint (when rc == nil || !rc.lifecycleLocked).
-func (e *Engine) checkPrimaryWriteReady(ctx context.Context, rc *replayCtx, hint uint32, checkAdmission bool) error {
-	if err := e.checkPrimaryWriteEntry(rc, checkAdmission); err != nil {
-		return err
-	}
-	if rc != nil || e.adapter == nil || e.rt == nil || e.adapter.staging.Bytes() == 0 {
-		return nil
-	}
-	e.lifecycleMu.RUnlock(hint)
-	err := e.waitStagedTailApplied(ctx)
-	e.lifecycleMu.RLock(hint)
-	if err != nil {
-		return err
-	}
-	if e.closed.Load() {
-		return ErrEngineClosed
-	}
-	return e.checkPrimaryWriteEntry(rc, checkAdmission)
 }
 
 func (e *Engine) checkReadEntry() error {
@@ -1864,7 +1691,6 @@ func (e *Engine) Close() error {
 	e.signalClosing()
 	e.signalColdClosing()
 	e.stopMaintenance()
-	e.notifySnapshotPauseChanged()
 	if e.rt != nil {
 		return mapRunShardErr(e.rt.Close())
 	}
@@ -1880,7 +1706,6 @@ func (e *Engine) AbandonAfterCrash() {
 	e.signalClosing()
 	e.signalColdClosing()
 	e.stopMaintenance()
-	e.notifySnapshotPauseChanged()
 	if e.rt != nil {
 		e.rt.AbandonWALAfterCrash()
 	}
@@ -1890,7 +1715,7 @@ func (e *Engine) AbandonAfterCrash() {
 	if e.closed.Swap(true) {
 		return
 	}
-	e.notifySnapshotPauseChanged()
+	e.drainOverlayAllLocked()
 	e.coldCloseMu.Lock()
 	coldStore := e.cold
 	e.cold = nil
@@ -2277,20 +2102,6 @@ func (e *Engine) slotLastMutLSNLocked(sp *indexSprig, slot uint32, ent *RunIndex
 	}
 }
 
-func (e *Engine) slotInFlightLSNLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint64 {
-	switch ent.TierState() {
-	case TierHot, TierColdWithHotDelta, TierFlushing:
-		if c := e.slotHeadChunkLocked(ent, hint); c != nil {
-			return hotHeadInFlightLSN(c)
-		}
-		return 0
-	case TierTombstone:
-		return sp.tombMetaLocked(slot).InFlightLSN
-	default:
-		return 0
-	}
-}
-
 func (e *Engine) slotLastTouchSecLocked(sp *indexSprig, slot uint32, ent *RunIndexEntry, hint uint32) uint32 {
 	switch ent.TierState() {
 	case TierHot, TierColdWithHotDelta, TierFlushing:
@@ -2386,7 +2197,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 	if e.closed.Load() {
 		return record.RecordSections{}, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, lockStripe, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.createRecordOverlay(ctx, req, id, lockStripe, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return record.RecordSections{}, err
 	}
 
@@ -2512,12 +2326,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 
 		reuseSlot = NilSlot
 		if existingSlot, existingEnt, found := sp.findLocked(bi, id); found {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, lockStripe, sp, existingSlot); wErr != nil {
-				return record.RecordSections{}, wErr
-			} else if waited {
-				continue
-			}
 			if existingEnt.IsLive() {
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
+				}
 				if existingEnt.TierState() == TierHot || (existingEnt.TierState() == TierFlushing && e.slotColdLocLocked(existingEnt, hint) == 0) {
 					sec, err := e.buildStateSectionsForEntryLocked(existingEnt, hint)
 					sp.mu.Unlock()
@@ -2602,17 +2414,21 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 	}
 
 	hdr := hotRunHeader{
-		UserFlags:    req.Meta.UserFlags,
-		RunID:        id,
-		AuxVersion:   req.Meta.AuxVersion,
-		MetadataSize: req.Meta.MetaSize,
-		EventSize:    uint32(eventSize),
-		StateSize:    uint32(stateSize),
-		StepCount:    uint32(len(items)),
+		UserFlags:       req.Meta.UserFlags,
+		RunID:           id,
+		AuxVersion:      req.Meta.AuxVersion,
+		MetadataSize:    req.Meta.MetaSize,
+		EventSize:       uint32(eventSize),
+		StateSize:       uint32(stateSize),
+		StepCount:       uint32(len(items)),
+		QueueRoutingKey: req.Meta.QueueRoutingKey,
 	}
 	if req.Meta.StartedAtSet {
 		hdr.StartedAtMS = req.Meta.StartedAtMS
 		hdr.Flags |= hdrFlagStartedAtSet
+	}
+	if req.Meta.QueueRoutingKey != ([16]byte{}) {
+		hdr.Flags |= hdrFlagHasQueueRoute
 	}
 
 	cleanupOnErr := func() {
@@ -2699,34 +2515,9 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 	}
 	newGen := e.nextGenAboveColdTombstones(rc, id, prevGen)
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			walEvents := spilledEvents
-			if walEvents == nil && encodedEventsLen > 0 {
-				walEvents, err = encodeEvents(evts)
-				if err != nil {
-					cleanupOnErr()
-					return record.RecordSections{}, err
-				}
-			}
-			payload, encErr := encodeWALCreateRun(nowMS, id, &hdr, metaAux, walEvents, encodedStepInputs, items, newGen)
-			if encErr != nil {
-				cleanupOnErr()
-				return record.RecordSections{}, encErr
-			}
-			walSA, err = e.stageWAL(rc, id, payload)
-			if err != nil {
-				cleanupOnErr()
-				return record.RecordSections{}, err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		cleanupOnErr()
 		return record.RecordSections{}, err
@@ -2736,10 +2527,12 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 	firstLSN := walLSN
 	if reuseSlot != NilSlot {
 		prevTM := sp.tombMetaLocked(reuseSlot)
+		persistedC := uint64(0)
+		if e.applyQ != nil {
+			persistedC = e.applyQ.persistedLSN.Load()
+		}
 		if prev := prevTM.FirstUnflushedLSN; prev > 0 && prev < walLSN &&
-			e.isCommitTracking() &&
-			prevTM.DeleteLSN > e.CommittedLSN() &&
-			(rc == nil || (rc.skipTombFlush && walLSN > e.CommittedLSN())) {
+			(prevTM.DeleteLSN > persistedC || prevTM.DeleteLSN > e.CommittedLSN()) {
 			firstLSN = prev
 		}
 		sp.unlinkTombstoneLocked(reuseSlot)
@@ -2756,33 +2549,35 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 	setHotHeadLastTouchSec(headChunk, nowSec)
 	setHotHeadFirstUnflushedLSN(headChunk, firstLSN)
 	setHotHeadLastMutLSN(headChunk, walLSN)
-	setHotHeadInFlightLSN(headChunk, walLSN)
+	if rc != nil && rc.partSeq.Valid() {
+		setHotHeadLastMutSeq(headChunk, uint64(rc.partSeq))
+	}
 	sp.liveCount.Store(sp.liveCount.Load() + 1)
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
+	}
 
-	// Release sprig.mu BEFORE emitting any overdraft warning, waiting on WAL
-	// Fdatasync, and constructing the returned RecordSections.
+	// Release sprig.mu BEFORE emitting any overdraft warning and constructing
+	// the returned RecordSections.
 	sp.mu.Unlock()
 	warnOverdraft()
-
-	if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-		return record.RecordSections{}, err
-	}
 
 	var bodyCopy []byte
 	if len(req.Meta.Body) > 0 {
 		bodyCopy = append([]byte(nil), req.Meta.Body...)
 	}
 	rm := record.RecordMeta{
-		ID:           id,
-		Body:         bodyCopy,
-		MetaSize:     hdr.MetadataSize,
-		AuxVersion:   hdr.AuxVersion,
-		UserFlags:    hdr.UserFlags,
-		StartedAtSet: hdr.Flags&hdrFlagStartedAtSet != 0,
-		StartedAtMS:  hdr.StartedAtMS,
-		EventSize:    int(hdr.EventSize),
-		StateSize:    int(hdr.StateSize),
-		StepCount:    int(hdr.StepCount),
+		ID:              id,
+		Body:            bodyCopy,
+		MetaSize:        hdr.MetadataSize,
+		AuxVersion:      hdr.AuxVersion,
+		UserFlags:       hdr.UserFlags,
+		StartedAtSet:    hdr.Flags&hdrFlagStartedAtSet != 0,
+		StartedAtMS:     hdr.StartedAtMS,
+		EventSize:       int(hdr.EventSize),
+		StateSize:       int(hdr.StateSize),
+		StepCount:       int(hdr.StepCount),
+		QueueRoutingKey: hdr.QueueRoutingKey,
 	}
 	var order []string
 	if len(items) == 0 {
@@ -2815,6 +2610,10 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 		}
 	}
 
+	if rc == nil {
+		e.maybeKickPressureMaint()
+	}
+
 	return record.RecordSections{
 		Meta:   rm,
 		Events: evts,
@@ -2826,7 +2625,7 @@ func (e *Engine) CreateRecord(ctx context.Context, req record.CreateRecordReq) (
 // DeleteRecord removes a live record, tombstones its RunIndex slot and locally
 // owned TTL keys, and reclaims all off-heap chunks.
 func (e *Engine) DeleteRecord(ctx context.Context, req record.DeleteRecordReq) error {
-	return e.deleteInternal(ctx, req.ID, req.SkipOutbox, nil)
+	return e.DeleteRecordWithAdmission(ctx, req, nil)
 }
 
 // DeleteRecordWithInfo behaves identically to DeleteRecord while returning the
@@ -2849,6 +2648,17 @@ func (e *Engine) DeleteRecordWithInfo(ctx context.Context, req record.DeleteReco
 // engine can hold the record lock.  publish only on success and release
 // reservations on error.
 func (e *Engine) DeleteRecordWithAdmission(ctx context.Context, req record.DeleteRecordReq, reserve func(DeletedTombstoneInfo) error) error {
+	if e.getReplayCtx(ctx) == nil && e.useOverlay() {
+		mut := e.enterMutation(telemetryStripeFor(req.ID))
+		defer e.leaveMutation(&mut)
+		hint := uint32(e.index.SprigFor(req.ID))
+		e.lifecycleMu.RLock(hint)
+		defer e.lifecycleMu.RUnlock(hint)
+		if e.closed.Load() {
+			return ErrEngineClosed
+		}
+		return e.deleteRecordOverlay(ctx, req.ID, req.SkipOutbox, reserve, hint, &mut)
+	}
 	return e.deleteInternal(ctx, req.ID, req.SkipOutbox, reserve)
 }
 
@@ -2866,15 +2676,20 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		gen                   uint32
 		coldDelVer            uint32
 		delLSN                uint64
-		walSA                 stagedWAL
 		wasLive               bool
 		hasHook               bool
 		inFlightColdDel       bool
+		coldDelClaimed        bool
 		delInfo               DeletedTombstoneInfo
 		deletedGlobalKey      record.GlobalKeyRef
 		deletedPrevGlobalKeys []record.GlobalKeyRef
 		deletedIdemExp        int64
 	)
+	defer func() {
+		if coldDelClaimed {
+			e.clearQueueingColdDelete(id, coldDelVer)
+		}
+	}()
 
 	hint := uint32(e.index.SprigFor(id))
 	lifecycleLocked := rc != nil && rc.lifecycleLocked
@@ -2890,16 +2705,16 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		unlockLifecycle()
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, false); err != nil {
+	if err := e.checkPrimaryWriteEntry(rc, false); err != nil {
 		unlockLifecycle()
 		return err
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	// Only invoke deferred reclaim hooks on live primary mutations; during WAL
-	// replay/rebuild (rc != nil, where lifecycleMu.LockAll may be held), free
-	// detached hot handles directly to prevent re-entrant RLock self-deadlock.
-	hasHook = rc == nil && e.hasReclaimHook()
+	// Invoke deferred reclaim hooks on WAL-less primary deletes and committed
+	// overlay Apply deletes (never during RebuildFromWAL where lifecycleMu.LockAll
+	// is held or during startup WAL recovery).
+	hasHook = !lifecycleLocked && !e.inWALRecovery.Load() && e.hasReclaimHook()
 
 	var repeatDelete bool
 	for {
@@ -2910,20 +2725,12 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		}
 		slot, ent, found := sp.findLocked(bi, id)
 		if found && !ent.IsLive() {
-			// a failover truncates a Delete record that is not committed, and the
-			// run is then live again.  a retried Delete must not report success
-			// before the first Delete commits.
-			waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot)
-			if wErr != nil {
-				unlockLifecycle()
-				return wErr
-			}
-			if waited {
-				continue
-			}
 			repeatDelete = rc == nil
 		}
 		if !found || !ent.IsLive() {
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
+			}
 			sp.mu.Unlock()
 			break
 		}
@@ -3004,17 +2811,12 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			}
 		}
 
-		var nextGen uint32
-		if rc == nil {
-			nextGen = ent.Generation + 1
-			if nextGen == 0 {
-				nextGen = 1
-			}
-		} else {
+		nextGen := ent.Generation + 1
+		if nextGen == 0 {
+			nextGen = 1
+		}
+		if rc != nil && rc.gen > nextGen {
 			nextGen = rc.gen
-			if nextGen == 0 {
-				nextGen = 1
-			}
 		}
 
 		deletedGlobalKey = record.GlobalKeyRef{}
@@ -3043,19 +2845,8 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			}
 		}
 
-		if e.hasWAL() || rc != nil {
-			if rc != nil {
-				delLSN = rc.lsn
-			} else {
-				payload := encodeWALDeleteRun(nowMS, id, skipOutbox, nextGen, nil, deletedGlobalKey, deletedIdemExp, deletedPrevGlobalKeys)
-				walSA, err = e.stageWALBypassAdmission(rc, id, payload)
-				if err != nil {
-					sp.mu.Unlock()
-					unlockLifecycle()
-					return err
-				}
-				delLSN = walSA.LSN()
-			}
+		if rc != nil {
+			delLSN = rc.lsn
 		} else if err := e.checkPrimaryWriteEntry(rc, false); err != nil {
 			sp.mu.Unlock()
 			unlockLifecycle()
@@ -3065,24 +2856,23 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		oldColdLoc = e.slotColdLocLocked(ent, hint)
 		prevFirstUnflushed := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint)
 		prevLastMut := e.slotLastMutLSNLocked(sp, slot, ent, hint)
-		prevInFlight := e.slotInFlightLSNLocked(sp, slot, ent, hint)
 		coldDelVer = max(nextGen, e.slotColdBlockVerLocked(sp, slot, ent, hint), ent.Generation)
 		oldHandle = sp.markTombstoneWithGenLocked(slot, nowSec, nextGen)
 		gen = nextGen
-		// FirstUnflushedLSN stays on the tombstone.  until DeleteLSN commits,
-		// the WAL from FirstUnflushedLSN is the only durable copy of the run's
-		// committed hot state, and a truncate of the Delete record needs it.
+		// FirstUnflushedLSN stays on the tombstone while DeleteLSN > P so
+		// CheckpointLSN never advances past unpersisted delete state.
 		sp.setTombMetaLocked(slot, tombSlotMeta{
 			LastTouchSec:      nowSec,
 			ColdBlockVer:      coldDelVer,
 			DeleteLSN:         delLSN,
 			FirstUnflushedLSN: prevFirstUnflushed,
 			LastMutLSN:        max(prevLastMut, delLSN),
-			InFlightLSN:       max(prevInFlight, delLSN),
 		})
 		if !oldColdLoc.IsZero() && e.cold != nil {
 			ent.SetColdTombState(coldTombPending)
-			e.recordUnpersistedColdDelete(id, delLSN, coldDelVer)
+			directQueue := rc == nil || !rc.skipTombFlush
+			e.recordUnpersistedColdDeleteLocQueueing(id, delLSN, coldDelVer, oldColdLoc, directQueue)
+			coldDelClaimed = directQueue
 			inFlightColdDel = true
 			e.inFlightColdDeletes.Add(1)
 		}
@@ -3091,6 +2881,9 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 			e.recordRunAgeAtDelete(id, nowMS)
 		}
 		wasLive = true
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
+		}
 		sp.mu.Unlock()
 		break
 	}
@@ -3099,10 +2892,7 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		e.recordRecentDeletedTombstone(delInfo)
 	}
 
-	// Wait for WAL durability and replication completely off sprig, lifecycle, and checkpoint locks.
 	preFinishAlloc := e.alloc
-	waitErr := e.finishWAL(ctx, rc, walSA, &mut)
-
 	sameGeneration := !e.closed.Load() && e.alloc == preFinishAlloc
 
 	// Free immediately under lifecycleMu.RLock when no deferred reclaim hook is installed.
@@ -3115,16 +2905,11 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 		waitTombs  bool
 	)
 	if wasLive && !oldColdLoc.IsZero() && e.cold != nil && sameGeneration {
-		ambiguousWaitErr := waitErr != nil && !e.closed.Load() &&
-			(errors.Is(waitErr, ErrMutationOutcomeUnknown) ||
-				errors.Is(waitErr, context.Canceled) ||
-				errors.Is(waitErr, context.DeadlineExceeded))
-		deferUntilCommit := (waitErr == nil && e.isCommitTracking() && delLSN > e.CommittedLSN()) ||
-			(ambiguousWaitErr && (e.isFenced() || (e.isCommitTracking() && delLSN > e.CommittedLSN()) || delLSN > e.shardDurableLSN()))
-		switch {
-		case deferUntilCommit:
-			e.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)
-		case waitErr == nil || ambiguousWaitErr:
+		// In overlay mode, deleteInternal only runs during Apply (already
+		// committed <= C) or WAL-less standalone mode. During recovery/rebuild
+		// (skipTombFlush), keep the entry in unpersistedColdDeletes with loc
+		// for queueUnqueuedColdDeletesLocked.
+		if rc == nil || !rc.skipTombFlush {
 			var flushed []cold.TombstoneEntry
 			_, flushed, coldDelErr = e.cold.DeleteRunWithLSN(id, coldDelVer, oldColdLoc, delLSN)
 			if len(flushed) > 0 {
@@ -3133,10 +2918,12 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 				}
 			}
 			if coldDelErr != nil {
+				e.clearQueueingColdDelete(id, coldDelVer)
+				coldDelClaimed = false
 				e.recordEngineOpError(coldDelErr)
-				e.deferColdDeleteUntilCommit(id, coldDelVer, oldColdLoc, delLSN)
 			} else {
 				e.markQueuedColdDelete(id, coldDelVer)
+				coldDelClaimed = false
 				if sp, bi, ok := e.index.tryLockSprig(id); ok {
 					if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState() == TierTombstone &&
 						(sp.tombMetaLocked(slot).DeleteLSN == delLSN || ent.Generation == gen) {
@@ -3144,20 +2931,13 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 					}
 					sp.mu.Unlock()
 				}
-				if waitErr == nil {
-					waitTombs, coldDelErr = e.queuedColdTombstone(rc)
-				}
-			}
-		default:
-			e.clearUnpersistedColdDelete(id, coldDelVer, delLSN)
-			if sp, bi, ok := e.index.tryLockSprig(id); ok {
-				if slot, ent, found := sp.findLocked(bi, id); found && ent.TierState() == TierTombstone &&
-					(sp.tombMetaLocked(slot).DeleteLSN == delLSN || ent.Generation == gen) {
-					ent.SetColdTombState(0)
-				}
-				sp.mu.Unlock()
+				waitTombs, coldDelErr = e.queuedColdTombstone(rc)
 			}
 		}
+	}
+	if coldDelClaimed {
+		e.clearQueueingColdDelete(id, coldDelVer)
+		coldDelClaimed = false
 	}
 	if inFlightColdDel {
 		e.inFlightColdDeletes.Add(-1)
@@ -3170,9 +2950,6 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 
 	if wasLive && oldHandle != InvalidHandle && hasHook && sameGeneration {
 		e.invokeReclaimHook(preFinishAlloc, hint, id, gen, delLSN, oldHandle)
-	}
-	if waitErr != nil {
-		return waitErr
 	}
 	if coldDelErr != nil {
 		return coldDelErr
@@ -3189,30 +2966,24 @@ func (e *Engine) deleteInternal(ctx context.Context, id ulid.ULID, skipOutbox bo
 }
 
 func (e *Engine) RecordExists(ctx context.Context, id ulid.ULID) (bool, error) {
-	if err := e.checkReadEntry(); err != nil {
+	if err := e.checkOverlayReadEntry(); err != nil {
 		return false, err
 	}
 	stripe := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(stripe)
 	defer e.lifecycleMu.RUnlock(stripe)
-	if err := e.checkReadEntry(); err != nil {
+	if err := e.checkOverlayReadEntry(); err != nil {
 		return false, err
 	}
-	for {
-		sp, bi, ok := e.index.tryRLockSprig(id)
-		if !ok {
-			return false, ErrEngineClosed
-		}
-		slot, ent, found := sp.findLocked(bi, id)
-		if waited, err := e.waitSlotCommitted(ctx, stripe, sp, slot, found, id); err != nil {
-			return false, err
-		} else if waited {
-			continue
-		}
-		live := found && ent.IsLive()
-		sp.mu.RUnlock()
-		return live, nil
+	sp, bi, ok := e.index.tryRLockSprig(id)
+	if !ok {
+		return false, ErrEngineClosed
 	}
+	c := e.overlayCommittedLSN()
+	_, ent, found := sp.findLocked(bi, id)
+	live := e.recordExistsCommittedLocked(sp, ent, found, id, c)
+	sp.mu.RUnlock()
+	return live, nil
 }
 
 // --- Metadata mutations ---
@@ -3232,7 +3003,10 @@ func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch recor
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.updateRecordMetaOverlay(ctx, id, patch, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -3298,28 +3072,9 @@ func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch recor
 		}
 	}
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALUpdateMeta(nowMS, id, patch)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newMetaAuxH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWAL(rc, id, payload)
-			if err != nil {
-				freeChunkChain(e.alloc, newMetaAuxH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		freeChunkChain(e.alloc, newMetaAuxH, hint)
 		sp.mu.Unlock()
@@ -3348,15 +3103,20 @@ func (e *Engine) UpdateRecordMeta(ctx context.Context, id ulid.ULID, patch recor
 		}
 	}
 	hdr.LastTouchSec = nowSec
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 // IncrementMetaSize adjusts a live record's MetaSize by delta (signed).
@@ -3376,7 +3136,10 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.incrementMetaSizeOverlay(ctx, id, delta, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -3395,21 +3158,9 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 		return err
 	}
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			walSA, err = e.stageWAL(rc, id, encodeWALIncrementMetaSize(nowMS, id, delta))
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		sp.mu.Unlock()
 		return err
@@ -3417,15 +3168,20 @@ func (e *Engine) IncrementMetaSize(ctx context.Context, id ulid.ULID, delta int6
 
 	hdr.MetadataSize += delta
 	hdr.LastTouchSec = nowSec
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 // --- Items & Pending ---
@@ -3445,7 +3201,11 @@ func (e *Engine) AppendItem(ctx context.Context, req record.AppendItemReq) (reco
 	if e.closed.Load() {
 		return record.AppendItemResult{}, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		hasPending, err := e.saveStepOverlay(ctx, req.ID, req.ItemID, req.Data, req.MetaSizeDelta, req.Tag, hint, &mut)
+		return record.AppendItemResult{HasPending: hasPending}, err
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return record.AppendItemResult{}, err
 	}
 	hasPending, err := e.saveStepLocked(ctx, req.ID, req.ItemID, req.Data, req.MetaSizeDelta, req.Tag, hint, &mut)
@@ -3487,10 +3247,8 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 			sp.mu.Unlock()
 			return false, err
 		} else if exists {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return false, wErr
-			} else if waited {
-				continue
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			hasPending := hdr.PendingCount > 0
 			equal := bytes.Equal(existingData, data)
@@ -3550,10 +3308,8 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		}
 
 		if !coldLoc.IsZero() && coldStepFound {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return false, wErr
-			} else if waited {
-				continue
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			hasPending := hdr.PendingCount > 0
 			sp.mu.Unlock()
@@ -3583,10 +3339,8 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		if nextStateSize < 0 {
 			nextStateSize = 0
 		} else if nextStateSize > math.MaxUint32 {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return false, wErr
-			} else if waited {
-				continue
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			sp.mu.Unlock()
 			return false, ErrChunkTooLarge
@@ -3617,57 +3371,23 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 			updateTags = true
 		}
 
-		var (
-			walLSN uint64
-			walSA  stagedWAL
-		)
-		if e.hasWAL() && rc == nil {
-			staged, err := e.stageStepAndStackLocked(headChunk, &hdr, stepID, data, hint, false)
-			if err != nil {
-				if updateTags {
-					freeChunkChain(e.alloc, newInboxH, hint)
-				}
-				sp.mu.Unlock()
-				return false, err
+		var walLSN uint64
+		if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+			if updateTags {
+				freeChunkChain(e.alloc, newInboxH, hint)
 			}
-			payload, encErr := encodeWALSaveStep(nowMS, id, stepID, data, metaSizeDelta, itemTag)
-			if encErr != nil {
-				staged.rollback(e.alloc, &hdr, hint)
-				if updateTags {
-					freeChunkChain(e.alloc, newInboxH, hint)
-				}
-				sp.mu.Unlock()
-				return false, encErr
+			sp.mu.Unlock()
+			return false, err
+		}
+		if err := e.appendStepAndStackLocked(headChunk, &hdr, stepID, data, hint, rc != nil); err != nil {
+			if updateTags {
+				freeChunkChain(e.alloc, newInboxH, hint)
 			}
-			walSA, err = e.stageWAL(rc, id, payload)
-			if err != nil {
-				staged.rollback(e.alloc, &hdr, hint)
-				if updateTags {
-					freeChunkChain(e.alloc, newInboxH, hint)
-				}
-				sp.mu.Unlock()
-				return false, err
-			}
-			walLSN = walSA.LSN()
-			staged.commit(e.alloc, hint)
-		} else {
-			if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
-				if updateTags {
-					freeChunkChain(e.alloc, newInboxH, hint)
-				}
-				sp.mu.Unlock()
-				return false, err
-			}
-			if err := e.appendStepAndStackLocked(headChunk, &hdr, stepID, data, hint, rc != nil); err != nil {
-				if updateTags {
-					freeChunkChain(e.alloc, newInboxH, hint)
-				}
-				sp.mu.Unlock()
-				return false, err
-			}
-			if rc != nil {
-				walLSN = rc.lsn
-			}
+			sp.mu.Unlock()
+			return false, err
+		}
+		if rc != nil {
+			walLSN = rc.lsn
 		}
 
 		if updateTags {
@@ -3682,6 +3402,9 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 			hdr.MetadataSize += metaSizeDelta
 		}
 		hdr.LastTouchSec = nowSec
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 		hdr.encode(headChunk)
 
 		if updateTags {
@@ -3690,12 +3413,14 @@ func (e *Engine) saveStepLocked(ctx context.Context, id ulid.ULID, stepID string
 		bumpGeneration(ent)
 		if walLSN > 0 {
 			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+		}
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
 		hasPending := hdr.PendingCount > 0
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, mut); err != nil {
-			return false, err
+		if rc == nil {
+			e.maybeKickPressureMaint()
 		}
 		return hasPending, nil
 	}
@@ -3716,7 +3441,10 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.setPendingOverlay(ctx, id, pending, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return err
 	}
 	encoded, count, err := encodePendingSet(pending)
@@ -3740,8 +3468,6 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 		return err
 	}
 
-	// Pre-allocate external pending chain if needed BEFORE staging WAL so
-	// OOM never writes a phantom WAL record and WAL failure frees newH cleanly.
 	var newPendingH SlabHandle
 	needExternal := count > 0 && len(encoded) > len(headChunk)-hdr.inlineStepsEnd()
 	if needExternal {
@@ -3752,28 +3478,9 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 		}
 	}
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALSavePending(nowMS, id, pending)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newPendingH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWAL(rc, id, payload)
-			if err != nil {
-				freeChunkChain(e.alloc, newPendingH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		freeChunkChain(e.alloc, newPendingH, hint)
 		sp.mu.Unlock()
@@ -3798,15 +3505,20 @@ func (e *Engine) SetPending(ctx context.Context, id ulid.ULID, pending []string)
 		hdr.PendingCount = uint16(count)
 	}
 	hdr.LastTouchSec = nowSec
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 // migrateIdem lists the opaque keys that the local TTL key table maps to a
@@ -3901,11 +3613,16 @@ func (e *Engine) migrateInternal(
 		oldColdLoc      cold.ColdLoc
 		oldColdGen      uint32
 		oldGen          uint32
-		walSA           stagedWAL
 		walLSN          uint64
 		hasHook         bool
 		inFlightColdDel bool
+		coldDelClaimed  bool
 	)
+	defer func() {
+		if coldDelClaimed {
+			e.clearQueueingColdDelete(id, oldColdGen)
+		}
+	}()
 
 	hint := uint32(e.index.SprigFor(id))
 	lifecycleLocked := rc != nil && rc.lifecycleLocked
@@ -3918,18 +3635,21 @@ func (e *Engine) migrateInternal(
 		}
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
-		if !lifecycleLocked {
-			e.lifecycleMu.RUnlock(hint)
-		}
-		return err
-	}
 	unlockMigrate := func() {
 		if !lifecycleLocked {
 			e.lifecycleMu.RUnlock(hint)
 		}
 	}
-	hasHook = rc == nil && e.hasReclaimHook()
+	if rc == nil && e.useOverlay() {
+		err := e.migrateRecordOverlay(ctx, req, id, hint, &mut)
+		unlockMigrate()
+		return err
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+		unlockMigrate()
+		return err
+	}
+	hasHook = !lifecycleLocked && !e.inWALRecovery.Load() && e.hasReclaimHook()
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
 
@@ -4027,9 +3747,10 @@ func (e *Engine) migrateInternal(
 		info          runIdemInfo
 		isLive        bool
 		peekedColdLoc cold.ColdLoc
+		existingRoute [16]byte
 	)
 	peekRun := func() error {
-		info, isLive, peekedColdLoc = runIdemInfo{}, false, 0
+		info, isLive, peekedColdLoc, existingRoute = runIdemInfo{}, false, 0, [16]byte{}
 		sp, bi, ok := e.index.tryRLockSprig(id)
 		if !ok {
 			return ErrEngineClosed
@@ -4044,6 +3765,9 @@ func (e *Engine) migrateInternal(
 			if cur, err := e.extractIdemInfoForEntryLocked(ent, hint); err == nil {
 				info = cur
 			}
+			if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+				existingRoute = hotHeadQueueRoutingKey(c)
+			}
 			sp.mu.RUnlock()
 			return nil
 		}
@@ -4053,6 +3777,11 @@ func (e *Engine) migrateInternal(
 		if err != nil && !errors.Is(err, cold.ErrInvalidColdLoc) {
 			return err
 		}
+		if rawMeta, mErr := e.coldReadMetadata(loc); mErr == nil {
+			if cm, dErr := decodeColdMetaBytes(rawMeta.MetaBytes); dErr == nil {
+				existingRoute = cm.QueueRoutingKey
+			}
+		}
 		info, peekedColdLoc = cur, loc
 		return nil
 	}
@@ -4060,6 +3789,31 @@ func (e *Engine) migrateInternal(
 		if err := peekRun(); err != nil {
 			unlockMigrate()
 			return err
+		}
+	} else if req.Meta.QueueRoutingKey == ([16]byte{}) {
+		// Preserve an existing live run's immutable QueueRoutingKey on replay/Apply
+		// of a zero-route RecMigrateRun so materialized state matches overlay reads.
+		sp, bi, ok := e.index.tryRLockSprig(id)
+		if !ok {
+			unlockMigrate()
+			return ErrEngineClosed
+		}
+		_, ent, found := sp.findLocked(bi, id)
+		var coldRouteLoc cold.ColdLoc
+		if found && ent.IsLive() {
+			if ent.TierState() == TierCold {
+				coldRouteLoc = e.slotColdLocLocked(ent, hint)
+			} else if c := e.slotHeadChunkLocked(ent, hint); c != nil {
+				existingRoute = hotHeadQueueRoutingKey(c)
+			}
+		}
+		sp.mu.RUnlock()
+		if !coldRouteLoc.IsZero() {
+			if rawMeta, mErr := e.coldReadMetadata(coldRouteLoc); mErr == nil {
+				if cm, dErr := decodeColdMetaBytes(rawMeta.MetaBytes); dErr == nil {
+					existingRoute = cm.QueueRoutingKey
+				}
+			}
 		}
 	}
 
@@ -4085,15 +3839,23 @@ func (e *Engine) migrateInternal(
 			unlockMigrate()
 			return err
 		}
+		routeKey := req.Meta.QueueRoutingKey
+		if routeKey == ([16]byte{}) && existingRoute != ([16]byte{}) {
+			routeKey = existingRoute
+		}
 		hdr := hotRunHeader{
-			Flags:        hdrFlagMigrated | idem.hdrFlags(),
-			UserFlags:    req.Meta.UserFlags,
-			RunID:        id,
-			AuxVersion:   req.Meta.AuxVersion,
-			MetadataSize: req.Meta.MetaSize,
-			EventSize:    uint32(eventSize),
-			StateSize:    uint32(stateSize),
-			StepCount:    uint32(stepCount),
+			Flags:           hdrFlagMigrated | idem.hdrFlags(),
+			UserFlags:       req.Meta.UserFlags,
+			RunID:           id,
+			AuxVersion:      req.Meta.AuxVersion,
+			MetadataSize:    req.Meta.MetaSize,
+			EventSize:       uint32(eventSize),
+			StateSize:       uint32(stateSize),
+			StepCount:       uint32(stepCount),
+			QueueRoutingKey: routeKey,
+		}
+		if routeKey != ([16]byte{}) {
+			hdr.Flags |= hdrFlagHasQueueRoute
 		}
 		if req.Meta.StartedAtSet {
 			hdr.StartedAtMS = req.Meta.StartedAtMS
@@ -4385,22 +4147,8 @@ func (e *Engine) migrateInternal(
 			nextGen := e.nextGenAboveColdTombstones(rc, id, ent.Generation)
 
 			walLSN = 0
-			if e.hasWAL() || rc != nil {
-				if rc != nil {
-					walLSN = rc.lsn
-				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, req, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
-					if encErr != nil {
-						sp.mu.Unlock()
-						return abortBuild(encErr)
-					}
-					walSA, err = e.stageWAL(rc, id, payload)
-					if err != nil {
-						sp.mu.Unlock()
-						return abortBuild(err)
-					}
-					walLSN = walSA.LSN()
-				}
+			if rc != nil {
+				walLSN = rc.lsn
 			} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 				sp.mu.Unlock()
 				return abortBuild(err)
@@ -4417,7 +4165,9 @@ func (e *Engine) migrateInternal(
 					oldColdGen = ent.Generation
 				}
 				if !oldColdLoc.IsZero() && e.cold != nil {
-					e.recordUnpersistedColdDelete(id, walLSN, oldColdGen)
+					directQueue := rc == nil || !rc.skipTombFlush
+					e.recordUnpersistedColdDeleteLocQueueing(id, walLSN, oldColdGen, oldColdLoc, directQueue)
+					coldDelClaimed = directQueue
 					inFlightColdDel = true
 					e.inFlightColdDeletes.Add(1)
 				}
@@ -4425,10 +4175,13 @@ func (e *Engine) migrateInternal(
 				sp.unlinkTombstoneLocked(slot)
 				sp.liveCount.Store(sp.liveCount.Load() + 1)
 			}
+			persistedC := uint64(0)
+			if e.applyQ != nil {
+				persistedC = e.applyQ.persistedLSN.Load()
+			}
 			firstLSN := walLSN
 			if prevFirstUnflushed > 0 && prevFirstUnflushed < walLSN &&
-				(wasLive || prevDeleteLSN > e.CommittedLSN()) &&
-				(rc == nil || rc.skipTombFlush && e.isCommitTracking() && walLSN > e.CommittedLSN()) {
+				(wasLive || prevDeleteLSN > persistedC || prevDeleteLSN > e.CommittedLSN()) {
 				firstLSN = prevFirstUnflushed
 			}
 			sp.clearTombMetaLocked(slot)
@@ -4443,7 +4196,12 @@ func (e *Engine) migrateInternal(
 			setHotHeadLastTouchSec(headChunk, nowSec)
 			setHotHeadFirstUnflushedLSN(headChunk, firstLSN)
 			setHotHeadLastMutLSN(headChunk, walLSN)
-			setHotHeadInFlightLSN(headChunk, walLSN)
+			if rc != nil && rc.partSeq.Valid() {
+				setHotHeadLastMutSeq(headChunk, uint64(rc.partSeq))
+			}
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
+			}
 		} else {
 			allowOverdraft := rc != nil
 			newSlot, deltaBytes, overdraftBytes, err := sp.allocSlotLockedWithOverdraft(nowSec, e.index.tombstoneTTLSec, allowOverdraft)
@@ -4461,20 +4219,8 @@ func (e *Engine) migrateInternal(
 			}
 
 			walLSN = 0
-			if e.hasWAL() || rc != nil {
-				if rc != nil {
-					walLSN = rc.lsn
-				} else {
-					payload, encErr := encodeWALMigrateRun(nowMS, req, metaAux, encodedEvents, encodedStepInputs, idem.hdrFlags(), nextGen)
-					if encErr != nil {
-						return abortNew(encErr)
-					}
-					walSA, err = e.stageWAL(rc, id, payload)
-					if err != nil {
-						return abortNew(err)
-					}
-					walLSN = walSA.LSN()
-				}
+			if rc != nil {
+				walLSN = rc.lsn
 			} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 				return abortNew(err)
 			}
@@ -4483,8 +4229,13 @@ func (e *Engine) migrateInternal(
 			setHotHeadLastTouchSec(headChunk, nowSec)
 			setHotHeadFirstUnflushedLSN(headChunk, walLSN)
 			setHotHeadLastMutLSN(headChunk, walLSN)
-			setHotHeadInFlightLSN(headChunk, walLSN)
+			if rc != nil && rc.partSeq.Valid() {
+				setHotHeadLastMutSeq(headChunk, uint64(rc.partSeq))
+			}
 			sp.liveCount.Store(sp.liveCount.Load() + 1)
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
+			}
 			sp.mu.Unlock()
 			e.warnRunIndexOverdraft(deltaBytes, overdraftBytes)
 			break
@@ -4494,18 +4245,7 @@ func (e *Engine) migrateInternal(
 	}
 
 	preFinishAlloc := e.alloc
-	waitErr := e.finishWAL(ctx, rc, walSA, &mut)
 	sameGeneration := !e.closed.Load() && e.alloc == preFinishAlloc
-	if waitErr == nil && rc == nil && walLSN > 0 && sameGeneration {
-		if sp, bi, ok := e.index.tryLockSprig(id); ok {
-			if slot, ent, found := sp.findLocked(bi, id); found && ent.IsLive() {
-				if flsn := e.slotFirstUnflushedLSNLocked(sp, slot, ent, hint); flsn > 0 && flsn < walLSN {
-					e.setSlotFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-				}
-			}
-			sp.mu.Unlock()
-		}
-	}
 
 	if oldHandle != InvalidHandle && !hasHook && sameGeneration {
 		freeRunChunks(e.alloc, oldHandle, hint)
@@ -4515,16 +4255,7 @@ func (e *Engine) migrateInternal(
 		waitTombs  bool
 	)
 	if !oldColdLoc.IsZero() && e.cold != nil && sameGeneration {
-		ambiguousWaitErr := waitErr != nil && !e.closed.Load() &&
-			(errors.Is(waitErr, ErrMutationOutcomeUnknown) ||
-				errors.Is(waitErr, context.Canceled) ||
-				errors.Is(waitErr, context.DeadlineExceeded))
-		deferUntilCommit := (waitErr == nil && e.isCommitTracking() && walLSN > e.CommittedLSN()) ||
-			(ambiguousWaitErr && (e.isFenced() || (e.isCommitTracking() && walLSN > e.CommittedLSN()) || walLSN > e.shardDurableLSN()))
-		switch {
-		case deferUntilCommit:
-			e.deferColdDeleteUntilCommit(id, oldColdGen, oldColdLoc, walLSN)
-		case waitErr == nil || ambiguousWaitErr:
+		if rc == nil || !rc.skipTombFlush {
 			_, flushed, cErr := e.cold.DeleteRunWithLSN(id, oldColdGen, oldColdLoc, walLSN)
 			if len(flushed) > 0 {
 				if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
@@ -4532,20 +4263,20 @@ func (e *Engine) migrateInternal(
 				}
 			}
 			if cErr != nil {
+				e.clearQueueingColdDelete(id, oldColdGen)
+				coldDelClaimed = false
 				e.recordEngineOpError(cErr)
-				e.deferColdDeleteUntilCommit(id, oldColdGen, oldColdLoc, walLSN)
-				if waitErr == nil {
-					coldDelErr = cErr
-				}
+				coldDelErr = cErr
 			} else {
 				e.markQueuedColdDelete(id, oldColdGen)
-				if waitErr == nil {
-					waitTombs, coldDelErr = e.queuedColdTombstone(rc)
-				}
+				coldDelClaimed = false
+				waitTombs, coldDelErr = e.queuedColdTombstone(rc)
 			}
-		default:
-			e.clearUnpersistedColdDelete(id, oldColdGen, walLSN)
 		}
+	}
+	if coldDelClaimed {
+		e.clearQueueingColdDelete(id, oldColdGen)
+		coldDelClaimed = false
 	}
 	if inFlightColdDel {
 		e.inFlightColdDeletes.Add(-1)
@@ -4559,22 +4290,19 @@ func (e *Engine) migrateInternal(
 	if oldHandle != InvalidHandle && hasHook && sameGeneration {
 		e.invokeReclaimHook(preFinishAlloc, hint, id, oldGen, walLSN, oldHandle)
 	}
-	if waitErr != nil {
-		return waitErr
-	}
 	return coldDelErr
 }
 
 // --- Selective item reads & collision snapshot helpers ---
 
 func (e *Engine) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []string) (map[string][]byte, error) {
-	if err := e.checkReadEntry(); err != nil {
+	if err := e.checkOverlayReadEntry(); err != nil {
 		return nil, err
 	}
 	hint := uint32(e.index.SprigFor(id))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
-	if err := e.checkReadEntry(); err != nil {
+	if err := e.checkOverlayReadEntry(); err != nil {
 		return nil, err
 	}
 	out := make(map[string][]byte)
@@ -4587,11 +4315,18 @@ func (e *Engine) LoadItemsByID(ctx context.Context, id ulid.ULID, itemIDs []stri
 		if !ok {
 			return nil, ErrEngineClosed
 		}
+		// Sample committedLSN AFTER sp.mu.RLock so we observe a consistent cut
+		// of RunIndex + sp.overlay[id] without blocking on uncommitted writes.
+		c := e.overlayCommittedLSN()
 		slot, ent, found := sp.findLocked(bi, id)
-		if waited, err := e.waitSlotCommitted(ctx, hint, sp, slot, found, id); err != nil {
-			return nil, err
-		} else if waited {
-			continue
+		if sp.overlay != nil {
+			if chain := sp.overlay[id]; chain != nil && chain.head != nil && chain.head.lsn <= c {
+				res, retry, err := e.loadItemsByIDWithOverlay(sp, slot, ent, found, id, itemIDs, c, hint)
+				if retry {
+					continue
+				}
+				return res, err
+			}
 		}
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
@@ -4689,17 +4424,7 @@ func (e *Engine) loadStateSectionsUnlocked(ctx context.Context, rc *replayCtx, r
 		if !ok {
 			return record.RecordSections{}, ErrEngineClosed
 		}
-		slot, ent, found := sp.findLocked(bi, runID)
-		if rc == nil {
-			if waited, err := e.waitSlotCommitted(ctx, hint, sp, slot, found, runID); err != nil {
-				return record.RecordSections{}, err
-			} else if waited {
-				if e.isFenced() {
-					return record.RecordSections{}, ErrFenced
-				}
-				continue
-			}
-		}
+		_, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() {
 			sp.mu.RUnlock()
 			return record.RecordSections{}, record.ErrNotFound
@@ -4762,102 +4487,74 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.putSubRecordOverlay(ctx, id, req, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return err
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
 	rec := req.Record
-	var (
-		sp        *indexSprig
-		slot      uint32
-		ent       *RunIndexEntry
-		headChunk []byte
-		hdr       hotRunHeader
-		subs      []storedSubRecord
-	)
-	for {
-		var (
-			foundLive bool
-			err       error
-		)
-		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id, hint)
-		if err != nil {
-			return err
-		}
-		if !foundLive {
-			return record.ErrNotFound
-		}
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id, hint)
+	if err != nil {
+		return err
+	}
+	if !foundLive {
+		return record.ErrNotFound
+	}
 
-		hdr, err = decodeHotRunHeader(headChunk)
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		sp.mu.Unlock()
+		return err
+	}
+
+	var subs []storedSubRecord
+	if hdr.DefersHandle != InvalidHandle {
+		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-
-		subs = nil
-		if hdr.DefersHandle != InvalidHandle {
-			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-			subs, err = decodeStoredSubRecords(buf)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
+		subs, err = decodeStoredSubRecords(buf)
+		if err != nil {
+			sp.mu.Unlock()
+			return err
 		}
+	}
 
-		// Dup check FIRST (before count or aggregate caps). Wait for any
-		// uncommitted mutation on this slot so retries cannot observe or
-		// return success for an uncommitted or fenced sub-record/sentinel.
-		dupFound := false
-		for i := range subs {
-			if subs[i].Key == rec.Key {
-				dupFound = true
-				break
-			}
-		}
-		if dupFound {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
+	// Dup check FIRST (before count or aggregate caps).
+	for i := range subs {
+		if subs[i].Key == rec.Key {
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			sp.mu.Unlock()
 			return nil
 		}
-		if req.MaxCount > 0 && len(subs) >= req.MaxCount {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return record.ErrLimitExceeded
-		}
-		if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload && !req.RejectOnOverflow {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return record.ErrAggregateExceeded
-		}
-		if len(subs) >= math.MaxUint16 {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return fmt.Errorf("engine: sub-record count %d exceeds uint16", len(subs)+1)
-		}
-		break
 	}
-	var err error
+	if req.MaxCount > 0 && len(subs) >= req.MaxCount {
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
+		}
+		sp.mu.Unlock()
+		return record.ErrLimitExceeded
+	}
+	if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload && !req.RejectOnOverflow {
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
+		}
+		sp.mu.Unlock()
+		return record.ErrAggregateExceeded
+	}
+	if len(subs) >= math.MaxUint16 {
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
+		}
+		sp.mu.Unlock()
+		return fmt.Errorf("engine: sub-record count %d exceeds uint16", len(subs)+1)
+	}
 
 	if len(rec.Payload) > 0 && req.MaxAggPayload > 0 && int64(hdr.DeferAggBytes)+int64(len(rec.Payload)) > req.MaxAggPayload {
 		// Persist an overflow sentinel consuming 1 count slot, 0 payload bytes, nil Meta.
@@ -4876,28 +4573,9 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 			sp.mu.Unlock()
 			return err
 		}
-		var (
-			walLSN uint64
-			walSA  stagedWAL
-		)
-		if e.hasWAL() || rc != nil {
-			if rc != nil {
-				walLSN = rc.lsn
-			} else {
-				payload, encErr := encodeWALPutSubRecord(nowMS, id, req)
-				if encErr != nil {
-					freeChunkChain(e.alloc, newH, hint)
-					sp.mu.Unlock()
-					return encErr
-				}
-				walSA, err = e.stageWAL(rc, id, payload)
-				if err != nil {
-					freeChunkChain(e.alloc, newH, hint)
-					sp.mu.Unlock()
-					return err
-				}
-				walLSN = walSA.LSN()
-			}
+		var walLSN uint64
+		if rc != nil {
+			walLSN = rc.lsn
 		} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 			freeChunkChain(e.alloc, newH, hint)
 			sp.mu.Unlock()
@@ -4907,16 +4585,18 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 		hdr.DefersHandle = newH
 		hdr.DeferCount = uint16(len(subs))
 		hdr.LastTouchSec = nowSec
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 		hdr.encode(headChunk)
 		bumpGeneration(ent)
 		if walLSN > 0 {
 			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+		}
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-			return err
-		}
 		return record.ErrAggregateExceeded
 	}
 
@@ -4955,30 +4635,9 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 		return err
 	}
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALPutSubRecord(nowMS, id, req)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				freeChunkChain(e.alloc, pH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWAL(rc, id, payload)
-			if err != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				freeChunkChain(e.alloc, pH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		freeChunkChain(e.alloc, newH, hint)
 		freeChunkChain(e.alloc, pH, hint)
@@ -4993,15 +4652,20 @@ func (e *Engine) PutSubRecord(ctx context.Context, id ulid.ULID, req record.PutS
 		hdr.DeferAggBytes += uint32(len(rec.Payload))
 	}
 	hdr.LastTouchSec = nowSec
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key string, status uint8, dropPayload bool) error {
@@ -5019,71 +4683,56 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
+	if rc == nil && e.useOverlay() {
+		return e.setSubRecordStatusOverlay(ctx, id, key, status, dropPayload, hint, &mut)
+	}
 	checkAdmission := !dropPayload
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, checkAdmission); err != nil {
+	if err := e.checkPrimaryWriteEntry(rc, checkAdmission); err != nil {
 		return err
 	}
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	var (
-		sp        *indexSprig
-		slot      uint32
-		ent       *RunIndexEntry
-		headChunk []byte
-		hdr       hotRunHeader
-		subs      []storedSubRecord
-		foundIdx  int
-	)
-	for {
-		var (
-			foundLive bool
-			err       error
-		)
-		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id, hint)
-		if err != nil {
-			return err
-		}
-		if !foundLive {
-			return record.ErrNotFound
-		}
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id, hint)
+	if err != nil {
+		return err
+	}
+	if !foundLive {
+		return record.ErrNotFound
+	}
 
-		hdr, err = decodeHotRunHeader(headChunk)
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		sp.mu.Unlock()
+		return err
+	}
+
+	var subs []storedSubRecord
+	if hdr.DefersHandle != InvalidHandle {
+		buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
 		if err != nil {
 			sp.mu.Unlock()
 			return err
 		}
-
-		subs = nil
-		if hdr.DefersHandle != InvalidHandle {
-			buf, err := readBlobChain(e.alloc, hdr.DefersHandle, hint)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-			subs, err = decodeStoredSubRecords(buf)
-			if err != nil {
-				sp.mu.Unlock()
-				return err
-			}
-		}
-
-		foundIdx = -1
-		for i := range subs {
-			if subs[i].Key == key {
-				foundIdx = i
-				break
-			}
-		}
-		if foundIdx < 0 {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
+		subs, err = decodeStoredSubRecords(buf)
+		if err != nil {
 			sp.mu.Unlock()
-			return fmt.Errorf("%w for key %q", record.ErrSubRecordNotFound, key)
+			return err
 		}
-		break
+	}
+
+	foundIdx := -1
+	for i := range subs {
+		if subs[i].Key == key {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
+		}
+		sp.mu.Unlock()
+		return fmt.Errorf("%w for key %q", record.ErrSubRecordNotFound, key)
 	}
 
 	sr := &subs[foundIdx]
@@ -5109,28 +4758,9 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 		return err
 	}
 
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALSetSubRecordStatus(nowMS, id, key, status, dropPayload)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWALOpt(rc, id, payload, dropPayload)
-			if err != nil {
-				freeChunkChain(e.alloc, newH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, checkAdmission); err != nil {
 		freeChunkChain(e.alloc, newH, hint)
 		sp.mu.Unlock()
@@ -5148,15 +4778,20 @@ func (e *Engine) SetSubRecordStatus(ctx context.Context, id ulid.ULID, key strin
 	}
 	hdr.DefersHandle = newH
 	hdr.LastTouchSec = nowSec
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 
 	bumpGeneration(ent)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 // --- Mailbox ---
@@ -5191,7 +4826,10 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.saveMailboxItemOverlay(ctx, id, req, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return nil, err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -5240,10 +4878,8 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 			return nil, err
 		}
 		if _, isClosed := ist.Closed[req.Mailbox]; isClosed {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return nil, wErr
-			} else if waited {
-				continue
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			sp.mu.Unlock()
 			return nil, record.ErrMailboxClosed
@@ -5268,40 +4904,32 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 			existingData, exists = coldBaseLookupStep(coldBase, req.ItemID)
 		}
 		if exists {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return nil, wErr
-			} else if waited {
-				continue
-			}
 			if !bytes.Equal(existingData, req.Value) {
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
+				}
 				sp.mu.Unlock()
 				return nil, record.ErrDuplicateItem
 			}
 			// Idempotent: write nothing, still evaluate wait below.
 		} else {
 			if req.MaxItems > 0 && int(hdr.StepCount) >= req.MaxItems {
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, wErr
-				} else if waited {
-					continue
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return nil, record.ErrLimitExceeded
 			}
 			if req.MaxStateSize > 0 && int(hdr.StateSize)+len(req.Value) > req.MaxStateSize {
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, wErr
-				} else if waited {
-					continue
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return nil, record.ErrAggregateExceeded
 			}
 			if uint64(hdr.StateSize)+uint64(len(req.Value)) > math.MaxUint32 {
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, wErr
-				} else if waited {
-					continue
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return nil, ErrChunkTooLarge
@@ -5366,46 +4994,35 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 				updateInbox = false
 			}
 		}
-		logMailboxWAL := func() (stagedWAL, error) {
-			if rc != nil {
-				return stagedWAL{st: shard.Staged{ID: shard.RecordID{LSN: rc.lsn}}}, nil
-			}
-			if !e.hasWAL() {
-				if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
-					return stagedWAL{}, err
-				}
-				return stagedWAL{}, nil
-			}
-			payload, encErr := encodeWALSaveMailboxItem(nowMS, id, req)
-			if encErr != nil {
-				return stagedWAL{}, encErr
-			}
-			return e.stageWAL(rc, id, payload)
+		applyLSN := uint64(0)
+		if rc != nil {
+			applyLSN = rc.lsn
 		}
 
 		wait, hasWait := ist.Waits[req.Mailbox]
 		if !hasWait {
-			var walSA stagedWAL
 			if addedMsg {
-				var wErr error
-				walSA, wErr = logMailboxWAL()
-				if wErr != nil {
-					rollbackAll()
-					sp.mu.Unlock()
-					return nil, wErr
+				if rc == nil {
+					if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+						rollbackAll()
+						sp.mu.Unlock()
+						return nil, err
+					}
 				}
 				commitAll()
+				if rc != nil && rc.partSeq.Valid() {
+					hdr.LastMutSeq = uint64(rc.partSeq)
+				}
 				hdr.encode(headChunk)
 				e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-				if walSA.LSN() > 0 {
-					e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-					e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+				if applyLSN > 0 {
+					e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 				}
 			}
-			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-				return nil, err
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
+			sp.mu.Unlock()
 			return nil, nil
 		}
 
@@ -5417,27 +5034,28 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 				return nil, err
 			}
 			if cut == "" {
-				var walSA stagedWAL
 				if addedMsg {
-					var wErr error
-					walSA, wErr = logMailboxWAL()
-					if wErr != nil {
-						rollbackAll()
-						sp.mu.Unlock()
-						return nil, wErr
+					if rc == nil {
+						if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+							rollbackAll()
+							sp.mu.Unlock()
+							return nil, err
+						}
 					}
 					commitAll()
+					if rc != nil && rc.partSeq.Valid() {
+						hdr.LastMutSeq = uint64(rc.partSeq)
+					}
 					hdr.encode(headChunk)
 					e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-					if walSA.LSN() > 0 {
-						e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-						e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+					if applyLSN > 0 {
+						e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 					}
 				}
-				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-					return nil, err
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
+				sp.mu.Unlock()
 				return nil, nil
 			}
 			cutExists, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
@@ -5453,10 +5071,8 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 				val := encodeMailboxCutValue(cut)
 				if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 					rollbackAll()
-					if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-						return nil, wErr
-					} else if waited {
-						continue
+					if rc != nil {
+						sp.unlinkOverlayLocked(rc.unlinkOverlay)
 					}
 					sp.mu.Unlock()
 					return nil, ErrChunkTooLarge
@@ -5481,27 +5097,28 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 				return nil, err
 			}
 			if cut == "" {
-				var walSA stagedWAL
 				if addedMsg {
-					var wErr error
-					walSA, wErr = logMailboxWAL()
-					if wErr != nil {
-						rollbackAll()
-						sp.mu.Unlock()
-						return nil, wErr
+					if rc == nil {
+						if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+							rollbackAll()
+							sp.mu.Unlock()
+							return nil, err
+						}
 					}
 					commitAll()
+					if rc != nil && rc.partSeq.Valid() {
+						hdr.LastMutSeq = uint64(rc.partSeq)
+					}
 					hdr.encode(headChunk)
 					e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-					if walSA.LSN() > 0 {
-						e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-						e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+					if applyLSN > 0 {
+						e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 					}
 				}
-				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-					return nil, err
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
+				sp.mu.Unlock()
 				return nil, nil
 			}
 		}
@@ -5512,25 +5129,28 @@ func (e *Engine) SaveMailboxItem(ctx context.Context, id ulid.ULID, req record.M
 			sp.mu.Unlock()
 			return nil, err
 		}
-		walSA, wErr := logMailboxWAL()
-		if wErr != nil {
-			rollbackAll()
-			sp.mu.Unlock()
-			return nil, wErr
+		if rc == nil {
+			if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+				rollbackAll()
+				sp.mu.Unlock()
+				return nil, err
+			}
 		}
 		commitAll()
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 		hdr.encode(headChunk)
 		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-		if walSA.LSN() > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+		if applyLSN > 0 {
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 		}
 		hasPend := hdr.PendingCount > 0
-		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-			return nil, err
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
+		sp.mu.Unlock()
 		return &record.MailboxWake{
 			Wait:       cloneMailboxWait(wait),
 			ItemID:     req.ItemID,
@@ -5554,7 +5174,10 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.recordMailboxWaitOverlay(ctx, id, wait, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return nil, err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -5603,21 +5226,9 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 			return nil, err
 		}
 
-		logWaitWAL := func() (stagedWAL, error) {
-			if rc != nil {
-				return stagedWAL{st: shard.Staged{ID: shard.RecordID{LSN: rc.lsn}}}, nil
-			}
-			if !e.hasWAL() {
-				if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
-					return stagedWAL{}, err
-				}
-				return stagedWAL{}, nil
-			}
-			payload, encErr := encodeWALRecordMailboxWait(nowMS, id, wait)
-			if encErr != nil {
-				return stagedWAL{}, encErr
-			}
-			return e.stageWAL(rc, id, payload)
+		applyLSN := uint64(0)
+		if rc != nil {
+			applyLSN = rc.lsn
 		}
 
 		if _, isClosed := ist.Closed[wait.Mailbox]; isClosed {
@@ -5626,23 +5237,26 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 				sp.mu.Unlock()
 				return nil, pErr
 			}
-			walSA, wErr := logWaitWAL()
-			if wErr != nil {
-				sp.mu.Unlock()
-				return nil, wErr
+			if rc == nil {
+				if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+					sp.mu.Unlock()
+					return nil, err
+				}
 			}
 			prepPend.commit(e.alloc, headChunk, &hdr, hint)
+			if rc != nil && rc.partSeq.Valid() {
+				hdr.LastMutSeq = uint64(rc.partSeq)
+			}
 			hdr.encode(headChunk)
 			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+			if applyLSN > 0 {
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 			}
 			hasPend := hdr.PendingCount > 0
-			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-				return nil, err
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
+			sp.mu.Unlock()
 			return &record.MailboxWake{
 				Wait:       cloneMailboxWait(wait),
 				Closed:     true,
@@ -5657,11 +5271,6 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 				return nil, err
 			}
 			if !inPend {
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, wErr
-				} else if waited {
-					continue
-				}
 				if wait.Batch != nil {
 					saved, err := e.stepExistsLocked(headChunk, &hdr, wait.WaitID, hint)
 					if err != nil {
@@ -5673,6 +5282,9 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 					}
 					if saved {
 						hasPend := hdr.PendingCount > 0
+						if rc != nil {
+							sp.unlinkOverlayLocked(rc.unlinkOverlay)
+						}
 						sp.mu.Unlock()
 						return &record.MailboxWake{
 							Wait:       cloneMailboxWait(wait),
@@ -5681,12 +5293,18 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 					}
 				} else if ans, ok := ist.Answered[mailboxAnswerKey(wait.Mailbox, wait.WaitID)]; ok {
 					hasPend := hdr.PendingCount > 0
+					if rc != nil {
+						sp.unlinkOverlayLocked(rc.unlinkOverlay)
+					}
 					sp.mu.Unlock()
 					return &record.MailboxWake{
 						Wait:       cloneMailboxWait(wait),
 						ItemID:     ans.ItemID,
 						HasPending: hasPend,
 					}, nil
+				}
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return &record.MailboxWake{
@@ -5733,10 +5351,8 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 					val := encodeMailboxCutValue(cut)
 					if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 						freeChunkChain(e.alloc, newInboxH, hint)
-						if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-							return nil, wErr
-						} else if waited {
-							continue
+						if rc != nil {
+							sp.unlinkOverlayLocked(rc.unlinkOverlay)
 						}
 						sp.mu.Unlock()
 						return nil, ErrChunkTooLarge
@@ -5758,14 +5374,15 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 					sp.mu.Unlock()
 					return nil, pErr
 				}
-				walSA, wErr := logWaitWAL()
-				if wErr != nil {
-					if stagedCut != nil {
-						stagedCut.rollback(e.alloc, &hdr, hint)
+				if rc == nil {
+					if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+						if stagedCut != nil {
+							stagedCut.rollback(e.alloc, &hdr, hint)
+						}
+						freeChunkChain(e.alloc, newInboxH, hint)
+						sp.mu.Unlock()
+						return nil, err
 					}
-					freeChunkChain(e.alloc, newInboxH, hint)
-					sp.mu.Unlock()
-					return nil, wErr
 				}
 				if stagedCut != nil {
 					stagedCut.commit(e.alloc, hint)
@@ -5775,40 +5392,45 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 				freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 				hdr.InboxHandle = newInboxH
 				prepPend.commit(e.alloc, headChunk, &hdr, hint)
+				if rc != nil && rc.partSeq.Valid() {
+					hdr.LastMutSeq = uint64(rc.partSeq)
+				}
 				hdr.encode(headChunk)
 				e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-				if walSA.LSN() > 0 {
-					e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-					e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+				if applyLSN > 0 {
+					e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 				}
 				hasPend := hdr.PendingCount > 0
-				sp.mu.Unlock()
-				if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-					return nil, err
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
+				sp.mu.Unlock()
 				return &record.MailboxWake{
 					Wait:       cloneMailboxWait(wait),
 					HasPending: hasPend,
 				}, nil
 			}
-			walSA, wErr := logWaitWAL()
-			if wErr != nil {
-				freeChunkChain(e.alloc, newInboxH, hint)
-				sp.mu.Unlock()
-				return nil, wErr
+			if rc == nil {
+				if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+					freeChunkChain(e.alloc, newInboxH, hint)
+					sp.mu.Unlock()
+					return nil, err
+				}
 			}
 			freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 			hdr.InboxHandle = newInboxH
+			if rc != nil && rc.partSeq.Valid() {
+				hdr.LastMutSeq = uint64(rc.partSeq)
+			}
 			hdr.encode(headChunk)
 			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+			if applyLSN > 0 {
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
+			}
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-				return nil, err
-			}
 			return nil, nil
 		}
 
@@ -5835,26 +5457,29 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 				sp.mu.Unlock()
 				return nil, pErr
 			}
-			walSA, wErr := logWaitWAL()
-			if wErr != nil {
-				freeChunkChain(e.alloc, newInboxH, hint)
-				sp.mu.Unlock()
-				return nil, wErr
+			if rc == nil {
+				if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+					freeChunkChain(e.alloc, newInboxH, hint)
+					sp.mu.Unlock()
+					return nil, err
+				}
 			}
 			freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 			hdr.InboxHandle = newInboxH
 			prepPend.commit(e.alloc, headChunk, &hdr, hint)
+			if rc != nil && rc.partSeq.Valid() {
+				hdr.LastMutSeq = uint64(rc.partSeq)
+			}
 			hdr.encode(headChunk)
 			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-			if walSA.LSN() > 0 {
-				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-				e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+			if applyLSN > 0 {
+				e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
 			}
 			hasPend := hdr.PendingCount > 0
-			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-				return nil, err
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
+			sp.mu.Unlock()
 			return &record.MailboxWake{
 				Wait:       cloneMailboxWait(wait),
 				ItemID:     first,
@@ -5867,24 +5492,27 @@ func (e *Engine) RecordMailboxWait(ctx context.Context, id ulid.ULID, wait recor
 			sp.mu.Unlock()
 			return nil, err
 		}
-		walSA, wErr := logWaitWAL()
-		if wErr != nil {
-			freeChunkChain(e.alloc, newInboxH, hint)
-			sp.mu.Unlock()
-			return nil, wErr
+		if rc == nil {
+			if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
+				freeChunkChain(e.alloc, newInboxH, hint)
+				sp.mu.Unlock()
+				return nil, err
+			}
 		}
 		freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 		hdr.InboxHandle = newInboxH
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 		hdr.encode(headChunk)
 		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
-		if walSA.LSN() > 0 {
-			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walSA.LSN(), hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walSA.LSN(), hint)
+		if applyLSN > 0 {
+			e.recordFirstUnflushedLSNLocked(sp, slot, ent, applyLSN, hint)
+		}
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
 		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-			return nil, err
-		}
 		return nil, nil
 	}
 }
@@ -5904,7 +5532,10 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 	if e.closed.Load() {
 		return nil, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.timeoutMailboxWaitOverlay(ctx, id, mailbox, waitID, data, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return nil, err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -5936,10 +5567,8 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		}
 		wait, exists := ist.Waits[mailbox]
 		if !exists || wait.WaitID != waitID {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return nil, wErr
-			} else if waited {
-				continue
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
 			sp.mu.Unlock()
 			return nil, nil
@@ -5972,10 +5601,8 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 		var staged *stagedStepAppend
 		if !saved {
 			if uint64(hdr.StateSize)+uint64(len(data)) > math.MaxUint32 {
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, wErr
-				} else if waited {
-					continue
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return nil, ErrChunkTooLarge
@@ -5996,32 +5623,9 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 			return nil, pErr
 		}
 
-		var (
-			walLSN uint64
-			walSA  stagedWAL
-		)
-		if e.hasWAL() || rc != nil {
-			if rc != nil {
-				walLSN = rc.lsn
-			} else {
-				payload, encErr := encodeWALTimeoutMailboxWait(nowMS, id, mailbox, waitID, data)
-				if encErr != nil {
-					if staged != nil {
-						staged.rollback(e.alloc, &hdr, hint)
-					}
-					sp.mu.Unlock()
-					return nil, encErr
-				}
-				walSA, err = e.stageWAL(rc, id, payload)
-				if err != nil {
-					if staged != nil {
-						staged.rollback(e.alloc, &hdr, hint)
-					}
-					sp.mu.Unlock()
-					return nil, err
-				}
-				walLSN = walSA.LSN()
-			}
+		var walLSN uint64
+		if rc != nil {
+			walLSN = rc.lsn
 		} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 			if staged != nil {
 				staged.rollback(e.alloc, &hdr, hint)
@@ -6036,17 +5640,19 @@ func (e *Engine) TimeoutMailboxWait(ctx context.Context, id ulid.ULID, mailbox s
 			hdr.StateSize += uint32(len(data))
 		}
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 		hdr.encode(headChunk)
 		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walLSN > 0 {
 			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		hasPend := hdr.PendingCount > 0
-		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-			return nil, err
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
+		sp.mu.Unlock()
 		return &record.MailboxWake{
 			Wait:       cloneMailboxWait(wait),
 			TimedOut:   true,
@@ -6070,7 +5676,10 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 	if e.closed.Load() {
 		return nil, false, ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, true); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.closeMailboxOverlay(ctx, id, closing, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 		return nil, false, err
 	}
 	nowMS := e.nowMSFor(rc)
@@ -6149,10 +5758,8 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 			val := encodeMailboxCutValue(cut)
 			if uint64(hdr.StateSize)+uint64(len(val)) > math.MaxUint32 {
 				freeChunkChain(e.alloc, newInboxH, hint)
-				if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-					return nil, false, wErr
-				} else if waited {
-					continue
+				if rc != nil {
+					sp.unlinkOverlayLocked(rc.unlinkOverlay)
 				}
 				sp.mu.Unlock()
 				return nil, false, ErrChunkTooLarge
@@ -6182,34 +5789,9 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 			return nil, false, err
 		}
 
-		var (
-			walLSN uint64
-			walSA  stagedWAL
-		)
-		if e.hasWAL() || rc != nil {
-			if rc != nil {
-				walLSN = rc.lsn
-			} else {
-				payload, encErr := encodeWALCloseMailbox(nowMS, id, closing)
-				if encErr != nil {
-					if stagedCut != nil {
-						stagedCut.rollback(e.alloc, &hdr, hint)
-					}
-					freeChunkChain(e.alloc, newInboxH, hint)
-					sp.mu.Unlock()
-					return nil, false, encErr
-				}
-				walSA, err = e.stageWAL(rc, id, payload)
-				if err != nil {
-					if stagedCut != nil {
-						stagedCut.rollback(e.alloc, &hdr, hint)
-					}
-					freeChunkChain(e.alloc, newInboxH, hint)
-					sp.mu.Unlock()
-					return nil, false, err
-				}
-				walLSN = walSA.LSN()
-			}
+		var walLSN uint64
+		if rc != nil {
+			walLSN = rc.lsn
 		} else if err := e.checkPrimaryWriteEntry(rc, true); err != nil {
 			if stagedCut != nil {
 				stagedCut.rollback(e.alloc, &hdr, hint)
@@ -6227,19 +5809,21 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 		freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 		hdr.InboxHandle = newInboxH
 		prepPend.commit(e.alloc, headChunk, &hdr, hint)
+		if rc != nil && rc.partSeq.Valid() {
+			hdr.LastMutSeq = uint64(rc.partSeq)
+		}
 
 		if hasWait {
 			hdr.encode(headChunk)
 			e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 			if walLSN > 0 {
 				e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-				e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 			}
 			hp := hdr.PendingCount > 0
-			sp.mu.Unlock()
-			if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-				return nil, false, err
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
 			}
+			sp.mu.Unlock()
 			return &record.MailboxWake{
 				Wait:       cloneMailboxWait(wait),
 				Closed:     true,
@@ -6251,13 +5835,12 @@ func (e *Engine) CloseMailbox(ctx context.Context, id ulid.ULID, closing record.
 		e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 		if walLSN > 0 {
 			e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-			e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
 		}
 		hp := hdr.PendingCount > 0
-		sp.mu.Unlock()
-		if err := e.finishWAL(ctx, rc, walSA, &mut); err != nil {
-			return nil, false, err
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
+		sp.mu.Unlock()
 		return nil, hp, nil
 	}
 }
@@ -6277,73 +5860,52 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 	if e.closed.Load() {
 		return ErrEngineClosed
 	}
-	if err := e.checkPrimaryWriteReady(ctx, rc, hint, false); err != nil {
+	if rc == nil && e.useOverlay() {
+		return e.deleteMailboxWaitOverlay(ctx, id, mailbox, waitID, hint, &mut)
+	}
+	if err := e.checkPrimaryWriteEntry(rc, false); err != nil {
 		return err
 	}
 	// Fast-path under RLock so no-op DeleteMailboxWait on a missing record or a
 	// TierCold record with no mailbox state never wakes it into DRAM delta chunks.
-	for {
-		spCheck, biCheck, okCheck := e.index.tryRLockSprig(id)
-		if !okCheck {
-			return ErrEngineClosed
-		}
-		slotCheck, entCheck, foundCheck := spCheck.findLocked(biCheck, id)
-		noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState() != TierFlushing && !entCheck.HasInbox())
-		if !noOp {
-			spCheck.mu.RUnlock()
-			break
-		}
-		if rc == nil {
-			if waited, wErr := e.waitSlotCommitted(ctx, hint, spCheck, slotCheck, foundCheck, id); wErr != nil {
-				return wErr
-			} else if waited {
-				if e.isFenced() {
-					return ErrFenced
-				}
-				continue
+	spCheck, biCheck, okCheck := e.index.tryRLockSprig(id)
+	if !okCheck {
+		return ErrEngineClosed
+	}
+	_, entCheck, foundCheck := spCheck.findLocked(biCheck, id)
+	noOp := !foundCheck || !entCheck.IsLive() || (entCheck.TierState() != TierFlushing && !entCheck.HasInbox())
+	spCheck.mu.RUnlock()
+	if noOp {
+		if rc != nil && rc.unlinkOverlay != nil {
+			if sp, _, ok := e.index.tryLockSprig(id); ok {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
+				sp.mu.Unlock()
 			}
 		}
-		spCheck.mu.RUnlock()
 		return nil
 	}
 
 	nowMS := e.nowMSFor(rc)
 	nowSec := uint32(max(nowMS/1000, 0))
-	var (
-		sp        *indexSprig
-		slot      uint32
-		ent       *RunIndexEntry
-		headChunk []byte
-		hdr       hotRunHeader
-	)
-	for {
-		var (
-			foundLive bool
-			err       error
-		)
-		sp, slot, ent, _, headChunk, _, foundLive, err = e.lockForMutation(ctx, rc, id, hint)
-		if err != nil {
-			return err
-		}
-		if !foundLive {
-			return nil
-		}
+	sp, slot, ent, _, headChunk, _, foundLive, err := e.lockForMutation(ctx, rc, id, hint)
+	if err != nil {
+		return err
+	}
+	if !foundLive {
+		return nil
+	}
 
-		hdr, err = decodeHotRunHeader(headChunk)
-		if err != nil {
-			sp.mu.Unlock()
-			return err
+	hdr, err := decodeHotRunHeader(headChunk)
+	if err != nil {
+		sp.mu.Unlock()
+		return err
+	}
+	if hdr.InboxHandle == InvalidHandle {
+		if rc != nil {
+			sp.unlinkOverlayLocked(rc.unlinkOverlay)
 		}
-		if hdr.InboxHandle == InvalidHandle {
-			if waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot); wErr != nil {
-				return wErr
-			} else if waited {
-				continue
-			}
-			sp.mu.Unlock()
-			return nil
-		}
-		break
+		sp.mu.Unlock()
+		return nil
 	}
 	ist, err := e.loadMailboxLocked(&hdr, hint)
 	if err != nil {
@@ -6359,28 +5921,9 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 		sp.mu.Unlock()
 		return err
 	}
-	var (
-		walLSN uint64
-		walSA  stagedWAL
-	)
-	if e.hasWAL() || rc != nil {
-		if rc != nil {
-			walLSN = rc.lsn
-		} else {
-			payload, encErr := encodeWALDeleteMailboxWait(nowMS, id, mailbox, waitID)
-			if encErr != nil {
-				freeChunkChain(e.alloc, newInboxH, hint)
-				sp.mu.Unlock()
-				return encErr
-			}
-			walSA, err = e.stageWALBypassAdmission(rc, id, payload)
-			if err != nil {
-				freeChunkChain(e.alloc, newInboxH, hint)
-				sp.mu.Unlock()
-				return err
-			}
-			walLSN = walSA.LSN()
-		}
+	var walLSN uint64
+	if rc != nil {
+		walLSN = rc.lsn
 	} else if err := e.checkPrimaryWriteEntry(rc, false); err != nil {
 		freeChunkChain(e.alloc, newInboxH, hint)
 		sp.mu.Unlock()
@@ -6388,14 +5931,19 @@ func (e *Engine) DeleteMailboxWait(ctx context.Context, id ulid.ULID, mailbox st
 	}
 	freeChunkChain(e.alloc, hdr.InboxHandle, hint)
 	hdr.InboxHandle = newInboxH
+	if rc != nil && rc.partSeq.Valid() {
+		hdr.LastMutSeq = uint64(rc.partSeq)
+	}
 	hdr.encode(headChunk)
 	e.syncIndexEntry(&hdr, ent, headChunk, nowSec)
 	if walLSN > 0 {
 		e.recordFirstUnflushedLSNLocked(sp, slot, ent, walLSN, hint)
-		e.recordInFlightLSNLocked(rc, sp, slot, ent, walLSN, hint)
+	}
+	if rc != nil {
+		sp.unlinkOverlayLocked(rc.unlinkOverlay)
 	}
 	sp.mu.Unlock()
-	return e.finishWAL(ctx, rc, walSA, &mut)
+	return nil
 }
 
 // --- Internal helpers ---
@@ -6728,16 +6276,17 @@ func (e *Engine) loadRecordMetaLocked(headChunk []byte, hdr *hotRunHeader, hint 
 		}
 	}
 	return record.RecordMeta{
-		ID:           hdr.RunID,
-		Body:         body,
-		MetaSize:     hdr.MetadataSize,
-		AuxVersion:   int64(hdr.AuxVersion),
-		UserFlags:    hdr.UserFlags,
-		StartedAtSet: hdr.Flags&hdrFlagStartedAtSet != 0,
-		StartedAtMS:  hdr.StartedAtMS,
-		EventSize:    int(hdr.EventSize),
-		StateSize:    int(hdr.StateSize),
-		StepCount:    int(hdr.StepCount),
+		ID:              hdr.RunID,
+		Body:            body,
+		MetaSize:        hdr.MetadataSize,
+		AuxVersion:      int64(hdr.AuxVersion),
+		UserFlags:       hdr.UserFlags,
+		StartedAtSet:    hdr.Flags&hdrFlagStartedAtSet != 0,
+		StartedAtMS:     hdr.StartedAtMS,
+		EventSize:       int(hdr.EventSize),
+		StateSize:       int(hdr.StateSize),
+		StepCount:       int(hdr.StepCount),
+		QueueRoutingKey: hdr.QueueRoutingKey,
 	}, nil
 }
 

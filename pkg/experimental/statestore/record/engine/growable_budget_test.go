@@ -1108,6 +1108,9 @@ func TestHotSlotsOracleEquivalence(t *testing.T) {
 
 	assertOracle := func(step int, op string) {
 		t.Helper()
+		if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+			t.Fatalf("step %d (%s): FlushPendingReplicatedContext: %v", step, op, err)
+		}
 		verifyRunIndexInvariants(t, eng.index)
 		gotCP := eng.CheckpointLSN()
 		wantCP := checkpointLSNFullScanOracle(eng)
@@ -1176,6 +1179,9 @@ func TestHotSlotsOracleEquivalence(t *testing.T) {
 			}
 		case 7: // Advance clock + FlushAgedRuns (verify count matches full-scan aged candidates!)
 			opName = "flushAged"
+			if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+				t.Fatalf("step %d FlushPendingReplicatedContext: %v", step, err)
+			}
 			clk.Advance(6 * time.Second)
 			nowSec := eng.nowSec()
 			var wantAged int

@@ -455,7 +455,6 @@ func TestOOMSlabExhaustionDetectorsAndOverflowCapFlush(t *testing.T) {
 		eng, err := New(
 			WithShardID(66),
 			WithClock(clk),
-			WithWALStore(sim.NewSimFS(sim.NewRand(6601))),
 			WithColdStore(sim.NewSimFS(sim.NewRand(6602)), cold.WithSyncIO(true)),
 			WithHighWaterMark(0.75),
 			WithKeyTTL(time.Hour),

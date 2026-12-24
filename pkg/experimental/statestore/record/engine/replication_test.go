@@ -780,68 +780,51 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	})
 	createLSN := <-lastStagedCh
 
-	// Launch concurrent readers; they MUST block until SetCommittedLSN(createLSN)!
-	var unblocked atomic.Int32
-	readerErrs := make(chan error, 3)
-	go func() {
-		_, err := extLoadMeta(ctx, eng, id)
-		unblocked.Add(1)
-		readerErrs <- err
-	}()
-	go func() {
-		_, err := extLoadAll(ctx, eng, id)
-		unblocked.Add(1)
-		readerErrs <- err
-	}()
-	go func() {
-		ok, err := extExists(ctx, eng, id)
-		unblocked.Add(1)
-		if err == nil && !ok {
-			err = errors.New("expected Exists == true")
-		}
-		readerErrs <- err
-	}()
-
-	time.Sleep(25 * time.Millisecond)
-	if got := unblocked.Load(); got != 0 {
-		t.Fatalf("readers returned uncommitted data before committedLSN advanced (unblocked=%d)", got)
+	// Under VisibilityCommitOverlay, reads are non-blocking and observe ONLY
+	// committed state (lsn <= C): before SetCommittedLSN(createLSN), LoadMeta /
+	// LoadAll return ErrNotFound and Exists returns false immediately.
+	if _, err := extLoadMeta(ctx, eng, id); !errors.Is(err, record.ErrNotFound) {
+		t.Fatalf("LoadMeta before commit = %v, want ErrNotFound", err)
+	}
+	if _, err := extLoadAll(ctx, eng, id); !errors.Is(err, record.ErrNotFound) {
+		t.Fatalf("LoadAll before commit = %v, want ErrNotFound", err)
+	}
+	if ok, err := extExists(ctx, eng, id); err != nil || ok {
+		t.Fatalf("Exists before commit = (%v, %v), want (false, nil)", ok, err)
 	}
 
-	// Advancing committedLSN unblocks all waiting readers immediately.
+	// Advancing committedLSN makes the run immediately visible via runOverlay.
 	eng.SetCommittedLSN(createLSN)
-	for i := 0; i < 3; i++ {
-		if err := <-readerErrs; err != nil {
-			t.Fatalf("reader %d error: %v", i, err)
-		}
-	}
 	if err := <-createDone; err != nil {
 		t.Fatalf("Create: %v", err)
 	}
+	if _, err := extLoadMeta(ctx, eng, id); err != nil {
+		t.Fatalf("LoadMeta after commit: %v", err)
+	}
+	if _, err := extLoadAll(ctx, eng, id); err != nil {
+		t.Fatalf("LoadAll after commit: %v", err)
+	}
+	if ok, err := extExists(ctx, eng, id); err != nil || !ok {
+		t.Fatalf("Exists after commit = (%v, %v), want (true, nil)", ok, err)
+	}
 
-	// 2. Test custom WithReadCommitWaiter cancellation path on an uncommitted SaveStep.
-	var waiterCalled atomic.Uint64
-	eng.SetReadCommitWaiter(func(wctx context.Context, lsn uint64) error {
-		waiterCalled.Store(lsn)
-		<-wctx.Done()
-		return wctx.Err()
-	})
+	// 2. Uncommitted SaveStep stays invisible to non-blocking reads until committed.
 	stepDone := goWrite(func() error {
 		_, err := extAppendItem(ctx, eng, id, "s1", []byte(`"uncommitted"`), 0)
 		return err
 	})
 	stepLSN := <-lastStagedCh
-	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	if _, err := extLoadItems(shortCtx, eng, id); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected context.DeadlineExceeded from custom ReadCommitWaiter, got %v", err)
+	if items, err := extLoadItems(ctx, eng, id); err != nil {
+		t.Fatalf("LoadItems before SaveStep commit: %v", err)
+	} else if _, seen := items["s1"]; seen {
+		t.Fatalf("LoadItems observed uncommitted SaveStep s1 before commit")
 	}
-	if waiterCalled.Load() != stepLSN {
-		t.Fatalf("ReadCommitWaiter received lsn=%d, want %d", waiterCalled.Load(), stepLSN)
-	}
-	eng.SetReadCommitWaiter(nil)
 	eng.SetCommittedLSN(stepLSN)
 	if err := <-stepDone; err != nil {
 		t.Fatalf("SaveStep: %v", err)
+	}
+	if items, err := extLoadItems(ctx, eng, id); err != nil || string(items["s1"]) != `"uncommitted"` {
+		t.Fatalf("LoadItems after SaveStep commit = (%v, %v), want s1", items, err)
 	}
 
 	// 3. Test cold tombstone clamping to committedLSN and ReclaimHookWithLSN!
@@ -859,6 +842,9 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 	if err := <-deltaDone; err != nil {
 		t.Fatalf("SaveStep delta: %v", err)
 	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext delta: %v", err)
+	}
 
 	deleteDone := goWrite(func() error {
 		return extDelete(ctx, eng, id)
@@ -874,10 +860,13 @@ func TestCommittedOnlyReadVisibilityAndHooks(t *testing.T) {
 		t.Fatalf("expected CheckpointLSN (%d) <= delLSN (%d) while delete is uncommitted", eng.CheckpointLSN(), delLSN)
 	}
 
-	// commit delLSN.  the delete returns and calls ReclaimHookWithLSN.
+	// commit delLSN and drain Apply so deleteInternal runs and invokes ReclaimHookWithLSN.
 	eng.SetCommittedLSN(delLSN)
 	if err := <-deleteDone; err != nil {
 		t.Fatalf("Delete: %v", err)
+	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext delete: %v", err)
 	}
 
 	// Verify ReclaimHookWithLSN received exact delLSN and chunks remain allocated until release().
@@ -1256,6 +1245,9 @@ func TestRebuildFromWAL_DeleteAndMigrateWithReclaimHookNoDeadlock(t *testing.T) 
 	if err := extMigrate(ctx, eng, migReq); err != nil {
 		t.Fatalf("Migrate idMig: %v", err)
 	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
 	if hookCalls.Load() < 2 {
 		t.Fatalf("expected reclaim hook to run for live Delete+Migrate, got %d", hookCalls.Load())
 	}
@@ -1407,7 +1399,9 @@ func TestFence_BlocksReclaimWALCheckpointAndReadsWhenCommitTrackingEnabled(t *te
 
 	// Stage an uncommitted Delete of cold run id1 (LSN > committedLSN).
 	noCommit.Store(true)
-	if err := extDelete(ctx, eng, id1); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+	uncommCtx, cancelUncomm := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelUncomm()
+	if err := extDelete(uncommCtx, eng, id1); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
 		t.Fatalf("Delete id1 err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 
@@ -1487,6 +1481,9 @@ func TestFlushDirtyForSnapshot_ZeroNoopAndCatchupDedup(t *testing.T) {
 	id1 := makeRepRunID(640)
 	if _, err := extCreate(ctx, prim, makeRepCreateState(id1, "snap-k1")); err != nil {
 		t.Fatalf("Create id1: %v", err)
+	}
+	if err := prim.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext id1: %v", err)
 	}
 
 	// FlushDirtyForSnapshot(snapLSN=0) MUST return immediately without flushing hot runs.
@@ -1958,7 +1955,9 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 
 	idB := makeRepRunID(711)
 	noCommit.Store(true)
-	if _, err := extCreate(ctx, eng, makeRepCreateState(idB, "flush-kB")); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+	uncommCtx, cancelUncomm := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelUncomm()
+	if _, err := extCreate(uncommCtx, eng, makeRepCreateState(idB, "flush-kB")); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
 		t.Fatalf("Create idB err=%v, want ErrMutationOutcomeUnknown", err)
 	}
 	_, lsnB, _, _ := eng.WALState()
@@ -1966,12 +1965,12 @@ func TestColdFlushStampsPerRunLastMutLSNAndSkipsUncommitted(t *testing.T) {
 		t.Fatalf("expected lsnB (%d) > lsnA (%d)", lsnB, lsnA)
 	}
 
-	// Uncommitted idB must NOT be flushed to cold.
+	// Uncommitted idB stays in runOverlay (never materialized into RunIndex) and must NOT be flushed to cold.
 	if err := eng.FlushRun(idB.RunID); err != nil {
 		t.Fatalf("FlushRun uncommitted idB: %v", err)
 	}
-	if entB, ok := eng.IndexLookup(idB.RunID); !ok || entB.TierState() != engine.TierHot {
-		t.Fatalf("uncommitted idB should remain TierHot, got ok=%v tier=%d", ok, entB.TierState())
+	if entB, ok := eng.IndexLookup(idB.RunID); ok {
+		t.Fatalf("uncommitted idB should not be materialized in RunIndex, got ok=%v tier=%d", ok, entB.TierState())
 	}
 
 	// Committed idA flushes to cold and stamps its own LastMutLSN (lsnA), NOT shard StagedLSN (lsnB).
@@ -2223,16 +2222,11 @@ func TestFlushDirtyForSnapshotWaitsForInFlightColdDelete(t *testing.T) {
 	case <-time.After(15 * time.Millisecond):
 	}
 
-	// Even after CommittedLSN advances to delLSN, FlushDirtyForSnapshot must STILL
-	// wait for deleteInternal to finish calling cold.DeleteRunWithLSN.
+	// Advance CommittedLSN to delLSN: under VisibilityCommitOverlay, Apply
+	// runs deleteInternal + cold.DeleteRunWithLSN as soon as delLSN commits,
+	// and FlushDirtyForSnapshot(delLSN) drains Apply + flushes the cold
+	// tombstone before completing.
 	prim.SetCommittedLSN(delLSN)
-	select {
-	case err := <-snapDone:
-		t.Fatalf("FlushDirtyForSnapshot returned early before cold.DeleteRunWithLSN completed: %v", err)
-	case <-time.After(15 * time.Millisecond):
-	}
-
-	// Unblock Delete -> registers cold tombstone -> FlushDirtyForSnapshot completes.
 	close(releaseDel)
 	if err := <-delErrCh; err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -2624,6 +2618,9 @@ func TestReclaimHookIgnoresStaleAllocAfterRebuildFromWAL(t *testing.T) {
 	}
 	if err := extDelete(ctx, eng, id1); err != nil {
 		t.Fatalf("Delete id1: %v", err)
+	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
 	}
 	mu.Lock()
 	rel := deferredRelease
@@ -3817,14 +3814,28 @@ func TestSetCommittedLSNMonotonicConcurrent(t *testing.T) {
 	eng.Unfence(1)
 
 	// stage exactly 350 records so DurableLSN >= 349 (shard.Runtime enforces C <= D).
-	// the observer does not commit, so each write returns
-	// ErrMutationOutcomeUnknown and leaves its record in the WAL.
+	// the observer does not commit; cancel each write context right after local
+	// durability so Finish returns ErrMutationOutcomeUnknown promptly without
+	// advancing CommittedLSN.
+	var lastWaitCancel atomic.Pointer[context.CancelFunc]
+	eng.SetMutationObserver(func(_ wal.Record, waitLocal func() error) error {
+		err := waitLocal()
+		if cp := lastWaitCancel.Load(); cp != nil {
+			(*cp)()
+		}
+		return err
+	})
 	for i := range 350 {
 		id := makeRepRunID(uint64(9500 + i))
-		if _, err := extCreate(ctx, eng, makeRepCreateState(id, fmt.Sprintf("mc-%d", i))); !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
+		wctx, cancel := context.WithCancel(ctx)
+		lastWaitCancel.Store(&cancel)
+		_, err := extCreate(wctx, eng, makeRepCreateState(id, fmt.Sprintf("mc-%d", i)))
+		cancel()
+		if !errors.Is(err, engine.ErrMutationOutcomeUnknown) {
 			t.Fatalf("Create %d err=%v, want ErrMutationOutcomeUnknown", i, err)
 		}
 	}
+	lastWaitCancel.Store(nil)
 	if got := eng.CommittedLSN(); got != 0 {
 		t.Fatalf("CommittedLSN = %d before SetCommittedLSN, want 0", got)
 	}
@@ -5222,90 +5233,33 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 		t.Fatalf("expected step1 LSN > snapLSN (%d), got %d", snapLSN, prevLSN)
 	}
 
-	snapDone := make(chan error, 1)
-	go func() {
-		snapDone <- prim.FlushDirtyForSnapshot(ctx, snapLSN, 0)
-	}()
-	waitForCommitWait := func(step string, want uint64) {
-		t.Helper()
-		select {
-		case lsn := <-commitWaits:
-			if lsn != want {
-				t.Fatalf("FlushDirtyForSnapshot waits for LSN %d, want %s LSN %d", lsn, step, want)
-			}
-		case err := <-snapDone:
-			t.Fatalf("FlushDirtyForSnapshot returned early while %s LSN %d was uncommitted: %v", step, want, err)
-		case <-time.After(waitBound):
-			t.Fatalf("FlushDirtyForSnapshot did not wait for %s LSN %d after %v", step, want, waitBound)
-		}
-	}
-	waitForCommitWait("step 1", prevLSN)
-
-	// step 2 enters ReplicationHook before the pause, because
-	// FlushDirtyForSnapshot has made one uncommitted retry only.  the commit of
-	// step 1 wakes FlushDirtyForSnapshot, it finds step 2 uncommitted, starts
-	// snapshotPauseWrites and waits for step 2.
-	committedSteps := 0
-	nextOp := launchStep("s2")
-	nextLSN := recvLSN(entered, "step 2 in ReplicationHook, the write pause started before 2 uncommitted retries")
-	prim.SetCommittedLSN(prevLSN)
-	releaseLSN(prevLSN)
-	if err := recvErr(prevOp.errCh, "result of step 1"); err != nil {
-		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
-	}
-	committedSteps++
-	prevOp = nextOp
-	prevLSN = nextLSN
-	waitForCommitWait("step 2", prevLSN)
-
-	// the probe write must stop in waitSnapshotWritePause and not reach
-	// ReplicationHook while FlushDirtyForSnapshot runs.
-	probeOp := launchStep("s3")
-	pausedOp := &probeOp
-	select {
-	case lsn := <-entered:
-		t.Fatalf("probe write LSN %d reached ReplicationHook, the write pause did not start by 2 uncommitted retries", lsn)
-	case <-time.After(40 * time.Millisecond):
-	}
-
-	// FlushDirtyForSnapshot must STILL be waiting on prevLSN.
-	select {
-	case err := <-snapDone:
-		t.Fatalf("FlushDirtyForSnapshot returned early before prevLSN %d committed: %v", prevLSN, err)
-	default:
-	}
-
-	// Commit and release prevLSN -> FlushDirtyForSnapshot flushes id1, clears
-	// snapshotPauseWrites, and completes.
-	prim.SetCommittedLSN(prevLSN)
-	releaseLSN(prevLSN)
-	if err := recvErr(prevOp.errCh, "result of step 2"); err != nil {
-		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
-	}
-	committedSteps++
-
-	if err := recvErr(snapDone, "FlushDirtyForSnapshot result for part A"); err != nil {
+	// Under VisibilityCommitOverlay, uncommitted step "s1" at prevLSN > snapLSN
+	// lives in sp.overlay[id1] rather than mutating the committed base hot slab.
+	// FlushDirtyForSnapshot(snapLSN) therefore flushes id1's committed base hot
+	// slab immediately without blocking on uncommitted prevLSN > snapLSN or
+	// pausing writers, while keeping "s1" safely in sp.overlay[id1].
+	_ = commitWaits
+	if err := prim.FlushDirtyForSnapshot(ctx, snapLSN, 0); err != nil {
 		t.Fatalf("FlushDirtyForSnapshot Part A: %v", err)
 	}
 
-	// Once FlushDirtyForSnapshot released snapshotPauseWrites, the paused
-	// probe write must unblock, enter ReplicationHook, and succeed cleanly.
-	pausedLSN := recvLSN(entered, "probe write in ReplicationHook after the write pause ended")
-	prim.SetCommittedLSN(pausedLSN)
-	releaseLSN(pausedLSN)
-	if err := recvErr(pausedOp.errCh, "result of the probe write"); err != nil {
-		t.Fatalf("SaveStep paused op (lsn=%d) failed: %v", pausedLSN, err)
-	}
-	if committedSteps < 2 {
-		t.Fatalf("expected >= 2 uncommitted retry cycles, got %d", committedSteps)
-	}
-
-	// Verify snapshot at snapLSN cleanly restores id1 on a fresh follower.
+	// Verify snapshot at snapLSN cleanly restores id1 on a fresh follower
+	// WITHOUT leaking uncommitted step "s1".
 	snapA, err := prim.PinCatchupSnapshotUpTo(snapLSN)
 	if err != nil {
 		t.Fatalf("PinCatchupSnapshotUpTo Part A: %v", err)
 	}
 	defer snapA.Unpin()
+
+	// Now commit and release "s1" -> applies cleanly on top of the flushed cold run!
+	prim.SetCommittedLSN(prevLSN)
+	releaseLSN(prevLSN)
+	if err := recvErr(prevOp.errCh, "result of step 1"); err != nil {
+		t.Fatalf("SaveStep prev (lsn=%d) failed: %v", prevLSN, err)
+	}
+	if steps, err := extLoadItems(ctx, prim, id1); err != nil || string(steps["s1"]) != `"val-s1"` {
+		t.Fatalf("primary LoadItems after s1 commit = (%v, %v), want s1", steps, err)
+	}
 
 	installAndCheck := func(snap *engine.CatchupSnapshot, term, lsn, hash uint64, wantRun repID, wantStep string) {
 		t.Helper()
@@ -5369,7 +5323,7 @@ func TestFlushDirtyForSnapshotDeterministicRetryPauseAndTierFlushing(t *testing.
 			}
 		}
 	}
-	installAndCheck(snapA, snapTerm, snapLSN, snapHash, id1, "s1")
+	installAndCheck(snapA, snapTerm, snapLSN, snapHash, id1, "")
 
 	// part B: Deterministically keep a run in TierFlushing during
 	// FlushDirtyForSnapshot and verify FlushDirtyForSnapshot waits on

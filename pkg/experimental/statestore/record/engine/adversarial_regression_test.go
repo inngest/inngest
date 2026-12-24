@@ -648,6 +648,9 @@ func TestReclaimReleaseInlineDuringFinishWALNoDeadlockWithLockAll(t *testing.T) 
 			if err := eng.DeleteRecord(ctx, record.DeleteRecordReq{ID: idA}); err != nil {
 				t.Fatalf("Delete A: %v", err)
 			}
+			if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+				t.Fatalf("FlushPendingReplicatedContext: %v", err)
+			}
 			relMu.Lock()
 			releaseA := deferredFn
 			relMu.Unlock()

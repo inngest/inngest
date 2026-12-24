@@ -148,8 +148,8 @@ func TestCommitRuleRebuildKeepsCommitBelowAnchor(t *testing.T) {
 	if got := re.CommittedLSN(); got != before {
 		t.Fatalf("CommittedLSN after rebuild to anchor 2 = %d, want %d", got, before)
 	}
-	if got := re.AppliedLSN(); got != 2 {
-		t.Fatalf("AppliedLSN after rebuild to anchor 2 = %d, want 2", got)
+	if got := re.AppliedLSN(); got != before {
+		t.Fatalf("AppliedLSN after rebuild to anchor 2 = %d, want %d (VisibilityCommitOverlay enforces A <= C)", got, before)
 	}
 }
 

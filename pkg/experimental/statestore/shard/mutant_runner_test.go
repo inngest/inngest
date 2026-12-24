@@ -432,8 +432,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugRecordCommitBeforeRaiseC",
 			File:       "runtime_stage.go",
-			Anchor:     "\t\tr.advanceQuorumLSN(target)\n\t\traised = r.advanceCommittedLSN(target)\n\t\tif r.wal != nil && (r.commitTracking.Load() || !r.allowPrimaryApplyBeforeCommit) {\n\t\t\tif !durableRead {\n\t\t\t\tdurable = r.DurableLSN()\n\t\t\t}\n\t\t\tif recTarget := min(target, durable); recTarget > 0 {\n\t\t\t\tr.wal.RecordCommittedLSN(r.shardID, recTarget)\n\t\t\t}\n\t\t}",
-			Replace:    "\t\tif r.wal != nil && (r.commitTracking.Load() || !r.allowPrimaryApplyBeforeCommit) {\n\t\t\tif !durableRead {\n\t\t\t\tdurable = r.DurableLSN()\n\t\t\t}\n\t\t\tif recTarget := min(target, durable); recTarget > 0 {\n\t\t\t\tr.wal.RecordCommittedLSN(r.shardID, recTarget)\n\t\t\t}\n\t\t}\n\t\tr.advanceQuorumLSN(target)\n\t\traised = r.advanceCommittedLSN(target)",
+			Anchor:     "\t\tr.advanceQuorumLSN(target)\n\t\traised = r.advanceCommittedLSN(target)\n\t\tif r.wal != nil && (r.commitTracking.Load() || (r.autoPersist && !r.allowPrimaryApplyBeforeCommit)) {\n\t\t\tif !durableRead {\n\t\t\t\tdurable = r.DurableLSN()\n\t\t\t}\n\t\t\tif recTarget := min(target, durable); recTarget > 0 {\n\t\t\t\tr.wal.RecordCommittedLSN(r.shardID, recTarget)\n\t\t\t}\n\t\t}",
+			Replace:    "\t\tif r.wal != nil && (r.commitTracking.Load() || (r.autoPersist && !r.allowPrimaryApplyBeforeCommit)) {\n\t\t\tif !durableRead {\n\t\t\t\tdurable = r.DurableLSN()\n\t\t\t}\n\t\t\tif recTarget := min(target, durable); recTarget > 0 {\n\t\t\t\tr.wal.RecordCommittedLSN(r.shardID, recTarget)\n\t\t\t}\n\t\t}\n\t\tr.advanceQuorumLSN(target)\n\t\traised = r.advanceCommittedLSN(target)",
 			TargetTest: "^TestRuntimeAdvanceCommitRaisesCBeforeWALRecordCommit$",
 		},
 		{

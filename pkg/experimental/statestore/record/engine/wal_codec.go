@@ -134,11 +134,22 @@ func encodeWALCreateRun(
 	items []record.KeyedBlob,
 	gen uint32,
 ) ([]byte, error) {
-	buf := make([]byte, 0, 97+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
+	flags := hdr.Flags
+	hasQueueRoute := hdr.QueueRoutingKey != [16]byte{}
+	if hasQueueRoute {
+		flags |= hdrFlagHasQueueRoute
+	} else {
+		flags &^= hdrFlagHasQueueRoute
+	}
+	extraRoute := 0
+	if hasQueueRoute {
+		extraRoute = 16
+	}
+	buf := make([]byte, 0, 97+extraRoute+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
 	buf = append(buf, runWALOpCreate, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendRunID(buf, id)
-	buf = appendUint16(buf, hdr.Flags)
+	buf = appendUint16(buf, flags)
 	buf = append(buf, hdr.UserFlags)
 	buf = appendUint64(buf, uint64(hdr.AuxVersion))
 	buf = appendUint64(buf, uint64(hdr.MetadataSize))
@@ -168,6 +179,9 @@ func encodeWALCreateRun(
 		}
 	}
 	buf = appendUint32(buf, gen)
+	if hasQueueRoute {
+		buf = append(buf, hdr.QueueRoutingKey[:]...)
+	}
 	return buf, nil
 }
 
@@ -300,10 +314,18 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 
 	var gen uint32
 	if len(src)-off >= 4 {
-		gen, _, err = readUint32(src, off)
+		gen, off, err = readUint32(src, off)
 		if err != nil {
 			return decodedWALCreateRun{}, err
 		}
+	}
+	var queueRoutingKey [16]byte
+	if flags&hdrFlagHasQueueRoute != 0 {
+		if len(src)-off < 16 {
+			return decodedWALCreateRun{}, ErrCorruptFrame
+		}
+		copy(queueRoutingKey[:], src[off:off+16])
+		off += 16
 	}
 
 	return decodedWALCreateRun{
@@ -313,13 +335,14 @@ func decodeWALCreateRun(src []byte) (decodedWALCreateRun, error) {
 		Req: record.CreateRecordReq{
 			ID: id,
 			Meta: record.RecordMeta{
-				ID:           id,
-				Body:         metaBody,
-				MetaSize:     int64(mdSize),
-				AuxVersion:   int64(auxVer),
-				UserFlags:    userFlags,
-				StartedAtSet: flags&hdrFlagStartedAtSet != 0,
-				StartedAtMS:  int64(startedAtMS),
+				ID:              id,
+				Body:            metaBody,
+				MetaSize:        int64(mdSize),
+				AuxVersion:      int64(auxVer),
+				UserFlags:       userFlags,
+				StartedAtSet:    flags&hdrFlagStartedAtSet != 0,
+				StartedAtMS:     int64(startedAtMS),
+				QueueRoutingKey: queueRoutingKey,
 			},
 			Events:     evts,
 			EventSize:  int(eventSize),
@@ -1164,8 +1187,16 @@ func encodeWALMigrateRun(
 	if req.Meta.StartedAtSet {
 		flags |= hdrFlagStartedAtSet
 	}
+	hasQueueRoute := req.Meta.QueueRoutingKey != [16]byte{}
+	if hasQueueRoute {
+		flags |= hdrFlagHasQueueRoute
+	}
 
-	buf := make([]byte, 0, 161+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
+	extraRoute := 0
+	if hasQueueRoute {
+		extraRoute = 16
+	}
+	buf := make([]byte, 0, 161+extraRoute+len(metaAux)+len(encodedEvents)+len(encodedStepInputs))
 	buf = append(buf, runWALOpMigrateRun, walPayloadVersion)
 	buf = appendUint64(buf, uint64(nowMS))
 	buf = appendRunID(buf, req.ID)
@@ -1271,6 +1302,9 @@ func encodeWALMigrateRun(
 		return nil, err
 	}
 	buf = appendUint32(buf, gen)
+	if hasQueueRoute {
+		buf = append(buf, req.Meta.QueueRoutingKey[:]...)
+	}
 	return buf, nil
 }
 
@@ -1516,10 +1550,18 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 	}
 	var gen uint32
 	if len(src)-off >= 4 {
-		gen, _, err = readUint32(src, off)
+		gen, off, err = readUint32(src, off)
 		if err != nil {
 			return decodedWALMigrateRun{}, err
 		}
+	}
+	var queueRoutingKey [16]byte
+	if flags&hdrFlagHasQueueRoute != 0 {
+		if len(src)-off < 16 {
+			return decodedWALMigrateRun{}, ErrCorruptFrame
+		}
+		copy(queueRoutingKey[:], src[off:off+16])
+		off += 16
 	}
 
 	return decodedWALMigrateRun{
@@ -1533,16 +1575,17 @@ func decodeWALMigrateRun(src []byte) (decodedWALMigrateRun, error) {
 		Req: record.CreateRecordReq{
 			ID: id,
 			Meta: record.RecordMeta{
-				ID:           id,
-				Body:         metaBody,
-				MetaSize:     int64(mdSize),
-				AuxVersion:   int64(auxVer),
-				UserFlags:    userFlags,
-				StartedAtSet: flags&hdrFlagStartedAtSet != 0,
-				StartedAtMS:  int64(startedAtMS),
-				EventSize:    int(int64(eventSize)),
-				StateSize:    int(int64(stateSize)),
-				StepCount:    int(int64(stepCount)),
+				ID:              id,
+				Body:            metaBody,
+				MetaSize:        int64(mdSize),
+				AuxVersion:      int64(auxVer),
+				UserFlags:       userFlags,
+				StartedAtSet:    flags&hdrFlagStartedAtSet != 0,
+				StartedAtMS:     int64(startedAtMS),
+				EventSize:       int(int64(eventSize)),
+				StateSize:       int(int64(stateSize)),
+				StepCount:       int(int64(stepCount)),
+				QueueRoutingKey: queueRoutingKey,
 			},
 			Events:       evts,
 			EventSize:    int(reqEventSize),
@@ -1576,28 +1619,6 @@ func (e *Engine) recordFirstUnflushedLSNLocked(sp *indexSprig, slot uint32, ent 
 	}
 	if lsn > hotHeadLastMutLSN(headChunk) {
 		setHotHeadLastMutLSN(headChunk, lsn)
-	}
-}
-
-// recordInFlightLSNLocked raises the slot's InFlightLSN to lsn.  WAL replay
-// and follower apply set it too.  after a restart, a read of a run with a
-// replayed record above the commit point then waits until that record commits.
-func (e *Engine) recordInFlightLSNLocked(_ *replayCtx, sp *indexSprig, slot uint32, ent *RunIndexEntry, lsn uint64, hint uint32) {
-	if lsn == 0 {
-		return
-	}
-	if ent.TierState() == TierTombstone {
-		tm := sp.tombMetaLocked(slot)
-		if lsn > tm.InFlightLSN {
-			tm.InFlightLSN = lsn
-			sp.setTombMetaLocked(slot, tm)
-		}
-		return
-	}
-	if headChunk := e.slotHeadChunkLocked(ent, hint); headChunk != nil {
-		if lsn > hotHeadInFlightLSN(headChunk) {
-			setHotHeadInFlightLSN(headChunk, lsn)
-		}
 	}
 }
 
@@ -1732,6 +1753,7 @@ func (e *Engine) ReclaimWAL(keepReplayBytes int64) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	e.drainCommittedOverlayBestEffort(ctx)
 	prevCkpt := e.rt.CheckpointLSN()
 	prevFloor := e.rt.ReclaimFloor()
 	n, err := e.rt.ReclaimWALWithKeepReplay(ctx, keepReplayBytes)
@@ -1750,6 +1772,7 @@ func (e *Engine) ReclaimWALContext(ctx context.Context) error {
 	if e.rt == nil {
 		return nil
 	}
+	e.drainCommittedOverlayBestEffort(ctx)
 	return mapRunShardErr(e.rt.ReclaimWAL(ctx))
 }
 

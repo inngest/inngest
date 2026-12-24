@@ -590,7 +590,7 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
     - **4 KiB page-aligned append & offset-only read**: `AppendPageAligned` (using existing `PadMagic`, zero format change) + `ReadRecordAtOffset(ctx, tenantID, segID, offset)` so `RunIndexEntry` stays exact 32 B (`RunColdLoc = [segID:42][pageOff:10][pageCnt:10][isManifest:1][isOversized:1]`) while keeping 1 × 4 KiB Pread `LoadMetadata`.
     - **Operational helpers**: `RecycleEligibleIDs()`, hoisted canonical `coldlog.SegmentsDigest`, and `SharedFDCache.Stats()` (for dense `256+`-partition FD leak gates).
     - **Verification**: Extended `coldlog_fuzzer_test.go` (oversized segments, chunked `ReadBufferPool`, multi-store `SharedFDCache` churn, `SimFS` `PowerLossDropAll`/`ReorderSubset`, `ENOSPC`, `fsyncgate`), 16 MiB scrub O(N) alloc bound, `ColdlogRelocationGC.tla` + `Bug*.cfg`, `-race`/`lockrank`/`invariants`.
-  - [ ] **6.1b-1 — `record/engine` committed-overlay, parallel `SaveStep`, `PartitionSeq` & `QueueRoutingKey`** (~1,200–1,450 prod LOC):
+  - [x] **6.1b-1 — `record/engine` committed-overlay, parallel `SaveStep`, `PartitionSeq` & `QueueRoutingKey`** (~1,200–1,450 prod LOC):
     - Retire `VisibilityPrimaryPreCommit` in `record/engine` onto `runOverlay` (`record/engine/overlay.go`, `VisibilityCommitOverlay`, `A <= C` on both primary and followers, cutting follower decodes `2 -> 1`).
     - Sparse per-sprig `overlay map[ulid.ULID]*runOverlayChain` replaces existing `_ [8]byte` padding in `indexSprig` (**0 B** idle overhead; `RunIndexEntry == 32 B`, `indexSprig == 192 B`); atomic visibility handoff (`RunIndex` + slab update + `sp.overlay` unlink under one `sp.mu.Lock()`); pooled floor-classified refcounted buffers (`refs = 2`: overlay + `Finish`).
     - **Parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2 guard)**: `SaveStep` serializes *only* against uncommitted structural ops (`Create`/`Delete`/`Migrate`) or an uncommitted `SaveStep` on the **exact same `stepID`** — never blocking behind concurrent `SaveStep`s for distinct steps (`RunLifecycle.RLock [19]` -> `RunSprig.Lock [20]` -> `PartGroupStageOrder.Lock [21]` -> `RuntimeStage [22]`, all unlocked before `rt.Finish`).
@@ -655,6 +655,10 @@ in dispatch cannot mask a regression in Run, Idem or outbox delivery.
   - **Payoff**: Eliminates the 390k-LOC single-package compile/link/test
     bottleneck before Phase 7 & 8, unlocking full package-level `go test -p 14`
     parallelism across Queue, KV, Run, Replication, Controller, and Client.
+- [ ] **6.5 Post-Phase-6 dead-code removal (`VisibilityPrimaryPreCommit`, legacy lease & Idem/Run scaffolding)**:
+  - Delete `shard.VisibilityPrimaryPreCommit`, `AllowPrimaryApplyBeforeCommit`, and all remaining pre-commit primary slab rollback code & tests in `shard/` and `cluster/replica.go` immediately once Phase 6 completes (zero production engines remain on it after 6.1b-1).
+  - Delete shard-ID bit-packed `LeaseToken` helpers (`LeaseTokenShardShift`, `LeaseTokenPrefixForShard`, `ShardIDFromLeaseToken`, `LeaseTokenPrefix`, old `FormatVolatileLeaseToken`) once Queue uses `LogicalLeaseToken` exclusively.
+  - Verify Phase 6.3's `RunShard` + `IdemShard` (`cluster/idem_*.go`) retirement left zero dead shims, unused WAL paths, or obsolete flags behind.
 
 ### Phase 7 — Routing, Resource Isolation and Recovery
 
@@ -692,10 +696,8 @@ After Phase 8 passes the grouped dispatch checks, run the release suite on
 grouped long polling.  Keep the Phase 7 single-pointer results for comparison.
 See [FUTURE, UNPLANNED](#future-unplanned) for separate proposals.
 
-- [ ] **9.1 Remove superseded code & temporary scaffolding**:
-  - Delete shard-ID bit-packed `LeaseToken` helpers (`LeaseTokenShardShift`, `LeaseTokenPrefixForShard`, `ShardIDFromLeaseToken`, `LeaseTokenPrefix`, and old `FormatVolatileLeaseToken` in `queue/lease_token.go` + callers/tests) once Queue uses `LogicalLeaseToken` exclusively.
-  - Delete `VisibilityPrimaryPreCommit` and any remaining pre-commit primary slab rollback code once `Run` adopts committed-overlay visibility (Phase 6).
-  - After Phase 7.3, remove the legacy KV wrappers and tests (`cluster/kv_shard.go`, `cluster/kv_shard_test.go`, `kvstore/engine/kvpebble/`).  Verify the Phase 6 Idem retirement and remove any remaining superseded cold storage, unused WAL paths, temporary flags and benchmark shims.
+- [ ] **9.1 Remove remaining superseded code & temporary scaffolding**:
+  - After Phase 7.3 proves catchup under sustained writes on `KVGroup`, remove the legacy KV wrappers and tests (`cluster/kv_shard.go`, `cluster/kv_shard_test.go`, `kvstore/engine/kvpebble/`), plus any remaining temporary flags or benchmark shims (`VisibilityPrimaryPreCommit`, legacy `LeaseToken` helpers, and `RunShard`/`IdemShard` are deleted earlier in Phase 6.5).
 - [ ] **9.2 Duplication and hygiene audit**:
   - Remove dead exports, stale comments and orphaned helpers.  Consolidate duplicate lifecycle and recovery paths where the engines already share a contract.  Keep unrelated package boundaries stable.
   - Run `scripts/statestore-lifecycle-duplication.sh`, `go vet`, `golangci-lint`, `-race`, `-tags=lockrank`, `-tags=invariants`, and all TLA+ / `everystate conform` gates after cleanup; update `docs/statestore-operations.md` and package `AGENTS.md` docs to match the final architecture.

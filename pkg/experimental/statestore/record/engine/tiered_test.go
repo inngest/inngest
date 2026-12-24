@@ -378,6 +378,9 @@ func TestTieredHotFlushColdOnePreadWakeupDeltaDefragDelete(t *testing.T) {
 	if err != nil || !hasPend {
 		t.Fatalf("wakeup SaveStep(p1) = (%v, %v), want (true, nil)", hasPend, err)
 	}
+	if err := eng.FlushPendingReplicatedContext(ctx); err != nil {
+		t.Fatalf("FlushPendingReplicatedContext: %v", err)
+	}
 	ent, ok = eng.IndexLookup(id.RunID)
 	if !ok || ent.TierState() != TierColdWithHotDelta {
 		t.Fatalf("after wakeup: ok=%v TierState=%d, want TierColdWithHotDelta", ok, ent.TierState())
@@ -2095,6 +2098,9 @@ func TestTieredGenerationMonotonicAboveColdTombstone(t *testing.T) {
 			}
 		}
 
+		if err := eng1.FlushPendingReplicatedContext(ctx); err != nil {
+			t.Fatalf("FlushPendingReplicatedContext: %v", err)
+		}
 		entRev, ok := eng1.IndexLookup(r1.RunID)
 		if !ok || entRev.Generation <= tombGen {
 			t.Fatalf("revived Generation=%d, want > cold tombGen=%d", entRev.Generation, tombGen)
@@ -2721,9 +2727,20 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	hookFS.afterPread = func() {
 		// Run DeleteRecord on a separate goroutine to model a real concurrent
 		// writer rather than re-entering Engine.lifecycleMu from inside Pread.
+		// Under VisibilityCommitOverlay, Delete commits into runOverlay before
+		// the background applier updates RunIndex/cold; step apply synchronously
+		// so RunIndex + cold delete reflect the race before DefragOneBlock calls
+		// Relocate(r1).
 		done := make(chan error, 1)
 		go func() {
-			done <- engDelete(ctx, eng1, r1.RunID)
+			if err := engDelete(ctx, eng1, r1.RunID); err != nil {
+				done <- err
+				return
+			}
+			if eng1.rt != nil {
+				_, _, _ = eng1.rt.StepApplyUpTo(ctx, eng1.rt.CommittedLSN())
+			}
+			done <- nil
 		}()
 		deleteErr = <-done
 	}
@@ -3795,6 +3812,9 @@ func TestTieredHardCrash_DeleteMigrateRecreateReplayPreservesCreate(t *testing.T
 			wantStep := []byte(`{"recreated":true,"ok":1}`)
 			if !bytes.Equal(beforeSt.Items["recreated-step"], wantStep) {
 				t.Fatalf("before crash step = %q, want %q", beforeSt.Items["recreated-step"], wantStep)
+			}
+			if err := eng1.FlushPendingReplicatedContext(ctx); err != nil {
+				t.Fatalf("FlushPendingReplicatedContext before crash: %v", err)
 			}
 			beforeEnt, ok := eng1.IndexLookup(r1.RunID)
 			if !ok || !beforeEnt.IsLive() {

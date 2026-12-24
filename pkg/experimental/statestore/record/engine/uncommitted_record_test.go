@@ -153,7 +153,12 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		if cp := m.eng.CheckpointLSN(); cp > createLSN {
 			t.Errorf("CheckpointLSN after uncommitted Delete = %d, want <= %d", cp, createLSN)
 		}
-		snapshotMustWait(t, m.eng, committed)
+		// Under VisibilityCommitOverlay, uncommitted Delete stays strictly in
+		// sp.overlay (lsn > committed), so FlushDirtyForSnapshot(committed)
+		// flushes the committed base cleanly without blocking on uncommitted ops.
+		if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
+			t.Fatalf("FlushDirtyForSnapshot(%d): %v", committed, err)
+		}
 		if _, err := m.eng.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL: %v", err)
 		}
@@ -186,7 +191,12 @@ func TestUncommittedRecordKeepsCommittedState(t *testing.T) {
 		if cp := m.eng.CheckpointLSN(); cp > createLSN {
 			t.Errorf("CheckpointLSN after uncommitted Migrate = %d, want <= %d", cp, createLSN)
 		}
-		snapshotMustWait(t, m.eng, committed)
+		// Under VisibilityCommitOverlay, uncommitted Migrate stays strictly in
+		// sp.overlay (lsn > committed), so FlushDirtyForSnapshot(committed)
+		// flushes the committed base cleanly without blocking on uncommitted ops.
+		if err := m.eng.FlushDirtyForSnapshot(ctx, committed, 0); err != nil {
+			t.Fatalf("FlushDirtyForSnapshot(%d): %v", committed, err)
+		}
 		if _, err := m.eng.ReclaimWAL(0); err != nil {
 			t.Fatalf("ReclaimWAL: %v", err)
 		}
@@ -227,11 +237,12 @@ func TestReplayedUncommittedTailBlocksReads(t *testing.T) {
 	}
 	m.eng.Unfence(1)
 
-	readCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	md, _, err := engLoadMeta(readCtx, m.eng, id)
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("LoadMeta before the tail commits: AuxVersion=%d err=%v, want a wait for LSN %d", md.AuxVersion, err, tailLSN)
+	// Under VisibilityCommitOverlay, uncommitted replayed tail records stay in
+	// runOverlay (lsn > C) so reads never block AND never observe the uncommitted
+	// AuxVersion=77; they observe the committed AuxVersion=2 from Create.
+	md, _, err := engLoadMeta(ctx, m.eng, id)
+	if err != nil || md.AuxVersion != 2 {
+		t.Fatalf("LoadMeta before the tail commits: AuxVersion=%d err=%v, want committed AuxVersion=2", md.AuxVersion, err)
 	}
 
 	m.eng.SetCommittedLSN(tailLSN)

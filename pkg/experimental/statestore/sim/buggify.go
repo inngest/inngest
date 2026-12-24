@@ -87,6 +87,12 @@ func SetPointHook(fn func(point string)) {
 	pointHook.Store(&fn)
 }
 
+// PointHookActive reports whether a test point hook is currently installed via
+// SetPointHook.
+func PointHookActive() bool {
+	return pointHook.Load() != nil
+}
+
 // BuggifyYield probabilistically yields the current goroutine via
 // runtime.Gosched() when buggify is enabled to expose concurrency interleavings.
 func BuggifyYield(point string) {

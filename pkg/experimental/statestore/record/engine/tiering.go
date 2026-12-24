@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -31,6 +32,7 @@ const (
 	coldMetaFlagHasStepInputs    uint16 = 1 << 0
 	coldMetaFlagInlineStack      uint16 = 1 << 1
 	coldMetaFlagHasIdemExpiresAt uint16 = 1 << 2
+	coldMetaFlagHasFlushedSeq    uint16 = 1 << 3
 
 	// Maximum encoded StackIDs byte length embedded inside MetaBytes so >99% of
 	// runs stay within Page 0 (MetaPages == 1, 1 x 4 KiB Pread for LoadMetadata).
@@ -63,6 +65,7 @@ type decodedColdMeta struct {
 	CreatedAtMS     int64
 	IdemExpiresAtMS int64
 	FlushedLSN      uint64
+	FlushedSeq      partition.PartitionSeq
 	EventSize       uint32
 	StateSize       uint32
 	StepCount       uint32
@@ -70,6 +73,7 @@ type decodedColdMeta struct {
 	LastTouchSec    uint32
 	DeferCount      uint16
 	PendingCount    uint16
+	QueueRoutingKey [16]byte
 	MetaAux         []byte
 	Pending         []byte
 	Inbox           []byte
@@ -123,7 +127,7 @@ func decodeStackSlice(src []byte) ([]string, error) {
 
 func encodeColdMetaBytes(m *decodedColdMeta) ([]byte, error) {
 	var inlineStackBytes []byte
-	coldFlags := m.ColdFlags &^ (coldMetaFlagInlineStack | coldMetaFlagHasIdemExpiresAt)
+	coldFlags := m.ColdFlags &^ (coldMetaFlagInlineStack | coldMetaFlagHasIdemExpiresAt | coldMetaFlagHasFlushedSeq)
 	if encStack, err := encodeStackSlice(m.InlineStack); err != nil {
 		return nil, err
 	} else if len(encStack) <= coldMetaInlineStackMaxBytes {
@@ -133,10 +137,20 @@ func encodeColdMetaBytes(m *decodedColdMeta) ([]byte, error) {
 	if m.IdemExpiresAtMS > 0 {
 		coldFlags |= coldMetaFlagHasIdemExpiresAt
 	}
+	if m.FlushedSeq != 0 {
+		coldFlags |= coldMetaFlagHasFlushedSeq
+	}
+	hdrFlags := m.HdrFlags
+	hasQueueRoute := m.QueueRoutingKey != [16]byte{}
+	if hasQueueRoute {
+		hdrFlags |= hdrFlagHasQueueRoute
+	} else {
+		hdrFlags &^= hdrFlagHasQueueRoute
+	}
 
-	buf := make([]byte, 0, 108+len(m.MetaAux)+len(m.Pending)+len(m.Inbox)+len(inlineStackBytes))
+	buf := make([]byte, 0, 132+len(m.MetaAux)+len(m.Pending)+len(m.Inbox)+len(inlineStackBytes))
 	buf = appendUint16(buf, coldMetaVersion)
-	buf = appendUint16(buf, m.HdrFlags)
+	buf = appendUint16(buf, hdrFlags)
 	buf = appendUint16(buf, coldFlags)
 	buf = append(buf, m.UserFlags)
 	buf = append(buf, m.RunID[:]...)
@@ -170,6 +184,12 @@ func encodeColdMetaBytes(m *decodedColdMeta) ([]byte, error) {
 	}
 	if coldFlags&coldMetaFlagHasIdemExpiresAt != 0 {
 		buf = appendUint64(buf, uint64(m.IdemExpiresAtMS))
+	}
+	if coldFlags&coldMetaFlagHasFlushedSeq != 0 {
+		buf = appendUint64(buf, uint64(m.FlushedSeq))
+	}
+	if hasQueueRoute {
+		buf = append(buf, m.QueueRoutingKey[:]...)
 	}
 	return buf, nil
 }
@@ -257,10 +277,23 @@ func decodeColdMetaBytes(src []byte) (*decodedColdMeta, error) {
 		}
 	}
 	if m.ColdFlags&coldMetaFlagHasIdemExpiresAt != 0 {
-		if u, _, err = readUint64(src, off); err != nil {
+		if u, off, err = readUint64(src, off); err != nil {
 			return nil, err
 		}
 		m.IdemExpiresAtMS = int64(u)
+	}
+	if m.ColdFlags&coldMetaFlagHasFlushedSeq != 0 {
+		if u, off, err = readUint64(src, off); err != nil {
+			return nil, err
+		}
+		m.FlushedSeq = partition.PartitionSeq(u)
+	}
+	if m.HdrFlags&hdrFlagHasQueueRoute != 0 {
+		if len(src)-off < 16 {
+			return nil, ErrCorruptFrame
+		}
+		copy(m.QueueRoutingKey[:], src[off:off+16])
+		off += 16
 	}
 	return m, nil
 }
@@ -323,16 +356,17 @@ func coldMetaToRecordMeta(cm *decodedColdMeta) (record.RecordMeta, error) {
 		return record.RecordMeta{}, err
 	}
 	return record.RecordMeta{
-		ID:           cm.RunID,
-		Body:         body,
-		MetaSize:     cm.MetadataSize,
-		AuxVersion:   cm.AuxVersion,
-		UserFlags:    cm.UserFlags,
-		StartedAtSet: cm.HdrFlags&hdrFlagStartedAtSet != 0,
-		StartedAtMS:  cm.StartedAtMS,
-		EventSize:    int(cm.EventSize),
-		StateSize:    int(cm.StateSize),
-		StepCount:    int(cm.StepCount),
+		ID:              cm.RunID,
+		Body:            body,
+		MetaSize:        cm.MetadataSize,
+		AuxVersion:      cm.AuxVersion,
+		UserFlags:       cm.UserFlags,
+		StartedAtSet:    cm.HdrFlags&hdrFlagStartedAtSet != 0,
+		StartedAtMS:     cm.StartedAtMS,
+		EventSize:       int(cm.EventSize),
+		StateSize:       int(cm.StateSize),
+		StepCount:       int(cm.StepCount),
+		QueueRoutingKey: cm.QueueRoutingKey,
 	}, nil
 }
 
@@ -730,6 +764,7 @@ func (e *Engine) buildColdRunDataOffLock(
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
 		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
+		FlushedSeq:      partition.PartitionSeq(hdr.LastMutSeq),
 		EventSize:       hdr.EventSize,
 		StateSize:       hdr.StateSize,
 		StepCount:       hdr.StepCount,
@@ -737,6 +772,7 @@ func (e *Engine) buildColdRunDataOffLock(
 		LastTouchSec:    lastTouchSec,
 		DeferCount:      hdr.DeferCount,
 		PendingCount:    hdr.PendingCount,
+		QueueRoutingKey: hdr.QueueRoutingKey,
 		MetaAux:         metaAux,
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
@@ -822,6 +858,7 @@ func (e *Engine) extractHotDeltaSnapshotOffLock(
 		CreatedAtMS:     runCreatedAtMS(hdr.RunID, lastTouchSec),
 		IdemExpiresAtMS: auxKeys.IdemExpiresAtMS,
 		FlushedLSN:      flushedLSN,
+		FlushedSeq:      partition.PartitionSeq(hdr.LastMutSeq),
 		EventSize:       hdr.EventSize,
 		StateSize:       hdr.StateSize,
 		StepCount:       hdr.StepCount,
@@ -829,6 +866,7 @@ func (e *Engine) extractHotDeltaSnapshotOffLock(
 		LastTouchSec:    lastTouchSec,
 		DeferCount:      hdr.DeferCount,
 		PendingCount:    hdr.PendingCount,
+		QueueRoutingKey: hdr.QueueRoutingKey,
 		MetaAux:         metaAux,
 		Pending:         pendingBytes,
 		Inbox:           inboxBytes,
@@ -942,6 +980,7 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if err := e.UnhealthyError(); err != nil {
 		return err
 	}
+	e.drainCommittedOverlayForRun(runID)
 	hint := uint32(e.index.SprigFor(runID))
 	e.lifecycleMu.RLock(hint)
 	defer e.lifecycleMu.RUnlock(hint)
@@ -957,7 +996,7 @@ func (e *Engine) FlushRun(runID ulid.ULID) error {
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
-	_, _, err := e.flushRunWithOpts(runID, hint, false, 0, 0, &e.flushBytes.other)
+	_, _, err := e.flushRunWithOpts(runID, hint, false, 0, 0, 0, &e.flushBytes.other)
 	if err != nil {
 		e.recordEngineOpError(err)
 	}
@@ -970,6 +1009,7 @@ func (e *Engine) flushRunWithOpts(
 	checkAge bool,
 	nowSec uint32,
 	minAgeSec uint32,
+	allowOverlayAbove uint64,
 	counter *atomic.Uint64,
 ) (didFlush bool, dirtyFlush bool, err error) {
 	for {
@@ -984,6 +1024,15 @@ func (e *Engine) flushRunWithOpts(
 			return false, false, ErrEngineClosed
 		}
 		if e.isRunInApplyingBatch(runID) {
+			sp.mu.Unlock()
+			return false, false, nil
+		}
+		if allowOverlayAbove == 0 {
+			if sp.hasOverlayLocked(runID) {
+				sp.mu.Unlock()
+				return false, false, nil
+			}
+		} else if minOv := sp.overlayMinLSNLocked(runID); minOv > 0 && minOv <= allowOverlayAbove {
 			sp.mu.Unlock()
 			return false, false, nil
 		}
@@ -1012,7 +1061,7 @@ func (e *Engine) flushRunWithOpts(
 		var commitPoint uint64
 		if e.isCommitTracking() || e.isFenced() {
 			commitPoint = e.CommittedLSN()
-			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
+			if lastMutLSN > commitPoint {
 				sp.mu.Unlock()
 				return false, false, nil
 			}
@@ -1295,6 +1344,16 @@ func (e *Engine) flushRunsBatch(
 	minAgeSec uint32,
 	stopUnderBytes int64,
 ) (int, error) {
+	return e.flushRunsBatchWithOverlayLimit(candidates, checkAge, minAgeSec, stopUnderBytes, 0)
+}
+
+func (e *Engine) flushRunsBatchWithOverlayLimit(
+	candidates []ulid.ULID,
+	checkAge bool,
+	minAgeSec uint32,
+	stopUnderBytes int64,
+	allowOverlayAbove uint64,
+) (int, error) {
 	var stopFn func() bool
 	if stopUnderBytes > 0 {
 		stopFn = func() bool {
@@ -1305,7 +1364,7 @@ func (e *Engine) flushRunsBatch(
 	if checkAge {
 		counter = &e.flushBytes.age
 	}
-	flushed, _, err := e.flushRunsBatchWithStop(candidates, checkAge, minAgeSec, false, stopFn, counter)
+	flushed, _, err := e.flushRunsBatchWithStopAndOverlay(candidates, checkAge, minAgeSec, false, allowOverlayAbove, stopFn, counter)
 	return flushed, err
 }
 
@@ -1314,6 +1373,18 @@ func (e *Engine) flushRunsBatchWithStop(
 	checkAge bool,
 	minAgeSec uint32,
 	drainLocalCaches bool,
+	stopFn func() bool,
+	counter *atomic.Uint64,
+) (int, int, error) {
+	return e.flushRunsBatchWithStopAndOverlay(candidates, checkAge, minAgeSec, drainLocalCaches, 0, stopFn, counter)
+}
+
+func (e *Engine) flushRunsBatchWithStopAndOverlay(
+	candidates []ulid.ULID,
+	checkAge bool,
+	minAgeSec uint32,
+	drainLocalCaches bool,
+	allowOverlayAbove uint64,
 	stopFn func() bool,
 	counter *atomic.Uint64,
 ) (int, int, error) {
@@ -1493,7 +1564,7 @@ func (e *Engine) flushRunsBatchWithStop(
 			if stopFn != nil && stopFn() {
 				break
 			}
-			didFlush, dirtyFlush, rErr := e.flushRunWithOpts(rid, uint32(e.index.SprigFor(rid)), checkAge, e.nowSec(), minAgeSec, counter)
+			didFlush, dirtyFlush, rErr := e.flushRunWithOpts(rid, uint32(e.index.SprigFor(rid)), checkAge, e.nowSec(), minAgeSec, allowOverlayAbove, counter)
 			if rErr != nil {
 				if errors.Is(rErr, record.ErrNotFound) {
 					continue
@@ -1554,6 +1625,15 @@ func (e *Engine) flushRunsBatchWithStop(
 			sp.mu.Unlock()
 			continue
 		}
+		if allowOverlayAbove == 0 {
+			if sp.hasOverlayLocked(runID) {
+				sp.mu.Unlock()
+				continue
+			}
+		} else if minOv := sp.overlayMinLSNLocked(runID); minOv > 0 && minOv <= allowOverlayAbove {
+			sp.mu.Unlock()
+			continue
+		}
 		slot, ent, found := sp.findLocked(bi, runID)
 		if !found || !ent.IsLive() || ent.TierState() == TierCold || ent.TierState() == TierFlushing {
 			sp.mu.Unlock()
@@ -1570,7 +1650,7 @@ func (e *Engine) flushRunsBatchWithStop(
 		var commitPoint uint64
 		if e.isCommitTracking() || e.isFenced() {
 			commitPoint = e.CommittedLSN()
-			if lastMutLSN > commitPoint || e.slotInFlightLSNLocked(sp, slot, ent, hint) > commitPoint {
+			if lastMutLSN > commitPoint {
 				sp.mu.Unlock()
 				continue
 			}
@@ -1758,6 +1838,7 @@ func (e *Engine) flushRunsBatchWithStop(
 // FlushAgedRuns sweeps all sprigs and flushes every TierHot or
 // TierColdWithHotDelta run whose age (nowSec - LastTouchSec) >= flushAgeSec.
 func (e *Engine) FlushAgedRuns() (int, error) {
+	e.drainCommittedOverlayBestEffort(e.closeCtx)
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.isClosing() {
@@ -1841,6 +1922,17 @@ func (e *Engine) hotRunClassMaskLocked(ent *RunIndexEntry, hint uint32) uint32 {
 // dynamic active-slab cap, or any slab size class is exhausted (even when total
 // arena utilization is below highWaterMark).
 func (e *Engine) FlushForPressure() (int, error) {
+	// Spill already-materialized hot/delta runs FIRST so we free DRAM before
+	// draining more committed overlay records into a pressured slab arena.
+	flushed, err := e.flushForPressureNoDrain()
+	if err != nil || flushed > 0 {
+		return flushed, err
+	}
+	e.drainCommittedOverlayBestEffort(e.closeCtx)
+	return e.flushForPressureNoDrain()
+}
+
+func (e *Engine) flushForPressureNoDrain() (int, error) {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
 	if e.isClosing() {
@@ -1975,6 +2067,7 @@ func (e *Engine) FlushForPressure() (int, error) {
 // ReclaimWAL passes to reclaim old WAL segments even when a run is continuously
 // touched (and thus never aged out by FlushAgedRuns).
 func (e *Engine) FlushForWALBudget() (int, error) {
+	e.drainCommittedOverlayBestEffort(e.closeCtx)
 	return e.flushForWALBudget(0, false)
 }
 
@@ -2050,6 +2143,7 @@ func (e *Engine) FlushForRestart(ctx context.Context, target uint64) error {
 	if target == 0 || !e.hasWAL() || e.coldFS == nil || e.isFenced() {
 		return nil
 	}
+	e.drainCommittedOverlayBestEffort(ctx)
 	_, err := e.flushWALRuns(ctx, target, 0, false, &e.flushBytes.restart)
 	return err
 }
@@ -2295,6 +2389,7 @@ func (e *Engine) flushTombstonesContext(ctx context.Context) error {
 	if e.isClosing() {
 		return ErrEngineClosed
 	}
+	e.drainCommittedOverlayBestEffort(ctx)
 	if err := e.UnhealthyError(); err != nil {
 		return err
 	}
@@ -2331,7 +2426,7 @@ func (e *Engine) flushColdTombstonesUnlocked(flushWAL bool) error {
 	if e.cold == nil {
 		return nil
 	}
-	if err := e.queueCommittedColdDeletesLocked(); err != nil {
+	if err := e.queueUnqueuedColdDeletesLocked(); err != nil {
 		return err
 	}
 	var (
@@ -2603,12 +2698,6 @@ func (e *Engine) defragStep(batch *cold.DefragBatch) (cold.DefragResult, error) 
 			if live {
 				return true
 			}
-			// a Delete or Migrate above the commit point replaced this cold
-			// record.  the committed state reads the record until that WAL
-			// record commits, and a snapshot or a truncate then needs it.
-			if e.coldDeleteAwaitingCommitFor(runID, oldLoc) {
-				return true
-			}
 			// a crash rolls back a Delete or Migrate whose WAL record is not
 			// durable, and the run then needs its cold records again.
 			delLSN = max(delLSN, e.maxUnpersistedColdDeleteLSN(runID))
@@ -2706,77 +2795,32 @@ func (e *Engine) DrainColdOpDurations() cold.OpDurationBuckets {
 // --- Per-Block Safe Tombstone GC ---
 
 type unpersistedColdDelete struct {
-	lsn    uint64
-	gen    uint32
-	queued bool
+	lsn      uint64
+	gen      uint32
+	loc      cold.ColdLoc
+	queued   bool
+	queueing bool
 }
 
-// coldDeleteAwaitingCommit is the cold delete of the cold record at loc.  the
-// cold store stays unchanged until the WAL record at lsn commits.
-type coldDeleteAwaitingCommit struct {
-	gen uint32
-	loc cold.ColdLoc
-	lsn uint64
-}
-
-// deferColdDeleteUntilCommit records a cold delete for
-// queueCommittedColdDeletesLocked.  a run can have more than one waiting cold
-// delete, one for each cold record that a Delete or Migrate replaced.
-func (e *Engine) deferColdDeleteUntilCommit(runID ulid.ULID, gen uint32, loc cold.ColdLoc, lsn uint64) {
-	e.tombMu.Lock()
-	defer e.tombMu.Unlock()
-	if e.coldDeletesAwaitingCommit == nil {
-		e.coldDeletesAwaitingCommit = make(map[ulid.ULID][]coldDeleteAwaitingCommit)
+// queueUnqueuedColdDeletesLocked registers any committed unpersisted cold
+// deletes whose cold.DeleteRunWithLSN call was skipped during replay or failed
+// transiently. Caller holds lifecycleMu.
+func (e *Engine) queueUnqueuedColdDeletesLocked() error {
+	if e.cold == nil {
+		return nil
 	}
-	e.coldDeletesAwaitingCommit[runID] = append(e.coldDeletesAwaitingCommit[runID], coldDeleteAwaitingCommit{
-		gen: gen,
-		loc: loc,
-		lsn: lsn,
-	})
-}
-
-// coldDeleteAwaitingCommitFor reports whether a cold delete of the record at
-// loc waits for its WAL record to commit.
-func (e *Engine) coldDeleteAwaitingCommitFor(runID ulid.ULID, loc cold.ColdLoc) bool {
-	e.tombMu.Lock()
-	defer e.tombMu.Unlock()
-	for _, del := range e.coldDeletesAwaitingCommit[runID] {
-		if del.loc == loc {
-			return true
-		}
-	}
-	return false
-}
-
-// queueCommittedColdDeletesLocked queues in the cold store each waiting cold
-// delete whose WAL record committed.  the caller owns lifecycleMu.  while it
-// runs, inFlightColdDeletes keeps FlushDirtyForSnapshot from sealing a
-// snapshot without these tombstones.
-func (e *Engine) queueCommittedColdDeletesLocked() error {
-	commitTracking := e.isCommitTracking()
-	committed := e.CommittedLSN()
 	type readyDelete struct {
 		runID ulid.ULID
-		del   coldDeleteAwaitingCommit
+		del   unpersistedColdDelete
 	}
 	var ready []readyDelete
 	e.tombMu.Lock()
-	for runID, dels := range e.coldDeletesAwaitingCommit {
-		waiting := dels[:0]
-		for _, del := range dels {
-			if commitTracking && del.lsn > committed {
-				waiting = append(waiting, del)
-				continue
+	for runID, dels := range e.unpersistedColdDeletes {
+		for i := range dels {
+			if !dels[i].queued && !dels[i].queueing && !dels[i].loc.IsZero() {
+				dels[i].queueing = true
+				ready = append(ready, readyDelete{runID: runID, del: dels[i]})
 			}
-			ready = append(ready, readyDelete{
-				runID: runID,
-				del:   del,
-			})
-		}
-		if len(waiting) == 0 {
-			delete(e.coldDeletesAwaitingCommit, runID)
-		} else {
-			e.coldDeletesAwaitingCommit[runID] = waiting
 		}
 	}
 	if len(ready) > 0 {
@@ -2786,12 +2830,25 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 	if len(ready) == 0 {
 		return nil
 	}
+	completed := 0
 	defer func() {
+		if completed < len(ready) {
+			e.tombMu.Lock()
+			for _, r := range ready[completed:] {
+				dels := e.unpersistedColdDeletes[r.runID]
+				for i := range dels {
+					if dels[i].gen == r.del.gen && dels[i].lsn == r.del.lsn {
+						dels[i].queueing = false
+					}
+				}
+			}
+			e.tombMu.Unlock()
+		}
 		e.inFlightColdDeletes.Add(-1)
 		e.notifyColdDeleteDone()
 	}()
 
-	for i, r := range ready {
+	for _, r := range ready {
 		_, flushed, err := e.cold.DeleteRunWithLSN(r.runID, r.del.gen, r.del.loc, r.del.lsn)
 		if len(flushed) > 0 {
 			if maxTombLSN := e.clearFlushedColdDeletes(flushed); maxTombLSN > 0 {
@@ -2799,19 +2856,10 @@ func (e *Engine) queueCommittedColdDeletesLocked() error {
 			}
 		}
 		if err != nil {
-			// the next pass tries the remaining deletes again.  their WAL pins
-			// in unpersistedColdDeletes stay until then.
-			e.tombMu.Lock()
-			if e.coldDeletesAwaitingCommit == nil {
-				e.coldDeletesAwaitingCommit = make(map[ulid.ULID][]coldDeleteAwaitingCommit)
-			}
-			for _, rest := range ready[i:] {
-				e.coldDeletesAwaitingCommit[rest.runID] = append(e.coldDeletesAwaitingCommit[rest.runID], rest.del)
-			}
-			e.tombMu.Unlock()
 			return err
 		}
 		e.markQueuedColdDelete(r.runID, r.del.gen)
+		completed++
 		if sp, bi, ok := e.index.tryLockSprig(r.runID); ok {
 			if slot, ent, found := sp.findLocked(bi, r.runID); found && ent.TierState() == TierTombstone {
 				tm := sp.tombMetaLocked(slot)
@@ -2836,13 +2884,6 @@ type runIdemInfo struct {
 func (e *Engine) hasUnpersistedColdDeletes() bool {
 	e.tombMu.Lock()
 	n := len(e.unpersistedColdDeletes)
-	e.tombMu.Unlock()
-	return n > 0
-}
-
-func (e *Engine) hasColdDeletesAwaitingCommit() bool {
-	e.tombMu.Lock()
-	n := len(e.coldDeletesAwaitingCommit)
 	e.tombMu.Unlock()
 	return n > 0
 }
@@ -2918,6 +2959,14 @@ func (e *Engine) nextColdWriteVer(runID ulid.ULID, minVer uint32, logicalVer uin
 // tombstone for (runID, >=gen) is durably flushed.  Safe to call while using
 // sp.mu (canonical lock order sp.mu -> tombMu).
 func (e *Engine) recordUnpersistedColdDelete(runID ulid.ULID, lsn uint64, gen uint32) {
+	e.recordUnpersistedColdDeleteLoc(runID, lsn, gen, 0)
+}
+
+func (e *Engine) recordUnpersistedColdDeleteLoc(runID ulid.ULID, lsn uint64, gen uint32, loc cold.ColdLoc) {
+	e.recordUnpersistedColdDeleteLocQueueing(runID, lsn, gen, loc, false)
+}
+
+func (e *Engine) recordUnpersistedColdDeleteLocQueueing(runID ulid.ULID, lsn uint64, gen uint32, loc cold.ColdLoc, queueing bool) {
 	if lsn == 0 {
 		return
 	}
@@ -2928,11 +2977,31 @@ func (e *Engine) recordUnpersistedColdDelete(runID ulid.ULID, lsn uint64, gen ui
 	dels := e.unpersistedColdDeletes[runID]
 	for i := range dels {
 		if dels[i].gen == gen && dels[i].lsn == lsn {
+			if !loc.IsZero() && dels[i].loc.IsZero() {
+				dels[i].loc = loc
+			}
+			if queueing && !dels[i].queued {
+				dels[i].queueing = true
+			}
 			e.tombMu.Unlock()
 			return
 		}
 	}
-	e.unpersistedColdDeletes[runID] = append(dels, unpersistedColdDelete{lsn: lsn, gen: gen})
+	e.unpersistedColdDeletes[runID] = append(dels, unpersistedColdDelete{lsn: lsn, gen: gen, loc: loc, queueing: queueing})
+	e.tombMu.Unlock()
+}
+
+// clearQueueingColdDelete releases an exclusive queueing claim on (runID, gen)
+// when an in-flight DeleteRunWithLSN call fails or is bypassed, allowing
+// queueUnqueuedColdDeletesLocked to retry it later.
+func (e *Engine) clearQueueingColdDelete(runID ulid.ULID, gen uint32) {
+	e.tombMu.Lock()
+	dels := e.unpersistedColdDeletes[runID]
+	for i := range dels {
+		if dels[i].gen == gen {
+			dels[i].queueing = false
+		}
+	}
 	e.tombMu.Unlock()
 }
 
@@ -2945,6 +3014,7 @@ func (e *Engine) markQueuedColdDelete(runID ulid.ULID, gen uint32) {
 	for i := range dels {
 		if dels[i].gen == gen {
 			dels[i].queued = true
+			dels[i].queueing = false
 		}
 	}
 	e.tombMu.Unlock()
@@ -3066,10 +3136,15 @@ func (e *Engine) materializeColdDeltaHeadLocked(cm *decodedColdMeta, deferBytes 
 		DeferAggBytes: cm.DeferAggBytes,
 		DeferCount:    cm.DeferCount,
 		PendingCount:  cm.PendingCount,
-		ColdLoc:       uint64(coldLoc),
-		LastMutLSN:    cm.FlushedLSN,
-		LastTouchSec:  cm.LastTouchSec,
-		ColdBlockVer:  coldBlockVer,
+		ColdLoc:         uint64(coldLoc),
+		LastMutLSN:      cm.FlushedLSN,
+		LastMutSeq:      uint64(cm.FlushedSeq),
+		LastTouchSec:    cm.LastTouchSec,
+		ColdBlockVer:    coldBlockVer,
+		QueueRoutingKey: cm.QueueRoutingKey,
+	}
+	if cm.QueueRoutingKey != [16]byte{} {
+		hdr.Flags |= hdrFlagHasQueueRoute
 	}
 	if cm.ColdFlags&coldMetaFlagHasStepInputs != 0 {
 		hdr.Flags |= hdrFlagColdHasStepInputs
@@ -3190,9 +3265,6 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 	err error,
 ) {
 	for {
-		if err = e.waitSnapshotWritePause(ctx, rc, hint); err != nil {
-			return nil, NilSlot, nil, InvalidHandle, nil, 0, false, err
-		}
 		var bi uint32
 		var ok bool
 		sp, bi, ok = e.index.tryLockSprig(runID)
@@ -3201,19 +3273,10 @@ func (e *Engine) lockForMutation(ctx context.Context, rc *replayCtx, runID ulid.
 		}
 		var found bool
 		slot, ent, found = sp.findLocked(bi, runID)
-		if found && !ent.IsLive() {
-			// a Delete that is not committed can be truncated by a failover.  a
-			// caller that gets not-found before that commit drops work for a
-			// run that is live again.
-			waited, wErr := e.waitMutSlotCommitted(ctx, rc, hint, sp, slot)
-			if wErr != nil {
-				return nil, NilSlot, nil, InvalidHandle, nil, 0, false, wErr
-			}
-			if waited {
-				continue
-			}
-		}
 		if !found || !ent.IsLive() {
+			if rc != nil {
+				sp.unlinkOverlayLocked(rc.unlinkOverlay)
+			}
 			sp.mu.Unlock()
 			return nil, NilSlot, nil, InvalidHandle, nil, 0, false, nil
 		}

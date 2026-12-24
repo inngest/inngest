@@ -551,7 +551,6 @@ type tombSlotMeta struct {
 	DeleteLSN         uint64
 	FirstUnflushedLSN uint64
 	LastMutLSN        uint64
-	InFlightLSN       uint64
 }
 
 // ReclaimFunc is called when a run's off-heap hot slab chunks are detached and
@@ -589,7 +588,7 @@ type indexSprig struct {
 	tombCount          atomic.Uint32
 	hotCount           atomic.Uint32
 	earlyTombEvicted   atomic.Bool
-	_                  [8]byte // pad to exact 192B (3x64B cache lines) to prevent false sharing
+	overlay            map[ulid.ULID]*runOverlayChain // lazy per-run overlay chains (occupies [184..192), exact 192B)
 }
 
 // Compile-time assertions: indexSprig MUST be exactly 192 bytes (3x64B cache
@@ -1091,6 +1090,7 @@ func (idx *RunIndex) Close() error {
 			sprigs[i].tombMeta = nil
 			sprigs[i].coldVer = nil
 			sprigs[i].hotSlots = nil
+			sprigs[i].overlay = nil
 			sprigs[i].slotCap.Store(0)
 			sprigs[i].liveCount.Store(0)
 			sprigs[i].tombCount.Store(0)
@@ -1193,6 +1193,7 @@ func (idx *RunIndex) Reset() error {
 		sp.tombMeta = nil
 		sp.coldVer = nil
 		sp.hotSlots = nil
+		sp.overlay = nil
 		sp.slotCap.Store(sp.initialCap)
 		sp.liveCount.Store(0)
 		sp.tombCount.Store(0)
@@ -1511,6 +1512,10 @@ func (idx *RunIndex) tryLockSprig(runID ulid.ULID) (*indexSprig, uint32, bool) {
 	}
 	bi := bucketIndex(h, sp.numBuckets)
 	return sp, bi, true
+}
+
+func (sp *indexSprig) bucketForID(id ulid.ULID) uint32 {
+	return bucketIndex(xxhash.Sum64(id[:]), sp.numBuckets)
 }
 
 // tryRLockSprig acquires the read lock on the sprig owning runID. Returns

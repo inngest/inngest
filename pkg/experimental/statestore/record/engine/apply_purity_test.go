@@ -15,8 +15,12 @@ var applyPurityAllow = map[string]string{
 	"clock Engine.recordApplyOOM nowNS < 0":                    "clamps the start time for local OOM retries",
 	"clock Engine.recordApplyOOM elapsed < 0":                  "only affects when this node stops retrying after OOM",
 	"clock Engine.recordDurationUS d < 0":                      "clamps a latency metric",
+	"clock Engine.maybeKickPressureMaint now - last < cooldown": "rate-limits local background pressure flush wakeups only",
 	"generation bumpGeneration ent.Generation++":               "only called by replicated WAL mutations (never local flushes) and cold storage tracks its own coldBlockVer",
+	"generation Engine.deleteInternal ent.Generation + 1":      "enforces deterministic monotonic nextGen = max(rc.gen, ent.Generation+1) from replicated WAL state (never local flushes)",
 	"generation indexSprig.markTombstoneLocked e.Generation++": "standalone RunIndex.Delete helper, unreachable from Engine apply/replay (deleteInternal uses markTombstoneWithGenLocked)",
+	"generation Engine.deleteRecordOverlay curGen++":           "primary-only WAL encoder computing nextGen encoded into RecDeleteRun before replication",
+	"generation Engine.deleteRecordOverlay curGen + 1":         "primary-only WAL encoder computing nextGen encoded into RecDeleteRun before replication",
 }
 
 // TestApplyPurity checks that the apply and replay paths of the engine do not
@@ -37,7 +41,10 @@ func TestApplyPurity(t *testing.T) {
 			"Engine.replayRebuildRecords",
 			"Engine.ResetFromColdSnapshot",
 			"runShardAdapter.Recover",
-			"runShardAdapter.applyBatch",
+			"runOverlayStaging.Apply",
+			"Engine.ApplyPartitionOp",
+			"Engine.ApplyOverlayUpTo",
+			"Engine.applyOverlayRec",
 			"runShardAdapter.OpenInstalledSnapshot",
 			"runShardAdapter.VerifyCut",
 		},
