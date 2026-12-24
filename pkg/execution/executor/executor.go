@@ -3664,6 +3664,13 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 		})
 
 		if shouldEnqueueDiscovery(consumeResult.HasPendingSteps, pause.ParallelMode) {
+			// If we did not consume the pause, another event already stored a
+			// different response for it and that handler owns the discovery.
+			// Enqueueing here would claim the round's shared coalesce job ID
+			// while steps are still pending, deduping the real discovery.
+			if !consumeResult.DidConsume {
+				return nil
+			}
 			if err := e.maybeResetForceStepPlan(ctx, &md); err != nil {
 				return fmt.Errorf("error resetting force step plan: %w", err)
 			}
