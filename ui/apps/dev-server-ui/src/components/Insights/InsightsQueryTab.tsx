@@ -32,65 +32,30 @@ import { isValidDate } from '@inngest/components/utils/date';
 import type { Monaco } from '@monaco-editor/react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { toast } from 'sonner';
-import { duckdb } from 'sql-formatter';
+import { clickhouse, duckdb } from 'sql-formatter';
 
 import {
   InsightsColumnHint,
   InsightsColumnType,
   InsightsDiagnosticSeverity,
+  useGetFunctionsQuery,
   useLazyExecuteInsightsQueryQuery,
   type ExecuteInsightsQueryQuery,
 } from '@/store/generated';
 import type { CellDetailData } from './CellDetail';
 import { NoResultsState, QueryEmptyState } from './EmptyStates';
 import { badgeHintHref, idHintHref } from './hintLinks';
-import { INSIGHTS_FUNCTIONS, INSIGHTS_TABLES } from './insightsSchema';
-import { rootHint } from './pathHints';
+import {
+  getInsightsSchema,
+  useInsightsBackend,
+  type InsightsBackend,
+} from './insightsSchema';
+import {
+  findCorrelatedSessionContext,
+  rootHint,
+  type CorrelatedSessionContext,
+} from './pathHints';
 import { Section } from './Section';
-
-// Sourced from the generated schema (make insights-schema) rather than
-// hardcoded, so autocomplete can't drift from pkg/duckdb/insights' real
-// table/column registry the way a hand-maintained list eventually would.
-const TABLES = INSIGHTS_TABLES.map((table) => table.name);
-
-// Deduped across all six tables -- SQLCompletionConfig.columns is a flat
-// list with no table association, so e.g. run_id (shared by several
-// tables) only needs to appear once. Keeps the first table's own wording
-// for a shared column's description and type (they're consistent enough
-// across tables -- e.g. run_id is always a "The run this ... belongs to"
-// STRING -- that picking one over another doesn't matter).
-const COLUMNS = (() => {
-  const byName = new Map<string, { description: string; type: string }>();
-  for (const table of INSIGHTS_TABLES) {
-    for (const column of table.columns) {
-      if (!byName.has(column.name)) {
-        byName.set(column.name, {
-          description: column.description,
-          type: column.type,
-        });
-      }
-    }
-  }
-  return Array.from(byName, ([name, { description, type }]) => ({
-    name,
-    description,
-    type,
-  }));
-})();
-
-// `signature` here is deliberately just a generic "$1" snippet placeholder
-// between parens, not fn.signature's own real parameter names -- it only
-// needs to land the cursor in the right place after accepting the
-// suggestion, and a fixed shape works the same for every function
-// regardless of its real arity. fn.signature (the real, docs-scraped call
-// signature, e.g. "concat_ws(separator, string, ...)") is shown as the
-// suggestion's own `detail` instead, the same way a column's type is.
-const FUNCTIONS = INSIGHTS_FUNCTIONS.map((fn) => ({
-  name: fn.name,
-  signature: `${fn.name}($1)`,
-  description: fn.description,
-  detail: fn.signature,
-}));
 
 // COUNT/SUM/AVG/MIN/MAX etc. are real entries in FUNCTIONS now (sourced
 // from the same allowedFunctions registry) -- keeping them here too would
@@ -130,11 +95,45 @@ const KEYWORDS = [
   'DESC',
 ];
 
-const completionConfig: SQLCompletionConfig = {
-  columns: COLUMNS,
-  keywords: KEYWORDS,
-  functions: FUNCTIONS,
-  tables: TABLES,
+// Sourced from the generated schema (make insights-schema) rather than
+// hardcoded, so autocomplete can't drift from the active backend's real
+// table/column registry.
+function buildCompletionConfig(backend: InsightsBackend): SQLCompletionConfig {
+  const { tables, functions } = getInsightsSchema(backend);
+  const byName = new Map<string, { description: string; type: string }>();
+  for (const table of tables) {
+    for (const column of table.columns) {
+      if (!byName.has(column.name)) {
+        byName.set(column.name, {
+          description: column.description,
+          type: column.type,
+        });
+      }
+    }
+  }
+  return {
+    tables: tables.map((table) => table.name),
+    columns: Array.from(byName, ([name, { description, type }]) => ({
+      name,
+      description,
+      type,
+    })),
+    keywords: KEYWORDS,
+    functions: functions.map((fn) => ({
+      name: fn.name,
+      signature: `${fn.name}($1)`,
+      description: fn.description,
+      detail: fn.signature,
+    })),
+  };
+}
+
+const COMPLETION_CONFIG_BY_BACKEND: Record<
+  InsightsBackend,
+  SQLCompletionConfig
+> = {
+  clickhouse: buildCompletionConfig('clickhouse'),
+  duckdb: buildCompletionConfig('duckdb'),
 };
 
 // Mirrors the dashboard Insights table's per-type column sizing
@@ -149,22 +148,27 @@ const DEFAULT_COLUMN_SIZE = 340;
 type ResultRow = { id: string; values: unknown[] };
 
 // A hinted ID column (event_ids, parent_run_ids) can carry a whole
-// VARCHAR[]/JSON array rather than a single ID -- the hint describes each
-// element (see pkg/duckdb/insights/tables.go's event_ids comment). Cap how
+// string/JSON array rather than a single ID -- the hint describes each
+// element (see pkg/clickhouse/insights/tables.go's event_ids comment). Cap how
 // many of those we link so one wide array can't blow out a row's height.
 const MAX_HINTED_LIST_ITEMS = 1;
 
 // App/function ID columns actually carry the app's name / function's slug
-// (see pkg/duckdb/insights/tables.go), so they render as a clickable badge
+// (see pkg/clickhouse/insights/tables.go), so they render as a clickable badge
 // linking to that app/function's page, matching the badges used elsewhere
 // (e.g. the Functions table's App column).
 function renderBadgeCell(
   value: string,
   hint: InsightsColumnHint.AppId | InsightsColumnHint.FunctionId,
   pathCreator: PathCreator,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
+  const href = badgeHintHref(hint, pathCreator, value, functionSlugByID);
+  if (!href) {
+    return <TextCell className="font-mono">{value}</TextCell>;
+  }
   return (
-    <Pill href={badgeHintHref(hint, pathCreator, value)} appearance="outlined">
+    <Pill href={href} appearance="outlined">
       <PillContent
         type={hint === InsightsColumnHint.AppId ? 'APP' : 'FUNCTION'}
       >
@@ -234,6 +238,56 @@ export function CopyableCell({
   );
 }
 
+function renderCorrelatedSessionList(
+  values: unknown[],
+  correlatedSession: CorrelatedSessionContext,
+  pathCreator: PathCreator,
+) {
+  const keys =
+    correlatedSession.role === 'id' && Array.isArray(correlatedSession.keys)
+      ? correlatedSession.keys
+      : undefined;
+
+  // Build href per visible item; if nothing can link (e.g. sessions.id without
+  // a sibling sessions.key column or empty array), fall back to JSON rendering.
+  if (values.length === 0) return null;
+  const resolveHref = (val: unknown, idx: number): string | undefined => {
+    if (typeof val !== 'string' || val === '') return undefined;
+    if (correlatedSession.role === 'key') {
+      return pathCreator.sessions?.({ sessionKey: val });
+    }
+    const key = keys?.[idx];
+    if (typeof key !== 'string' || key === '') return undefined;
+    return pathCreator.session?.({ sessionKey: key, sessionId: val });
+  };
+
+  const visible = values.slice(0, MAX_HINTED_LIST_ITEMS);
+  const hrefs = visible.map((v, i) => resolveHref(v, i));
+  if (!hrefs.some(Boolean)) return null;
+
+  const isID = correlatedSession.role === 'id';
+  return (
+    <CopyableCell value={values.map(String).join(', ')}>
+      <TextCell className={isID ? 'font-mono' : undefined}>
+        {visible.map((value, i) => {
+          const href = hrefs[i];
+          return (
+            <Fragment key={i}>
+              {i > 0 && ', '}
+              {href ? (
+                <LinkCell href={href}>{String(value)}</LinkCell>
+              ) : (
+                String(value)
+              )}
+            </Fragment>
+          );
+        })}
+        {values.length > MAX_HINTED_LIST_ITEMS && ', …'}
+      </TextCell>
+    </CopyableCell>
+  );
+}
+
 // Mirrors the dashboard Insights table's cell rendering (same file) --
 // TextCell/TimeCell for consistent look, extended with a JSON case since
 // this backend (unlike Cloud's, at the time that hook was written) already
@@ -245,6 +299,8 @@ export function renderCell(
   type: InsightsColumnType,
   hint: InsightsColumnHint | null | undefined,
   pathCreator: PathCreator,
+  correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
   if (value === null || value === undefined) {
     return (
@@ -252,6 +308,41 @@ export function renderCell(
         <TextCell>ᴺᵁᴸᴸ</TextCell>
       </CopyableCell>
     );
+  }
+  if (correlatedSession) {
+    if (Array.isArray(value)) {
+      const rendered = renderCorrelatedSessionList(
+        value,
+        correlatedSession,
+        pathCreator,
+      );
+      if (rendered) return rendered;
+    } else if (typeof value === 'string' && value !== '') {
+      let href: string | undefined;
+      if (correlatedSession.role === 'key') {
+        href = pathCreator.sessions?.({ sessionKey: value });
+      } else if (
+        typeof correlatedSession.keys === 'string' &&
+        correlatedSession.keys !== ''
+      ) {
+        href = pathCreator.session?.({
+          sessionKey: correlatedSession.keys,
+          sessionId: value,
+        });
+      }
+      if (href) {
+        return (
+          <CopyableCell value={value}>
+            <LinkCell
+              className={correlatedSession.role === 'id' ? 'font-mono' : undefined}
+              href={href}
+            >
+              {value}
+            </LinkCell>
+          </CopyableCell>
+        );
+      }
+    }
   }
   if (
     hint === InsightsColumnHint.RunId ||
@@ -277,7 +368,7 @@ export function renderCell(
   ) {
     return (
       <CopyableCell value={String(value)}>
-        {renderBadgeCell(String(value), hint, pathCreator)}
+        {renderBadgeCell(String(value), hint, pathCreator, functionSlugByID)}
       </CopyableCell>
     );
   }
@@ -411,7 +502,20 @@ export function InsightsQueryTab({
   onSelectedCellChange: (cell: CellDetailData | null) => void;
 }) {
   const [sql, setSql] = useState(initialSql);
+  const backend = useInsightsBackend();
+  const completionConfig = COMPLETION_CONFIG_BY_BACKEND[backend];
+  const dialect = backend === 'duckdb' ? duckdb : clickhouse;
   const { pathCreator } = usePathCreator();
+  const { data: functionsData } = useGetFunctionsQuery();
+  const functionSlugByID = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fn of functionsData?.functions ?? []) {
+      if (fn.id && fn.slug) {
+        map.set(fn.id.toLowerCase(), fn.slug);
+      }
+    }
+    return map;
+  }, [functionsData?.functions]);
   const [runQuery, { data, error, isFetching }] =
     useLazyExecuteInsightsQueryQuery();
   const tableContainerRef = useRef<HTMLDivElement>(null);
@@ -435,7 +539,7 @@ export function InsightsQueryTab({
 
   const columns: ColumnDef<ResultRow, unknown>[] = useMemo(
     () =>
-      (result?.columns ?? []).map((column, i) => ({
+      (result?.columns ?? []).map((column, i, allColumns) => ({
         id: column.name,
         header: column.name,
         accessorFn: (row: ResultRow) => row.values[i],
@@ -445,10 +549,16 @@ export function InsightsQueryTab({
             column.type,
             rootHint(column.pathHints),
             pathCreator,
+            findCorrelatedSessionContext(
+              allColumns,
+              i,
+              info.row.original.values,
+            ),
+            functionSlugByID,
           ),
         minSize: COLUMN_SIZE_BY_TYPE[column.type] ?? DEFAULT_COLUMN_SIZE,
       })),
-    [result?.columns, pathCreator],
+    [result?.columns, pathCreator, functionSlugByID],
   );
 
   const rows: ResultRow[] = useMemo(
@@ -461,16 +571,21 @@ export function InsightsQueryTab({
       const colIndex =
         result?.columns.findIndex((c) => c.name === columnId) ?? -1;
       const col = colIndex === -1 ? undefined : result?.columns[colIndex];
-      if (!col) return;
+      if (!col || !result) return;
       onSelectedCellChange({
         rowIndex,
         columnId,
         columnType: col.type,
         columnPathHints: col.pathHints,
+        correlatedSession: findCorrelatedSessionContext(
+          result.columns,
+          colIndex,
+          rows[rowIndex]?.values ?? [],
+        ),
         value,
       });
     },
-    [result, onSelectedCellChange],
+    [result, rows, onSelectedCellChange],
   );
 
   // Keyboard navigation: arrow keys move between cells, Escape deselects --
@@ -518,6 +633,11 @@ export function InsightsQueryTab({
         columnId: nextColumnId,
         columnType: nextCol.type,
         columnPathHints: nextCol.pathHints,
+        correlatedSession: findCorrelatedSessionContext(
+          result.columns,
+          nextColIndex,
+          rows[nextRow]?.values ?? [],
+        ),
         value,
       });
     },
@@ -616,7 +736,7 @@ export function InsightsQueryTab({
           <SQLEditor
             completionConfig={completionConfig}
             content={sql}
-            dialect={duckdb}
+            dialect={dialect}
             onChange={(value) => {
               setSql(value);
               onSqlChange(value);
