@@ -146,6 +146,10 @@ func PrepareConstraintStoreFollowerLag(ctx context.Context, opts HistogramOpt) (
 	return constraintStoreHistogram(ctx, "follower_lag", "Age of the oldest record each follower of a shard this node leads does not have, once a second", "ms", constraintStoreLagBoundaries, opts)
 }
 
+func PrepareConstraintStoreReplicationDelay(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return constraintStoreHistogram(ctx, "replication_delay", "Time from the append of a group of records to the log of a shard until every follower the primary waits on has them", "us", ConstraintStoreLatencyBoundaries, opts)
+}
+
 func GaugeConstraintStoreCommitPending(ctx context.Context, val int64, opts GaugeOpt) {
 	constraintStoreGauge(ctx, val, "commit_pending", "Drain cycles of the shards this node leads that wait for a follower", opts)
 }
