@@ -261,6 +261,45 @@ func (f *capacityRecoveryFixture) functionUsage() int {
 	return res.Usage[0].Used
 }
 
+func TestThrottledPartitionBacksOffBeyondLookahead(t *testing.T) {
+	f := newCapacityRecoveryFixture(t, 10)
+	f.keyQueuesEnabled = false
+	f.constraints.Throttle = &queue.PartitionThrottle{Limit: 1, Period: 1}
+	for range 2 {
+		_, err := f.shard.EnqueueItem(t.Context(), queue.QueueItem{
+			FunctionID: *f.shadow.FunctionID, WorkspaceID: *f.shadow.EnvID,
+			Data: queue.Item{
+				Kind: queue.KindStart, WorkspaceID: *f.shadow.EnvID,
+				Identifier: state.Identifier{
+					AccountID: *f.shadow.AccountID, WorkspaceID: *f.shadow.EnvID,
+					WorkflowID: *f.shadow.FunctionID, RunID: ulid.Make(), WorkflowVersion: 1,
+				},
+				Throttle: &queue.Throttle{Key: f.shadow.PartitionID, Limit: 1, Period: 1},
+			},
+		}, f.clock.Now(), queue.EnqueueOpts{})
+		require.NoError(t, err)
+	}
+	f.processPartition() // Consume the only token at the start of the second.
+	require.Equal(t, 1, f.dispatched)
+	f.advance(200 * time.Millisecond)
+	f.processPartition() // Only the throttled start remains, forcing a requeue.
+	require.Equal(t, 1, f.dispatched)
+
+	peek := func() []*queue.QueuePartition {
+		until := f.clock.Now().Add(queue.PartitionLookahead)
+		parts, err := f.shard.PartitionPeek(t.Context(), true, until, 10)
+		require.NoError(t, err)
+		return parts
+	}
+	require.Empty(t, peek(), "lookahead must not immediately undo the throttle backoff")
+	f.advance(799 * time.Millisecond)
+	require.Empty(t, peek())
+	f.advance(time.Millisecond)
+	require.Len(t, peek(), 1)
+	f.processPartition()
+	require.Equal(t, 2, f.dispatched)
+}
+
 // Requeue eligibility must be checked on current Redis state, after the peek.
 func TestRequeueIfExpiredCapacityLeaseConditions(t *testing.T) {
 	for _, tc := range []struct {
