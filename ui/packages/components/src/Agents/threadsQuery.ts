@@ -27,7 +27,7 @@ export type ThreadFilters = {
   time: string;
   // '' | 'Running' | 'Failed' | 'Cancelled' | 'Completed' | 'Attention'
   status: string;
-  // Function slug of the lead agent.
+  // Function slug of an agent that ran in the thread; with `includeAsked`, its lead.
   agent: string;
   search: string;
   // Name of a tool some agent in the thread called.
@@ -235,7 +235,14 @@ function grouped(
   parent = ''
 ) {
   const having = conditions(filters, withStatus, now);
-  if (filters.agent) having.push(`lead_agent = ${quote(filters.agent)}`);
+  if (filters.agent) {
+    // An agent's own page lists the threads it was asked in as their own rows.
+    having.push(
+      filters.includeAsked
+        ? `lead_agent = ${quote(filters.agent)}`
+        : `countIf(${scope.functionColumn} = ${quote(filters.agent)}) > 0`
+    );
+  }
   const needle = filters.search.trim();
   if (needle) having.push(contains('thread', needle));
   if (filters.tool) having.push(`thread IN (${threadsCalling(scope, filters.tool)})`);
