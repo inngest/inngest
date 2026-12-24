@@ -1,6 +1,7 @@
 import type { Environment as EnvType } from '@/utils/environments';
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { useComputeOverviewAccess } from '@/components/Compute/useComputeOverviewAccess';
+import { computePreview } from '@/components/Compute/preview';
 import KeysNavItem from './KeysNavItem';
 import NavSection from './NavSection';
 import {
@@ -63,7 +64,7 @@ export default function Navigation({ collapsed, activeEnv }: NavProps) {
         collapsed={collapsed}
         first
       />
-      {compute && !branch && (
+      {(compute || computePreview) && !branch && (
         <NavSection
           group={deploy}
           activeEnv={activeEnv}
