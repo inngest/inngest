@@ -67,7 +67,7 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	// Writes are destructive unless known to be additive or reversible, so new endpoints fail safe.
 	destructive := !readOnly
 	switch endpoint.MethodName {
-	case "CreateEnv", "CreateWebhook", "CreateScore", "CreateSandboxSnapshot", "SubmitFeedback",
+	case "CreateEnv", "CreateWebhook", "CreateSandboxSnapshot", "SubmitFeedback",
 		"PauseFunction", "ResumeFunction", "PauseFunctions", "ResumeFunctions", "ArchiveFunction", "UnarchiveFunction":
 		destructive = false
 	}

@@ -233,7 +233,7 @@ func TestToolAnnotations(t *testing.T) {
 		{method: "DeleteApp", readOnly: false, destructive: true, openWorld: false},
 		{method: "CreateEnv", readOnly: false, destructive: false, openWorld: false},
 		{method: "CreateWebhook", readOnly: false, destructive: false, openWorld: false},
-		{method: "CreateScore", readOnly: false, destructive: false, openWorld: false},
+		{method: "CreateScore", readOnly: false, destructive: true, openWorld: false},
 		{method: "CreateSandboxSnapshot", readOnly: false, destructive: false, openWorld: false},
 		{method: "SubmitFeedback", readOnly: false, destructive: false, openWorld: true},
 		{method: "PauseFunction", readOnly: false, destructive: false, openWorld: false},
