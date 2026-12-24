@@ -435,7 +435,6 @@ func (h *MCPHandler) sendEvent(ctx context.Context, req *mcp.CallToolRequest, ar
 	// Track MCP tool usage
 	metadata := tel.NewMetadata(ctx)
 	metadata.Context["tool"] = "send_event"
-	metadata.Context["event_name"] = args.Name
 	if args.EventIDSeed != "" {
 		metadata.Context["has_event_id_seed"] = true
 	}
@@ -642,7 +641,6 @@ func (h *MCPHandler) getRunStatus(ctx context.Context, req *mcp.CallToolRequest,
 	// Track MCP tool usage
 	metadata := tel.NewMetadata(ctx)
 	metadata.Context["tool"] = "get_run_status"
-	metadata.Context["run_id"] = args.RunID
 	tel.SendEvent(ctx, "cli/mcp.tool.executed", metadata)
 
 	result, err := h.getRunStatusInternal(ctx, args.RunID)
@@ -797,7 +795,6 @@ func (h *MCPHandler) invokeFunction(ctx context.Context, req *mcp.CallToolReques
 	// Track MCP tool usage
 	metadata := tel.NewMetadata(ctx)
 	metadata.Context["tool"] = "invoke_function_sync"
-	metadata.Context["function_id"] = args.FunctionID
 	metadata.Context["timeout"] = args.Timeout
 	tel.SendEvent(ctx, "cli/mcp.tool.executed", metadata)
 
@@ -1044,7 +1041,6 @@ func (h *MCPHandler) readDoc(ctx context.Context, req *mcp.CallToolRequest, args
 	// Track MCP tool usage
 	metadata := tel.NewMetadata(ctx)
 	metadata.Context["tool"] = "read_doc"
-	metadata.Context["path"] = args.Path
 	tel.SendEvent(ctx, "cli/mcp.tool.executed", metadata)
 
 	// Validate and sanitize path
