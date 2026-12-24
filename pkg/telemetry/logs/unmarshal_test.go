@@ -26,7 +26,7 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetObservedTimestamp(observedTime)
 				r.SetSeverity(api.SeverityInfo)
 				r.SetSeverityText("INFO")
-				r.SetBody(api.StringValue("test message"))
+				r.SetBody(attribute.StringValue("test message"))
 			}),
 		},
 		{
@@ -36,12 +36,12 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetObservedTimestamp(observedTime)
 				r.SetSeverity(api.SeverityError)
 				r.SetSeverityText("ERROR")
-				r.SetBody(api.StringValue("error message"))
+				r.SetBody(attribute.StringValue("error message"))
 				r.AddAttributes(
-					api.KeyValue{Key: "string_attr", Value: api.StringValue("value")},
-					api.KeyValue{Key: "int_attr", Value: api.Int64Value(42)},
-					api.KeyValue{Key: "bool_attr", Value: api.BoolValue(true)},
-					api.KeyValue{Key: "float_attr", Value: api.Float64Value(3.14)},
+					attribute.KeyValue{Key: "string_attr", Value: attribute.StringValue("value")},
+					attribute.KeyValue{Key: "int_attr", Value: attribute.Int64Value(42)},
+					attribute.KeyValue{Key: "bool_attr", Value: attribute.BoolValue(true)},
+					attribute.KeyValue{Key: "float_attr", Value: attribute.Float64Value(3.14)},
 				)
 			}),
 		},
@@ -52,9 +52,9 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetObservedTimestamp(observedTime)
 				r.SetSeverity(api.SeverityDebug)
 				r.SetSeverityText("DEBUG")
-				r.SetBody(api.MapValue(
-					api.KeyValue{Key: "nested_string", Value: api.StringValue("nested")},
-					api.KeyValue{Key: "nested_int", Value: api.Int64Value(123)},
+				r.SetBody(attribute.MapValue(
+					attribute.KeyValue{Key: "nested_string", Value: attribute.StringValue("nested")},
+					attribute.KeyValue{Key: "nested_int", Value: attribute.Int64Value(123)},
 				))
 			}),
 		},
@@ -65,10 +65,10 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetObservedTimestamp(observedTime)
 				r.SetSeverity(api.SeverityTrace)
 				r.SetSeverityText("TRACE")
-				r.SetBody(api.SliceValue(
-					api.StringValue("item1"),
-					api.StringValue("item2"),
-					api.Int64Value(42),
+				r.SetBody(attribute.SliceValue(
+					attribute.StringValue("item1"),
+					attribute.StringValue("item2"),
+					attribute.Int64Value(42),
 				))
 			}),
 		},
@@ -79,7 +79,7 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetObservedTimestamp(observedTime)
 				r.SetSeverity(api.SeverityFatal)
 				r.SetSeverityText("FATAL")
-				r.SetBody(api.BytesValue([]byte("binary data")))
+				r.SetBody(attribute.ByteSliceValue([]byte("binary data")))
 			}),
 		},
 		{
@@ -90,7 +90,7 @@ func TestLogRecordRoundTrip(t *testing.T) {
 				r.SetSeverity(api.SeverityInfo)
 				r.SetSeverityText("INFO")
 				r.SetEventName("test.event")
-				r.SetBody(api.StringValue("event message"))
+				r.SetBody(attribute.StringValue("event message"))
 			}),
 		},
 	}
@@ -206,7 +206,7 @@ func compareAPIRecords(t *testing.T, expected, actual api.Record) {
 	// Compare body
 	if !compareLogValues(expected.Body(), actual.Body()) {
 		t.Errorf("Body mismatch: expected %v (kind: %v), got %v (kind: %v)",
-			expected.Body(), expected.Body().Kind(), actual.Body(), actual.Body().Kind())
+			expected.Body(), expected.Body().Type(), actual.Body(), actual.Body().Type())
 	}
 
 	// Compare attributes
@@ -227,37 +227,37 @@ func compareAPIRecords(t *testing.T, expected, actual api.Record) {
 
 		if !compareLogValues(expectedVal, actualVal) {
 			t.Errorf("Attribute %q mismatch: expected %v (kind: %v), got %v (kind: %v)",
-				key, expectedVal, expectedVal.Kind(), actualVal, actualVal.Kind())
+				key, expectedVal, expectedVal.Type(), actualVal, actualVal.Type())
 		}
 	}
 }
 
-func collectAPIAttributes(record api.Record) map[string]api.Value {
-	attrs := make(map[string]api.Value)
-	record.WalkAttributes(func(kv api.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+func collectAPIAttributes(record api.Record) map[string]attribute.Value {
+	attrs := make(map[string]attribute.Value)
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	return attrs
 }
 
-func compareLogValues(expected, actual api.Value) bool {
-	if expected.Kind() != actual.Kind() {
+func compareLogValues(expected, actual attribute.Value) bool {
+	if expected.Type() != actual.Type() {
 		return false
 	}
 
-	switch expected.Kind() {
-	case api.KindBool:
+	switch expected.Type() {
+	case attribute.BOOL:
 		return expected.AsBool() == actual.AsBool()
-	case api.KindInt64:
+	case attribute.INT64:
 		return expected.AsInt64() == actual.AsInt64()
-	case api.KindFloat64:
+	case attribute.FLOAT64:
 		return expected.AsFloat64() == actual.AsFloat64()
-	case api.KindString:
+	case attribute.STRING:
 		return expected.AsString() == actual.AsString()
-	case api.KindBytes:
-		expectedBytes := expected.AsBytes()
-		actualBytes := actual.AsBytes()
+	case attribute.BYTESLICE:
+		expectedBytes := expected.AsByteSlice()
+		actualBytes := actual.AsByteSlice()
 		if len(expectedBytes) != len(actualBytes) {
 			return false
 		}
@@ -267,7 +267,7 @@ func compareLogValues(expected, actual api.Value) bool {
 			}
 		}
 		return true
-	case api.KindSlice:
+	case attribute.SLICE:
 		expectedSlice := expected.AsSlice()
 		actualSlice := actual.AsSlice()
 		if len(expectedSlice) != len(actualSlice) {
@@ -279,21 +279,21 @@ func compareLogValues(expected, actual api.Value) bool {
 			}
 		}
 		return true
-	case api.KindMap:
+	case attribute.MAP:
 		expectedMap := expected.AsMap()
 		actualMap := actual.AsMap()
 		if len(expectedMap) != len(actualMap) {
 			return false
 		}
 
-		expectedKVs := make(map[string]api.Value)
+		expectedKVs := make(map[string]attribute.Value)
 		for _, kv := range expectedMap {
-			expectedKVs[kv.Key] = kv.Value
+			expectedKVs[string(kv.Key)] = kv.Value
 		}
 
-		actualKVs := make(map[string]api.Value)
+		actualKVs := make(map[string]attribute.Value)
 		for _, kv := range actualMap {
-			actualKVs[kv.Key] = kv.Value
+			actualKVs[string(kv.Key)] = kv.Value
 		}
 
 		for key, expectedVal := range expectedKVs {

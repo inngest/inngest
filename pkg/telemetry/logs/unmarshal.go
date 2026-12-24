@@ -3,6 +3,7 @@ package logs
 import (
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	cpb "go.opentelemetry.io/proto/otlp/common/v1"
 	lpb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -33,10 +34,10 @@ func LogRecordFromProto(lr *lpb.LogRecord) ParsedRecord {
 	}
 
 	// Add attributes
-	attrs := make([]api.KeyValue, len(lr.Attributes))
+	attrs := make([]attribute.KeyValue, len(lr.Attributes))
 	for i, attr := range lr.Attributes {
-		attrs[i] = api.KeyValue{
-			Key:   attr.Key,
+		attrs[i] = attribute.KeyValue{
+			Key:   attribute.Key(attr.Key),
 			Value: LogValueFromProto(attr.Value),
 		}
 	}
@@ -127,39 +128,39 @@ func SeverityFromProto(s lpb.SeverityNumber) api.Severity {
 	}
 }
 
-// LogValueFromProto converts OTLP AnyValue to api.Value.
-func LogValueFromProto(av *cpb.AnyValue) api.Value {
+// LogValueFromProto converts OTLP AnyValue to attribute.Value.
+func LogValueFromProto(av *cpb.AnyValue) attribute.Value {
 	if av == nil {
-		return api.Value{}
+		return attribute.Value{}
 	}
 
 	switch v := av.Value.(type) {
 	case *cpb.AnyValue_BoolValue:
-		return api.BoolValue(v.BoolValue)
+		return attribute.BoolValue(v.BoolValue)
 	case *cpb.AnyValue_IntValue:
-		return api.Int64Value(v.IntValue)
+		return attribute.Int64Value(v.IntValue)
 	case *cpb.AnyValue_DoubleValue:
-		return api.Float64Value(v.DoubleValue)
+		return attribute.Float64Value(v.DoubleValue)
 	case *cpb.AnyValue_StringValue:
-		return api.StringValue(v.StringValue)
+		return attribute.StringValue(v.StringValue)
 	case *cpb.AnyValue_BytesValue:
-		return api.BytesValue(v.BytesValue)
+		return attribute.ByteSliceValue(v.BytesValue)
 	case *cpb.AnyValue_ArrayValue:
-		vals := make([]api.Value, len(v.ArrayValue.Values))
+		vals := make([]attribute.Value, len(v.ArrayValue.Values))
 		for i, val := range v.ArrayValue.Values {
 			vals[i] = LogValueFromProto(val)
 		}
-		return api.SliceValue(vals...)
+		return attribute.SliceValue(vals...)
 	case *cpb.AnyValue_KvlistValue:
-		kvs := make([]api.KeyValue, len(v.KvlistValue.Values))
+		kvs := make([]attribute.KeyValue, len(v.KvlistValue.Values))
 		for i, kv := range v.KvlistValue.Values {
-			kvs[i] = api.KeyValue{
-				Key:   kv.Key,
+			kvs[i] = attribute.KeyValue{
+				Key:   attribute.Key(kv.Key),
 				Value: LogValueFromProto(kv.Value),
 			}
 		}
-		return api.MapValue(kvs...)
+		return attribute.MapValue(kvs...)
 	default:
-		return api.StringValue("INVALID")
+		return attribute.StringValue("INVALID")
 	}
 }
