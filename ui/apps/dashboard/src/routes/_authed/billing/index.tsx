@@ -1,13 +1,13 @@
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Card } from '@inngest/components/Card/Card';
-import { formatDayString } from '@inngest/components/utils/date';
 import { createFileRoute } from '@tanstack/react-router';
 import { useOrganization } from '@clerk/tanstack-react-start';
 
 import EntitlementListItem from '@/components/Billing/Addons/EntitlementListItem';
 import BillingInformation from '@/components/Billing/BillingDetails/BillingInformation';
 import PaymentMethod from '@/components/Billing/BillingDetails/PaymentMethod';
+import { formatPaymentDueDate } from '@/components/Billing/date';
 import { LimitBar, type Data } from '@/components/Billing/LimitBar';
 import {
   displayPlanName,
@@ -221,7 +221,7 @@ function AllowanceOverview({
   const canManageBilling = orgLoaded && membership?.role === 'org:admin';
 
   const nextInvoiceDate = currentSubscription?.nextInvoiceDate
-    ? formatDayString(new Date(currentSubscription.nextInvoiceDate))
+    ? formatPaymentDueDate(new Date(currentSubscription.nextInvoiceDate))
     : undefined;
 
   const nextInvoiceAmount = currentPlan.amount
