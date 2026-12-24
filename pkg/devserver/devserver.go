@@ -163,6 +163,10 @@ type StartOpts struct {
 
 	// Debug API
 	DebugAPIPort int `json:"debugAPIPort"`
+
+	// Session records usage for the cli/dev.session telemetry event.  nil
+	// records nothing.  `inngest start` leaves it nil.
+	Session *Session `json:"-"`
 }
 
 // New runs the server until ctx is cancelled, the process receives an
@@ -199,11 +203,12 @@ func New(ctx context.Context, opts StartOpts) error {
 	var (
 		dw       *dualWrite
 		services *servicefx.Runner
+		data     cqrs.Manager
 	)
 	app := fx.New(
 		fx.Populate(&dw),
 		options(ctx, opts, exp),
-		fx.Populate(&services),
+		fx.Populate(&services, &data),
 	)
 	if err := app.Err(); err != nil {
 		if dw != nil {
@@ -219,12 +224,16 @@ func New(ctx context.Context, opts StartOpts) error {
 		return err
 	}
 
+	opts.Session.start(ctx, data)
+
 	signals, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stopSignals()
 	select {
 	case <-signals.Done():
 	case <-shutdown:
 	}
+	// this runs before app.Stop, which closes the database that Finish reads.
+	opts.Session.Finish()
 
 	stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), app.StopTimeout())
 	defer cancelStop()

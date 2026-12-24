@@ -52,6 +52,10 @@ type Options struct {
 	// the server will still boot but core actions such as syncing, runs, and
 	// ingesting events will not work.
 	RequireKeys bool
+
+	// Middleware runs for every request, on every mount.  CORS preflight
+	// requests do not reach it.
+	Middleware []func(http.Handler) http.Handler
 }
 
 func NewAPI(o Options) (chi.Router, error) {
@@ -77,6 +81,8 @@ func NewAPI(o Options) (chi.Router, error) {
 	})
 	api.Use(cors.Handler)
 	api.Use(headers.StaticHeadersMiddleware(o.Config.GetServerKind()))
+	// chi panics when middleware is added after a route.
+	api.Use(o.Middleware...)
 
 	api.Get(HealthPath, api.HealthCheck)
 	api.Post("/e/{key}", api.ReceiveEvent)

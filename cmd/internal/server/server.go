@@ -89,14 +89,35 @@ func systemTracerOpts(localEndpoint, endpoint, path string) itrace.TracerOpts {
 // ExitAfterSignals exits the process with code 0 when it receives the
 // count-th interrupt, terminate, or quit signal.  devserver.New also receives
 // each signal, and stops the server gracefully on the first one.  so a count
-// of 2 lets a second signal end a slow stop.
-func ExitAfterSignals(count int) {
+// of 2 lets a second signal end a slow stop.  each beforeExit function runs
+// before the process exits.
+func ExitAfterSignals(count int, beforeExit ...func()) {
 	signals := make(chan os.Signal, count)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
 		for range count {
 			<-signals
 		}
+		for _, fn := range beforeExit {
+			fn()
+		}
 		os.Exit(0)
+	}()
+}
+
+// ExitAfterHangup runs beforeExit and exits the process when the terminal
+// closes.  it does nothing when the process ignores SIGHUP, so a server started
+// with nohup keeps running.
+func ExitAfterHangup(beforeExit func()) {
+	if signal.Ignored(syscall.SIGHUP) {
+		return
+	}
+	hangup := make(chan os.Signal, 1)
+	signal.Notify(hangup, syscall.SIGHUP)
+	go func() {
+		<-hangup
+		beforeExit()
+		// 128 + SIGHUP is the exit code that a shell reports for a hangup.
+		os.Exit(128 + int(syscall.SIGHUP))
 	}()
 }

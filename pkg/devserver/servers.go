@@ -157,6 +157,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 	}
 
 	mcpHandler := newMCPHandler(p.Devserver.HandleEvent, p.CQRS, p.Opts.Tick, apiv2Handler)
+	mcpHandler.session = p.Opts.Session
 	addMCPRoute(devAPI, mcpHandler)
 
 	mounts := []api.Mount{
@@ -192,6 +193,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Config:         p.Opts.Config,
 		Mounts:         mounts,
 		LocalEventKeys: p.Opts.EventKeys,
+		Middleware:     []func(http.Handler) http.Handler{p.Opts.Session.middleware},
 		Logger:         p.Log,
 	})
 	if err != nil {

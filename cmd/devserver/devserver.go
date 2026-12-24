@@ -73,6 +73,12 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		DebugAPIPort:             localconfig.GetIntValue(cmd, "debug-api-port", devserver.DefaultDebugAPIPort),
 	}
 
+	// nil when telemetry is disabled.
+	if session := devserver.NewSession(); session != nil {
+		opts.Session = session
+		server.ExitAfterHangup(session.Finish)
+	}
+
 	// a second signal always exits at once.  without --duckdb or --clickhouse
 	// the first signal exits at once too, because nothing needs to flush.  with
 	// --duckdb or --clickhouse the first signal stops the server gracefully, so
@@ -81,7 +87,7 @@ func action(ctx context.Context, cmd *cli.Command) error {
 	if opts.EnableDuckDB || opts.EnableClickHouse {
 		signals = 2
 	}
-	server.ExitAfterSignals(signals)
+	server.ExitAfterSignals(signals, opts.Session.Finish)
 
 	opts, changes, err := devserver.ResolvePortConflicts(opts)
 	if err != nil {
