@@ -62,21 +62,24 @@ func TestSnapshotBlocks_PinsAgainstDefragAndTransfersToDestination(t *testing.T)
 		t.Fatalf("SealActiveBlock: %v", err)
 	}
 
-	// Write a Jumbo run (> 256 KiB, uses Layout 2 Manifest + Jumbo block) and leave
+	// Write an Oversized run (> 4.18 MiB, uses Layout 2 Manifest + Oversized segment) and leave
 	// an unsealed active block containing its Manifest to verify SnapshotBlocks seals it!
 	jumboID := ulid.MustNew(uint64(1_700_000_010_000), nil)
-	jumboLoc, err := src.WriteRun(makeTestRunData(jumboID, 1, 512<<10))
+	jumboLoc, err := src.WriteRun(makeTestRunData(jumboID, 1, 5<<20))
 	if err != nil {
 		t.Fatalf("WriteRun jumbo: %v", err)
 	}
 	locs[jumboID] = jumboLoc
 
-	// Also create a second Jumbo run that we will delete while snapshotted to verify
-	// Jumbo recycling is blocked until unpin!
+	// Also create a second Oversized run that we will delete while snapshotted to verify
+	// oversized segment recycling is blocked until unpin!
 	jumboDelID := ulid.MustNew(uint64(1_700_000_020_000), nil)
-	jumboDelLoc, err := src.WriteRun(makeTestRunData(jumboDelID, 1, 512<<10))
+	jumboDelLoc, err := src.WriteRun(makeTestRunData(jumboDelID, 1, 5<<20))
 	if err != nil {
 		t.Fatalf("WriteRun jumboDel: %v", err)
+	}
+	if got := src.Stats().AllocatedJumboBlocks; got != 2 {
+		t.Fatalf("expected 2 oversized segments before snapshot, got %d", got)
 	}
 
 	// Snapshot blocks: seals active block and pins every live standard + jumbo block.
@@ -107,6 +110,9 @@ func TestSnapshotBlocks_PinsAgainstDefragAndTransfersToDestination(t *testing.T)
 	}
 	if recycled, err := src.RecycleFreedBlocks(); err != nil || recycled != 0 {
 		t.Fatalf("expected 0 recycled jumbo blocks while pinned, got recycled=%d err=%v", recycled, err)
+	}
+	if got := src.Stats().AllocatedJumboBlocks; got != 2 {
+		t.Fatalf("expected 2 oversized segments while still pinned, got %d", got)
 	}
 
 	// Stream every snapshotted block in 64 KiB chunks into a fresh destination Store.
@@ -151,11 +157,16 @@ func TestSnapshotBlocks_PinsAgainstDefragAndTransfersToDestination(t *testing.T)
 		}
 	}
 
-	// Unpin source blocks (idempotent) and verify Jumbo recycling can now proceed!
+	// Unpin source blocks (idempotent) and verify oversized segment recycling completes!
+	// Note: coldlog.SnapshotPin.Release() immediately executes physical deletion
+	// of eligible unpinned segments, and RecycleFreedBlocks reconciles metadata.
 	unpin()
 	unpin()
-	if recycled, err := src.RecycleFreedBlocks(); err != nil || recycled == 0 {
-		t.Fatalf("expected pinned jumbo block to recycle after unpin, got recycled=%d err=%v", recycled, err)
+	if _, err := src.RecycleFreedBlocks(); err != nil {
+		t.Fatalf("RecycleFreedBlocks after unpin: %v", err)
+	}
+	if got := src.Stats().AllocatedJumboBlocks; got != 1 {
+		t.Fatalf("expected 1 remaining oversized segment after unpin+recycle, got %d", got)
 	}
 
 	// Reload destination store and verify recovered runs match the snapshot point.
@@ -186,7 +197,7 @@ func TestSnapshotBlocks_PinsAgainstDefragAndTransfersToDestination(t *testing.T)
 		}
 		wantSize := 8 << 10
 		if wantID == jumboID || wantID == jumboDelID {
-			wantSize = 512 << 10
+			wantSize = 5 << 20
 		}
 		if len(gotRun.Steps) != 1 || len(gotRun.Steps[0].Data) != wantSize {
 			t.Fatalf("run %s payload mismatch: steps=%d len=%d want=%d", wantID, len(gotRun.Steps), len(gotRun.Steps[0].Data), wantSize)

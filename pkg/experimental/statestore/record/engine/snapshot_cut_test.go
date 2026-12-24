@@ -42,11 +42,16 @@ func (e *Engine) WriteRunCutForTest(t testing.TB, snapLSN, maxFlushedLSN uint64)
 	if err != nil {
 		t.Fatalf("count cold block files: %v", err)
 	}
+	var digest uint64
+	if e.cold != nil && n > 0 {
+		digest = e.cold.SegmentsDigest()
+	}
 	cut := encodeRunSnapshotCut(runSnapshotCut{
-		ShardID:       e.shardID,
-		SnapLSN:       snapLSN,
-		MaxFlushedLSN: maxFlushedLSN,
-		BlockCount:    uint32(n),
+		ShardID:        e.shardID,
+		SnapLSN:        snapLSN,
+		MaxFlushedLSN:  maxFlushedLSN,
+		BlockCount:     uint32(n),
+		SegmentsDigest: digest,
 	})
 	if err := e.WriteRunCutChunk(0, cut); err != nil {
 		t.Fatalf("WriteRunCutChunk: %v", err)
@@ -99,7 +104,7 @@ func newCutTestEngine(t *testing.T, clk *sim.SimClock, shardID uint32, walFS, co
 func copyColdBlocksForCutTest(t *testing.T, srcCold *sim.SimFS, dst *Engine) {
 	t.Helper()
 	for name, data := range srcCold.DurableSnapshot() {
-		if !strings.HasPrefix(name, "blk-") || !strings.HasSuffix(name, ".dat") {
+		if !cold.IsBlockFileName(name) {
 			continue
 		}
 		require.NoError(t, dst.WriteColdBlockChunk(name, 0, data))
@@ -164,10 +169,11 @@ func TestRunInstallRejectsColdBlocksOutsideCutFile(t *testing.T) {
 			name: "wrong_block_count",
 			cut: func(t *testing.T, b *Engine) {
 				cut := encodeRunSnapshotCut(runSnapshotCut{
-					ShardID:       shardID,
-					SnapLSN:       1,
-					MaxFlushedLSN: 3,
-					BlockCount:    7,
+					ShardID:        shardID,
+					SnapLSN:        1,
+					MaxFlushedLSN:  3,
+					BlockCount:     7,
+					SegmentsDigest: b.cold.SegmentsDigest(),
 				})
 				require.NoError(t, b.WriteRunCutChunk(0, cut))
 				require.NoError(t, b.FinalizeRunCut(crc32cForTest(cut)))
@@ -180,10 +186,11 @@ func TestRunInstallRejectsColdBlocksOutsideCutFile(t *testing.T) {
 				n, err := countColdBlockFiles(b.coldFS)
 				require.NoError(t, err)
 				cut := encodeRunSnapshotCut(runSnapshotCut{
-					ShardID:       shardID + 1,
-					SnapLSN:       1,
-					MaxFlushedLSN: 3,
-					BlockCount:    uint32(n),
+					ShardID:        shardID + 1,
+					SnapLSN:        1,
+					MaxFlushedLSN:  3,
+					BlockCount:     uint32(n),
+					SegmentsDigest: b.cold.SegmentsDigest(),
 				})
 				require.NoError(t, b.WriteRunCutChunk(0, cut))
 				require.NoError(t, b.FinalizeRunCut(crc32cForTest(cut)))
@@ -762,4 +769,74 @@ func TestRunSnapshotCutCanUnfencePrimary(t *testing.T) {
 	require.NoError(t, adapter.CanUnfencePrimary(11))
 	err := adapter.CanUnfencePrimary(9)
 	require.ErrorIs(t, err, shard.ErrNeedsCatchup)
+}
+
+// TestRunInstallRejectsSegmentsDigestMismatch verifies that verifyColdSnapshotCutLocked
+// fails closed when run.cut's SegmentsDigest disagrees with the installed coldlog
+// segments even when ShardID, SnapLSN, MaxFlushedLSN, and BlockCount all match.
+func TestRunInstallRejectsSegmentsDigestMismatch(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_980_000, 0))
+	const shardID = 88
+
+	prim := newCutTestEngine(t, clk, shardID, sim.NewSimFS(sim.NewRand(8801)), sim.NewSimFS(sim.NewRand(8802)))
+	defer func() { _ = prim.Close() }()
+
+	id := makeFenceTestRunID(8803)
+	_, err := prim.CreateRecord(ctx, makeFenceTestCreateState(id, "digest-test"))
+	require.NoError(t, err)
+	require.NoError(t, prim.FlushRun(id))
+	require.NoError(t, prim.SealActiveColdBlock())
+
+	term, snapLSN, _, prefixHash := prim.WALState()
+	require.Greater(t, snapLSN, uint64(0))
+	snap, err := prim.PinCatchupSnapshotUpTo(snapLSN)
+	require.NoError(t, err)
+	defer snap.Unpin()
+	require.NotEmpty(t, snap.ColdBlocks)
+
+	decodedCut, err := decodeRunSnapshotCut(snap.Cut)
+	require.NoError(t, err)
+	require.NotZero(t, decodedCut.SegmentsDigest)
+
+	follCold := sim.NewSimFS(sim.NewRand(8805))
+	foll := newCutTestEngine(t, clk, shardID, sim.NewSimFS(sim.NewRand(8804)), follCold)
+	defer func() { _ = foll.Close() }()
+
+	_, _, _, err = foll.Fence()
+	require.NoError(t, err)
+	require.NoError(t, foll.WipeColdAndAuxForInstall())
+
+	// Install valid segments from primary.
+	for _, blk := range snap.ColdBlocks {
+		buf := make([]byte, blk.Size)
+		var off int64
+		for off < blk.Size {
+			n, rErr := prim.ReadSnapshotChunkForPin(snap.PinID, blk.Filename, off, buf[off:])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				require.NoError(t, rErr)
+			}
+			if n == 0 {
+				break
+			}
+			off += int64(n)
+		}
+		require.NoError(t, foll.WriteColdBlockChunk(blk.Filename, 0, buf[:off]))
+		require.NoError(t, foll.FinalizeColdBlockWithChecksum(blk.Filename, snap.Checksums[blk.Filename]))
+	}
+
+	// Tamper ONLY SegmentsDigest in run.cut while keeping ShardID, SnapLSN,
+	// MaxFlushedLSN, and BlockCount exact.
+	tampered := decodedCut
+	tampered.SegmentsDigest ^= 1
+	tamperedBytes := encodeRunSnapshotCut(tampered)
+	require.NoError(t, foll.WriteRunCutChunk(0, tamperedBytes))
+	require.NoError(t, foll.FinalizeRunCut(crc32cForTest(tamperedBytes)))
+
+	err = foll.ResetFromColdSnapshot(term, snapLSN, prefixHash)
+	require.ErrorIs(t, err, cold.ErrCorruptData, "SegmentsDigest mismatch must be rejected by verifyColdSnapshotCutLocked")
+	require.True(t, foll.NeedsCatchup(), "NeedsCatchup must remain latched on SegmentsDigest mismatch")
+	hasMarker, mErr := installmarker.Has(follCold)
+	require.NoError(t, mErr)
+	require.True(t, hasMarker, "install.inprogress must remain on disk on SegmentsDigest mismatch")
 }

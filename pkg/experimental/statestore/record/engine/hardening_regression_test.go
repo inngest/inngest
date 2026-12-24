@@ -89,7 +89,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 
 	// Write partial cold block file to simulate an aborted mid-transfer.
-	if err := eng.WriteColdBlockChunk("blk-000009.dat", 0, make([]byte, cold.PageSize)); err != nil {
+	if err := eng.WriteColdBlockChunk("seg-000009.dat", 0, make([]byte, cold.PageSize)); err != nil {
 		t.Fatalf("WriteColdBlockChunk: %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 		t.Fatalf("coldFS.List: %v", err)
 	}
 	for _, name := range coldNames {
-		if strings.HasPrefix(name, "blk-") {
+		if strings.HasPrefix(name, "seg-") {
 			t.Fatalf("partial cold block file %s survived AbortSnapshotInstall; files=%v", name, coldNames)
 		}
 	}
@@ -158,7 +158,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 		t.Fatalf("coldFS.List after maintenance: %v", err)
 	}
 	for _, name := range coldNames {
-		if strings.HasPrefix(name, "blk-") {
+		if strings.HasPrefix(name, "seg-") {
 			t.Fatalf("cold block %s created after AbortSnapshotInstall; risks ColdLoc ABA with %v", name, coldLocA)
 		}
 	}
@@ -196,7 +196,7 @@ func TestAbortSnapshotInstallKeepsMaintenanceAndWALReclaimPausedAndPreventsColdL
 	}
 }
 
-func sealAndWaitForPacedDefrag(t *testing.T, eng *Engine, blockID uint32, clk, paceClock *sim.SimClock) {
+func sealAndWaitForPacedDefrag(t *testing.T, eng *Engine, blockID uint64, clk, paceClock *sim.SimClock) {
 	t.Helper()
 	if err := eng.SealActiveColdBlock(); err != nil {
 		t.Fatalf("SealActiveColdBlock: %v", err)

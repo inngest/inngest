@@ -19,7 +19,7 @@ func makeTestRunID(i uint64) ulid.ULID {
 }
 
 func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
-	var idx coldRunBlockIndex
+	var idx coldRunSegIndex
 	defer func() { _ = idx.close() }()
 
 	// Zero-value reads and removes are safe and return empty results.
@@ -27,8 +27,8 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 	if idx.has(r0) {
 		t.Fatal("zero-value index should not report has=true")
 	}
-	if got := idx.blockIDs(r0, nil); len(got) != 0 {
-		t.Fatalf("zero-value blockIDs = %v, want empty", got)
+	if got := idx.segIDs(r0, nil); len(got) != 0 {
+		t.Fatalf("zero-value segIDs = %v, want empty", got)
 	}
 	if idx.remove(r0, 1) {
 		t.Fatal("zero-value remove should return false")
@@ -45,16 +45,15 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 		t.Fatalf("cap = %d, want 4", idx.cap)
 	}
 
-	// Insert 1000 runs across multiple blocks, plus duplicates.
+	// Insert 1000 runs across multiple segments, plus duplicates.
 	const numRuns = 1000
 	for i := uint64(0); i < numRuns; i++ {
 		id := makeTestRunID(i)
-		b1 := uint32(i%17) + 1
-		b2 := uint32(i%17) + 100
+		b1 := (i % 17) + 1
+		b2 := (i % 17) + 100
 		if err := idx.add(id, b1); err != nil {
 			t.Fatalf("add(%d, %d): %v", i, b1, err)
 		}
-		// Duplicate add must be deduplicated.
 		if err := idx.add(id, b1); err != nil {
 			t.Fatalf("dup add(%d, %d): %v", i, b1, err)
 		}
@@ -66,19 +65,19 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 		t.Fatalf("len = %d, want %d", idx.len(), numRuns*2)
 	}
 
-	// Verify every run has both blocks and no unknown run exists.
-	var scratch []uint32
+	// Verify every run has both segments and no unknown run exists.
+	var scratch []uint64
 	for i := uint64(0); i < numRuns; i++ {
 		id := makeTestRunID(i)
 		if !idx.has(id) {
 			t.Fatalf("missing run %d", i)
 		}
-		scratch = idx.blockIDs(id, scratch[:0])
+		scratch = idx.segIDs(id, scratch[:0])
 		sort.Slice(scratch, func(a, b int) bool { return scratch[a] < scratch[b] })
-		want1 := uint32(i%17) + 1
-		want2 := uint32(i%17) + 100
+		want1 := (i % 17) + 1
+		want2 := (i % 17) + 100
 		if len(scratch) != 2 || scratch[0] != want1 || scratch[1] != want2 {
-			t.Fatalf("run %d blockIDs = %v, want [%d %d]", i, scratch, want1, want2)
+			t.Fatalf("run %d segIDs = %v, want [%d %d]", i, scratch, want1, want2)
 		}
 	}
 	if idx.has(makeTestRunID(numRuns + 999)) {
@@ -90,11 +89,10 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 	bytesBefore := idx.allocatedBytes()
 	for i := uint64(0); i < numRuns; i++ {
 		id := makeTestRunID(i)
-		b1 := uint32(i%17) + 1
+		b1 := (i % 17) + 1
 		if !idx.remove(id, b1) {
 			t.Fatalf("remove(%d, %d) returned false", i, b1)
 		}
-		// Second remove of same pair returns false.
 		if idx.remove(id, b1) {
 			t.Fatalf("duplicate remove(%d, %d) returned true", i, b1)
 		}
@@ -122,7 +120,7 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 	// Remove remaining entries for original runs -> has() must become false.
 	for i := uint64(0); i < numRuns; i++ {
 		id := makeTestRunID(i)
-		b2 := uint32(i%17) + 100
+		b2 := (i % 17) + 100
 		if !idx.remove(id, b2) {
 			t.Fatalf("remove(%d, %d) returned false", i, b2)
 		}
@@ -158,7 +156,7 @@ func TestColdRunBlockIndexBasicAndGrowth(t *testing.T) {
 }
 
 func TestColdTombBlockIndexSemanticsAndGrowth(t *testing.T) {
-	var idx coldTombBlockIndex
+	var idx coldTombSegIndex
 	defer func() { _ = idx.close() }()
 
 	r0 := makeTestRunID(0)
@@ -203,16 +201,16 @@ func TestColdTombBlockIndexSemanticsAndGrowth(t *testing.T) {
 	}
 
 	// Check forEach visits all 3 entries and respects early stop.
-	seen := make(map[uint32]uint32)
-	idx.forEach(r0, func(blockID uint32, gen uint32) bool {
-		seen[blockID] = gen
+	seen := make(map[uint64]uint32)
+	idx.forEach(r0, func(segID uint64, gen uint32) bool {
+		seen[segID] = gen
 		return true
 	})
 	if len(seen) != 3 || seen[10] != 9 || seen[20] != 14 || seen[30] != 7 {
 		t.Fatalf("forEach visited %v, want {10:9 20:14 30:7}", seen)
 	}
 	visits := 0
-	idx.forEach(r0, func(uint32, uint32) bool {
+	idx.forEach(r0, func(uint64, uint32) bool {
 		visits++
 		return false
 	})
@@ -237,7 +235,7 @@ func TestColdTombBlockIndexSemanticsAndGrowth(t *testing.T) {
 	// Multi-doubling growth + free-list reuse.
 	const n = 600
 	for i := uint64(0); i < n; i++ {
-		if err := idx.upsert(makeTestRunID(i+1), uint32(i%11)+1, uint32(i+1)); err != nil {
+		if err := idx.upsert(makeTestRunID(i+1), (i%11)+1, uint32(i+1)); err != nil {
 			t.Fatalf("upsert(%d): %v", i, err)
 		}
 	}
@@ -304,13 +302,19 @@ func TestColdStoreDefragRetirePrunesOffHeapIndices(t *testing.T) {
 		t.Fatalf("WriteRun(r2): %v", err)
 	}
 
-	// Defrag Block 1 -> normal recycle prunes r1 from runBlockIdx and tombBlockIdx.
-	_, err = st.DefragOneBlock(DefragCallbacks{
-		IsLive:            func(ulid.ULID, uint32, ColdLoc) bool { return false },
-		IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
-	})
-	if err != nil {
-		t.Fatalf("DefragOneBlock: %v", err)
+	// Defrag all eligible sealed segments (Data segment + Tomb segment) ->
+	// normal recycle prunes r1 from runSegIdx and tombSegIdx.
+	for i := 0; i < 4; i++ {
+		_, err = st.DefragOneBlock(DefragCallbacks{
+			IsLive:            func(ulid.ULID, uint32, ColdLoc) bool { return false },
+			IsTombstoneNeeded: func(ulid.ULID, uint32) bool { return false },
+		})
+		if errors.Is(err, ErrNoEligibleBlock) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("DefragOneBlock(%d): %v", i, err)
+		}
 	}
 	if st.HasOnDiskBlocks(r1) {
 		t.Fatal("r1 still present in runBlockIdx after defrag recycle")
@@ -319,43 +323,7 @@ func TestColdStoreDefragRetirePrunesOffHeapIndices(t *testing.T) {
 		t.Fatalf("r1 MaxTombstoneGen = %d after defrag recycle, want 0", got)
 	}
 	if !st.HasOnDiskBlocks(r2) {
-		t.Fatal("r2 unexpectedly removed from runBlockIdx")
-	}
-
-	// Verify the permanent-retire path (newEpoch >= MaxBlockGen) inside
-	// recycleClaimedBlock also prunes both runBlockIdx and tombBlockIdx.
-	r3 := makeTestRunID(3)
-	if err := st.SealActiveBlock(); err != nil {
-		t.Fatalf("SealActiveBlock(2): %v", err)
-	}
-	st.mu.Lock()
-	var b2Slot *blockSlot
-	for _, m := range st.blocks {
-		if m.State == BlockSealed {
-			b2Slot = m
-			break
-		}
-	}
-	if b2Slot == nil {
-		st.mu.Unlock()
-		t.Fatal("expected sealed block for r2")
-	}
-	if err := st.recordTombstoneBatchLocked(b2Slot.BlockID, []TombstoneEntry{{RunID: r3, Generation: 7}}); err != nil {
-		st.mu.Unlock()
-		t.Fatalf("recordTombstoneBatchLocked(r3): %v", err)
-	}
-	b2Slot.BlockEpoch = MaxBlockGen - 1
-	b2Slot.recycling = true
-	st.mu.Unlock()
-
-	if _, err := st.recycleClaimedBlock(b2Slot, []ulid.ULID{r2}, []ulid.ULID{r3}); err != nil {
-		t.Fatalf("recycleClaimedBlock(retire): %v", err)
-	}
-	if st.HasOnDiskBlocks(r2) {
-		t.Fatal("r2 still present in runBlockIdx after permanent block retire")
-	}
-	if got := st.MaxTombstoneGen(r3); got != 0 {
-		t.Fatalf("r3 MaxTombstoneGen = %d after permanent block retire, want 0", got)
+		t.Fatal("r2 unexpectedly removed from runSegIdx")
 	}
 
 	// Verify Wipe releases off-heap mappings cleanly.
@@ -363,8 +331,8 @@ func TestColdStoreDefragRetirePrunesOffHeapIndices(t *testing.T) {
 		t.Fatalf("Wipe: %v", err)
 	}
 	st.mu.RLock()
-	runBytes := st.runBlockIdx.allocatedBytes()
-	tombBytes := st.tombBlockIdx.allocatedBytes()
+	runBytes := st.runSegIdx.allocatedBytes()
+	tombBytes := st.tombSegIdx.allocatedBytes()
 	st.mu.RUnlock()
 	if runBytes != 0 || tombBytes != 0 {
 		t.Fatalf("after Wipe: runBytes=%d tombBytes=%d, want 0, 0", runBytes, tombBytes)
@@ -393,42 +361,36 @@ func TestColdStore500KRunsLowGoHeap(t *testing.T) {
 	runtime.ReadMemStats(&before)
 
 	st.mu.Lock()
-	if err := st.runBlockIdx.reset(numRuns); err != nil {
+	if err := st.runSegIdx.reset(numRuns); err != nil {
 		st.mu.Unlock()
-		t.Fatalf("runBlockIdx.reset: %v", err)
+		t.Fatalf("runSegIdx.reset: %v", err)
 	}
-	if err := st.tombBlockIdx.reset(numTombRuns); err != nil {
+	if err := st.tombSegIdx.reset(numTombRuns); err != nil {
 		st.mu.Unlock()
-		t.Fatalf("tombBlockIdx.reset: %v", err)
+		t.Fatalf("tombSegIdx.reset: %v", err)
 	}
-	for b := uint32(1); b <= numBlocks; b++ {
-		st.blocks[b] = &blockSlot{
-			BlockMeta: BlockMeta{
-				BlockID:    b,
-				State:      BlockSealed,
-				BlockEpoch: uint64(b) + 10,
-			},
-		}
+	for b := uint64(1); b <= numBlocks; b++ {
+		st.segMeta[b] = &segMetaEntry{segID: b, streamKind: StreamKindRunData}
 	}
 	for i := uint64(0); i < numRuns; i++ {
-		bid := uint32(i/runsPerBlock) + 1
-		if err := st.recordRunBlockLocked(makeTestRunID(i), bid); err != nil {
+		bid := (i / runsPerBlock) + 1
+		if err := st.recordRunSegLocked(makeTestRunID(i), bid); err != nil {
 			st.mu.Unlock()
-			t.Fatalf("recordRunBlockLocked(%d): %v", i, err)
+			t.Fatalf("recordRunSegLocked(%d): %v", i, err)
 		}
 	}
-	// Put a second block on every 10,000th run to exercise multi-block refs.
+	// Put a second segment on every 10,000th run to exercise multi-segment refs.
 	for i := uint64(0); i < numRuns; i += 10_000 {
-		bid2 := uint32((i/runsPerBlock+1)%numBlocks) + 1
-		if err := st.recordRunBlockLocked(makeTestRunID(i), bid2); err != nil {
+		bid2 := ((i/runsPerBlock)+1)%numBlocks + 1
+		if err := st.recordRunSegLocked(makeTestRunID(i), bid2); err != nil {
 			st.mu.Unlock()
-			t.Fatalf("recordRunBlockLocked multi(%d): %v", i, err)
+			t.Fatalf("recordRunSegLocked multi(%d): %v", i, err)
 		}
 	}
 	var batch [125]TombstoneEntry
 	for i := uint64(0); i < numTombRuns; {
 		n := 0
-		bid := uint32(i%numBlocks) + 1
+		bid := (i % numBlocks) + 1
 		for n < len(batch) && i < numTombRuns {
 			batch[n] = TombstoneEntry{
 				RunID:      makeTestRunID(i),
@@ -442,8 +404,8 @@ func TestColdStore500KRunsLowGoHeap(t *testing.T) {
 			t.Fatalf("recordTombstoneBatchLocked: %v", err)
 		}
 	}
-	runMmapBytes := st.runBlockIdx.allocatedBytes()
-	tombMmapBytes := st.tombBlockIdx.allocatedBytes()
+	runMmapBytes := st.runSegIdx.allocatedBytes()
+	tombMmapBytes := st.tombSegIdx.allocatedBytes()
 	st.mu.Unlock()
 
 	runtime.GC()
@@ -472,19 +434,19 @@ func TestColdStore500KRunsLowGoHeap(t *testing.T) {
 			t.Fatalf("HasOnDiskBlocks(%d) = false, want true", idx)
 		}
 		refs := st.RunBlockRefs(id)
-		wantBID := uint32(idx/runsPerBlock) + 1
+		wantBID := (idx / runsPerBlock) + 1
 		if idx%10_000 == 0 {
-			wantBID2 := uint32((idx/runsPerBlock+1)%numBlocks) + 1
+			wantBID2 := ((idx/runsPerBlock)+1)%numBlocks + 1
 			if wantBID > wantBID2 {
 				wantBID, wantBID2 = wantBID2, wantBID
 			}
 			if len(refs) != 2 ||
-				refs[0] != (BlockRef{BlockID: wantBID, BlockEpoch: uint64(wantBID) + 10}) ||
-				refs[1] != (BlockRef{BlockID: wantBID2, BlockEpoch: uint64(wantBID2) + 10}) {
+				refs[0] != (BlockRef{BlockID: wantBID, BlockEpoch: wantBID}) ||
+				refs[1] != (BlockRef{BlockID: wantBID2, BlockEpoch: wantBID2}) {
 				t.Fatalf("RunBlockRefs(%d) = %+v, want blocks %d and %d", idx, refs, wantBID, wantBID2)
 			}
 		} else {
-			want := BlockRef{BlockID: wantBID, BlockEpoch: uint64(wantBID) + 10}
+			want := BlockRef{BlockID: wantBID, BlockEpoch: wantBID}
 			if len(refs) != 1 || refs[0] != want {
 				t.Fatalf("RunBlockRefs(%d) = %+v, want [%+v]", idx, refs, want)
 			}
@@ -506,8 +468,8 @@ func TestColdStore500KRunsLowGoHeap(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	st.mu.RLock()
-	remRun := st.runBlockIdx.allocatedBytes()
-	remTomb := st.tombBlockIdx.allocatedBytes()
+	remRun := st.runSegIdx.allocatedBytes()
+	remTomb := st.tombSegIdx.allocatedBytes()
 	st.mu.RUnlock()
 	if remRun != 0 || remTomb != 0 {
 		t.Fatalf("after Close: runMmap=%d tombMmap=%d, want 0, 0", remRun, remTomb)
@@ -554,15 +516,13 @@ func TestColdRecCandIndexBasicAndGrowth(t *testing.T) {
 			rt = RecManifest
 		}
 		return recCand{
-			blockID:    uint32(i%500) + 1,
-			blockEpoch: uint64(MaxBlockGen) + i + 7, // > 23-bit to test full 64-bit blockEpoch preservation
-			pageOff:    uint16(i%1000) + 1,
-			pageCnt:    uint16(i%64) + 1,
-			recordType: rt,
-			hasSeq:     i%3 == 0,
-			generation: uint32(i) + 1,
-			writeSeq:   (i + 1) * 997,
-			summary:    sum,
+			segID:        (i % 500) + 1,
+			pageOff:      uint16(i%1000) + 1,
+			pageCnt:      uint16(i%64) + 1,
+			recordType:   rt,
+			alignedBytes: uint64(uint16(i%64)+1) * PageSize,
+			generation:   uint32(i) + 1,
+			summary:      sum,
 		}
 	}
 
@@ -587,7 +547,7 @@ func TestColdRecCandIndexBasicAndGrowth(t *testing.T) {
 		if got != want {
 			t.Fatalf("run %d got %+v, want %+v", i, got, want)
 		}
-		wantLoc := EncodeColdLoc(want.blockID, want.pageOff, want.pageCnt, want.recordType == RecManifest, epochToBlockGen(want.blockEpoch))
+		wantLoc := EncodeColdLoc(want.segID, want.pageOff, want.pageCnt, want.recordType == RecManifest, want.isOversized)
 		if e := idx.entryAt(slot); e.loc != wantLoc {
 			t.Fatalf("run %d entry.loc = %#x, want %#x", i, e.loc, wantLoc)
 		}
@@ -596,8 +556,7 @@ func TestColdRecCandIndexBasicAndGrowth(t *testing.T) {
 		t.Fatal("unexpected hit for absent runID")
 	}
 
-	// Update every even run in place (flipping recordType and hasSeq), and
-	// mark every 3rd run deleted.
+	// Update every even run in place and mark every 3rd run deleted.
 	deleted := make(map[uint64]bool)
 	updated := make(map[uint64]recCand)
 	for i := uint64(0); i < numRuns; i++ {
@@ -609,9 +568,7 @@ func TestColdRecCandIndexBasicAndGrowth(t *testing.T) {
 		if i%2 == 0 {
 			rc := makeCand(i)
 			rc.recordType = RecManifest
-			rc.hasSeq = !rc.hasSeq
 			rc.generation += 5000
-			rc.writeSeq += 12345
 			rc.summary[0] ^= 0xFF
 			idx.updateAt(slot, rc)
 			updated[i] = rc
@@ -717,7 +674,7 @@ func TestColdRecCandIndexBasicAndGrowth(t *testing.T) {
 }
 
 func TestColdTombBlockIndexForEachUniqueAndMaxGenOK(t *testing.T) {
-	var idx coldTombBlockIndex
+	var idx coldTombSegIndex
 	defer func() { _ = idx.close() }()
 
 	// Zero-value safety.
@@ -1075,14 +1032,14 @@ func TestRecoverIntoLowGoHeap(t *testing.T) {
 
 func BenchmarkColdRunBlockIndex500K(b *testing.B) {
 	const numRuns = 500_000
-	var idx coldRunBlockIndex
+	var idx coldRunSegIndex
 	if err := idx.init(numRuns); err != nil {
 		b.Fatalf("init: %v", err)
 	}
 	defer func() { _ = idx.close() }()
 
 	for i := uint64(0); i < numRuns; i++ {
-		if err := idx.add(makeTestRunID(i), uint32(i%500)+1); err != nil {
+		if err := idx.add(makeTestRunID(i), (i%500)+1); err != nil {
 			b.Fatalf("add(%d): %v", i, err)
 		}
 	}
@@ -1099,12 +1056,12 @@ func BenchmarkColdRunBlockIndex500K(b *testing.B) {
 
 	b.Run("BlockIDs", func(b *testing.B) {
 		b.ReportAllocs()
-		var buf [8]uint32
+		var buf [8]uint64
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			got := idx.blockIDs(makeTestRunID(uint64(i)%numRuns), buf[:0])
+			got := idx.segIDs(makeTestRunID(uint64(i)%numRuns), buf[:0])
 			if len(got) != 1 {
-				b.Fatalf("len(blockIDs) = %d, want 1", len(got))
+				b.Fatalf("len(segIDs) = %d, want 1", len(got))
 			}
 		}
 	})
@@ -1141,8 +1098,8 @@ func TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk(t *testing.T) {
 	}
 
 	st.mu.RLock()
-	hasRunMmap := st.runBlockIdx.region != nil
-	hasTombMmap := st.tombBlockIdx.region != nil
+	hasRunMmap := st.runSegIdx.region != nil
+	hasTombMmap := st.tombSegIdx.region != nil
 	st.mu.RUnlock()
 	if !hasRunMmap || !hasTombMmap {
 		t.Fatalf("expected non-nil block index regions before AbandonAfterCrash (run=%v tomb=%v)", hasRunMmap, hasTombMmap)
@@ -1183,8 +1140,8 @@ func TestColdStoreAbandonAfterCrashReleasesMmapsAndPreservesDisk(t *testing.T) {
 
 	st.mu.RLock()
 	closed := st.closed
-	runRegion := st.runBlockIdx.region
-	tombRegion := st.tombBlockIdx.region
+	runRegion := st.runSegIdx.region
+	tombRegion := st.tombSegIdx.region
 	st.mu.RUnlock()
 	if !closed || runRegion != nil || tombRegion != nil {
 		t.Fatalf("after AbandonAfterCrash: closed=%v runRegionNil=%v tombRegionNil=%v",
@@ -1248,12 +1205,11 @@ func TestRecoverPresizeBoundedWithSparseFreeBlocks(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Create 2,000 empty/uncommitted block files so entryHint * remainingBlocks
-	// would be 100,000+ if uncapped (and verify recovery succeeds with bounded cap).
-	for bid := uint32(10); bid < 2010; bid++ {
-		f, cErr := fs.Open(blockFileName(bid))
+	// Create 200 empty/uncommitted segment files; coldlog removes empty <= HeaderSize files cleanly.
+	for bid := uint64(10); bid < 210; bid++ {
+		f, cErr := fs.Open(segmentFileName(bid))
 		if cErr != nil {
-			t.Fatalf("Open block %d: %v", bid, cErr)
+			t.Fatalf("Open segment %d: %v", bid, cErr)
 		}
 		_ = f.Close()
 	}
@@ -1278,9 +1234,9 @@ func TestRecoverPresizeBoundedWithSparseFreeBlocks(t *testing.T) {
 		t.Fatalf("RecoverInto liveCount = %d, want 50", liveCount)
 	}
 	st2.mu.RLock()
-	runCap := st2.runBlockIdx.cap
+	runCap := st2.runSegIdx.cap
 	st2.mu.RUnlock()
 	if runCap > (1 << 20) {
-		t.Fatalf("runBlockIdx.cap = %d exceeds bounded presize cap", runCap)
+		t.Fatalf("runSegIdx.cap = %d exceeds bounded presize cap", runCap)
 	}
 }

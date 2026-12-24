@@ -2,21 +2,12 @@ package cold
 
 import (
 	"bytes"
-	"encoding/hex"
 	"reflect"
 	"testing"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/oklog/ulid/v2"
 )
-
-func mustDecodeHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		t.Fatalf("hex.DecodeString: %v", err)
-	}
-	return b
-}
 
 func goldenColdRunID(n byte) ulid.ULID {
 	var id ulid.ULID
@@ -33,55 +24,144 @@ func goldenColdSummary() Summary {
 	return s
 }
 
-// Frozen on-disk binary format fixtures for pkg/experimental/statestore/record/engine/cold.
-// Any intentional wire/disk format change requires explicit migration review.
-const (
-	goldenColdBlockHeaderHex = "49434c44020003002a000000080706050403020100f15365101112131415161718191a1b1c1d1e1f070000000100030000200000efbeadde07a70606"
-	goldenColdNeedleFrameHex = "49524543630000000000000001000105202122232425262728292a2b2c2d2e2f03000000e80000004c7aa17d020001003930000000000000636f6c642d73756d2d7632000000005a020001000f0000006309f9554f00000008000000570000000a000000610000001000000071000000140000008500000030000000b500000033000000020000007b22666e223a22676f6c64656e227d64656665722d7632737465702d696e2d76325b7b226964223a226576742d31227d5d020000000600737465702d610600737465702d621ad73962696cb009001b000018000000c74b6748010002001009521486e337a3000000001b000000c74b6748000001000600737465702d610b0000007b226f6b223a747275657de45a95050600737465702d62080000007b226e223a34327dac87e96f"
-	goldenColdTombstoneHex   = "495245436400000000000000010004010000000000000000000000000000000000000000400000004a97971e000000003a3000000000000000000000000000000000000000000000303132333435363738393a3b3c3d3e3f03000000000000000000000000000000404142434445464748494a4b4c4d4e4f09000000000000000000000000000000"
-	goldenColdFooterTailHex  = "202122232425262728292a2b2c2d2e2f010001000105030000000000636f6c642d73756d2d7632000000005a303132333435363738393a3b3c3d3e3f020001000401090000000000000000000000000000000000000000004946545202000100020000000000000008070605040302015a6fa6d6542db6163a30000000000000000000000000000000000000000000000000000000000000"
-)
-
-func TestGoldenColdBlockHeader(t *testing.T) {
-	want := BlockHeader{
-		Version:       FormatVersion,
-		Flags:         FlagBlockSealed | FlagBlockJumbo,
-		BlockID:       42,
-		BlockEpoch:    0x0102030405060708,
-		CreatedSec:    1_700_000_000,
-		RunID:         goldenColdRunID(0x10),
-		Generation:    7,
-		StepSpanSeq:   1,
-		StepSpanCount: 3,
-		PayloadLen:    8192,
-		PayloadCRC32C: 0xdeadbeef,
+func TestColdLocBitLayoutRoundTrip(t *testing.T) {
+	cases := []struct {
+		name        string
+		segID       uint64
+		pageOff     uint16
+		pageCnt     uint16
+		isManifest  bool
+		isOversized bool
+		wantOff     uint16
+		wantCnt     uint16
+	}{
+		{"normal_min", 1, 1, 1, false, false, 1, 1},
+		{"normal_max", MaxSegID, MaxNormalPageOff, MaxNormalPageCnt, false, false, MaxNormalPageOff, MaxNormalPageCnt},
+		{"manifest_packed", 123456789, 512, 16, true, false, 512, 16},
+		{"oversized_manifest", (uint64(1) << 41) + 7, 99, 99, true, true, 1, 0},
+		{"oversized_normal", 42, 7, 3, false, true, 1, 0},
 	}
-
-	var encoded [PageSize]byte
-	encodeBlockHeader(encoded[:], want)
-
-	frozenPrefix := mustDecodeHex(t, goldenColdBlockHeaderHex)
-	if len(frozenPrefix) != BlockHeaderSize {
-		t.Fatalf("frozen block header len = %d, want %d", len(frozenPrefix), BlockHeaderSize)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loc := EncodeColdLoc(tc.segID, tc.pageOff, tc.pageCnt, tc.isManifest, tc.isOversized)
+			if loc.IsZero() {
+				t.Fatal("EncodeColdLoc returned zero")
+			}
+			segID, off, cnt, isMan, isOver := DecodeColdLoc(loc)
+			if segID != tc.segID || off != tc.wantOff || cnt != tc.wantCnt || isMan != tc.isManifest || isOver != tc.isOversized {
+				t.Fatalf("DecodeColdLoc = (%d,%d,%d,%v,%v), want (%d,%d,%d,%v,%v)",
+					segID, off, cnt, isMan, isOver, tc.segID, tc.wantOff, tc.wantCnt, tc.isManifest, tc.isOversized)
+			}
+			if loc.SegID() != tc.segID || loc.BlockID() != tc.segID || loc.PageOff() != tc.wantOff ||
+				loc.PageCnt() != tc.wantCnt || loc.IsManifest() != tc.isManifest || loc.IsOversized() != tc.isOversized {
+				t.Fatalf("accessor mismatch for loc %#x", uint64(loc))
+			}
+		})
 	}
-	var frozenPage [PageSize]byte
-	copy(frozenPage[:], frozenPrefix)
-
-	got, err := decodeBlockHeader(frozenPage[:])
-	if err != nil {
-		t.Fatalf("decodeBlockHeader(frozen): %v", err)
+	if EncodeColdLoc(0, 1, 1, false, false) != 0 {
+		t.Fatal("segID=0 must encode to zero ColdLoc")
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("decodeBlockHeader mismatch:\ngot:  %+v\nwant: %+v", got, want)
-	}
-	if !bytes.Equal(encoded[:], frozenPage[:]) {
-		t.Fatalf("encodeBlockHeader drift:\ngot:  %x\nwant: %x", encoded[:BlockHeaderSize], frozenPrefix)
+	if EncodeColdLoc(MaxSegID+1, 1, 1, false, false) != 0 {
+		t.Fatal("segID > MaxSegID must encode to zero ColdLoc")
 	}
 }
 
-func TestGoldenColdNeedleRecord(t *testing.T) {
+func TestRunRecordMetaAndUserFooterRoundTrip(t *testing.T) {
 	runID := goldenColdRunID(0x20)
-	summary := goldenColdSummary()
+	sum := goldenColdSummary()
+	meta := encodeRunRecordMeta(runID, 7, sum)
+	if len(meta) != RunRecordMetaSize {
+		t.Fatalf("meta len = %d, want %d", len(meta), RunRecordMetaSize)
+	}
+	gotID, gotGen, gotSum, err := decodeRunRecordMeta(meta[:])
+	if err != nil {
+		t.Fatalf("decodeRunRecordMeta: %v", err)
+	}
+	if gotID != runID || gotGen != 7 || gotSum != sum {
+		t.Fatalf("decodeRunRecordMeta = (%v,%d,%x), want (%v,7,%x)", gotID, gotGen, gotSum, runID, sum)
+	}
+
+	tombEntries := []TombstoneEntry{
+		{RunID: goldenColdRunID(0x30), Generation: 3, WALlsn: 100},
+		{RunID: goldenColdRunID(0x40), Generation: 9, WALlsn: 250},
+	}
+	tMeta, maxLSN := encodeTombBatchMeta(tombEntries)
+	if maxLSN != 250 {
+		t.Fatalf("maxLSN = %d, want 250", maxLSN)
+	}
+	cnt, minG, maxG, gotLSN, firstID, err := decodeTombBatchMeta(tMeta[:])
+	if err != nil {
+		t.Fatalf("decodeTombBatchMeta: %v", err)
+	}
+	if cnt != 2 || minG != 3 || maxG != 9 || gotLSN != 250 || firstID != tombEntries[0].RunID {
+		t.Fatalf("decodeTombBatchMeta mismatch: cnt=%d min=%d max=%d lsn=%d first=%v", cnt, minG, maxG, gotLSN, firstID)
+	}
+
+	ufRaw, err := buildRunUserFooter(coldlog.SealMeta{
+		SegmentID:   5,
+		PartitionID: 12,
+		StreamKind:  StreamKindRunData,
+		Flags:       coldlog.SegFlagOversizedSingle,
+		RecordCount: 2,
+		MaxWALSeq:   400,
+		Entries: []coldlog.RecordMetaEntry{
+			{
+				Ref:    coldlog.PayloadRef{SegmentID: 5, Offset: PageSize, Length: 1200},
+				WALSeq: 300,
+				Flags:  packRecordFlags(RecNormalRun, 0),
+				Meta:   meta[:],
+			},
+			{
+				Ref:    coldlog.PayloadRef{SegmentID: 5, Offset: 2 * PageSize, Length: 5000},
+				WALSeq: 400,
+				Flags:  packRecordFlags(RecManifest, 0),
+				Meta:   meta[:],
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildRunUserFooter: %v", err)
+	}
+	if len(ufRaw) != RunUserFooterSize {
+		t.Fatalf("RunUserFooter len = %d, want %d", len(ufRaw), RunUserFooterSize)
+	}
+	uf, err := DecodeRunUserFooter(ufRaw)
+	if err != nil {
+		t.Fatalf("DecodeRunUserFooter: %v", err)
+	}
+	if uf.StreamKind != StreamKindRunData || uf.NormalRunCount != 1 || uf.ManifestCount != 1 ||
+		uf.Flags&(RunFooterFlagOversized|RunFooterFlagNonZeroSummary) != (RunFooterFlagOversized|RunFooterFlagNonZeroSummary) ||
+		uf.LiveRecordBytes != 3*PageSize || uf.MaxFlushedLSN != 400 || uf.MinRunID != runID || uf.MaxRunID != runID {
+		t.Fatalf("unexpected RunUserFooter: %+v", uf)
+	}
+
+	// Single bitflip in UserFooter must fail CRC verification.
+	corrupt := bytes.Clone(ufRaw)
+	corrupt[10] ^= 0x01
+	if _, err := DecodeRunUserFooter(corrupt); err == nil {
+		t.Fatal("expected corrupt RunUserFooter to fail DecodeRunUserFooter")
+	}
+}
+
+func TestSegmentEntryAndNormalRunPayloadRoundTrip(t *testing.T) {
+	se := SegmentEntry{
+		SegID:         (uint64(1) << 35) + 99,
+		Offset:        8 * PageSize,
+		Length:        123456,
+		PayloadCRC32C: 0xdeadbeef,
+		Flags:         SegFlagDelta,
+	}
+	var raw [SegmentEntrySize]byte
+	encodeSegmentEntry(raw[:], se)
+	gotSE, err := decodeSegmentEntry(raw[:])
+	if err != nil {
+		t.Fatalf("decodeSegmentEntry: %v", err)
+	}
+	if gotSE != se {
+		t.Fatalf("decodeSegmentEntry = %+v, want %+v", gotSE, se)
+	}
+
+	runID := goldenColdRunID(0x20)
 	wantRun := &ColdRunData{
 		RunID:       runID,
 		Generation:  3,
@@ -95,158 +175,28 @@ func TestGoldenColdNeedleRecord(t *testing.T) {
 			{ID: "step-b", Data: []byte(`{"n":42}`), StackIndex: 1, Flags: 2},
 		},
 	}
-	hdr := RecordHeader{
-		BlockEpoch: 99,
-		RecordType: RecNormalRun,
-		Flags:      0x05,
-		RunID:      runID,
-		Generation: 3,
-		Reserved:   packBatchReserved(1, 2),
-		WriteSeq:   12345,
-		Summary:    summary,
-	}
-
 	payload, err := encodeNormalRunPayload(wantRun)
 	if err != nil {
 		t.Fatalf("encodeNormalRunPayload: %v", err)
 	}
-	encodedFrame := encodeRecordFrame(hdr, payload)
-	nonZeroLen := RecordHeaderSize + len(payload)
-
-	frozenPrefix := mustDecodeHex(t, goldenColdNeedleFrameHex)
-	frozenFrame := make([]byte, PageSize)
-	copy(frozenFrame, frozenPrefix)
-
-	gotHdr, gotPayload, err := verifyRecordFrame(frozenFrame)
+	gotRun, err := decodeNormalRunPayload(runID, 3, payload)
 	if err != nil {
-		t.Fatalf("verifyRecordFrame(frozen): %v", err)
-	}
-	if gotHdr.BlockEpoch != hdr.BlockEpoch ||
-		gotHdr.PageCount != 1 ||
-		gotHdr.RecordType != RecNormalRun ||
-		gotHdr.Flags != hdr.Flags ||
-		gotHdr.RunID != hdr.RunID ||
-		gotHdr.Generation != hdr.Generation ||
-		gotHdr.Reserved != hdr.Reserved ||
-		gotHdr.WriteSeq != hdr.WriteSeq ||
-		gotHdr.Summary != hdr.Summary {
-		t.Fatalf("verifyRecordFrame header mismatch:\ngot:  %+v\nwant: %+v", gotHdr, hdr)
-	}
-	gotRun, err := decodeNormalRunPayload(gotHdr.RunID, gotHdr.Generation, gotPayload)
-	if err != nil {
-		t.Fatalf("decodeNormalRunPayload(frozen): %v", err)
+		t.Fatalf("decodeNormalRunPayload: %v", err)
 	}
 	if !reflect.DeepEqual(gotRun, wantRun) {
 		t.Fatalf("decodeNormalRunPayload mismatch:\ngot:  %+v\nwant: %+v", gotRun, wantRun)
 	}
-	if !bytes.Equal(encodedFrame, frozenFrame) {
-		t.Fatalf("encodeRecordFrame(RecNormalRun) drift:\ngot:  %x\nwant: %x", encodedFrame[:nonZeroLen], frozenPrefix)
-	}
-}
 
-func TestGoldenColdTombstoneBatchRecord(t *testing.T) {
-	wantEntries := []TombstoneEntry{
+	wantTombs := []TombstoneEntry{
 		{RunID: goldenColdRunID(0x30), Generation: 3},
 		{RunID: goldenColdRunID(0x40), Generation: 9},
 	}
-	hdr := RecordHeader{
-		BlockEpoch: 100,
-		RecordType: RecTombstoneBatch,
-		Flags:      0x01,
-		WriteSeq:   12346,
-	}
-
-	payload := encodeTombstoneBatch(wantEntries)
-	encodedFrame := encodeRecordFrame(hdr, payload)
-	nonZeroLen := RecordHeaderSize + len(payload)
-
-	frozenPrefix := mustDecodeHex(t, goldenColdTombstoneHex)
-	frozenFrame := make([]byte, PageSize)
-	copy(frozenFrame, frozenPrefix)
-
-	gotHdr, gotPayload, err := verifyRecordFrame(frozenFrame)
+	tRaw := encodeTombstoneBatch(wantTombs)
+	gotTombs, err := decodeTombstoneBatch(tRaw)
 	if err != nil {
-		t.Fatalf("verifyRecordFrame(frozen tombstone): %v", err)
+		t.Fatalf("decodeTombstoneBatch: %v", err)
 	}
-	if gotHdr.BlockEpoch != hdr.BlockEpoch ||
-		gotHdr.PageCount != 1 ||
-		gotHdr.RecordType != RecTombstoneBatch ||
-		gotHdr.Flags != hdr.Flags ||
-		gotHdr.WriteSeq != hdr.WriteSeq {
-		t.Fatalf("tombstone header mismatch:\ngot:  %+v\nwant: %+v", gotHdr, hdr)
-	}
-	gotEntries, err := decodeTombstoneBatch(gotPayload)
-	if err != nil {
-		t.Fatalf("decodeTombstoneBatch(frozen): %v", err)
-	}
-	if !reflect.DeepEqual(gotEntries, wantEntries) {
-		t.Fatalf("decodeTombstoneBatch mismatch:\ngot:  %+v\nwant: %+v", gotEntries, wantEntries)
-	}
-	if !bytes.Equal(encodedFrame, frozenFrame) {
-		t.Fatalf("encodeRecordFrame(RecTombstoneBatch) drift:\ngot:  %x\nwant: %x", encodedFrame[:nonZeroLen], frozenPrefix)
-	}
-}
-
-func TestGoldenColdBlockFooter(t *testing.T) {
-	const (
-		blockEpoch  uint64 = 0x0102030405060708
-		maxWriteSeq uint64 = 12346
-	)
-	wantEntries := []FooterEntry{
-		{
-			RunID:      goldenColdRunID(0x20),
-			PageOff:    1,
-			PageCnt:    1,
-			RecordType: RecNormalRun,
-			Flags:      0x05,
-			Generation: 3,
-			Reserved:   0,
-			Summary:    goldenColdSummary(),
-		},
-		{
-			RunID:      goldenColdRunID(0x30),
-			PageOff:    2,
-			PageCnt:    1,
-			RecordType: RecTombstoneBatch,
-			Flags:      0x01,
-			Generation: 9,
-			Reserved:   0,
-		},
-	}
-
-	encodedBuf, footerPages := encodeFooterPages(wantEntries, blockEpoch, maxWriteSeq)
-	if footerPages != 1 || len(encodedBuf) != PageSize {
-		t.Fatalf("unexpected footer pages=%d len=%d", footerPages, len(encodedBuf))
-	}
-	tailLen := len(wantEntries)*FooterEntrySize + BlockTrailerSize
-	tailOff := len(encodedBuf) - tailLen
-
-	frozenTail := mustDecodeHex(t, goldenColdFooterTailHex)
-	if len(frozenTail) != tailLen {
-		t.Fatalf("frozen footer tail len = %d, want %d", len(frozenTail), tailLen)
-	}
-	frozenPage := make([]byte, PageSize)
-	copy(frozenPage[tailOff:], frozenTail)
-
-	gotTrailer, err := decodeBlockTrailer(frozenPage)
-	if err != nil {
-		t.Fatalf("decodeBlockTrailer(frozen): %v", err)
-	}
-	if gotTrailer.Version != FormatVersion ||
-		gotTrailer.FooterPageCount != 1 ||
-		gotTrailer.EntryCount != uint16(len(wantEntries)) ||
-		gotTrailer.BlockEpoch != blockEpoch ||
-		gotTrailer.MaxWriteSeq != maxWriteSeq {
-		t.Fatalf("decodeBlockTrailer mismatch: %+v", gotTrailer)
-	}
-	gotEntries, err := decodeFooterEntries(frozenPage, gotTrailer)
-	if err != nil {
-		t.Fatalf("decodeFooterEntries(frozen): %v", err)
-	}
-	if !reflect.DeepEqual(gotEntries, wantEntries) {
-		t.Fatalf("decodeFooterEntries mismatch:\ngot:  %+v\nwant: %+v", gotEntries, wantEntries)
-	}
-	if !bytes.Equal(encodedBuf, frozenPage) {
-		t.Fatalf("encodeFooterPages drift:\ngot:  %x\nwant: %x", encodedBuf[tailOff:], frozenTail)
+	if !reflect.DeepEqual(gotTombs, wantTombs) {
+		t.Fatalf("decodeTombstoneBatch mismatch:\ngot:  %+v\nwant: %+v", gotTombs, wantTombs)
 	}
 }

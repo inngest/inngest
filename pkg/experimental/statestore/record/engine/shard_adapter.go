@@ -143,6 +143,7 @@ type runOpenedSnapshot struct {
 	cut               runSnapshotCut
 	cutErr            error
 	blockFiles        int
+	segmentsDigest    uint64
 }
 
 // runShardAdapter adapts *Engine to shard.Engine and its optional verification,
@@ -591,6 +592,7 @@ func (a *runShardAdapter) OpenInstalledSnapshot(_ context.Context, manifest shar
 		cut            runSnapshotCut
 		cutErr         error
 		blockFiles     int
+		segmentsDigest uint64
 	)
 	if e.cold != nil {
 		cut, cutErr = readRunSnapshotCut(e.coldFS)
@@ -604,6 +606,7 @@ func (a *runShardAdapter) OpenInstalledSnapshot(_ context.Context, manifest shar
 			e.coldMaxFlushedLSN.Store(0)
 			return nil, fmt.Errorf("engine: reload cold snapshot: %w", err)
 		}
+		segmentsDigest = e.cold.SegmentsDigest()
 	}
 	return &runOpenedSnapshot{
 		coldFlushedLSN:    coldFlushedLSN,
@@ -612,6 +615,7 @@ func (a *runShardAdapter) OpenInstalledSnapshot(_ context.Context, manifest shar
 		cut:               cut,
 		cutErr:            cutErr,
 		blockFiles:        blockFiles,
+		segmentsDigest:    segmentsDigest,
 	}, nil
 }
 

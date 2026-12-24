@@ -1,9 +1,9 @@
-// Package cold implements the 4 MiB O_DIRECT-aligned cold write-block storage
-// tier for record storage, supporting NormalRun (<=256 KiB) and Manifest +
-// multi-block spanned Jumbo/DeltaSegment layouts (up to 32 MiB runs, 16 MiB
-// single-step cap), variable trailing block footers, unsealed-block forward
-// scan crash recovery, P99.9-safe defragmentation with DeltaSegment
-// back-pointers, and per-block Tombstone GC accounting.
+// Package cold implements the Run-policy cold storage adapter over coldlog,
+// supporting NormalRun (<=256 KiB), Manifest + packed DeltaSegment + dedicated
+// oversized single-record segments (up to 32 MiB runs, 16 MiB single-step cap),
+// O(1) 1-Pread ReadMetadata, zero-payload-read startup recovery via coldlog v2
+// Meta Index + UserFooter, off-lock defragmentation with DeltaSegment
+// back-pointers, and per-segment Tombstone GC accounting.
 package cold
 
 import (
@@ -14,94 +14,100 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
-
 	"github.com/oklog/ulid/v2"
 )
 
 const (
 	// PageSize is the 4 KiB O_DIRECT alignment unit for every Pread and Pwrite.
-	PageSize = 4096
-	// BlockPages is the number of 4 KiB pages in a 4 MiB block.
+	PageSize = coldlog.PageSize
+	// BlockPages is the number of 4 KiB pages in a default 4 MiB segment.
 	BlockPages = 1024
-	// BlockSize is the 4 MiB write-block size (1024 * 4 KiB).
+	// BlockSize is the default 4 MiB target segment size (1024 * 4 KiB).
 	BlockSize = BlockPages * PageSize
-	// JumboUsableBytes is the payload capacity of a 4 MiB Jumbo block after Page 0.
-	JumboUsableBytes = BlockSize - PageSize // 4,190,208 B
 
 	// NormalRunMaxBytes is the maximum serialized record size for Layout 1
 	// (single contiguous RecNormalRun). Runs above this use Layout 2 (Manifest).
 	NormalRunMaxBytes = 256 << 10 // 256 KiB
 	// MaxStepBytes is the hard single-step payload cap stored inline in cold
-	// blocks. Steps larger than 16 MiB must be stored out-of-band (WiscKey).
+	// segments. Steps larger than 16 MiB must be stored out-of-band (WiscKey).
 	MaxStepBytes = 16 << 20 // 16 MiB
 	// MaxRunBytes is the maximum aggregate run payload size.
 	MaxRunBytes = 32 << 20 // 32 MiB
+	// DefaultMaxRecordBytes is the default coldlog MaxRecordBytes cap (33 MiB)
+	// accommodating 32 MiB runs/events + framing overhead in oversized segments.
+	DefaultMaxRecordBytes uint64 = 33 << 20
 
 	// MaxSegmentsPerManifest is the maximum number of SegmentTable entries
 	// (indices 0..254; index 255 / 0xFF is reserved for EventsInlineSegIdx).
 	MaxSegmentsPerManifest = 255
 
 	// InlineEventsThreshold is the threshold above which a Manifest run stores
-	// EventsBytes in a dedicated Jumbo segment rather than inline in Manifest.
+	// EventsBytes in a dedicated data/oversized segment rather than inline.
 	InlineEventsThreshold = 64 << 10
 
 	// SleeperForceDefragAgeSec is the 14-day age threshold after which sealed
-	// blocks with <95% live bytes are force-defragged so 366-day sleepers never
-	// pin tombstones indefinitely.
+	// segments with <95% live bytes are force-defragged so 366-day sleepers
+	// never pin tombstones indefinitely.
 	SleeperForceDefragAgeSec = 14 * 86400
 
-	// FormatVersion is the on-disk format version for block headers, trailers,
-	// needle headers, and manifest headers.
+	// FormatVersion is the on-disk format version for NeedleHeader and ManifestHeader.
 	FormatVersion uint16 = 2
 
-	// BlockHeaderSize is the serialized header payload at the start of Page 0.
-	BlockHeaderSize = 60
-	// SummarySize is the fixed 16-byte size of the Summary in every record
-	// header and footer entry.
+	// SummarySize is the fixed 16-byte size of the Summary in every run meta.
 	SummarySize = 16
-	// RecordHeaderSize is the fixed 72-byte self-delimiting frame header (8-byte
-	// aligned).  56 bytes of fields come before the 16-byte Summary.
-	RecordHeaderSize = 56 + SummarySize
-	// FooterEntrySize is the fixed 44-byte trailing footer index entry (fitting
-	// 93 entries per 4 KiB footer page).  28 bytes of fields come before the
-	// 16-byte Summary.
-	FooterEntrySize = 28 + SummarySize
-	// BlockTrailerSize is the fixed 64-byte trailer at the end of Page 1023.
-	BlockTrailerSize = 64
-	// NeedleHeaderSize is the fixed 64-byte Layout 1 header after RecordHeader.
+	// RunRecordMetaSize is the fixed 36-byte per-record metadata stored in
+	// coldlog's record Meta field and sealed segment Meta Index Block.
+	RunRecordMetaSize = 36
+	// RecordHeaderSize is the combined coldlog 32 B record header + 36 B Run
+	// record metadata prefix preceding every record payload (68 B total).
+	RecordHeaderSize = coldlog.RecordHeaderSize + RunRecordMetaSize
+
+	// RunUserFooterSize is the fixed 88-byte opaque UserFooter written into
+	// coldlog v2 segment footers for fast segment inspection.
+	RunUserFooterSize = 88
+	// runUserFooterVersion is the encoded version of RunUserFooter.
+	runUserFooterVersion uint16 = 1
+
+	// NeedleHeaderSize is the fixed 64-byte Layout 1 header at payload byte 0.
 	NeedleHeaderSize = 64
-	// ManifestHeaderSize is the fixed 64-byte Layout 2 header after RecordHeader.
+	// ManifestHeaderSize is the fixed 64-byte Layout 2 header at payload byte 0.
 	ManifestHeaderSize = 64
-	// SegmentEntrySize is the fixed 16-byte Manifest SegmentTable entry.
-	SegmentEntrySize = 16
+	// SegmentEntrySize is the fixed 24-byte Manifest SegmentTable entry:
+	// [SegID:8][Offset:4][Length:4][PayloadCRC32C:4][Flags:1][Reserved:3].
+	SegmentEntrySize = 24
 	// StepDirEntrySize is the fixed 24-byte sorted StepDir entry.
 	StepDirEntrySize = 24
 	// TombstoneEntrySize is the fixed 32-byte Tombstone record entry.
 	TombstoneEntrySize = 32
 
-	// MaxBlockID is the 20-bit maximum block ID (1,048,575 = 4 TiB).
-	MaxBlockID = (1 << 20) - 1
-	// MaxBlockGen is the 23-bit block generation mask embedded in ColdLoc.
-	MaxBlockGen = (1 << 23) - 1
-	// MaxSegmentEpoch is the 56-bit block epoch mask stored in SegmentEntry.
-	MaxSegmentEpoch = (uint64(1) << 56) - 1
+	// MaxSegID is the 42-bit maximum monotonic coldlog SegmentID packed in ColdLoc.
+	MaxSegID uint64 = (uint64(1) << 42) - 1
+	// MaxNormalPageOff is the 10-bit maximum page offset within a <= 4 MiB segment.
+	MaxNormalPageOff uint16 = 0x3FF
+	// MaxNormalPageCnt is the maximum normal record page count in a 4 MiB segment
+	// (1024 total pages - 1 header page - 1 meta index page - 1 footer page = 1021).
+	MaxNormalPageCnt uint16 = 1021
 )
 
-// On-disk magic signatures.
-var (
-	blockMagic   = [4]byte{'I', 'C', 'L', 'D'}
-	recordMagic  = [4]byte{'I', 'R', 'E', 'C'}
-	trailerMagic = [4]byte{'I', 'F', 'T', 'R'}
-)
-
-// BlockHeader flags (Page 0).
+// Coldlog logical stream kinds owned by record/engine/cold.
 const (
-	FlagBlockSealed uint16 = 1 << 0
-	FlagBlockJumbo  uint16 = 1 << 1
+	// StreamKindRunData carries RecNormalRun (<= 256 KiB) and RecManifest
+	// records (AppendPageAligned, sparse defrag).
+	StreamKindRunData coldlog.StreamKind = 1
+	// StreamKindRunDelta carries RecDeltaSegment and packed sub-4 MiB Manifest
+	// step/event chunks (AppendPageAligned, back-pointer Manifest rewrite defrag).
+	StreamKindRunDelta coldlog.StreamKind = 2
+	// StreamKindRunTomb carries RecTombstoneBatch records (AppendPageAligned,
+	// Tombstone-GC defrag gated on HasOnDiskBlocks + runSegRecycleGen).
+	StreamKindRunTomb coldlog.StreamKind = 3
+	// StreamKindRunOversized carries dedicated SegFlagOversizedSingle records
+	// (> ~4.18 MiB up to MaxRecordBytes), reclaimed via zero-copy MarkEligibleForRecycle.
+	StreamKindRunOversized coldlog.StreamKind = 4
 )
 
-// RecordType identifies the self-delimiting record kind inside standard blocks.
+// RecordType identifies the self-delimiting record kind stored in coldlog record Flags[0..7].
 type RecordType uint8
 
 const (
@@ -111,42 +117,48 @@ const (
 	RecTombstoneBatch RecordType = 4
 )
 
-// SegmentEntry flags stored in the top 8 bits of SegmentEntry.FlagsAndEpoch.
+// SegmentEntry flags stored in SegmentEntry.Flags.
 const (
-	SegFlagJumbo    uint8 = 1 << 0
-	SegFlagDelta    uint8 = 1 << 1
-	SegFlagSpanCont uint8 = 1 << 2
+	SegFlagOversized uint8 = 1 << 0
+	SegFlagDelta     uint8 = 1 << 1
 )
+
+// RunUserFooter flags.
+const (
+	RunFooterFlagOversized      uint32 = 1 << 0
+	RunFooterFlagNonZeroSummary uint32 = 1 << 1
+)
+
+var runUserFooterMagic = [4]byte{'R', 'U', 'N', 'F'}
 
 // Sentinel errors returned by pkg/experimental/statestore/record/engine/cold.
 var (
-	// ErrColdHalted is latched on any Fdatasync or SyncDir error (Linux fsyncgate
-	// semantics: never retry Fdatasync after dirty pages may have been dropped).
+	// ErrColdHalted is latched on any fatal I/O, Fdatasync/SyncDir, or corruption error.
 	ErrColdHalted = errors.New("cold: store halted after sync failure")
 	// ErrStoreClosed is returned when operating on a closed cold store.
 	ErrStoreClosed = sys.ErrIOPoolClosed
 	// ErrInvalidColdLoc is returned when a ColdLoc is zero or references an
-	// out-of-range block/page or stale block generation.
+	// out-of-range or recycled segment.
 	ErrInvalidColdLoc = errors.New("cold: invalid or stale cold location")
-	// ErrBlockDefragging is returned when attempting to pin a block currently
+	// ErrBlockDefragging is returned when attempting to pin a segment currently
 	// undergoing defragmentation; it wraps ErrInvalidColdLoc so retry loops
 	// treat it uniformly.
 	ErrBlockDefragging = fmt.Errorf("%w: block is defragging", ErrInvalidColdLoc)
-	// ErrDefragAborted is returned by DefragOneBlock when a concurrent update
-	// or pin prevented safe recycling of the target block (restored to sealed).
+	// ErrDefragAborted is returned by DefragNext when a concurrent update or pin
+	// prevented safe recycling of the target segment.
 	ErrDefragAborted = errors.New("cold: defragmentation aborted due to concurrent update")
 	// ErrCorruptData is returned when a magic check, framing bound, or CRC32C
 	// verification fails.
 	ErrCorruptData = errors.New("cold: corrupt on-disk data")
 	// ErrStepTooLarge is returned when a single step exceeds MaxStepBytes (16 MiB).
 	ErrStepTooLarge = errors.New("cold: step exceeds 16 MiB hard cap")
-	// ErrRunTooLarge is returned when a run exceeds MaxRunBytes or block limits.
+	// ErrRunTooLarge is returned when a run exceeds MaxRunBytes or segment limits.
 	ErrRunTooLarge = errors.New("cold: run exceeds maximum supported size")
-	// ErrNoEligibleBlock is returned by DefragOneBlock when no sealed block
-	// meets the defragmentation eligibility criteria.
+	// ErrNoEligibleBlock is returned by DefragNext when no sealed segment meets
+	// the defragmentation eligibility criteria.
 	ErrNoEligibleBlock = errors.New("cold: no block eligible for defragmentation")
-	// ErrBlockLimitReached is returned when the 20-bit block ID space is exhausted.
-	ErrBlockLimitReached = errors.New("cold: block ID limit reached")
+	// ErrBlockLimitReached is returned when the 42-bit segment ID space is exhausted.
+	ErrBlockLimitReached = errors.New("cold: segment ID limit reached")
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -169,453 +181,324 @@ func alignUpPage64(n uint64) uint64 {
 	return (n + PageSize - 1) &^ uint64(PageSize-1)
 }
 
+func alignDownPage64(n uint64) uint64 {
+	return n &^ uint64(PageSize-1)
+}
+
 func pagesForBytes(n int) uint16 {
 	return uint16(alignUpPage(n) / PageSize)
 }
 
-// footerPagesForEntries returns the number of trailing 4 KiB pages required to
-// store entryCount FooterEntries plus the 64-byte BlockTrailer.
-func footerPagesForEntries(entryCount int) uint16 {
-	total := entryCount*FooterEntrySize + BlockTrailerSize
-	return uint16((total + PageSize - 1) / PageSize)
+func segmentFileName(segID uint64) string {
+	return fmt.Sprintf("seg-%06d.dat", segID)
 }
 
-func blockFileName(blockID uint32) string {
-	return fmt.Sprintf("blk-%06d.dat", blockID)
-}
-
-func parseBlockFileName(name string) (uint32, bool) {
-	if !strings.HasPrefix(name, "blk-") || !strings.HasSuffix(name, ".dat") {
+func parseSegmentFileName(name string) (uint64, bool) {
+	if !strings.HasPrefix(name, "seg-") || !strings.HasSuffix(name, ".dat") {
 		return 0, false
 	}
-	mid := name[len("blk-") : len(name)-len(".dat")]
+	mid := name[len("seg-") : len(name)-len(".dat")]
 	if len(mid) == 0 {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(mid, 10, 32)
-	if err != nil || v > MaxBlockID {
+	v, err := strconv.ParseUint(mid, 10, 64)
+	if err != nil || v == 0 || v > MaxSegID || name != segmentFileName(v) {
 		return 0, false
 	}
-	return uint32(v), true
+	return v, true
 }
 
-// ColdLoc packs a cold record address into 64 bits:
+// ColdLoc packs a coldlog record address into 64 bits (fitting in 32 B RunIndexEntry.Loc):
 //
-//	[blockID:20][pageOff:10][pageCnt:10][isManifest:1][blockGen:23]
+//	[segID:42 (bits 63..22)][pageOff:10 (bits 21..12)][pageCnt:10 (bits 11..2)][isManifest:1 (bit 1)][isOversized:1 (bit 0)]
 type ColdLoc uint64
 
 // EncodeColdLoc encodes a cold record location into a 64-bit ColdLoc.
-func EncodeColdLoc(blockID uint32, pageOff, pageCnt uint16, isManifest bool, blockGen uint32) ColdLoc {
-	var manifestBit uint64
+// For oversized single-record segments (isOversized == true), pageOff is forced
+// to 1 (HeaderSize / PageSize) and pageCnt to 0.
+func EncodeColdLoc(segID uint64, pageOff, pageCnt uint16, isManifest, isOversized bool) ColdLoc {
+	if segID == 0 || segID > MaxSegID {
+		return 0
+	}
+	if isOversized {
+		pageOff = 1
+		pageCnt = 0
+	}
+	var bits uint64
 	if isManifest {
-		manifestBit = 1
+		bits |= 1 << 1
+	}
+	if isOversized {
+		bits |= 1 << 0
 	}
 	return ColdLoc(
-		(uint64(blockID&MaxBlockID) << 44) |
-			(uint64(pageOff&0x3FF) << 34) |
-			(uint64(pageCnt&0x3FF) << 24) |
-			(manifestBit << 23) |
-			uint64(blockGen&MaxBlockGen),
+		((segID & MaxSegID) << 22) |
+			(uint64(pageOff&MaxNormalPageOff) << 12) |
+			(uint64(pageCnt&MaxNormalPageOff) << 2) |
+			bits,
 	)
 }
 
 // DecodeColdLoc unpacks a 64-bit ColdLoc into its constituent fields.
-func DecodeColdLoc(loc ColdLoc) (blockID uint32, pageOff, pageCnt uint16, isManifest bool, blockGen uint32) {
+func DecodeColdLoc(loc ColdLoc) (segID uint64, pageOff, pageCnt uint16, isManifest, isOversized bool) {
 	v := uint64(loc)
-	blockID = uint32((v >> 44) & MaxBlockID)
-	pageOff = uint16((v >> 34) & 0x3FF)
-	pageCnt = uint16((v >> 24) & 0x3FF)
-	isManifest = ((v >> 23) & 1) == 1
-	blockGen = uint32(v & MaxBlockGen)
+	segID = (v >> 22) & MaxSegID
+	pageOff = uint16((v >> 12) & 0x3FF)
+	pageCnt = uint16((v >> 2) & 0x3FF)
+	isManifest = (v & (1 << 1)) != 0
+	isOversized = (v & 1) != 0
 	return
 }
 
-// IsZero reports whether loc is the unset zero value.
+// IsZero reports whether loc is the unset zero sentinel.
 func (loc ColdLoc) IsZero() bool { return loc == 0 }
 
-// BlockID extracts the 20-bit block ID.
-func (loc ColdLoc) BlockID() uint32 { return uint32((uint64(loc) >> 44) & MaxBlockID) }
+// SegID extracts the 42-bit monotonic coldlog SegmentID.
+func (loc ColdLoc) SegID() uint64 { return (uint64(loc) >> 22) & MaxSegID }
 
-// PageOff extracts the 10-bit starting page offset within the block.
-func (loc ColdLoc) PageOff() uint16 { return uint16((uint64(loc) >> 34) & 0x3FF) }
+// BlockID is an alias for SegID for caller ergonomics.
+func (loc ColdLoc) BlockID() uint64 { return loc.SegID() }
 
-// PageCnt extracts the 10-bit record length in 4 KiB pages.
-func (loc ColdLoc) PageCnt() uint16 { return uint16((uint64(loc) >> 24) & 0x3FF) }
+// PageOff extracts the 10-bit starting page offset within the segment.
+func (loc ColdLoc) PageOff() uint16 { return uint16((uint64(loc) >> 12) & 0x3FF) }
+
+// PageCnt extracts the 10-bit record length in 4 KiB pages (0 when oversized).
+func (loc ColdLoc) PageCnt() uint16 { return uint16((uint64(loc) >> 2) & 0x3FF) }
 
 // IsManifest reports whether this ColdLoc addresses a Layout 2 Manifest record.
-func (loc ColdLoc) IsManifest() bool { return ((uint64(loc) >> 23) & 1) == 1 }
+func (loc ColdLoc) IsManifest() bool { return (uint64(loc) & (1 << 1)) != 0 }
 
-// BlockGen extracts the 23-bit block generation tag.
-func (loc ColdLoc) BlockGen() uint32 { return uint32(uint64(loc) & MaxBlockGen) }
+// IsOversized reports whether this ColdLoc addresses a dedicated SegFlagOversizedSingle segment.
+func (loc ColdLoc) IsOversized() bool { return (uint64(loc) & 1) != 0 }
 
-func epochToBlockGen(epoch uint64) uint32 {
-	return uint32(epoch & MaxBlockGen)
-}
-
-// BlockHeader is stored at the start of Page 0 of every 4 MiB block file.
-type BlockHeader struct {
-	Version       uint16
-	Flags         uint16
-	BlockID       uint32
-	BlockEpoch    uint64
-	CreatedSec    uint32
-	RunID         ulid.ULID // Jumbo blocks only
-	Generation    uint32    // Jumbo blocks only
-	StepSpanSeq   uint16    // Jumbo blocks only (0-based span index)
-	StepSpanCount uint16    // Jumbo blocks only (total blocks in span)
-	PayloadLen    uint32    // Jumbo blocks only (payload bytes in Pages 1..1023)
-	PayloadCRC32C uint32    // Jumbo blocks only (CRC32C of payload bytes)
-}
-
-// encodeBlockHeader writes h into dst[0:PageSize] (zero-filling the remainder).
-func encodeBlockHeader(dst []byte, h BlockHeader) {
-	clear(dst[:PageSize])
-	copy(dst[0:4], blockMagic[:])
-	ver := h.Version
-	if ver == 0 {
-		ver = FormatVersion
-	}
-	binary.LittleEndian.PutUint16(dst[4:6], ver)
-	binary.LittleEndian.PutUint16(dst[6:8], h.Flags)
-	binary.LittleEndian.PutUint32(dst[8:12], h.BlockID)
-	binary.LittleEndian.PutUint64(dst[12:20], h.BlockEpoch)
-	binary.LittleEndian.PutUint32(dst[20:24], h.CreatedSec)
-	copy(dst[24:40], h.RunID[:])
-	binary.LittleEndian.PutUint32(dst[40:44], h.Generation)
-	binary.LittleEndian.PutUint16(dst[44:46], h.StepSpanSeq)
-	binary.LittleEndian.PutUint16(dst[46:48], h.StepSpanCount)
-	binary.LittleEndian.PutUint32(dst[48:52], h.PayloadLen)
-	binary.LittleEndian.PutUint32(dst[52:56], h.PayloadCRC32C)
-	binary.LittleEndian.PutUint32(dst[56:60], crc32c(dst[0:56]))
-}
-
-func decodeBlockHeader(src []byte) (BlockHeader, error) {
-	if len(src) < BlockHeaderSize {
-		return BlockHeader{}, ErrCorruptData
-	}
-	if src[0] != blockMagic[0] || src[1] != blockMagic[1] || src[2] != blockMagic[2] || src[3] != blockMagic[3] {
-		return BlockHeader{}, ErrCorruptData
-	}
-	wantCRC := binary.LittleEndian.Uint32(src[56:60])
-	if crc32c(src[0:56]) != wantCRC {
-		return BlockHeader{}, ErrCorruptData
-	}
-	ver := binary.LittleEndian.Uint16(src[4:6])
-	if ver != FormatVersion {
-		return BlockHeader{}, ErrCorruptData
-	}
-	var h BlockHeader
-	h.Version = ver
-	h.Flags = binary.LittleEndian.Uint16(src[6:8])
-	h.BlockID = binary.LittleEndian.Uint32(src[8:12])
-	h.BlockEpoch = binary.LittleEndian.Uint64(src[12:20])
-	h.CreatedSec = binary.LittleEndian.Uint32(src[20:24])
-	copy(h.RunID[:], src[24:40])
-	h.Generation = binary.LittleEndian.Uint32(src[40:44])
-	h.StepSpanSeq = binary.LittleEndian.Uint16(src[44:46])
-	h.StepSpanCount = binary.LittleEndian.Uint16(src[46:48])
-	h.PayloadLen = binary.LittleEndian.Uint32(src[48:52])
-	h.PayloadCRC32C = binary.LittleEndian.Uint32(src[52:56])
-	return h, nil
-}
+// ByteOffset returns the 4 KiB-aligned starting byte offset of the record in its segment.
+func (loc ColdLoc) ByteOffset() uint64 { return uint64(loc.PageOff()) * PageSize }
 
 // Summary is an opaque, fixed-size description of a run that the writer of a
-// RecNormalRun or RecManifest supplies, or zero when it supplies none.  the
-// store keeps it in the record header and in the block footer, and Recover
-// returns it from Page 0 and the footer only.  without it, a caller that needs
-// fields of every run at startup reads the metadata of every run.
+// RecNormalRun or RecManifest supplies, or zero when it supplies none.
 type Summary [SummarySize]byte
 
-// RecordHeader is the 72-byte self-delimiting frame header at the start of
-// every 4 KiB-aligned record in a standard write-block.
-type RecordHeader struct {
-	BlockEpoch   uint64
-	PageCount    uint16
-	RecordType   RecordType
-	Flags        uint8
-	RunID        ulid.ULID
-	Generation   uint32
-	PayloadLen   uint32
-	RecordCRC32C uint32
-	Reserved     uint32
-	WriteSeq     uint64
-	Summary      Summary
-}
-
-// packBatchReserved packs a coalesced multi-record Pwrite's starting page
-// offset (upper 16 bits) and record count (lower 16 bits) into
-// RecordHeader.Reserved (already covered by RecordCRC32C). Single-record writes
-// leave Reserved == 0.
-func packBatchReserved(startPage, count uint16) uint32 {
-	if count == 0 {
+func summaryFlushedLSN(sum Summary) uint64 {
+	if sum[8]&1 == 0 {
 		return 0
 	}
-	return (uint32(startPage) << 16) | uint32(count)
+	return binary.LittleEndian.Uint64(sum[0:8])
 }
 
-func unpackBatchReserved(reserved uint32) (batchFirstPage, batchCount uint16) {
-	return uint16(reserved >> 16), uint16(reserved & 0xffff)
+func isZeroSummary(sum Summary) bool {
+	return sum == (Summary{})
 }
 
-// encodeRecordFrame writes a RecordHeader + payload into a 4 KiB-aligned
-// buffer and computes RecordCRC32C over header fields + payload.
-func encodeRecordFrame(h RecordHeader, payload []byte) []byte {
-	return appendRecordFrame(nil, h, payload)
+func packRecordFlags(rt RecordType, recFlags uint8) uint32 {
+	return uint32(rt) | (uint32(recFlags) << 8)
 }
 
-// appendRecordFrame appends a 4 KiB-aligned record frame (zero-padded to a page
-// boundary) onto dst and returns the extended slice.
-func appendRecordFrame(dst []byte, h RecordHeader, payload []byte) []byte {
-	totalBytes := alignUpPage(RecordHeaderSize + len(payload))
-	start := len(dst)
-	if cap(dst)-start < totalBytes {
-		grown := make([]byte, start+totalBytes)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+totalBytes]
-	}
-	frame := dst[start : start+totalBytes]
-	h.PageCount = uint16(totalBytes / PageSize)
-	h.PayloadLen = uint32(len(payload))
-	copy(frame[RecordHeaderSize:RecordHeaderSize+len(payload)], payload)
-	// Zero-fill trailing page padding so reused buffers never leak stale bytes.
-	clear(frame[RecordHeaderSize+len(payload):])
-	stampRecordHeader(frame, h)
-	return dst
+func unpackRecordFlags(flags uint32) (RecordType, uint8) {
+	return RecordType(flags & 0xFF), uint8((flags >> 8) & 0xFF)
 }
 
-// appendNormalRunRecordFrame encodes a Layout 1 RecNormalRun directly into the
-// page-aligned frame buffer dst without allocating an intermediate payload slice.
-func appendNormalRunRecordFrame(dst []byte, h RecordHeader, data *ColdRunData, payloadLen int) ([]byte, error) {
-	totalBytes := alignUpPage(RecordHeaderSize + payloadLen)
-	start := len(dst)
-	if cap(dst)-start < totalBytes {
-		grown := make([]byte, start+totalBytes)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+totalBytes]
-	}
-	frame := dst[start : start+totalBytes]
-	h.PageCount = uint16(totalBytes / PageSize)
-	h.PayloadLen = uint32(payloadLen)
-	if err := encodeNormalRunPayloadInto(frame[RecordHeaderSize:RecordHeaderSize+payloadLen], data); err != nil {
-		return dst[:start], err
-	}
-	clear(frame[RecordHeaderSize+payloadLen:])
-	stampRecordHeader(frame, h)
-	return dst, nil
+// encodeRunRecordMeta encodes the 36 B per-record metadata for RecNormalRun,
+// RecManifest, and RecDeltaSegment:
+//
+//	[0..16)  RunID
+//	[16..20) Generation (LE)
+//	[20..36) Summary
+func encodeRunRecordMeta(runID ulid.ULID, gen uint32, sum Summary) [RunRecordMetaSize]byte {
+	var b [RunRecordMetaSize]byte
+	copy(b[0:16], runID[:])
+	binary.LittleEndian.PutUint32(b[16:20], gen)
+	copy(b[20:36], sum[:])
+	return b
 }
 
-// stampRecordHeader writes h into the first RecordHeaderSize bytes of buf and
-// sets RecordCRC32C over the header bytes after the CRC field, the header
-// bytes before it and the payload.
-func stampRecordHeader(buf []byte, h RecordHeader) {
-	copy(buf[0:4], recordMagic[:])
-	binary.LittleEndian.PutUint64(buf[4:12], h.BlockEpoch)
-	binary.LittleEndian.PutUint16(buf[12:14], h.PageCount)
-	buf[14] = byte(h.RecordType)
-	buf[15] = h.Flags
-	copy(buf[16:32], h.RunID[:])
-	binary.LittleEndian.PutUint32(buf[32:36], h.Generation)
-	binary.LittleEndian.PutUint32(buf[36:40], h.PayloadLen)
-	binary.LittleEndian.PutUint32(buf[44:48], h.Reserved)
-	binary.LittleEndian.PutUint64(buf[48:56], h.WriteSeq)
-	copy(buf[56:RecordHeaderSize], h.Summary[:])
-
-	crc := crc32.Update(0, crc32cTable, buf[0:40])
-	crc = crc32.Update(crc, crc32cTable, buf[44:RecordHeaderSize])
-	crc = crc32.Update(crc, crc32cTable, buf[RecordHeaderSize:RecordHeaderSize+int(h.PayloadLen)])
-	binary.LittleEndian.PutUint32(buf[40:44], crc)
+func decodeRunRecordMeta(src []byte) (runID ulid.ULID, gen uint32, sum Summary, err error) {
+	if len(src) != RunRecordMetaSize {
+		return ulid.ULID{}, 0, Summary{}, fmt.Errorf("%w: run record meta len %d != %d", ErrCorruptData, len(src), RunRecordMetaSize)
+	}
+	copy(runID[:], src[0:16])
+	gen = binary.LittleEndian.Uint32(src[16:20])
+	copy(sum[:], src[20:36])
+	return runID, gen, sum, nil
 }
 
-func decodeRecordHeader(src []byte) (RecordHeader, error) {
-	if len(src) < RecordHeaderSize {
-		return RecordHeader{}, ErrCorruptData
+// encodeTombBatchMeta encodes the 36 B per-record metadata for RecTombstoneBatch:
+//
+//	[0..4)   TombstoneCount (LE)
+//	[4..8)   MinGen (LE)
+//	[8..12)  MaxGen (LE)
+//	[12..20) MaxWALlsn (LE)
+//	[20..36) FirstRunID
+func encodeTombBatchMeta(entries []TombstoneEntry) ([RunRecordMetaSize]byte, uint64) {
+	var b [RunRecordMetaSize]byte
+	if len(entries) == 0 {
+		return b, 0
 	}
-	if src[0] != recordMagic[0] || src[1] != recordMagic[1] || src[2] != recordMagic[2] || src[3] != recordMagic[3] {
-		return RecordHeader{}, ErrCorruptData
+	minGen := entries[0].Generation
+	maxGen := entries[0].Generation
+	var maxLSN uint64
+	for _, e := range entries {
+		if e.Generation < minGen {
+			minGen = e.Generation
+		}
+		if e.Generation > maxGen {
+			maxGen = e.Generation
+		}
+		if e.WALlsn > maxLSN {
+			maxLSN = e.WALlsn
+		}
 	}
-	var h RecordHeader
-	h.BlockEpoch = binary.LittleEndian.Uint64(src[4:12])
-	h.PageCount = binary.LittleEndian.Uint16(src[12:14])
-	h.RecordType = RecordType(src[14])
-	h.Flags = src[15]
-	copy(h.RunID[:], src[16:32])
-	h.Generation = binary.LittleEndian.Uint32(src[32:36])
-	h.PayloadLen = binary.LittleEndian.Uint32(src[36:40])
-	h.RecordCRC32C = binary.LittleEndian.Uint32(src[40:44])
-	h.Reserved = binary.LittleEndian.Uint32(src[44:48])
-	h.WriteSeq = binary.LittleEndian.Uint64(src[48:56])
-	copy(h.Summary[:], src[56:RecordHeaderSize])
-	if h.PageCount == 0 || int(h.PageCount) >= BlockPages {
-		return RecordHeader{}, ErrCorruptData
-	}
-	maxPayload := uint64(h.PageCount)*PageSize - RecordHeaderSize
-	if uint64(h.PayloadLen) > maxPayload {
-		return RecordHeader{}, ErrCorruptData
-	}
-	if h.RecordType < RecNormalRun || h.RecordType > RecTombstoneBatch {
-		return RecordHeader{}, ErrCorruptData
-	}
-	return h, nil
+	binary.LittleEndian.PutUint32(b[0:4], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(b[4:8], minGen)
+	binary.LittleEndian.PutUint32(b[8:12], maxGen)
+	binary.LittleEndian.PutUint64(b[12:20], maxLSN)
+	copy(b[20:36], entries[0].RunID[:])
+	return b, maxLSN
 }
 
-func verifyRecordFrame(frame []byte) (RecordHeader, []byte, error) {
-	h, err := decodeRecordHeader(frame)
-	if err != nil {
-		return RecordHeader{}, nil, err
+func decodeTombBatchMeta(src []byte) (count, minGen, maxGen uint32, maxWALlsn uint64, firstRunID ulid.ULID, err error) {
+	if len(src) != RunRecordMetaSize {
+		return 0, 0, 0, 0, ulid.ULID{}, fmt.Errorf("%w: tomb batch meta len %d != %d", ErrCorruptData, len(src), RunRecordMetaSize)
 	}
-	need := int(h.PageCount) * PageSize
-	if len(frame) < need {
-		return RecordHeader{}, nil, ErrCorruptData
-	}
-	crc := crc32.Update(0, crc32cTable, frame[0:40])
-	crc = crc32.Update(crc, crc32cTable, frame[44:RecordHeaderSize])
-	crc = crc32.Update(crc, crc32cTable, frame[RecordHeaderSize:RecordHeaderSize+int(h.PayloadLen)])
-	if crc != h.RecordCRC32C {
-		return RecordHeader{}, nil, ErrCorruptData
-	}
-	return h, frame[RecordHeaderSize : RecordHeaderSize+int(h.PayloadLen)], nil
+	count = binary.LittleEndian.Uint32(src[0:4])
+	minGen = binary.LittleEndian.Uint32(src[4:8])
+	maxGen = binary.LittleEndian.Uint32(src[8:12])
+	maxWALlsn = binary.LittleEndian.Uint64(src[12:20])
+	copy(firstRunID[:], src[20:36])
+	return count, minGen, maxGen, maxWALlsn, firstRunID, nil
 }
 
-// FooterEntry is the 44-byte record descriptor packed backward from Page 1023.
-type FooterEntry struct {
-	RunID      ulid.ULID
-	PageOff    uint16
-	PageCnt    uint16
-	RecordType RecordType
-	Flags      uint8
-	Generation uint32
-	Reserved   uint16
-	Summary    Summary
+// RunUserFooter is the decoded 88-byte opaque UserFooter embedded in coldlog v2
+// segment footers.
+type RunUserFooter struct {
+	Version             uint16
+	StreamKind          coldlog.StreamKind
+	NormalRunCount      uint32
+	ManifestCount       uint32
+	DeltaCount          uint32
+	TombstoneBatchCount uint32
+	TombstoneEntryCount uint32
+	Flags               uint32
+	LiveRecordBytes     uint64
+	MaxFlushedLSN       uint64
+	MinRunID            ulid.ULID
+	MaxRunID            ulid.ULID
 }
 
-func encodeFooterEntry(dst []byte, e FooterEntry) {
-	copy(dst[0:16], e.RunID[:])
-	binary.LittleEndian.PutUint16(dst[16:18], e.PageOff)
-	binary.LittleEndian.PutUint16(dst[18:20], e.PageCnt)
-	dst[20] = byte(e.RecordType)
-	dst[21] = e.Flags
-	binary.LittleEndian.PutUint32(dst[22:26], e.Generation)
-	binary.LittleEndian.PutUint16(dst[26:28], e.Reserved)
-	copy(dst[28:FooterEntrySize], e.Summary[:])
+// buildRunUserFooter is a pure, zero-lock Config.BuildUserFooter callback that
+// summarizes SealMeta into the canonical 88 B RunUserFooter.
+func buildRunUserFooter(sm coldlog.SealMeta) ([]byte, error) {
+	var (
+		uf     RunUserFooter
+		hasRun bool
+	)
+	uf.Version = runUserFooterVersion
+	uf.StreamKind = sm.StreamKind
+	if sm.Flags&coldlog.SegFlagOversizedSingle != 0 {
+		uf.Flags |= RunFooterFlagOversized
+	}
+	uf.MaxFlushedLSN = sm.MaxWALSeq
+
+	for _, e := range sm.Entries {
+		rt, _ := unpackRecordFlags(e.Flags)
+		if e.WALSeq > uf.MaxFlushedLSN {
+			uf.MaxFlushedLSN = e.WALSeq
+		}
+		switch rt {
+		case RecNormalRun, RecManifest, RecDeltaSegment:
+			switch rt {
+			case RecNormalRun:
+				uf.NormalRunCount++
+			case RecManifest:
+				uf.ManifestCount++
+			case RecDeltaSegment:
+				uf.DeltaCount++
+			}
+			uf.LiveRecordBytes += alignUpPage64(uint64(e.Ref.Length))
+			if len(e.Meta) == RunRecordMetaSize {
+				runID, _, sum, err := decodeRunRecordMeta(e.Meta)
+				if err == nil {
+					if !isZeroSummary(sum) {
+						uf.Flags |= RunFooterFlagNonZeroSummary
+					}
+					if !hasRun {
+						uf.MinRunID = runID
+						uf.MaxRunID = runID
+						hasRun = true
+					} else {
+						if runID.Compare(uf.MinRunID) < 0 {
+							uf.MinRunID = runID
+						}
+						if runID.Compare(uf.MaxRunID) > 0 {
+							uf.MaxRunID = runID
+						}
+					}
+				}
+			}
+		case RecTombstoneBatch:
+			uf.TombstoneBatchCount++
+			if len(e.Meta) == RunRecordMetaSize {
+				cnt, _, _, maxLSN, _, err := decodeTombBatchMeta(e.Meta)
+				if err == nil {
+					uf.TombstoneEntryCount += cnt
+					if maxLSN > uf.MaxFlushedLSN {
+						uf.MaxFlushedLSN = maxLSN
+					}
+				}
+			}
+		}
+	}
+
+	buf := make([]byte, RunUserFooterSize)
+	copy(buf[0:4], runUserFooterMagic[:])
+	binary.LittleEndian.PutUint16(buf[4:6], uf.Version)
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(uf.StreamKind))
+	binary.LittleEndian.PutUint32(buf[8:12], uf.NormalRunCount)
+	binary.LittleEndian.PutUint32(buf[12:16], uf.ManifestCount)
+	binary.LittleEndian.PutUint32(buf[16:20], uf.DeltaCount)
+	binary.LittleEndian.PutUint32(buf[20:24], uf.TombstoneBatchCount)
+	binary.LittleEndian.PutUint32(buf[24:28], uf.TombstoneEntryCount)
+	binary.LittleEndian.PutUint32(buf[28:32], uf.Flags)
+	binary.LittleEndian.PutUint64(buf[32:40], uf.LiveRecordBytes)
+	binary.LittleEndian.PutUint64(buf[40:48], uf.MaxFlushedLSN)
+	copy(buf[48:64], uf.MinRunID[:])
+	copy(buf[64:80], uf.MaxRunID[:])
+	binary.LittleEndian.PutUint32(buf[80:84], 0)
+	binary.LittleEndian.PutUint32(buf[84:88], crc32c(buf[0:84]))
+	return buf, nil
 }
 
-func decodeFooterEntry(src []byte) FooterEntry {
-	var e FooterEntry
-	copy(e.RunID[:], src[0:16])
-	e.PageOff = binary.LittleEndian.Uint16(src[16:18])
-	e.PageCnt = binary.LittleEndian.Uint16(src[18:20])
-	e.RecordType = RecordType(src[20])
-	e.Flags = src[21]
-	e.Generation = binary.LittleEndian.Uint32(src[22:26])
-	e.Reserved = binary.LittleEndian.Uint16(src[26:28])
-	copy(e.Summary[:], src[28:FooterEntrySize])
-	return e
-}
-
-// BlockTrailer is the fixed 64-byte trailer at offset [4032..4096) of Page 1023.
-type BlockTrailer struct {
-	Version         uint16
-	FooterPageCount uint16
-	EntryCount      uint16
-	BlockEpoch      uint64
-	FooterCRC32C    uint32
-	MaxWriteSeq     uint64
-}
-
-// encodeFooterPages builds the contiguous FooterPageCount*PageSize buffer
-// containing all FooterEntries right before the 64-byte BlockTrailer at the end
-// of Page 1023.
-func encodeFooterPages(entries []FooterEntry, blockEpoch uint64, maxWriteSeq uint64) ([]byte, uint16) {
-	footerPages := footerPagesForEntries(len(entries))
-	buf := make([]byte, int(footerPages)*PageSize)
-	trailerOff := len(buf) - BlockTrailerSize
-	entriesBytes := len(entries) * FooterEntrySize
-	entriesOff := trailerOff - entriesBytes
-
-	for i, e := range entries {
-		encodeFooterEntry(buf[entriesOff+i*FooterEntrySize:], e)
+// DecodeRunUserFooter validates and decodes the 88 B RunUserFooter from a
+// coldlog segment's UserFooter bytes.
+func DecodeRunUserFooter(raw []byte) (RunUserFooter, error) {
+	if len(raw) != RunUserFooterSize {
+		return RunUserFooter{}, fmt.Errorf("%w: run user footer len %d != %d", ErrCorruptData, len(raw), RunUserFooterSize)
 	}
-	footerCRC := crc32c(buf[entriesOff:trailerOff])
-
-	tr := buf[trailerOff:]
-	copy(tr[0:4], trailerMagic[:])
-	binary.LittleEndian.PutUint16(tr[4:6], FormatVersion)
-	binary.LittleEndian.PutUint16(tr[6:8], footerPages)
-	binary.LittleEndian.PutUint16(tr[8:10], uint16(len(entries)))
-	// tr[10:16] reserved zeros
-	binary.LittleEndian.PutUint64(tr[16:24], blockEpoch)
-	binary.LittleEndian.PutUint32(tr[24:28], footerCRC)
-	binary.LittleEndian.PutUint64(tr[32:40], maxWriteSeq)
-	trCRC := crc32.Update(0, crc32cTable, tr[0:28])
-	trCRC = crc32.Update(trCRC, crc32cTable, tr[32:BlockTrailerSize])
-	binary.LittleEndian.PutUint32(tr[28:32], trCRC)
-	return buf, footerPages
-}
-
-func decodeBlockTrailer(page1023 []byte) (BlockTrailer, error) {
-	if len(page1023) < PageSize {
-		return BlockTrailer{}, ErrCorruptData
+	if [4]byte(raw[0:4]) != runUserFooterMagic {
+		return RunUserFooter{}, fmt.Errorf("%w: bad run user footer magic", ErrCorruptData)
 	}
-	tr := page1023[PageSize-BlockTrailerSize:]
-	if tr[0] != trailerMagic[0] || tr[1] != trailerMagic[1] || tr[2] != trailerMagic[2] || tr[3] != trailerMagic[3] {
-		return BlockTrailer{}, ErrCorruptData
+	ver := binary.LittleEndian.Uint16(raw[4:6])
+	if ver != runUserFooterVersion {
+		return RunUserFooter{}, fmt.Errorf("%w: unsupported run user footer version %d", ErrCorruptData, ver)
 	}
-	wantCRC := binary.LittleEndian.Uint32(tr[28:32])
-	gotCRC := crc32.Update(0, crc32cTable, tr[0:28])
-	gotCRC = crc32.Update(gotCRC, crc32cTable, tr[32:BlockTrailerSize])
-	if gotCRC != wantCRC {
-		return BlockTrailer{}, ErrCorruptData
+	if reserved := binary.LittleEndian.Uint32(raw[80:84]); reserved != 0 {
+		return RunUserFooter{}, fmt.Errorf("%w: non-zero run user footer reserved %#x", ErrCorruptData, reserved)
 	}
-	ver := binary.LittleEndian.Uint16(tr[4:6])
-	if ver != FormatVersion {
-		return BlockTrailer{}, ErrCorruptData
+	wantCRC := binary.LittleEndian.Uint32(raw[84:88])
+	if got := crc32c(raw[0:84]); got != wantCRC {
+		return RunUserFooter{}, fmt.Errorf("%w: run user footer crc %#x != %#x", ErrCorruptData, got, wantCRC)
 	}
-	var bt BlockTrailer
-	bt.Version = ver
-	bt.FooterPageCount = binary.LittleEndian.Uint16(tr[6:8])
-	bt.EntryCount = binary.LittleEndian.Uint16(tr[8:10])
-	bt.BlockEpoch = binary.LittleEndian.Uint64(tr[16:24])
-	bt.FooterCRC32C = binary.LittleEndian.Uint32(tr[24:28])
-	bt.MaxWriteSeq = binary.LittleEndian.Uint64(tr[32:40])
-	if bt.FooterPageCount == 0 || int(bt.FooterPageCount) >= BlockPages {
-		return BlockTrailer{}, ErrCorruptData
-	}
-	if int(bt.EntryCount)*FooterEntrySize+BlockTrailerSize > int(bt.FooterPageCount)*PageSize {
-		return BlockTrailer{}, ErrCorruptData
-	}
-	return bt, nil
-}
-
-func decodeFooterEntries(footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
-	return decodeFooterEntriesInto(nil, footerBuf, bt)
-}
-
-func decodeFooterEntriesInto(dst []FooterEntry, footerBuf []byte, bt BlockTrailer) ([]FooterEntry, error) {
-	if len(footerBuf) != int(bt.FooterPageCount)*PageSize {
-		return nil, ErrCorruptData
-	}
-	trailerOff := len(footerBuf) - BlockTrailerSize
-	entriesBytes := int(bt.EntryCount) * FooterEntrySize
-	entriesOff := trailerOff - entriesBytes
-	if entriesOff < 0 {
-		return nil, ErrCorruptData
-	}
-	if crc32c(footerBuf[entriesOff:trailerOff]) != bt.FooterCRC32C {
-		return nil, ErrCorruptData
-	}
-	n := int(bt.EntryCount)
-	var entries []FooterEntry
-	if cap(dst) >= n {
-		entries = dst[:n]
-	} else {
-		entries = make([]FooterEntry, n)
-	}
-	for i := range entries {
-		entries[i] = decodeFooterEntry(footerBuf[entriesOff+i*FooterEntrySize:])
-	}
-	return entries, nil
+	var uf RunUserFooter
+	uf.Version = ver
+	uf.StreamKind = coldlog.StreamKind(binary.LittleEndian.Uint16(raw[6:8]))
+	uf.NormalRunCount = binary.LittleEndian.Uint32(raw[8:12])
+	uf.ManifestCount = binary.LittleEndian.Uint32(raw[12:16])
+	uf.DeltaCount = binary.LittleEndian.Uint32(raw[16:20])
+	uf.TombstoneBatchCount = binary.LittleEndian.Uint32(raw[20:24])
+	uf.TombstoneEntryCount = binary.LittleEndian.Uint32(raw[24:28])
+	uf.Flags = binary.LittleEndian.Uint32(raw[28:32])
+	uf.LiveRecordBytes = binary.LittleEndian.Uint64(raw[32:40])
+	uf.MaxFlushedLSN = binary.LittleEndian.Uint64(raw[40:48])
+	copy(uf.MinRunID[:], raw[48:64])
+	copy(uf.MaxRunID[:], raw[64:80])
+	return uf, nil
 }

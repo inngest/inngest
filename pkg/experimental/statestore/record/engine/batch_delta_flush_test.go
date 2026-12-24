@@ -176,7 +176,7 @@ func TestFlushForWALBudgetPreservesTrueLSNOrderMixedHotAndDelta(t *testing.T) {
 
 	// Verify on-disk ColdLoc (BlockID, PageOff) strictly increases in exact
 	// ascending FirstUnflushedLSN order across interleaved delta and hot runs!
-	var prevBlockID uint32
+	var prevBlockID uint64
 	var prevPageOff uint16
 	for i, id := range ordered {
 		ent, ok := h.eng.IndexLookup(id)
@@ -696,7 +696,7 @@ func TestFlushBatchDeltaPartialFailureRevertsExactTierAndColdVer(t *testing.T) {
 		t.Fatalf("FlushRun(warmID): %v", err)
 	}
 	warmEnt, _ := eng.IndexLookup(warmID)
-	blk2Name := fmt.Sprintf("blk-%06d.dat", cold.ColdLoc(warmEnt.ColdLoc()).BlockID())
+	blk2Name := fmt.Sprintf("seg-%06d.dat", cold.ColdLoc(warmEnt.ColdLoc()).BlockID())
 
 	faultColdFS.mu.Lock()
 	faultColdFS.targetFile = blk2Name

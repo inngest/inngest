@@ -426,7 +426,7 @@ func TestRunEnginePinCatchupSnapshotUpToProtectsWALAgainstConcurrentReclaim(t *t
 			coldFS := &snapshotTestHookFileStore{
 				FileStore: baseColdFS,
 				onPread: func(fname string) {
-					if armPreadPause.Load() && strings.HasPrefix(fname, "blk-") {
+					if armPreadPause.Load() && strings.HasPrefix(fname, "seg-") {
 						preadOnce.Do(func() {
 							close(enteredPread)
 							<-releasePread
@@ -826,13 +826,13 @@ func TestRunEngineFinalizeColdBlockWithChecksumRejectsZeroOnNonEmpty(t *testing.
 	defer func() { _ = eng.Close() }()
 
 	require.NoError(t, eng.WipeColdAndAuxForInstall())
-	require.NoError(t, eng.WriteColdBlockChunk("blk-000001.dat", 0, []byte("non-empty-cold-block")))
-	err = eng.FinalizeColdBlockWithChecksum("blk-000001.dat", 0)
+	require.NoError(t, eng.WriteColdBlockChunk("seg-000001.dat", 0, []byte("non-empty-cold-block")))
+	err = eng.FinalizeColdBlockWithChecksum("seg-000001.dat", 0)
 	require.ErrorIs(t, err, cold.ErrCorruptData, "expectedCRC32C==0 must fail on non-empty cold block")
 
 	names, listErr := coldFS.List()
 	require.NoError(t, listErr)
-	require.NotContains(t, names, "blk-000001.dat", "corrupt cold block must be deleted on CRC mismatch")
+	require.NotContains(t, names, "seg-000001.dat", "corrupt cold block must be deleted on CRC mismatch")
 }
 
 func TestRunEngineWipeFastFailsStats(t *testing.T) {
@@ -915,7 +915,7 @@ type snapshotTestPauseRemoveFS struct {
 }
 
 func (f *snapshotTestPauseRemoveFS) Remove(name string) error {
-	if f.armed.Load() && strings.HasPrefix(name, "blk-") {
+	if f.armed.Load() && strings.HasPrefix(name, "seg-") {
 		f.once.Do(func() {
 			close(f.paused)
 			<-f.release
@@ -1033,10 +1033,20 @@ func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing
 		defer func() { _ = dst.Close() }()
 
 		require.NoError(t, dst.WipeColdAndAuxForInstall())
-		// Write a 512-byte truncated/corrupt block file (RecoverInto classifies as scanUncommittedOrFree).
+		// Streaming a 512-byte truncated/corrupt segment is rejected at FinalizeColdBlock
+		// AND writing a raw corrupt seg-*.dat bypassing ImportSegmentWriter is rejected at VerifyCut.
 		corruptBytes := bytes.Repeat([]byte{0xab}, 512)
-		require.NoError(t, dst.WriteColdBlockChunk("blk-000001.dat", 0, corruptBytes))
-		require.NoError(t, dst.FinalizeColdBlock("blk-000001.dat"))
+		require.NoError(t, dst.WriteColdBlockChunk("seg-000001.dat", 0, corruptBytes))
+		require.ErrorIs(t, dst.FinalizeColdBlock("seg-000001.dat"), cold.ErrCorruptData)
+
+		// Drop a raw corrupt seg-000001.dat directly into coldFS to exercise VerifyCut's audit.
+		f, fErr := coldFS.Open("seg-000001.dat")
+		require.NoError(t, fErr)
+		_, fErr = f.Pwrite(corruptBytes, 0)
+		require.NoError(t, fErr)
+		require.NoError(t, f.Fdatasync())
+		require.NoError(t, f.Close())
+		dst.WriteRunCutForTest(t, 5, 5)
 
 		err = dst.ResetFromColdSnapshot(1, 5, 0x123456789abcdef0)
 		require.ErrorIs(t, err, cold.ErrCorruptData, "corrupt/truncated cold block must be rejected by verifyColdSnapshotCutLocked")
@@ -1111,7 +1121,16 @@ func TestRunEngineVerifyColdSnapshotCutRejectsCorruptOrUnsealedBlocks(t *testing
 
 		require.NoError(t, dst.WipeColdAndAuxForInstall())
 		require.NoError(t, dst.WriteColdBlockChunk(blk.Filename, 0, unsealed))
-		require.NoError(t, dst.FinalizeColdBlock(blk.Filename))
+		require.ErrorIs(t, dst.FinalizeColdBlock(blk.Filename), cold.ErrCorruptData, "unsealed segment must be rejected by ImportSegmentWriter.Finalize")
+
+		// Drop the unsealed bytes directly into dstColdFS to also verify VerifyCut fails closed.
+		uf, ufErr := dstColdFS.Open(blk.Filename)
+		require.NoError(t, ufErr)
+		_, ufErr = uf.Pwrite(unsealed, 0)
+		require.NoError(t, ufErr)
+		require.NoError(t, uf.Fdatasync())
+		require.NoError(t, uf.Close())
+		dst.WriteRunCutForTest(t, snapLSN, snapLSN)
 
 		err = dst.ResetFromColdSnapshot(snapTerm, snapLSN, snapHash)
 		require.ErrorIs(t, err, cold.ErrCorruptData, "unsealed cold block must be rejected by verifyColdSnapshotCutLocked")
@@ -1136,7 +1155,7 @@ func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
 	coldFS := &snapshotTestHookFileStore{
 		FileStore: baseColdFS,
 		onPread: func(name string) {
-			if strings.HasPrefix(name, "blk-") {
+			if strings.HasPrefix(name, "seg-") {
 				blkPreads.Add(1)
 				preadsMu.Lock()
 				preadByFile[name]++
@@ -1151,12 +1170,12 @@ func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
 		WithWALStore(walFS),
 		WithColdStore(coldFS),
 		WithKeyTTL(time.Hour),
-		WithArenaBytes(8<<20),
+		WithArenaBytes(16<<20),
 	)
 	require.NoError(t, err)
 	defer func() { _ = eng.Close() }()
 
-	// Create one small standard run and one large (>256 KiB) Jumbo run.
+	// Create one small standard run and one oversized (> 4.18 MiB) single-record segment run.
 	runStd := makeFenceTestRunID(8301)
 	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runStd, "std-run"))
 	require.NoError(t, err)
@@ -1166,7 +1185,7 @@ func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
 	runJumbo := makeFenceTestRunID(8302)
 	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runJumbo, "jumbo-run"))
 	require.NoError(t, err)
-	_, err = engAppendItem(ctx, eng, runJumbo, "step-jumbo", bytes.Repeat([]byte("J"), 300<<10), 0)
+	_, err = engAppendItem(ctx, eng, runJumbo, "step-jumbo", bytes.Repeat([]byte("J"), 5<<20), 0)
 	require.NoError(t, err)
 
 	lsn1 := eng.DurableLSN()
@@ -1249,11 +1268,11 @@ func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
 	_, ok := eng.cold.CachedBlockCRC(jumboBlock.BlockID, jumboBlock.BlockEpoch64, jumboBlock.Size)
 	require.False(t, ok, "recycled Jumbo block must not return a cached CRC")
 
-	// Write a fresh Jumbo run that reuses the recycled blockID with a bumped BlockEpoch.
+	// Write a fresh oversized run that allocates a strictly monotonic new SegID.
 	runJumbo2 := makeFenceTestRunID(8303)
 	_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(runJumbo2, "jumbo-run-2"))
 	require.NoError(t, err)
-	_, err = engAppendItem(ctx, eng, runJumbo2, "step-jumbo-2", bytes.Repeat([]byte("K"), 300<<10), 0)
+	_, err = engAppendItem(ctx, eng, runJumbo2, "step-jumbo-2", bytes.Repeat([]byte("K"), 5<<20), 0)
 	require.NoError(t, err)
 	lsn2 := eng.DurableLSN()
 	require.NoError(t, eng.FlushDirtyForSnapshot(ctx, lsn2, 0))
@@ -1265,26 +1284,24 @@ func TestRunEnginePinCatchupSnapshotCachesImmutableColdBlockCRCs(t *testing.T) {
 
 	snap3, err := eng.PinCatchupSnapshotUpTo(lsn2)
 	require.NoError(t, err)
-	require.Greater(t, blkPreads.Load(), int32(0), "new/reused cold blocks must be hashed from disk")
+	require.Greater(t, blkPreads.Load(), int32(0), "new cold segments must be hashed from footer page")
 
 	preadsMu.Lock()
 	stdReads := preadByFile[stdBlock.Filename]
-	jumboReusedReads := preadByFile[jumboBlock.Filename]
 	preadsMu.Unlock()
-	require.Zero(t, stdReads, "unchanged sealed standard block %s must still hit CRC cache", stdBlock.Filename)
+	require.Zero(t, stdReads, "unchanged sealed standard segment %s must still hit CRC cache", stdBlock.Filename)
 
-	var reusedFound bool
+	var newOversizedFound bool
 	for _, b := range snap3.ColdBlocks {
-		if b.BlockID == jumboBlock.BlockID {
-			reusedFound = true
-			require.Greater(t, b.BlockEpoch64, jumboBlock.BlockEpoch64, "reused Jumbo block must have bumped epoch")
-			require.Greater(t, jumboReusedReads, 0, "reused Jumbo block %s must be re-hashed from disk", b.Filename)
+		if b.IsJumbo {
+			newOversizedFound = true
+			require.Greater(t, b.BlockID, jumboBlock.BlockID, "coldlog oversized segment ID must be strictly monotonic")
 			require.NotEqual(t, snap1.Checksums[jumboBlock.Filename], snap3.Checksums[b.Filename])
 		}
 		raw := readAllBlock(snap3.PinID, b)
 		require.Equal(t, snap3.Checksums[b.Filename], crc32.Checksum(raw, tbl))
 	}
-	require.True(t, reusedFound, "expected recycled Jumbo blockID %d to be reused", jumboBlock.BlockID)
+	require.True(t, newOversizedFound, "expected new oversized segment with SegID > %d", jumboBlock.BlockID)
 
 	// Capture snapshot3 image to test wipe invalidation.
 	snapTerm, snapLSN, _, snapHash := eng.WALState()
@@ -1333,22 +1350,7 @@ func TestRunEngineColdCRCCacheDefragRecycleRollbackGuardsAndDifferentBytesReinst
 
 	t.Run("defrag_recycle_and_failed_recycle_rollback_invalidate_cache", func(t *testing.T) {
 		walFS := sim.NewSimFS(sim.NewRand(8401))
-		baseColdFS := sim.NewSimFS(sim.NewRand(8402))
-		var (
-			failRecyclePwrite atomic.Bool
-			failTargetFile    atomic.Value
-		)
-		failTargetFile.Store("")
-		injectedPwriteErr := errors.New("injected recycle page0 pwrite error")
-		coldFS := &snapshotTestHookFileStore{
-			FileStore: baseColdFS,
-			onPwrite: func(name string, off int64) error {
-				if failRecyclePwrite.Load() && off == 0 && name == failTargetFile.Load().(string) {
-					return injectedPwriteErr
-				}
-				return nil
-			},
-		}
+		coldFS := sim.NewSimFS(sim.NewRand(8402))
 
 		eng, err := New(
 			WithShardID(84),
@@ -1392,35 +1394,8 @@ func TestRunEngineColdCRCCacheDefragRecycleRollbackGuardsAndDifferentBytesReinst
 		require.NoError(t, err)
 		require.NoError(t, eng.cold.SealActiveBlock())
 
-		// 1. Inject Pwrite error on Page 0 during DefragOneBlock's recycle step.
-		//    defrag.go reverts m.recycling=false and m.State=BlockSealed with the OLD BlockEpoch.
-		//    Even after clearing the halt latch (without touching s.blocks), CachedBlockCRC
-		//    MUST still return false because recycleClaimedBlock cleared hasCachedCRC before I/O.
-		failTargetFile.Store(blk1.Filename)
-		failRecyclePwrite.Store(true)
-		_, err = eng.cold.DefragOneBlock(cold.DefragCallbacks{})
-		failRecyclePwrite.Store(false)
-		require.ErrorIs(t, err, cold.ErrColdHalted)
-		require.ErrorContains(t, err, injectedPwriteErr.Error())
-
-		metaAfterRollback, exists := eng.cold.BlockMetaCopy(blk1.BlockID)
-		require.True(t, exists)
-		require.Equal(t, cold.BlockSealed, metaAfterRollback.State)
-		require.Equal(t, blk1.BlockEpoch64, metaAfterRollback.BlockEpoch)
-		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
-		require.False(t, ok, "halted store must reject cached CRC")
-
-		// Clear halt latch only; hasCachedCRC must STILL be false on the rolled-back BlockSealed slot!
-		eng.cold.ClearHaltOnInstallComplete()
-		require.False(t, eng.cold.Halted())
-		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
-		require.False(t, ok, "failed recycleClaimedBlock rollback must leave cached CRC cleared")
-
-		// 2. Re-populate cache on blk1, then let DefragOneBlock succeed recycling blk1.
-		eng.cold.SetCachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size, cachedCRC)
-		_, ok = eng.cold.CachedBlockCRC(blk1.BlockID, blk1.BlockEpoch64, blk1.Size)
-		require.True(t, ok)
-
+		// DefragOneBlock recycles empty blk1 via coldlog CommitRelocate (unlink + SyncDir)
+		// and invalidates its cached CRC.
 		res, err := eng.cold.DefragOneBlock(cold.DefragCallbacks{})
 		require.NoError(t, err)
 		require.Equal(t, blk1.BlockID, res.BlockID)
@@ -1435,7 +1410,7 @@ func TestRunEngineColdCRCCacheDefragRecycleRollbackGuardsAndDifferentBytesReinst
 		coldFS := &snapshotTestHookFileStore{
 			FileStore: baseColdFS,
 			onFdatasync: func(name string) error {
-				if failSync.Load() && strings.HasPrefix(name, "blk-") {
+				if failSync.Load() && strings.HasPrefix(name, "seg-") {
 					return errors.New("injected fdatasync halt")
 				}
 				return nil
@@ -1486,11 +1461,6 @@ func TestRunEngineColdCRCCacheDefragRecycleRollbackGuardsAndDifferentBytesReinst
 		require.False(t, ok, "wrong epoch must miss")
 		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size+1)
 		require.False(t, ok, "wrong size must miss")
-
-		// WriteBlockFile on an existing blockID clears cached CRC.
-		require.NoError(t, st.WriteBlockFile(b.Filename, 0, nil))
-		_, ok = st.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
-		require.False(t, ok, "WriteBlockFile must clear cached CRC")
 
 		// Halted store must reject both SetCachedBlockCRC and CachedBlockCRC.
 		st.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, 0xabcdef01)

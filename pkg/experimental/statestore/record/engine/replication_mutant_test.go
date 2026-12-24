@@ -75,6 +75,13 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 			Anchor:     "func (e *Engine) coldReadMetadata(loc cold.ColdLoc) (*cold.ColdMeta, error) {\n\tstart := e.clock.MonoNow()\n\tmeta, err := e.cold.ReadMetadata(loc)\n\te.recordDurationUS(&e.coldReadLatency, start)\n\tif err != nil {\n\t\te.recordReadError(err)\n\t}\n\treturn meta, err\n}",
 			Replace:    "func (e *Engine) coldReadMetadata(loc cold.ColdLoc) (*cold.ColdMeta, error) {\n\tstart := e.clock.MonoNow()\n\tmeta, err := e.cold.ReadMetadata(loc)\n\te.recordDurationUS(&e.coldReadLatency, start)\n\treturn meta, err\n}",
 			TargetTest: "^TestFatalColdReadLatchesHealthUntilInstall/LocalColdReadErrorLatchesUntilCompletedInstall$",
+			Also: []runEngineEdit{
+				{
+					File:    "shard_adapter.go",
+					Anchor:  "func (a *runShardAdapter) BackgroundError() error {\n\te := a.eng\n\tif e.cold != nil {\n\t\treturn e.cold.HaltErr()\n\t}\n\treturn nil\n}",
+					Replace: "func (a *runShardAdapter) BackgroundError() error {\n\treturn nil\n}",
+				},
+			},
 		},
 		{
 			Name:       "BugFlushRunIgnoresHealthLatch",
@@ -421,8 +428,15 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 			Name:       "BugCountColdBlockFilesMatchesForeignPrefix",
 			File:       "snapshot_cut.go",
 			Anchor:     "\t\tif cold.IsBlockFileName(name) {",
-			Replace:    "\t\tif len(name) >= 8 && name[:4] == \"blk-\" && name[len(name)-4:] == \".dat\" {",
+			Replace:    "\t\tif len(name) >= 8 && name[:4] == \"seg-\" && name[len(name)-4:] == \".dat\" {",
 			TargetTest: "^TestRunInstallIgnoresForeignBlockLikeFile$",
+		},
+		{
+			Name:       "BugVerifyCutIgnoresSegmentsDigest",
+			File:       "replication.go",
+			Anchor:     "\t\tif cut.BlockCount > 0 && opened.segmentsDigest != cut.SegmentsDigest {",
+			Replace:    "\t\tif false && cut.BlockCount > 0 && opened.segmentsDigest != cut.SegmentsDigest {",
+			TargetTest: "^TestRunInstallRejectsSegmentsDigestMismatch$",
 		},
 	}
 

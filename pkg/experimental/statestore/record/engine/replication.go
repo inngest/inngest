@@ -1975,29 +1975,16 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 	checksums := make(map[string]uint32, len(blocks))
 	fileMap := make(map[string]cold.BlockFileInfo, len(blocks))
 	if e.cold != nil {
-		var crcBuf [64 << 10]byte
 		for _, b := range blocks {
-			// Checksumming runs completely outside reclaimMu, applyMu, and
-			// engine write locks (cold blocks and WAL tail are already pinned).
-			var (
-				crcVal uint32
-				crcErr error
-				hit    bool
-			)
-			if b.Immutable {
-				crcVal, hit = e.cold.CachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size)
-			}
-			if !hit {
-				crcVal, crcErr = e.computeColdBlockCRC32C(b.Filename, b.Size, crcBuf[:])
-				if crcErr != nil {
-					if unpinCold != nil {
-						unpinCold()
-					}
-					return nil, fmt.Errorf("engine: checksum pinned cold block %q: %w", b.Filename, crcErr)
+			// Compute full-file wire CRC32C via 1 x 4 KiB footer Pread
+			// (cached per immutable sealed segment).
+			crcVal, crcErr := e.cold.SegmentWireCRC32C(b.BlockID)
+			if crcErr != nil {
+				e.recordReadError(crcErr)
+				if unpinCold != nil {
+					unpinCold()
 				}
-				if b.Immutable {
-					e.cold.SetCachedBlockCRC(b.BlockID, b.BlockEpoch64, b.Size, crcVal)
-				}
+				return nil, fmt.Errorf("engine: checksum pinned cold block %q: %w", b.Filename, crcErr)
 			}
 			checksums[b.Filename] = crcVal
 			fileMap[b.Filename] = b
@@ -2012,10 +1999,11 @@ func (e *Engine) PinCatchupSnapshotUpTo(snapLSN uint64) (*CatchupSnapshot, error
 		maxFlushed = max(e.coldFlushIntentLSN.Load(), e.coldMaxFlushedLSN.Load())
 	}
 	cut := encodeRunSnapshotCut(runSnapshotCut{
-		ShardID:       e.shardID,
-		SnapLSN:       snapLSN,
-		MaxFlushedLSN: maxFlushed,
-		BlockCount:    uint32(len(blocks)),
+		ShardID:        e.shardID,
+		SnapLSN:        snapLSN,
+		MaxFlushedLSN:  maxFlushed,
+		BlockCount:     uint32(len(blocks)),
+		SegmentsDigest: cold.SegmentsDigestFromBlocks(blocks),
 	})
 	cutChecksum := crc32.Checksum(cut, runSnapCRC32Table)
 
@@ -2049,43 +2037,6 @@ func (e *Engine) PinSnapshotWithHandle(snapLSN uint64) (pinID uint64, actualSnap
 		return 0, 0, nil, nil, err
 	}
 	return snap.PinID, snapLSN, snap.ColdBlocks, snap.Unpin, nil
-}
-
-func (e *Engine) computeColdBlockCRC32C(filename string, size int64, buf []byte) (uint32, error) {
-	if size == 0 {
-		return 0, nil
-	}
-	var (
-		h   uint32
-		off int64
-	)
-	for off < size {
-		want := int64(len(buf))
-		if rem := size - off; rem < want {
-			want = rem
-		}
-		n, err := e.cold.ReadBlockChunk(filename, off, buf[:want])
-		if n > 0 {
-			h = crc32.Update(h, runSnapCRC32Table, buf[:n])
-			off += int64(n)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			e.recordReadError(err)
-			return 0, err
-		}
-		if n == 0 {
-			break
-		}
-	}
-	if off != size {
-		shortErr := fmt.Errorf("%w: short read checksumming cold block %q (%d/%d bytes)", cold.ErrCorruptData, filename, off, size)
-		e.recordReadError(shortErr)
-		return 0, shortErr
-	}
-	return h, nil
 }
 
 func (e *Engine) releaseSnapshotPin(pinID uint64) {
@@ -2308,9 +2259,9 @@ func (e *Engine) FinalizeColdBlock(filename string) error {
 	return e.cold.FinalizeBlockFileForInstall(filename)
 }
 
-// FinalizeColdBlockWithChecksum unconditionally verifies the Castagnoli CRC32C
-// of a transferred cold block file against expectedCRC32C (0 matches only
-// zero-byte files) and durably Fdatasyncs it.
+// FinalizeColdBlockWithChecksum unconditionally verifies the Castagnoli wire
+// CRC32C and coldlog segment integrity (header + footer + FullFileCRC32C +
+// MetaIndexCRC32C) before atomically installing the segment.
 func (e *Engine) FinalizeColdBlockWithChecksum(filename string, expectedCRC32C uint32) error {
 	e.lifecycleMu.RLock(0)
 	defer e.lifecycleMu.RUnlock(0)
@@ -2323,32 +2274,7 @@ func (e *Engine) FinalizeColdBlockWithChecksum(filename string, expectedCRC32C u
 	if e.cold == nil {
 		return ErrColdNotConfigured
 	}
-	var (
-		buf [64 << 10]byte
-		h   uint32
-		off int64
-	)
-	for {
-		n, err := e.cold.ReadBlockChunk(filename, off, buf[:])
-		if n > 0 {
-			h = crc32.Update(h, runSnapCRC32Table, buf[:n])
-			off += int64(n)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return fmt.Errorf("engine: checksum cold block %q: %w", filename, err)
-		}
-		if n == 0 {
-			break
-		}
-	}
-	if h != expectedCRC32C {
-		_ = e.cold.RemoveBlockFile(filename)
-		return fmt.Errorf("%w: cold block %q checksum 0x%08x != expected 0x%08x", cold.ErrCorruptData, filename, h, expectedCRC32C)
-	}
-	return e.cold.FinalizeBlockFileForInstall(filename)
+	return e.cold.FinalizeBlockFileWithChecksumForInstall(filename, expectedCRC32C)
 }
 
 // resetInMemoryStateAllLocked replaces the off-heap slab allocator and resets
@@ -2456,6 +2382,10 @@ func (e *Engine) verifyColdSnapshotCutLocked(snapLSN, prefixHash uint64, opened 
 		if uint64(opened.blockFiles) != uint64(cut.BlockCount) {
 			return fmt.Errorf("engine: installed cold snapshot has %d block file(s), %s has %d: %w",
 				opened.blockFiles, runCutFileName, cut.BlockCount, cold.ErrCorruptData)
+		}
+		if cut.BlockCount > 0 && opened.segmentsDigest != cut.SegmentsDigest {
+			return fmt.Errorf("engine: installed cold snapshot segments digest 0x%016x != %s digest 0x%016x: %w",
+				opened.segmentsDigest, runCutFileName, cut.SegmentsDigest, cold.ErrCorruptData)
 		}
 	}
 	if snapLSN == 0 {

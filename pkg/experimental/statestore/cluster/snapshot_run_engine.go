@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -107,12 +106,8 @@ func (s runEngineSnapshot) stageEmptySnapshotForReset() error {
 	if s.Engine == nil || s.Runtime() == nil {
 		return nil
 	}
-	buf := make([]byte, 4096)
-	copy(buf[0:4], "RCUT")
-	binary.LittleEndian.PutUint16(buf[4:6], 1)
-	binary.LittleEndian.PutUint32(buf[6:10], s.Runtime().ShardID())
+	buf := engine.EncodeEmptyRunSnapshotCut(s.Runtime().ShardID())
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	binary.LittleEndian.PutUint32(buf[30:34], crc32.Checksum(buf[:30], crcTable))
 	if err := s.WriteSnapshotChunk(SnapshotFamilyAux, engine.RunCutFileName, 0, buf); err != nil {
 		if errors.Is(err, engine.ErrColdNotConfigured) {
 			return nil

@@ -1051,7 +1051,7 @@ func TestTieredOSFileStoreRestartSmoke(t *testing.T) {
 	}
 	hasColdBlk := false
 	for _, de := range coldEntries {
-		if strings.HasPrefix(de.Name(), "blk-") {
+		if strings.HasPrefix(de.Name(), "seg-") {
 			hasColdBlk = true
 		}
 	}
@@ -2722,7 +2722,7 @@ func TestTieredHardCrash_DefragDeleteRaceNoResurrection(t *testing.T) {
 	// orphaned copy into Block 2 and calls Relocate(r1).
 	var deleteErr error
 	hookFS.mu.Lock()
-	hookFS.targetName = fmt.Sprintf("blk-%06d.dat", r1BlockID)
+	hookFS.targetName = fmt.Sprintf("seg-%06d.dat", r1BlockID)
 	hookFS.targetOff = int64(r1PageOff) * cold.PageSize
 	hookFS.afterPread = func() {
 		// Run DeleteRecord on a separate goroutine to model a real concurrent

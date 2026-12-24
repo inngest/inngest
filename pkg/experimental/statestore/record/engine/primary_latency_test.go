@@ -847,7 +847,7 @@ func (fs *dynamicSlowColdReadFS) Open(name string) (sys.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(name, "blk-") {
+	if strings.HasPrefix(name, "seg-") {
 		return &dynamicSlowColdReadFile{File: f, fs: fs}, nil
 	}
 	return f, nil

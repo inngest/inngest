@@ -19,28 +19,29 @@ const (
 	maxColdIndexCap = 1 << 28
 )
 
-// coldRunBlockEntry is a 24-byte pointer-free off-heap entry mapping a runID to
-// one non-recycled standard cold blockID.
-type coldRunBlockEntry struct {
+// coldRunSegEntry is a 32-byte pointer-free off-heap entry mapping a runID to
+// one non-recycled coldlog segID.
+type coldRunSegEntry struct {
 	runID    [16]byte
-	blockID  uint32
+	segID    uint64
 	nextSlot uint32 // 0xFFFFFFFF = nil
+	_        uint32
 }
 
-// Compile-time size assertion: exact 24 bytes, pointer-free.
-var _ [24]byte = [unsafe.Sizeof(coldRunBlockEntry{})]byte{}
+// Compile-time size assertion: exact 32 bytes, pointer-free.
+var _ [32]byte = [unsafe.Sizeof(coldRunSegEntry{})]byte{}
 
-// coldTombBlockEntry is a 28-byte pointer-free off-heap entry storing the
-// maximum tombstone generation for (runID, blockID).
-type coldTombBlockEntry struct {
+// coldTombSegEntry is a 32-byte pointer-free off-heap entry storing the
+// maximum tombstone generation for (runID, segID).
+type coldTombSegEntry struct {
 	runID    [16]byte
-	blockID  uint32
+	segID    uint64
 	gen      uint32
 	nextSlot uint32 // 0xFFFFFFFF = nil
 }
 
-// Compile-time size assertion: exact 28 bytes, pointer-free.
-var _ [28]byte = [unsafe.Sizeof(coldTombBlockEntry{})]byte{}
+// Compile-time size assertion: exact 32 bytes, pointer-free.
+var _ [32]byte = [unsafe.Sizeof(coldTombSegEntry{})]byte{}
 
 func coldIndexBucket(runID [16]byte, numBuckets uint32) uint32 {
 	h := xxhash.Sum64(runID[:])
@@ -80,16 +81,16 @@ func coldIndexRegionLayout(capacity int, entrySize int) (capU32, numBuckets uint
 	return uint32(capacity), uint32(numBuckets64), int(entriesBytes64), int(totalBytes64), nil
 }
 
-// coldRunBlockIndex is a growable off-heap mmap hash table storing unique
-// (runID, blockID) pairs for all non-recycled standard cold blocks.
+// coldRunSegIndex is a growable off-heap mmap hash table storing unique
+// (runID, segID) pairs for all non-recycled coldlog segments.
 //
-// Layout inside region: [entries (cap * 24 B) | buckets (numBuckets * 4 B)],
+// Layout inside region: [entries (cap * 32 B) | buckets (numBuckets * 4 B)],
 // rounded up to the OS page size. Zero-value is valid and allocates lazily on
 // the first add (or eagerly via init / reset). Callers must serialize access
 // externally (Store owns s.mu).
-type coldRunBlockIndex struct {
+type coldRunSegIndex struct {
 	region     []byte
-	entries    []coldRunBlockEntry
+	entries    []coldRunSegEntry
 	buckets    []uint32
 	cap        uint32
 	numBuckets uint32
@@ -98,13 +99,13 @@ type coldRunBlockIndex struct {
 	count      uint32
 }
 
-func (idx *coldRunBlockIndex) init(initialCap int) error {
+func (idx *coldRunSegIndex) init(initialCap int) error {
 	if len(idx.region) > 0 {
 		if err := idx.close(); err != nil {
 			return err
 		}
 	}
-	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(initialCap, int(unsafe.Sizeof(coldRunBlockEntry{})))
+	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(initialCap, int(unsafe.Sizeof(coldRunSegEntry{})))
 	if err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func (idx *coldRunBlockIndex) init(initialCap int) error {
 	if err != nil {
 		return err
 	}
-	entries := unsafe.Slice((*coldRunBlockEntry)(unsafe.Pointer(&region[0])), capU32)
+	entries := unsafe.Slice((*coldRunSegEntry)(unsafe.Pointer(&region[0])), capU32)
 	buckets := unsafe.Slice((*uint32)(unsafe.Pointer(&region[entriesBytes])), numBuckets)
 	for i := range buckets {
 		buckets[i] = coldIndexNilSlot
@@ -128,10 +129,7 @@ func (idx *coldRunBlockIndex) init(initialCap int) error {
 	return nil
 }
 
-// grow doubles capacity when freeHead == coldIndexNilSlot && bumpSlot == cap.
-// Because every slot in [0, cap) is live at that point, entries can be copied
-// verbatim and re-linked into freshly sized Lemire buckets.
-func (idx *coldRunBlockIndex) grow() error {
+func (idx *coldRunSegIndex) grow() error {
 	curCap := int(idx.cap)
 	if curCap >= maxColdIndexCap {
 		return fmt.Errorf("cold: index capacity %d reached max %d", curCap, maxColdIndexCap)
@@ -140,7 +138,7 @@ func (idx *coldRunBlockIndex) grow() error {
 	if newCap <= curCap || newCap > maxColdIndexCap {
 		newCap = maxColdIndexCap
 	}
-	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(newCap, int(unsafe.Sizeof(coldRunBlockEntry{})))
+	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(newCap, int(unsafe.Sizeof(coldRunSegEntry{})))
 	if err != nil {
 		return err
 	}
@@ -148,7 +146,7 @@ func (idx *coldRunBlockIndex) grow() error {
 	if err != nil {
 		return err
 	}
-	newEntries := unsafe.Slice((*coldRunBlockEntry)(unsafe.Pointer(&newRegion[0])), capU32)
+	newEntries := unsafe.Slice((*coldRunSegEntry)(unsafe.Pointer(&newRegion[0])), capU32)
 	newBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&newRegion[entriesBytes])), numBuckets)
 	for i := range newBuckets {
 		newBuckets[i] = coldIndexNilSlot
@@ -172,7 +170,7 @@ func (idx *coldRunBlockIndex) grow() error {
 	return nil
 }
 
-func (idx *coldRunBlockIndex) add(runID ulid.ULID, blockID uint32) error {
+func (idx *coldRunSegIndex) add(runID ulid.ULID, segID uint64) error {
 	if idx.cap == 0 {
 		if err := idx.init(coldIndexDefaultInitCap); err != nil {
 			return err
@@ -181,7 +179,7 @@ func (idx *coldRunBlockIndex) add(runID ulid.ULID, blockID uint32) error {
 	b := coldIndexBucket(runID, idx.numBuckets)
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
-		if e.runID == runID && e.blockID == blockID {
+		if e.runID == runID && e.segID == segID {
 			return nil
 		}
 		s = e.nextSlot
@@ -202,9 +200,9 @@ func (idx *coldRunBlockIndex) add(runID ulid.ULID, blockID uint32) error {
 		idx.bumpSlot++
 	}
 
-	idx.entries[slot] = coldRunBlockEntry{
+	idx.entries[slot] = coldRunSegEntry{
 		runID:    runID,
-		blockID:  blockID,
+		segID:    segID,
 		nextSlot: idx.buckets[b],
 	}
 	idx.buckets[b] = slot
@@ -212,7 +210,7 @@ func (idx *coldRunBlockIndex) add(runID ulid.ULID, blockID uint32) error {
 	return nil
 }
 
-func (idx *coldRunBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
+func (idx *coldRunSegIndex) remove(runID ulid.ULID, segID uint64) bool {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return false
 	}
@@ -221,13 +219,13 @@ func (idx *coldRunBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
 		next := e.nextSlot
-		if e.runID == runID && e.blockID == blockID {
+		if e.runID == runID && e.segID == segID {
 			if prev == coldIndexNilSlot {
 				idx.buckets[b] = next
 			} else {
 				idx.entries[prev].nextSlot = next
 			}
-			idx.entries[s] = coldRunBlockEntry{nextSlot: idx.freeHead}
+			idx.entries[s] = coldRunSegEntry{nextSlot: idx.freeHead}
 			idx.freeHead = s
 			idx.count--
 			return true
@@ -238,7 +236,7 @@ func (idx *coldRunBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
 	return false
 }
 
-func (idx *coldRunBlockIndex) has(runID ulid.ULID) bool {
+func (idx *coldRunSegIndex) has(runID ulid.ULID) bool {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return false
 	}
@@ -253,7 +251,7 @@ func (idx *coldRunBlockIndex) has(runID ulid.ULID) bool {
 	return false
 }
 
-func (idx *coldRunBlockIndex) blockIDs(runID ulid.ULID, dst []uint32) []uint32 {
+func (idx *coldRunSegIndex) segIDs(runID ulid.ULID, dst []uint64) []uint64 {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return dst
 	}
@@ -261,22 +259,22 @@ func (idx *coldRunBlockIndex) blockIDs(runID ulid.ULID, dst []uint32) []uint32 {
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
 		if e.runID == runID {
-			dst = append(dst, e.blockID)
+			dst = append(dst, e.segID)
 		}
 		s = e.nextSlot
 	}
 	return dst
 }
 
-func (idx *coldRunBlockIndex) len() int {
+func (idx *coldRunSegIndex) len() int {
 	return int(idx.count)
 }
 
-func (idx *coldRunBlockIndex) allocatedBytes() int64 {
+func (idx *coldRunSegIndex) allocatedBytes() int64 {
 	return int64(len(idx.region))
 }
 
-func (idx *coldRunBlockIndex) reset(initialCap int) error {
+func (idx *coldRunSegIndex) reset(initialCap int) error {
 	if err := idx.close(); err != nil {
 		return err
 	}
@@ -286,7 +284,7 @@ func (idx *coldRunBlockIndex) reset(initialCap int) error {
 	return idx.init(initialCap)
 }
 
-func (idx *coldRunBlockIndex) close() error {
+func (idx *coldRunSegIndex) close() error {
 	var err error
 	if len(idx.region) > 0 {
 		err = munmapAnon(idx.region)
@@ -302,16 +300,11 @@ func (idx *coldRunBlockIndex) close() error {
 	return err
 }
 
-// coldTombBlockIndex is a growable off-heap mmap hash table storing the maximum
-// durable tombstone generation per (runID, blockID) across non-recycled blocks.
-//
-// Layout inside region: [entries (cap * 28 B) | buckets (numBuckets * 4 B)],
-// rounded up to the OS page size. Zero-value is valid and allocates lazily on
-// the first upsert (or eagerly via init / reset). Callers must serialize access
-// externally (Store owns s.mu).
-type coldTombBlockIndex struct {
+// coldTombSegIndex is a growable off-heap mmap hash table storing the maximum
+// durable tombstone generation per (runID, segID) across non-recycled segments.
+type coldTombSegIndex struct {
 	region     []byte
-	entries    []coldTombBlockEntry
+	entries    []coldTombSegEntry
 	buckets    []uint32
 	cap        uint32
 	numBuckets uint32
@@ -320,13 +313,13 @@ type coldTombBlockIndex struct {
 	count      uint32
 }
 
-func (idx *coldTombBlockIndex) init(initialCap int) error {
+func (idx *coldTombSegIndex) init(initialCap int) error {
 	if len(idx.region) > 0 {
 		if err := idx.close(); err != nil {
 			return err
 		}
 	}
-	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(initialCap, int(unsafe.Sizeof(coldTombBlockEntry{})))
+	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(initialCap, int(unsafe.Sizeof(coldTombSegEntry{})))
 	if err != nil {
 		return err
 	}
@@ -334,7 +327,7 @@ func (idx *coldTombBlockIndex) init(initialCap int) error {
 	if err != nil {
 		return err
 	}
-	entries := unsafe.Slice((*coldTombBlockEntry)(unsafe.Pointer(&region[0])), capU32)
+	entries := unsafe.Slice((*coldTombSegEntry)(unsafe.Pointer(&region[0])), capU32)
 	buckets := unsafe.Slice((*uint32)(unsafe.Pointer(&region[entriesBytes])), numBuckets)
 	for i := range buckets {
 		buckets[i] = coldIndexNilSlot
@@ -350,7 +343,7 @@ func (idx *coldTombBlockIndex) init(initialCap int) error {
 	return nil
 }
 
-func (idx *coldTombBlockIndex) grow() error {
+func (idx *coldTombSegIndex) grow() error {
 	curCap := int(idx.cap)
 	if curCap >= maxColdIndexCap {
 		return fmt.Errorf("cold: index capacity %d reached max %d", curCap, maxColdIndexCap)
@@ -359,7 +352,7 @@ func (idx *coldTombBlockIndex) grow() error {
 	if newCap <= curCap || newCap > maxColdIndexCap {
 		newCap = maxColdIndexCap
 	}
-	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(newCap, int(unsafe.Sizeof(coldTombBlockEntry{})))
+	capU32, numBuckets, entriesBytes, totalBytes, err := coldIndexRegionLayout(newCap, int(unsafe.Sizeof(coldTombSegEntry{})))
 	if err != nil {
 		return err
 	}
@@ -367,7 +360,7 @@ func (idx *coldTombBlockIndex) grow() error {
 	if err != nil {
 		return err
 	}
-	newEntries := unsafe.Slice((*coldTombBlockEntry)(unsafe.Pointer(&newRegion[0])), capU32)
+	newEntries := unsafe.Slice((*coldTombSegEntry)(unsafe.Pointer(&newRegion[0])), capU32)
 	newBuckets := unsafe.Slice((*uint32)(unsafe.Pointer(&newRegion[entriesBytes])), numBuckets)
 	for i := range newBuckets {
 		newBuckets[i] = coldIndexNilSlot
@@ -391,7 +384,7 @@ func (idx *coldTombBlockIndex) grow() error {
 	return nil
 }
 
-func (idx *coldTombBlockIndex) upsert(runID ulid.ULID, blockID uint32, gen uint32) error {
+func (idx *coldTombSegIndex) upsert(runID ulid.ULID, segID uint64, gen uint32) error {
 	if idx.cap == 0 {
 		if err := idx.init(coldIndexDefaultInitCap); err != nil {
 			return err
@@ -400,7 +393,7 @@ func (idx *coldTombBlockIndex) upsert(runID ulid.ULID, blockID uint32, gen uint3
 	b := coldIndexBucket(runID, idx.numBuckets)
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
-		if e.runID == runID && e.blockID == blockID {
+		if e.runID == runID && e.segID == segID {
 			if gen > e.gen {
 				e.gen = gen
 			}
@@ -424,9 +417,9 @@ func (idx *coldTombBlockIndex) upsert(runID ulid.ULID, blockID uint32, gen uint3
 		idx.bumpSlot++
 	}
 
-	idx.entries[slot] = coldTombBlockEntry{
+	idx.entries[slot] = coldTombSegEntry{
 		runID:    runID,
-		blockID:  blockID,
+		segID:    segID,
 		gen:      gen,
 		nextSlot: idx.buckets[b],
 	}
@@ -435,7 +428,7 @@ func (idx *coldTombBlockIndex) upsert(runID ulid.ULID, blockID uint32, gen uint3
 	return nil
 }
 
-func (idx *coldTombBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
+func (idx *coldTombSegIndex) remove(runID ulid.ULID, segID uint64) bool {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return false
 	}
@@ -444,13 +437,13 @@ func (idx *coldTombBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
 		next := e.nextSlot
-		if e.runID == runID && e.blockID == blockID {
+		if e.runID == runID && e.segID == segID {
 			if prev == coldIndexNilSlot {
 				idx.buckets[b] = next
 			} else {
 				idx.entries[prev].nextSlot = next
 			}
-			idx.entries[s] = coldTombBlockEntry{nextSlot: idx.freeHead}
+			idx.entries[s] = coldTombSegEntry{nextSlot: idx.freeHead}
 			idx.freeHead = s
 			idx.count--
 			return true
@@ -461,7 +454,7 @@ func (idx *coldTombBlockIndex) remove(runID ulid.ULID, blockID uint32) bool {
 	return false
 }
 
-func (idx *coldTombBlockIndex) maxGenOK(runID ulid.ULID) (uint32, bool) {
+func (idx *coldTombSegIndex) maxGenOK(runID ulid.ULID) (uint32, bool) {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return 0, false
 	}
@@ -481,12 +474,12 @@ func (idx *coldTombBlockIndex) maxGenOK(runID ulid.ULID) (uint32, bool) {
 	return m, found
 }
 
-func (idx *coldTombBlockIndex) maxGen(runID ulid.ULID) uint32 {
+func (idx *coldTombSegIndex) maxGen(runID ulid.ULID) uint32 {
 	m, _ := idx.maxGenOK(runID)
 	return m
 }
 
-func (idx *coldTombBlockIndex) forEach(runID ulid.ULID, fn func(blockID uint32, gen uint32) bool) {
+func (idx *coldTombSegIndex) forEach(runID ulid.ULID, fn func(segID uint64, gen uint32) bool) {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return
 	}
@@ -494,7 +487,7 @@ func (idx *coldTombBlockIndex) forEach(runID ulid.ULID, fn func(blockID uint32, 
 	for s := idx.buckets[b]; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
 		if e.runID == runID {
-			if !fn(e.blockID, e.gen) {
+			if !fn(e.segID, e.gen) {
 				return
 			}
 		}
@@ -502,12 +495,7 @@ func (idx *coldTombBlockIndex) forEach(runID ulid.ULID, fn func(blockID uint32, 
 	}
 }
 
-// forEachUniqueInBucket emits each distinct runID in bucket b exactly once with
-// its maximum tombstone generation across all entries in that bucket chain.
-// Because every entry for the same runID hashes to the same bucket b, deduping
-// against earlier nodes in the same short chain requires O(1) extra memory and
-// zero Go heap allocations.
-func (idx *coldTombBlockIndex) forEachUniqueInBucket(b uint32, fn func(runID ulid.ULID, maxGen uint32) error) error {
+func (idx *coldTombSegIndex) forEachUniqueInBucket(b uint32, fn func(runID ulid.ULID, maxGen uint32) error) error {
 	head := idx.buckets[b]
 	for s := head; s != coldIndexNilSlot; {
 		e := &idx.entries[s]
@@ -538,9 +526,7 @@ func (idx *coldTombBlockIndex) forEachUniqueInBucket(b uint32, fn func(runID uli
 	return nil
 }
 
-// forEachUnique visits every distinct runID present in idx exactly once with
-// its maximum tombstone generation across all blocks, using zero extra memory.
-func (idx *coldTombBlockIndex) forEachUnique(fn func(runID ulid.ULID, maxGen uint32) error) error {
+func (idx *coldTombSegIndex) forEachUnique(fn func(runID ulid.ULID, maxGen uint32) error) error {
 	if idx.count == 0 || idx.numBuckets == 0 {
 		return nil
 	}
@@ -555,15 +541,15 @@ func (idx *coldTombBlockIndex) forEachUnique(fn func(runID ulid.ULID, maxGen uin
 	return nil
 }
 
-func (idx *coldTombBlockIndex) len() int {
+func (idx *coldTombSegIndex) len() int {
 	return int(idx.count)
 }
 
-func (idx *coldTombBlockIndex) allocatedBytes() int64 {
+func (idx *coldTombSegIndex) allocatedBytes() int64 {
 	return int64(len(idx.region))
 }
 
-func (idx *coldTombBlockIndex) reset(initialCap int) error {
+func (idx *coldTombSegIndex) reset(initialCap int) error {
 	if err := idx.close(); err != nil {
 		return err
 	}
@@ -573,7 +559,7 @@ func (idx *coldTombBlockIndex) reset(initialCap int) error {
 	return idx.init(initialCap)
 }
 
-func (idx *coldTombBlockIndex) close() error {
+func (idx *coldTombSegIndex) close() error {
 	var err error
 	if len(idx.region) > 0 {
 		err = munmapAnon(idx.region)
@@ -592,85 +578,80 @@ func (idx *coldTombBlockIndex) close() error {
 // recCand contains a candidate live run record discovered during startup recovery
 // (always RecNormalRun or RecManifest).
 type recCand struct {
-	blockID    uint32
-	blockEpoch uint64
-	pageOff    uint16
-	pageCnt    uint16
-	recordType RecordType
-	hasSeq     bool
-	generation uint32
-	writeSeq   uint64
-	summary    Summary
+	segID        uint64
+	pageOff      uint16
+	pageCnt      uint16
+	recordType   RecordType
+	isOversized  bool
+	alignedBytes uint64
+	generation   uint32
+	summary      Summary
+}
+
+func (c recCand) newerThan(other recCand) bool {
+	if c.generation != other.generation {
+		return c.generation > other.generation
+	}
+	if c.segID != other.segID {
+		return c.segID > other.segID
+	}
+	return c.pageOff > other.pageOff
 }
 
 const (
 	coldRecCandNilSlot    uint32 = 0x3FFFFFFF
 	coldRecCandNextMask   uint32 = 0x3FFFFFFF
-	coldRecCandHasSeqBit  uint32 = 1 << 30
 	coldRecCandDeletedBit uint32 = 1 << 31
 )
 
-// coldRecCandEntry is a 64-byte (1 cache line) pointer-free off-heap entry
-// storing the best recovery candidate for a runID during Store.Recover /
-// Store.RecoverInto.
+// coldRecCandEntry is a 56-byte pointer-free off-heap entry storing the best
+// recovery candidate for a runID during Store.Recover / Store.RecoverInto.
 type coldRecCandEntry struct {
 	runID        [16]byte // [0..16)
-	loc          ColdLoc  // [16..24) embeds blockID, pageOff, pageCnt, isManifest, blockGen
-	blockEpoch   uint64   // [24..32)
-	writeSeq     uint64   // [32..40)
-	summary      Summary  // [40..56) 16 B
-	generation   uint32   // [56..60)
-	nextAndFlags uint32   // [60..64) [deleted:1][hasSeq:1][nextSlot:30] (coldRecCandNilSlot = 0x3FFFFFFF)
+	loc          ColdLoc  // [16..24) embeds segID, pageOff, pageCnt, isManifest, isOversized
+	alignedBytes uint64   // [24..32)
+	summary      Summary  // [32..48) 16 B
+	generation   uint32   // [48..52)
+	nextAndFlags uint32   // [52..56) [deleted:1][reserved:1][nextSlot:30]
 }
 
-// Compile-time size assertion: exact 64 bytes (1 cache line), pointer-free.
-var _ [64]byte = [unsafe.Sizeof(coldRecCandEntry{})]byte{}
+// Compile-time size assertion: exact 56 bytes, pointer-free.
+var _ [56]byte = [unsafe.Sizeof(coldRecCandEntry{})]byte{}
 
 func (e *coldRecCandEntry) setCand(rc recCand, nextSlot uint32) {
 	e.loc = EncodeColdLoc(
-		rc.blockID,
+		rc.segID,
 		rc.pageOff,
 		rc.pageCnt,
 		rc.recordType == RecManifest,
-		epochToBlockGen(rc.blockEpoch),
+		rc.isOversized,
 	)
-	e.blockEpoch = rc.blockEpoch
-	e.writeSeq = rc.writeSeq
+	e.alignedBytes = rc.alignedBytes
 	e.summary = rc.summary
 	e.generation = rc.generation
-	flags := nextSlot & coldRecCandNextMask
-	if rc.hasSeq {
-		flags |= coldRecCandHasSeqBit
-	}
-	e.nextAndFlags = flags
+	e.nextAndFlags = nextSlot & coldRecCandNextMask
 }
 
 func (e *coldRecCandEntry) toRecCand() recCand {
-	blockID, pageOff, pageCnt, isMan, _ := DecodeColdLoc(e.loc)
+	segID, pageOff, pageCnt, isMan, isOver := DecodeColdLoc(e.loc)
 	rt := RecNormalRun
 	if isMan {
 		rt = RecManifest
 	}
 	return recCand{
-		blockID:    blockID,
-		blockEpoch: e.blockEpoch,
-		pageOff:    pageOff,
-		pageCnt:    pageCnt,
-		recordType: rt,
-		hasSeq:     (e.nextAndFlags & coldRecCandHasSeqBit) != 0,
-		generation: e.generation,
-		writeSeq:   e.writeSeq,
-		summary:    e.summary,
+		segID:        segID,
+		pageOff:      pageOff,
+		pageCnt:      pageCnt,
+		recordType:   rt,
+		isOversized:  isOver,
+		alignedBytes: e.alignedBytes,
+		generation:   e.generation,
+		summary:      e.summary,
 	}
 }
 
 // coldRecCandIndex is a temporary growable off-heap mmap hash table storing the
 // winning recovery candidate per runID during Recover / RecoverInto.
-//
-// Layout inside region: [entries (cap * 64 B) | buckets (numBuckets * 4 B)],
-// rounded up to the OS page size. Zero-value is valid and allocates lazily on
-// the first insert (or eagerly via init / reset). Callers MUST defer close()
-// so the temporary mapping is always released before recovery returns.
 type coldRecCandIndex struct {
 	region     []byte
 	entries    []coldRecCandEntry
@@ -710,8 +691,6 @@ func (idx *coldRecCandIndex) init(initialCap int) error {
 	return nil
 }
 
-// grow doubles capacity and compacts live (non-deleted) entries into freshly
-// sized Lemire buckets.
 func (idx *coldRecCandIndex) grow() error {
 	curCap := int(idx.cap)
 	if curCap >= maxColdIndexCap {
@@ -820,7 +799,6 @@ func (idx *coldRecCandIndex) insert(runID ulid.ULID, rc recCand) error {
 	}
 	slot := idx.bumpSlot
 	idx.bumpSlot++
-
 	e := &idx.entries[slot]
 	e.runID = runID
 	e.setCand(rc, idx.buckets[b])
@@ -851,6 +829,10 @@ func (idx *coldRecCandIndex) liveLen() int {
 	return int(idx.liveCount)
 }
 
+func (idx *coldRecCandIndex) allocatedBytes() int64 {
+	return int64(len(idx.region))
+}
+
 func (idx *coldRecCandIndex) hasLive(runID ulid.ULID) bool {
 	_, ok := idx.lookup(runID)
 	return ok
@@ -870,10 +852,6 @@ func (idx *coldRecCandIndex) forEachLive(fn func(slot uint32, runID ulid.ULID, r
 		}
 	}
 	return nil
-}
-
-func (idx *coldRecCandIndex) allocatedBytes() int64 {
-	return int64(len(idx.region))
 }
 
 func (idx *coldRecCandIndex) reset(initialCap int) error {

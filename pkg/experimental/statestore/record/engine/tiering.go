@@ -1078,7 +1078,7 @@ func (e *Engine) flushRunWithOpts(
 		// Atomically pin oldColdLoc's Manifest/NormalRun block AND every
 		// referenced DeltaSegment block BEFORE transitioning to TierFlushing
 		// so concurrent DefragStep can never recycle any block mid-flush.
-		var pinnedIDs []uint32
+		var pinnedIDs []uint64
 		if prevTier == TierColdWithHotDelta && !oldColdLoc.IsZero() {
 			var pinErr error
 			pinnedIDs, pinErr = e.cold.PinRunBlocks(oldColdLoc)
@@ -1407,7 +1407,7 @@ func (e *Engine) flushRunsBatchWithStopAndOverlay(
 		coldVer      uint32
 		flushedLSN   uint64
 		hasDirtyData bool
-		pinnedIDs    []uint32
+		pinnedIDs    []uint64
 	}
 
 	batch := make([]stagedItem, 0, min(len(candidates), coldFlushChunkMaxPages))
@@ -1663,7 +1663,7 @@ func (e *Engine) flushRunsBatchWithStopAndOverlay(
 		// Atomically pin oldColdLoc's NormalRun/Manifest block (and every
 		// referenced DeltaSegment block) under sp.mu BEFORE transitioning to
 		// TierFlushing so concurrent DefragStep can never recycle them mid-batch.
-		var pinnedIDs []uint32
+		var pinnedIDs []uint64
 		if prevTier == TierColdWithHotDelta && !oldColdLoc.IsZero() {
 			var pinErr error
 			pinnedIDs, pinErr = e.cold.PinRunBlocks(oldColdLoc)

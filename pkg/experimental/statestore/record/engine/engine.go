@@ -14,11 +14,11 @@ import (
 	"log/slog"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
@@ -101,6 +101,10 @@ type engineConfig struct {
 	coldFS                  sys.FileStore
 	keepFS                  sys.FileStore
 	coldOpts                []cold.Option
+	coldSharedFDCache       *coldlog.SharedFDCache
+	coldReadPool            *coldlog.ReadBufferPool
+	coldIOPool              *sys.IOPool
+	coldMaxRecordBytes      uint64
 	defragMaxBytesPerSec    int64
 	defragMaxBytesPerSecSet bool
 	walFS                   sys.FileStore
@@ -283,6 +287,26 @@ func WithColdStore(fs sys.FileStore, opts ...cold.Option) Option {
 		c.coldFS = fs
 		c.coldOpts = append(c.coldOpts, opts...)
 	}
+}
+
+// WithColdSharedFDCache attaches a node-shared coldlog SharedFDCache to the cold tier.
+func WithColdSharedFDCache(cache *coldlog.SharedFDCache) Option {
+	return func(c *engineConfig) { c.coldSharedFDCache = cache }
+}
+
+// WithColdReadBufferPool attaches a node-shared coldlog ReadBufferPool to the cold tier.
+func WithColdReadBufferPool(pool *coldlog.ReadBufferPool) Option {
+	return func(c *engineConfig) { c.coldReadPool = pool }
+}
+
+// WithColdIOPool attaches a node-shared sys.IOPool to the cold tier.
+func WithColdIOPool(pool *sys.IOPool) Option {
+	return func(c *engineConfig) { c.coldIOPool = pool }
+}
+
+// WithColdMaxRecordBytes caps the maximum encoded coldlog record size for the cold tier.
+func WithColdMaxRecordBytes(maxBytes uint64) Option {
+	return func(c *engineConfig) { c.coldMaxRecordBytes = maxBytes }
 }
 
 // WithKeepFS configures the buffered FileStore used for kept.json,
@@ -470,10 +494,11 @@ func WithMaxWALPendingBytes(maxBytes int64) Option {
 // Lock ordering (strictly acyclic; enforced under -tags lockrank):
 //
 //	Runtime Band 1 (RuntimeReclaim < RuntimeApply) ->
-//	  lifecycleMu (RunLifecycle [18]) -> indexSprig.mu (RunSprig [19]) ->
-//	  RuntimeStage [20] -> SlabAllocator (RunSlab [28]) ->
-//	  cold (RunColdWrite [29] < RunColdMeta [30] < RunColdIO [31]) ->
-//	  tombMu (RunTombLeaf [32]) -> Runtime Band 3 leaves
+//	  lifecycleMu (RunLifecycle [19]) -> indexSprig.mu (RunSprig [20]) ->
+//	  PartGroupStageOrder [21] -> RuntimeStage [22] -> SlabAllocator (RunSlab [36]) ->
+//	  cold (RunColdWrite [37] < RunColdMeta [38]) -> tombMu (RunTombLeaf [39]) ->
+//	  coldlog (ColdLogWrite [53] < ColdLogMeta [54] < ColdLogIO [55] < ColdLogReadPool [56]) ->
+//	  Runtime Band 3 leaves
 type Engine struct {
 	lifecycleMu lifecycleStripedRWMutex
 	rt          *shard.Runtime
@@ -581,7 +606,7 @@ type Engine struct {
 	walBudgetKickCooldown  time.Duration
 	lastWALBudgetKickNS    atomic.Int64
 	coldActiveMu           sync.Mutex
-	coldActiveBlockID      uint32
+	coldActiveBlockID      uint64
 	coldActiveFirstSeenSec uint32
 
 	// the cold tombstone flusher runs whenever a cold store exists.
@@ -712,7 +737,7 @@ func hasPersistedShardState(shardID uint32, walStore *wal.WAL, coldFS sys.FileSt
 		names, err := coldFS.List()
 		if err == nil {
 			for _, name := range names {
-				if (strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".dat")) ||
+				if cold.IsBlockFileName(name) ||
 					name == "install.inprogress" ||
 					name == runCkptFileName {
 					return true
@@ -792,7 +817,20 @@ func New(opts ...Option) (*Engine, error) {
 		engRef     atomic.Pointer[Engine]
 	)
 	if coldFS != nil {
-		cOpts := make([]cold.Option, 0, 6+len(cfg.coldOpts))
+		cOpts := make([]cold.Option, 0, 11+len(cfg.coldOpts))
+		cOpts = append(cOpts, cold.WithPartitionID(cfg.shardID))
+		if cfg.coldSharedFDCache != nil {
+			cOpts = append(cOpts, cold.WithSharedFDCache(cfg.coldSharedFDCache))
+		}
+		if cfg.coldReadPool != nil {
+			cOpts = append(cOpts, cold.WithReadBufferPool(cfg.coldReadPool))
+		}
+		if cfg.coldIOPool != nil {
+			cOpts = append(cOpts, cold.WithIOPool(cfg.coldIOPool))
+		}
+		if cfg.coldMaxRecordBytes > 0 {
+			cOpts = append(cOpts, cold.WithMaxRecordBytes(cfg.coldMaxRecordBytes))
+		}
 		if cfg.maintInterval > 0 {
 			defragKick = make(chan struct{}, 1)
 			cOpts = append(cOpts, cold.WithDefragKick(defragKick))
@@ -6762,4 +6800,68 @@ func cloneMailboxWait(w record.MailboxWait) record.MailboxWait {
 		out.Meta = append([]byte(nil), w.Meta...)
 	}
 	return out
+}
+
+// --- Live-Move ColdLog Hooks (Seam 6.1c) ---
+
+// BeginColdMovePin pins the requested durable sealed coldlog segments for live
+// partition move streaming.
+func (e *Engine) BeginColdMovePin(segIDs []uint64) (*coldlog.MovePin, error) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return nil, err
+	}
+	if e.cold == nil {
+		return nil, ErrColdNotConfigured
+	}
+	return e.cold.BeginMovePin(segIDs)
+}
+
+// PinAllDurableColdForMove pins all currently sealed durable coldlog segments
+// for live partition move streaming.
+func (e *Engine) PinAllDurableColdForMove() (*coldlog.MovePin, error) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return nil, err
+	}
+	if e.cold == nil {
+		return nil, ErrColdNotConfigured
+	}
+	return e.cold.PinAllDurableForMove()
+}
+
+// ColdSegmentsDigest returns the deterministic 64-bit FNV-1a digest over all
+// currently sealed coldlog segments (0 if cold storage is not configured).
+func (e *Engine) ColdSegmentsDigest() uint64 {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() || e.cold == nil {
+		return 0
+	}
+	return e.cold.SegmentsDigest()
+}
+
+// NewColdImportSegmentWriter opens a streaming coldlog ImportSegmentWriter for
+// segID during live partition move or snapshot installation.
+func (e *Engine) NewColdImportSegmentWriter(segID uint64) (*coldlog.ImportSegmentWriter, error) {
+	e.lifecycleMu.RLock(0)
+	defer e.lifecycleMu.RUnlock(0)
+	if e.closed.Load() {
+		return nil, ErrEngineClosed
+	}
+	if err := e.UnhealthyError(); err != nil {
+		return nil, err
+	}
+	if e.cold == nil {
+		return nil, ErrColdNotConfigured
+	}
+	return e.cold.NewImportSegmentWriter(segID)
 }

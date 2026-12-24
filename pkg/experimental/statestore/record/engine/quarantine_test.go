@@ -59,7 +59,7 @@ func TestQuarantineWALLostDeletesColdAndNeedsCatchup(t *testing.T) {
 	}
 	names, _ := coldFS.List()
 	for _, n := range names {
-		if strings.HasPrefix(n, "blk-") {
+		if strings.HasPrefix(n, "seg-") {
 			t.Fatalf("cold block %s was kept over an empty WAL", n)
 		}
 	}

@@ -5,12 +5,11 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
-	"github.com/oklog/ulid/v2"
 )
 
 // BenchmarkColdManifestDelete10K measures DeleteRun on a RecManifest run when
 // 10,000 large runs are tracked in s.largeRuns, verifying O(1) sub-microsecond
-// manifest deletion via jumboRefCount / deltaRefCount instead of O(N) scanning.
+// manifest deletion.
 func BenchmarkColdManifestDelete10K(b *testing.B) {
 	const bgCount = 10_000
 	clk := sim.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
@@ -23,55 +22,52 @@ func BenchmarkColdManifestDelete10K(b *testing.B) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// Populate 10,000 tracked manifest runs with unique Jumbo + Delta refs.
 	st.mu.Lock()
 	for i := 0; i < bgCount; i++ {
-		bid := uint32(100 + i)
-		jbid := uint32(100_000 + i)
-		dbid := uint32(200_000 + i)
-		loc := EncodeColdLoc(bid, 1, 1, true, 1)
+		sid := uint64(100 + i)
+		osid := uint64(100_000 + i)
+		dsid := uint64(200_000 + i)
+		loc := EncodeColdLoc(sid, 1, 1, true, false)
 		rid := rng.NewULID(uint64(clk.NowMS()) + uint64(i))
-		st.blocks[bid] = &blockSlot{BlockMeta: BlockMeta{BlockID: bid, State: BlockSealed, BlockEpoch: 1, LiveBytes: PageSize}}
-		st.blocks[dbid] = &blockSlot{BlockMeta: BlockMeta{BlockID: dbid, State: BlockSealed, BlockEpoch: 1, LiveBytes: PageSize}}
+		st.segMeta[sid] = &segMetaEntry{segID: sid, streamKind: StreamKindRunData, liveBytes: PageSize}
+		st.segMeta[dsid] = &segMetaEntry{segID: dsid, streamKind: StreamKindRunDelta, liveBytes: PageSize}
 		st.putLargeRunLocked(loc, &largeRunAccounting{
-			RunID:       rid,
-			ManifestLoc: loc,
-			Generation:  2,
-			JumboBlocks: []BlockRef{{BlockID: jbid, BlockEpoch: 1}},
-			DeltaRefs:   []deltaBlockRef{{BlockID: dbid, BlockEpoch: 1, PageOff: 1, PageCnt: 1}},
+			RunID:                rid,
+			ManifestLoc:          loc,
+			ManifestAlignedBytes: PageSize,
+			Generation:           2,
+			OversizedSegs:        []uint64{osid},
+			DeltaRefs:            []deltaSegRef{{SegID: dsid, Offset: PageSize, Length: 512, AlignedBytes: PageSize}},
 		})
 	}
 	st.mu.Unlock()
 
-	targetBID := uint32(1)
-	targetJBID := uint32(2)
-	targetDBID := uint32(3)
-	targetLoc := EncodeColdLoc(targetBID, 1, 1, true, 1)
+	targetSID := uint64(1)
+	targetOSID := uint64(2)
+	targetDSID := uint64(3)
+	targetLoc := EncodeColdLoc(targetSID, 1, 1, true, false)
 	targetID := rng.NewULID(uint64(clk.NowMS()) + 999_999)
 
 	st.mu.Lock()
-	st.blocks[targetBID] = &blockSlot{BlockMeta: BlockMeta{BlockID: targetBID, State: BlockSealed, BlockEpoch: 1, LiveBytes: PageSize}}
-	st.blocks[targetDBID] = &blockSlot{BlockMeta: BlockMeta{BlockID: targetDBID, State: BlockSealed, BlockEpoch: 1, LiveBytes: PageSize}}
+	st.segMeta[targetSID] = &segMetaEntry{segID: targetSID, streamKind: StreamKindRunData, liveBytes: PageSize}
+	st.segMeta[targetDSID] = &segMetaEntry{segID: targetDSID, streamKind: StreamKindRunDelta, liveBytes: PageSize}
 	st.mu.Unlock()
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		// Re-register target in O(1) outside timed work is unnecessary overhead;
-		// re-registering takes ~30ns and keeps DeleteRun exercising full path
-		// including isJumboReferencedElsewhereLocked, isDeltaReferencedElsewhereLocked,
-		// LiveBytes decrement, and deleteLargeRunLocked.
 		st.mu.Lock()
-		st.blocks[targetBID].LiveBytes = PageSize
-		st.blocks[targetDBID].LiveBytes = PageSize
+		st.segMeta[targetSID].liveBytes = PageSize
+		st.segMeta[targetDSID].liveBytes = PageSize
 		st.pendingTombstones = st.pendingTombstones[:0]
-		st.pendingFreeJumbos = st.pendingFreeJumbos[:0]
+		st.pendingFreeOversized = st.pendingFreeOversized[:0]
 		st.putLargeRunLocked(targetLoc, &largeRunAccounting{
-			RunID:       targetID,
-			ManifestLoc: targetLoc,
-			Generation:  2,
-			JumboBlocks: []BlockRef{{BlockID: targetJBID, BlockEpoch: 1}},
-			DeltaRefs:   []deltaBlockRef{{BlockID: targetDBID, BlockEpoch: 1, PageOff: 1, PageCnt: 1}},
+			RunID:                targetID,
+			ManifestLoc:          targetLoc,
+			ManifestAlignedBytes: PageSize,
+			Generation:           2,
+			OversizedSegs:        []uint64{targetOSID},
+			DeltaRefs:            []deltaSegRef{{SegID: targetDSID, Offset: PageSize, Length: 512, AlignedBytes: PageSize}},
 		})
 		st.mu.Unlock()
 
@@ -79,78 +75,4 @@ func BenchmarkColdManifestDelete10K(b *testing.B) {
 			b.Fatalf("DeleteRun: %v", err)
 		}
 	}
-}
-
-// TestColdRefCountMatchesLargeRuns verifies exact refcount invariants under
-// shared jumbo/delta relocPeer scenarios.
-func TestColdRefCountMatchesLargeRuns(t *testing.T) {
-	clk := sim.NewSimClock(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
-	rng := sim.NewRand(8402)
-	fs := sim.NewSimFS(rng)
-	st, err := Open(fs, WithClock(clk), WithSyncIO(false))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-
-	jb := BlockRef{BlockID: 50, BlockEpoch: 1}
-	dr := deltaBlockRef{BlockID: 60, BlockEpoch: 1, PageOff: 2, PageCnt: 1}
-	loc1 := EncodeColdLoc(10, 1, 1, true, 1)
-	loc2 := EncodeColdLoc(11, 1, 1, true, 1)
-	loc3 := EncodeColdLoc(12, 1, 1, true, 1)
-	rid1 := ulid.Make()
-	rid2 := ulid.Make()
-
-	st.mu.Lock()
-	acct1 := &largeRunAccounting{
-		RunID:       rid1,
-		ManifestLoc: loc1,
-		Generation:  1,
-		JumboBlocks: []BlockRef{jb},
-		DeltaRefs:   []deltaBlockRef{dr},
-		relocPeer:   loc2,
-	}
-	acct2 := &largeRunAccounting{
-		RunID:         rid1,
-		ManifestLoc:   loc2,
-		Generation:    1,
-		JumboBlocks:   []BlockRef{jb},
-		DeltaRefs:     []deltaBlockRef{dr},
-		relocPeer:     loc1,
-		isRelocTarget: true,
-	}
-	st.putLargeRunLocked(loc1, acct1)
-	st.putLargeRunLocked(loc2, acct2)
-
-	// Only loc1 and its relocPeer loc2 reference jb/dr -> NOT referenced elsewhere.
-	if st.isJumboReferencedElsewhereLocked(jb, loc1) {
-		t.Fatal("expected jumbo NOT referenced elsewhere when only relocPeer references it")
-	}
-	if st.isDeltaReferencedElsewhereLocked(dr, loc1) {
-		t.Fatal("expected delta NOT referenced elsewhere when only relocPeer references it")
-	}
-
-	// Add an unrelated third manifest referencing jb/dr -> NOW referenced elsewhere.
-	st.putLargeRunLocked(loc3, &largeRunAccounting{
-		RunID:       rid2,
-		ManifestLoc: loc3,
-		Generation:  1,
-		JumboBlocks: []BlockRef{jb},
-		DeltaRefs:   []deltaBlockRef{dr},
-	})
-	if !st.isJumboReferencedElsewhereLocked(jb, loc1) {
-		t.Fatal("expected jumbo referenced elsewhere with loc3 present")
-	}
-	if !st.isDeltaReferencedElsewhereLocked(dr, loc1) {
-		t.Fatal("expected delta referenced elsewhere with loc3 present")
-	}
-
-	// Remove loc1, loc2, loc3 -> refcounts drop cleanly to 0.
-	st.deleteLargeRunLocked(loc1)
-	st.deleteLargeRunLocked(loc2)
-	st.deleteLargeRunLocked(loc3)
-	if len(st.jumboRefCount) != 0 || len(st.deltaRefCount) != 0 {
-		t.Fatalf("refcount leak: jumbo=%v delta=%v", st.jumboRefCount, st.deltaRefCount)
-	}
-	st.mu.Unlock()
 }

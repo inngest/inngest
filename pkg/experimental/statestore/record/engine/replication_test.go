@@ -2479,7 +2479,7 @@ func (s *slowColdReadFS) Open(name string) (sys.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(name, "blk-") {
+	if strings.HasPrefix(name, "seg-") {
 		return &slowColdReadFile{File: f, clk: s.clk, delay: s.delay}, nil
 	}
 	return f, nil
@@ -3399,7 +3399,7 @@ func TestCrashMidSnapshotInstallResetsToLSNZeroAndFlagsNeedsCatchup(t *testing.T
 	if !foll.NeedsCatchup() {
 		t.Fatalf("expected NeedsCatchup() == true immediately after WipeColdAndAuxForInstall")
 	}
-	_ = foll.WriteColdBlockChunk("blk-000001.dat", 0, make([]byte, 4096))
+	_ = foll.WriteColdBlockChunk("seg-000001.dat", 0, make([]byte, 4096))
 	foll.AbandonAfterCrash()
 	walFS.Crash(sim.PowerLossDropAll)
 	coldFS.Crash(sim.PowerLossDropAll)

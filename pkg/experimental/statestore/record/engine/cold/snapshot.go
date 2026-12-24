@@ -3,43 +3,45 @@ package cold
 import (
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"sort"
 	"sync"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 )
 
-// BlockFileInfo describes a live on-disk cold block file pinned for raw block
-// snapshot streaming.
+// BlockFileInfo describes a live sealed coldlog segment pinned for snapshot transfer.
 type BlockFileInfo struct {
-	BlockID      uint32
-	Filename     string
-	Size         int64
-	IsJumbo      bool
-	BlockEpoch   uint32
-	BlockEpoch64 uint64
-	Immutable    bool
+	BlockID        uint64
+	Filename       string
+	Size           int64
+	IsJumbo        bool
+	BlockEpoch     uint32
+	BlockEpoch64   uint64
+	Immutable      bool
+	FullFileCRC32C uint32
+	StreamKind     coldlog.StreamKind
 }
 
-// RawBlockData contains a complete raw cold block file image for bulk snapshot
-// installation.
+// RawBlockData contains a complete raw cold segment image for bulk snapshot installation.
 type RawBlockData struct {
 	Filename string
 	Data     []byte
 }
 
-// SnapshotBlocks seals the active write block (when non-empty), pins every live
-// standard and Jumbo block so defragmentation and recycling cannot modify or
-// truncate them during transfer, and returns their file descriptors along with
-// an idempotent unpin function.
+// SnapshotBlocks seals all active segments, pins every live segment in coldlog,
+// and returns their file descriptors with an idempotent unpin function.
 func (s *Store) SnapshotBlocks() ([]BlockFileInfo, func(), error) {
 	return s.SnapshotBlocksUpTo(0)
 }
 
-// SnapshotBlocksUpTo flushes eligible pending tombstones (limited to
-// WALlsn <= maxWALlsn when maxWALlsn > 0, or unfenced when maxWALlsn == 0),
-// seals the active write block with writeMu locked, pins every live standard
-// and Jumbo block before releasing writeMu, and returns their descriptors along
-// with an idempotent unpin function.
+// SnapshotBlocksUpTo flushes eligible pending tombstones up to maxWALlsn,
+// seals all non-empty active segments under writeMu, pins all live sealed
+// segments in coldlog before releasing writeMu, and returns their descriptors
+// along with an idempotent unpin function.
 func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), error) {
 	if err := s.beginOp(); err != nil {
 		return nil, nil, err
@@ -64,125 +66,225 @@ func (s *Store) SnapshotBlocksUpTo(maxWALlsn uint64) ([]BlockFileInfo, func(), e
 		return nil, nil, err
 	}
 
-	type snapEntry struct {
-		blockID      uint32
-		isJumbo      bool
-		blockEpoch   uint32
-		blockEpoch64 uint64
-		immutable    bool
+	snapPin, err := s.clog.BeginPinSnapshot()
+	if err != nil {
+		return nil, nil, s.mapColdLogWriteErr(err)
 	}
 
-	s.mu.Lock()
-	if err := s.checkWritableLocked(); err != nil {
-		s.mu.Unlock()
-		return nil, nil, err
-	}
-	var entries []snapEntry
-	var pinnedIDs []uint32
-	for id, meta := range s.blocks {
-		if meta.State == BlockFree || meta.recycling {
+	ids := snapPin.SegmentIDs()
+	infos := make([]BlockFileInfo, 0, len(ids))
+	for _, id := range ids {
+		info, ok := s.clog.SegmentInfo(id)
+		if !ok || !info.Sealed {
 			continue
 		}
-		if meta.State == BlockActive && meta.LiveBytes == 0 && len(s.activeEntries) == 0 {
-			continue
-		}
-		meta.PinnedCount++
-		pinnedIDs = append(pinnedIDs, id)
-		entries = append(entries, snapEntry{
-			blockID:      id,
-			isJumbo:      meta.State == BlockJumbo,
-			blockEpoch:   uint32(meta.BlockEpoch),
-			blockEpoch64: meta.BlockEpoch,
-			immutable:    meta.State == BlockSealed || meta.State == BlockJumbo,
-		})
-	}
-	s.mu.Unlock()
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].blockID < entries[j].blockID
-	})
-
-	infos := make([]BlockFileInfo, 0, len(entries))
-	for _, ent := range entries {
-		h, err := s.acquireHandle(ent.blockID)
-		if err != nil {
-			s.UnpinBlocks(pinnedIDs)
-			return nil, nil, fmt.Errorf("cold: open block %d for snapshot: %w", ent.blockID, err)
-		}
-		sz, err := h.file.Size()
-		s.releaseHandle(h)
-		if err != nil {
-			s.UnpinBlocks(pinnedIDs)
-			return nil, nil, fmt.Errorf("cold: stat block %d for snapshot: %w", ent.blockID, err)
-		}
+		isOver := info.Flags&coldlog.SegFlagOversizedSingle != 0 || info.StreamKind == StreamKindRunOversized
 		infos = append(infos, BlockFileInfo{
-			BlockID:      ent.blockID,
-			Filename:     blockFileName(ent.blockID),
-			Size:         sz,
-			IsJumbo:      ent.isJumbo,
-			BlockEpoch:   ent.blockEpoch,
-			BlockEpoch64: ent.blockEpoch64,
-			Immutable:    ent.immutable,
+			BlockID:        id,
+			Filename:       segmentFileName(id),
+			Size:           int64(info.FileSize),
+			IsJumbo:        isOver,
+			BlockEpoch:     uint32(id),
+			BlockEpoch64:   id,
+			Immutable:      true,
+			FullFileCRC32C: info.FullFileCRC32C,
+			StreamKind:     info.StreamKind,
 		})
 	}
+	sort.Slice(infos, func(i, j int) bool {
+		return infos[i].BlockID < infos[j].BlockID
+	})
 
 	var unpinOnce sync.Once
 	unpin := func() {
 		unpinOnce.Do(func() {
-			s.UnpinBlocks(pinnedIDs)
+			snapPin.Release()
 		})
 	}
 	return infos, unpin, nil
 }
 
-// CachedBlockCRC returns the cached Castagnoli CRC32C checksum for an immutable
-// sealed or Jumbo cold block matching (blockID, blockEpoch, size).
-func (s *Store) CachedBlockCRC(blockID uint32, blockEpoch uint64, size int64) (uint32, bool) {
+// SegmentWireCRC32C computes the full-file Castagnoli wire CRC32C of sealed
+// segment segID via strictly 1 x 4 KiB Pread of its footer page:
+//
+//	crc32.Update(info.FullFileCRC32C, crc32cTable, footerPage)
+//
+// Results are cached per immutable sealed segment for zero-I/O repeat snapshots.
+func (s *Store) SegmentWireCRC32C(segID uint64) (uint32, error) {
+	if err := s.beginOp(); err != nil {
+		return 0, err
+	}
+	defer s.endOp()
+
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed || s.wiped.Load() || s.halted.Load() {
-		return 0, false
+	if m, ok := s.segMeta[segID]; ok && m.hasWireCRC {
+		c := m.wireCRC32C
+		s.mu.RUnlock()
+		return c, nil
 	}
-	slot, ok := s.blocks[blockID]
-	if !ok || slot.recycling || (slot.State != BlockSealed && slot.State != BlockJumbo) {
-		return 0, false
+	s.mu.RUnlock()
+
+	info, ok := s.clog.SegmentInfo(segID)
+	if !ok {
+		return 0, ErrInvalidColdLoc
 	}
-	if !slot.hasCachedCRC || slot.BlockEpoch != blockEpoch || slot.cachedCRCEpoch != blockEpoch || slot.cachedCRCSize != size {
-		return 0, false
+	if !info.Sealed || info.FileSize < coldlog.HeaderSize+coldlog.FooterSize {
+		return 0, ErrCorruptData
 	}
-	return slot.cachedCRC32C, true
+	footerOff := int64(info.FileSize) - coldlog.FooterSize
+	footerPage, _, err := s.clog.ReadSegmentChunk(segID, footerOff, coldlog.FooterSize)
+	if err != nil {
+		return 0, s.mapColdLogReadErr(err)
+	}
+	if len(footerPage) != coldlog.FooterSize {
+		s.latchHaltBoth(ErrCorruptData)
+		return 0, ErrCorruptData
+	}
+	wireCRC := crc32.Update(info.FullFileCRC32C, crc32cTable, footerPage)
+
+	s.mu.Lock()
+	if !s.closed {
+		m := s.ensureSegMetaLocked(segID, info.StreamKind, info.Flags&coldlog.SegFlagOversizedSingle != 0)
+		m.wireCRC32C = wireCRC
+		m.hasWireCRC = true
+	}
+	s.mu.Unlock()
+	return wireCRC, nil
 }
 
-// SetCachedBlockCRC stores a computed Castagnoli CRC32C checksum for an
-// immutable sealed or Jumbo cold block matching (blockID, blockEpoch).
-func (s *Store) SetCachedBlockCRC(blockID uint32, blockEpoch uint64, size int64, crc uint32) {
-	if size < 0 {
+// CachedBlockCRC returns the cached Castagnoli wire CRC32C for sealed segment segID.
+func (s *Store) CachedBlockCRC(segID uint64, blockEpoch uint64, size int64) (uint32, bool) {
+	if size < 0 || blockEpoch != segID || s.Halted() || s.wiped.Load() {
+		return 0, false
+	}
+	info, ok := s.clog.SegmentInfo(segID)
+	if !ok || !info.Sealed || int64(info.FileSize) != size {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return 0, false
+	}
+	m, ok := s.segMeta[segID]
+	if !ok || !m.hasWireCRC {
+		return 0, false
+	}
+	return m.wireCRC32C, true
+}
+
+// SetCachedBlockCRC stores a computed Castagnoli wire CRC32C for sealed segment segID.
+func (s *Store) SetCachedBlockCRC(segID uint64, blockEpoch uint64, size int64, crc uint32) {
+	if size < 0 || blockEpoch != segID || s.Halted() || s.wiped.Load() {
+		return
+	}
+	info, ok := s.clog.SegmentInfo(segID)
+	if !ok || !info.Sealed || int64(info.FileSize) != size {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.wiped.Load() || s.halted.Load() {
+	if s.closed {
 		return
 	}
-	slot, ok := s.blocks[blockID]
-	if !ok || slot.recycling || (slot.State != BlockSealed && slot.State != BlockJumbo) {
-		return
-	}
-	if slot.BlockEpoch != blockEpoch {
-		return
-	}
-	slot.cachedCRC32C = crc
-	slot.cachedCRCSize = size
-	slot.cachedCRCEpoch = blockEpoch
-	slot.hasCachedCRC = true
+	m := s.ensureSegMetaLocked(segID, info.StreamKind, info.Flags&coldlog.SegFlagOversizedSingle != 0)
+	m.wireCRC32C = crc
+	m.hasWireCRC = true
 }
 
-// ReadBlockChunk reads up to len(buf) bytes from cold block file filename at
-// byte offset off through the store's sys.FileStore and I/O pool.
+// SegmentsDigest returns the deterministic 64-bit FNV-1a digest over all
+// currently sealed segments in coldlog.
+func (s *Store) SegmentsDigest() uint64 {
+	if s.clog == nil {
+		return 0
+	}
+	return coldlog.SegmentsDigest(s.clog.ListSegments())
+}
+
+// SegmentsDigestFromBlocks computes the deterministic 64-bit FNV-1a digest
+// over the exact pinned sealed blocks of a snapshot cut.
+func SegmentsDigestFromBlocks(blocks []BlockFileInfo) uint64 {
+	if len(blocks) == 0 {
+		return 0
+	}
+	segs := make([]coldlog.SegmentInfo, 0, len(blocks))
+	for _, b := range blocks {
+		segs = append(segs, coldlog.SegmentInfo{
+			SegmentID:      b.BlockID,
+			FileSize:       uint64(b.Size),
+			FullFileCRC32C: b.FullFileCRC32C,
+			Sealed:         true,
+		})
+	}
+	return coldlog.SegmentsDigest(segs)
+}
+
+// --- Live-Move Hooks for Seam 6.1c ---
+
+// BeginMovePin pins the requested durable sealed segments for live transfer.
+func (s *Store) BeginMovePin(segIDs []uint64) (*coldlog.MovePin, error) {
+	if err := s.beginOp(); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
+	if err := s.checkWritable(); err != nil {
+		return nil, err
+	}
+	mp, err := s.clog.BeginMovePin(segIDs)
+	if err != nil {
+		return nil, s.mapColdLogReadErr(err)
+	}
+	return mp, nil
+}
+
+// PinAllDurableForMove pins all currently sealed durable segments for live move transfer.
+func (s *Store) PinAllDurableForMove() (*coldlog.MovePin, error) {
+	if err := s.beginOp(); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
+	if err := s.checkWritable(); err != nil {
+		return nil, err
+	}
+	mp, err := s.clog.PinAllDurableForMove()
+	if err != nil {
+		return nil, s.mapColdLogReadErr(err)
+	}
+	return mp, nil
+}
+
+// NewImportSegmentWriter starts a streaming segment import writer for segID.
+func (s *Store) NewImportSegmentWriter(segID uint64) (*coldlog.ImportSegmentWriter, error) {
+	if err := s.beginOp(); err != nil {
+		return nil, err
+	}
+	defer s.endOp()
+	w, err := s.clog.NewImportSegmentWriter(segID)
+	if err != nil {
+		return nil, s.mapColdLogWriteErr(err)
+	}
+	return w, nil
+}
+
+// ReadSegmentChunk reads raw bytes from sealed segment segID via coldlog.
+func (s *Store) ReadSegmentChunk(segID uint64, offset int64, maxBytes int) ([]byte, bool, error) {
+	if err := s.beginOp(); err != nil {
+		return nil, false, err
+	}
+	defer s.endOp()
+	data, eof, err := s.clog.ReadSegmentChunk(segID, offset, maxBytes)
+	if err != nil {
+		return nil, false, s.mapColdLogReadErr(err)
+	}
+	return data, eof, nil
+}
+
+// ReadBlockChunk reads up to len(buf) bytes from sealed segment file filename
+// at byte offset off via coldlog.
 func (s *Store) ReadBlockChunk(filename string, off int64, buf []byte) (int, error) {
-	blockID, ok := parseBlockFileName(filename)
+	segID, ok := parseSegmentFileName(filename)
 	if !ok {
-		return 0, fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
+		return 0, fmt.Errorf("%w: invalid segment filename %q", ErrInvalidColdLoc, filename)
 	}
 	if off < 0 {
 		return 0, fmt.Errorf("%w: negative offset %d", ErrInvalidColdLoc, off)
@@ -192,32 +294,32 @@ func (s *Store) ReadBlockChunk(filename string, off int64, buf []byte) (int, err
 	}
 	defer s.endOp()
 
-	h, err := s.acquireHandle(blockID)
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	data, eof, err := s.clog.ReadSegmentChunk(segID, off, len(buf))
 	if err != nil {
-		return 0, err
+		return 0, s.mapColdLogReadErr(err)
 	}
-	defer s.releaseHandle(h)
-
-	n, err := s.io.Pread(h.file, buf, off)
-	if n > 0 {
-		adviseDontNeed(h.file, off, int64(n))
+	n := copy(buf, data)
+	if eof && n == 0 {
+		return 0, io.EOF
 	}
-	return n, err
+	if eof {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
-// Wipe closes cached block file handles, deletes every blk-*.dat file in the
-// cold FileStore, syncs the directory, and resets all in-memory block tracking
-// structures so incoming snapshot blocks can be installed cleanly. Non-block
-// files in the same directory (such as lock files or aux spill segments) are
-// preserved.
+// --- Wipe & Streaming Snapshot Install ---
+
+// Wipe wipes all local cold segment files and resets in-memory tracking.
 func (s *Store) Wipe() error {
 	return s.wipeInternal(false)
 }
 
-// WipeForInstall wipes local cold block files to prepare for snapshot
-// installation even when the store previously latched ErrColdHalted. The halt
-// latch remains intact until ClearHaltOnInstallComplete is called on install
-// completion.
+// WipeForInstall wipes local cold segment files to prepare for snapshot
+// installation even when the store previously latched ErrColdHalted.
 func (s *Store) WipeForInstall() error {
 	return s.wipeInternal(true)
 }
@@ -227,6 +329,8 @@ func (s *Store) wipeInternal(allowHalted bool) error {
 		return err
 	}
 	defer s.endOp()
+
+	s.abortAllImportWriters()
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -243,76 +347,70 @@ func (s *Store) wipeInternal(allowHalted bool) error {
 	}
 
 	s.wiped.Store(true)
-	// Clear all cached CRCs before removing any block files so a partial wipe
-	// error cannot leave stale cached CRCs for deleted blocks.
-	s.mu.Lock()
-	for _, slot := range s.blocks {
-		slot.clearCachedCRC()
-	}
-	s.mu.Unlock()
-	_ = s.closeAllHandles(false)
 
-	names, err := s.fs.List()
-	if err != nil {
-		return fmt.Errorf("cold: list dir for wipe: %w", err)
+	// Release any retained read pins before BeginInstall / reopen so coldlog
+	// does not wait on stale pins.
+	s.mu.Lock()
+	pins := s.drainAllReadPinsLocked()
+	s.mu.Unlock()
+	for _, rp := range pins {
+		rp.Release()
 	}
-	for _, name := range names {
-		if _, ok := parseBlockFileName(name); !ok {
-			continue
+
+	// If coldlog previously latched ErrColdHalted (e.g., from a local corrupt
+	// read), close and reopen it in install mode so BeginInstall can wipe the
+	// damaged local segments cleanly while cold.Store keeps its halt latch
+	// until ClearHaltOnInstallComplete.
+	if allowHalted && s.clog != nil && s.clog.HaltedErr() != nil {
+		_ = s.clog.Close()
+		if err := installmarker.Write(s.markerFS); err != nil {
+			return s.latchHalt(err)
 		}
-		if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return s.latchHalt(rmErr)
+		fresh, err := coldlog.OpenForInstall(s.clogCfg)
+		if err != nil {
+			return s.latchHalt(err)
 		}
+		s.clog = fresh
 	}
-	if err := s.io.SyncDir(s.fs); err != nil {
-		return s.latchHalt(err)
+
+	if err := s.clog.BeginInstall(); err != nil {
+		return s.mapColdLogWriteErr(err)
 	}
 
 	s.mu.Lock()
 	var resetErr error
-	s.blocks = make(map[uint32]*blockSlot)
+	s.segMeta = make(map[uint64]*segMetaEntry)
 	s.resetLargeRunsLocked()
-	s.freeBlocks = nil
-	s.recycledMaxEpoch = make(map[uint32]uint64)
-	if err := s.runBlockIdx.reset(0); err != nil && resetErr == nil {
+	if err := s.runSegIdx.reset(0); err != nil && resetErr == nil {
 		resetErr = err
 	}
-	if err := s.tombBlockIdx.reset(0); err != nil && resetErr == nil {
+	if err := s.tombSegIdx.reset(0); err != nil && resetErr == nil {
 		resetErr = err
 	}
-	s.nextBlockID = 1
-	s.activeBlockID = 0
-	s.activeCursor = 0
-	s.activeEntries = nil
-	s.activeMaxWriteSeq = 0
 	s.pendingTombstones = nil
-	s.pendingFreeJumbos = nil
-	s.tombInFlight = 0
+	s.pendingFreeOversized = nil
 	s.recycleQueue = nil
+	s.pendingPruneSegs = make(map[uint64]*pendingPruneEntry)
+	s.activeDataSegID = 0
 	s.mu.Unlock()
 	return resetErr
 }
 
-// WriteBlockFile writes a raw data chunk into cold block file filename at byte
-// offset off through the store's sys.FileStore. Safe to call concurrently
-// across disjoint block files (or disjoint offsets within a block) during
-// snapshot installation. Call FinalizeBlockFile after all chunks for filename
-// have been written, followed by a single SyncColdDir once all blocks are
-// finalized.
+// WriteBlockFile writes a raw segment chunk during snapshot installation.
 func (s *Store) WriteBlockFile(filename string, off int64, data []byte) error {
 	return s.writeBlockFileInternal(filename, off, data, false)
 }
 
-// WriteBlockFileForInstall writes a raw snapshot block chunk during snapshot
-// installation even if the prior cold store latched ErrColdHalted.
+// WriteBlockFileForInstall writes a raw segment chunk during snapshot
+// installation even when the store previously latched ErrColdHalted.
 func (s *Store) WriteBlockFileForInstall(filename string, off int64, data []byte) error {
 	return s.writeBlockFileInternal(filename, off, data, true)
 }
 
 func (s *Store) writeBlockFileInternal(filename string, off int64, data []byte, allowHalted bool) error {
-	blockID, ok := parseBlockFileName(filename)
+	segID, ok := parseSegmentFileName(filename)
 	if !ok {
-		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
+		return fmt.Errorf("%w: invalid segment filename %q", ErrInvalidColdLoc, filename)
 	}
 	if off < 0 {
 		return fmt.Errorf("%w: negative offset %d", ErrInvalidColdLoc, off)
@@ -332,41 +430,66 @@ func (s *Store) writeBlockFileInternal(filename string, off int64, data []byte, 
 	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if slot, exists := s.blocks[blockID]; exists {
-		slot.clearCachedCRC()
+
+	s.importMu.Lock()
+	st := s.importWriters[segID]
+	if st == nil {
+		st = &importSegmentState{}
+		s.importWriters[segID] = st
 	}
-	s.mu.Unlock()
-	h, err := s.acquireHandle(blockID)
-	if err != nil {
-		return err
+	s.importMu.Unlock()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.writer == nil {
+		w, err := s.clog.NewImportSegmentWriter(segID)
+		if err != nil {
+			return s.mapColdLogWriteErr(err)
+		}
+		st.writer = w
+		st.crc = 0
 	}
-	defer s.releaseHandle(h)
 
 	if len(data) == 0 {
 		return nil
 	}
-	return s.pwriteFull(h.file, data, off)
+	curOff := st.writer.Offset()
+	if err := st.writer.WriteChunk(off, data); err != nil {
+		return s.mapColdLogWriteErr(err)
+	}
+	// Update incremental wire CRC32C only for newly accepted suffix bytes.
+	newOff := st.writer.Offset()
+	if newOff > curOff {
+		startIdx := curOff - off
+		endIdx := newOff - off
+		st.crc = crc32.Update(st.crc, crc32cTable, data[startIdx:endIdx])
+	}
+	return nil
 }
 
-// FinalizeBlockFile durably Fdatasyncs block file filename and advises the OS
-// page cache to drop its pages after chunked installation completes. Call
-// SyncColdDir once after finalizing all snapshot blocks (Reload and
-// ResetAndRecover also sync the directory once before returning).
+// FinalizeBlockFile finalizes a streamed segment without an external wire CRC check.
 func (s *Store) FinalizeBlockFile(filename string) error {
-	return s.finalizeBlockFileInternal(filename, false)
+	return s.finalizeBlockFileInternal(filename, 0, false, false)
 }
 
-// FinalizeBlockFileForInstall durably syncs a transferred snapshot block file
-// during snapshot installation even if the prior cold store latched ErrColdHalted.
+// FinalizeBlockFileForInstall finalizes a streamed segment during install without
+// an external wire CRC check (still validating coldlog header+footer+FullFileCRC32C).
 func (s *Store) FinalizeBlockFileForInstall(filename string) error {
-	return s.finalizeBlockFileInternal(filename, true)
+	return s.finalizeBlockFileInternal(filename, 0, false, true)
 }
 
-func (s *Store) finalizeBlockFileInternal(filename string, allowHalted bool) error {
-	blockID, ok := parseBlockFileName(filename)
+// FinalizeBlockFileWithChecksumForInstall validates both expectedCRC32C (wire CRC)
+// and coldlog's ImportSegmentWriter.Finalize() (header+footer+FullFileCRC32C+MetaIndexCRC32C)
+// before atomically installing the segment.
+func (s *Store) FinalizeBlockFileWithChecksumForInstall(filename string, expectedCRC32C uint32) error {
+	return s.finalizeBlockFileInternal(filename, expectedCRC32C, true, true)
+}
+
+func (s *Store) finalizeBlockFileInternal(filename string, expectedCRC32C uint32, checkWireCRC bool, allowHalted bool) error {
+	segID, ok := parseSegmentFileName(filename)
 	if !ok {
-		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
+		return fmt.Errorf("%w: invalid segment filename %q", ErrInvalidColdLoc, filename)
 	}
 	if err := s.beginOp(); err != nil {
 		return err
@@ -383,51 +506,81 @@ func (s *Store) finalizeBlockFileInternal(filename string, allowHalted bool) err
 	} else if err := s.checkWritable(); err != nil {
 		return err
 	}
+
+	s.importMu.Lock()
+	st := s.importWriters[segID]
+	delete(s.importWriters, segID)
+	s.importMu.Unlock()
+
+	if st == nil {
+		return fmt.Errorf("%w: segment %q has no active import writer", ErrCorruptData, filename)
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.writer == nil {
+		return fmt.Errorf("%w: segment %q import writer already closed", ErrCorruptData, filename)
+	}
+	w := st.writer
+	gotWireCRC := st.crc
+	st.writer = nil
+
+	if checkWireCRC && gotWireCRC != expectedCRC32C {
+		_ = w.Abort()
+		return fmt.Errorf("%w: cold segment %q checksum 0x%08x != expected 0x%08x", ErrCorruptData, filename, gotWireCRC, expectedCRC32C)
+	}
+
+	info, err := w.Finalize()
+	if err != nil {
+		if errors.Is(err, coldlog.ErrCorruptSegment) || errors.Is(err, coldlog.ErrCorruptRecord) {
+			return fmt.Errorf("%w: %w", ErrCorruptData, err)
+		}
+		return s.mapColdLogWriteErr(err)
+	}
+
 	s.mu.Lock()
-	if slot, exists := s.blocks[blockID]; exists {
-		slot.clearCachedCRC()
+	if !s.closed {
+		m := s.ensureSegMetaLocked(info.SegmentID, info.StreamKind, info.Flags&coldlog.SegFlagOversizedSingle != 0)
+		m.wireCRC32C = gotWireCRC
+		m.hasWireCRC = true
 	}
 	s.mu.Unlock()
-	h, err := s.acquireHandle(blockID)
-	if err != nil {
-		return err
-	}
-	if err := s.io.Fdatasync(h.file); err != nil {
-		s.releaseHandle(h)
-		return s.latchHalt(err)
-	}
-	adviseDontNeed(h.file, 0, 0)
-	s.releaseHandle(h)
 	return nil
 }
 
-// RemoveBlockFile evicts any cached handle for filename and deletes the block
-// file from the cold store (used to discard a corrupt staged snapshot block
-// before exposing it).
+// RemoveBlockFile aborts any active import writer for filename and deletes
+// the file from the cold store directory.
 func (s *Store) RemoveBlockFile(filename string) error {
-	blockID, ok := parseBlockFileName(filename)
+	segID, ok := parseSegmentFileName(filename)
 	if !ok {
-		return fmt.Errorf("%w: invalid block filename %q", ErrInvalidColdLoc, filename)
+		return fmt.Errorf("%w: invalid segment filename %q", ErrInvalidColdLoc, filename)
 	}
 	if err := s.beginOp(); err != nil {
 		return err
 	}
 	defer s.endOp()
 
-	s.mu.Lock()
-	if slot, exists := s.blocks[blockID]; exists {
-		slot.clearCachedCRC()
+	s.importMu.Lock()
+	st := s.importWriters[segID]
+	delete(s.importWriters, segID)
+	s.importMu.Unlock()
+	if st != nil {
+		st.mu.Lock()
+		if st.writer != nil {
+			_ = st.writer.Abort()
+			st.writer = nil
+		}
+		st.mu.Unlock()
 	}
-	s.mu.Unlock()
-	s.evictHandle(blockID)
+
 	if err := s.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return s.io.SyncDir(s.fs)
 }
 
-// SyncColdDir durably syncs the cold block directory once so newly created or
-// finalized snapshot block files survive power loss.
+// SyncColdDir durably syncs the cold directory.
 func (s *Store) SyncColdDir() error {
 	if err := s.beginOp(); err != nil {
 		return err
@@ -443,10 +596,8 @@ func (s *Store) SyncColdDir() error {
 	return nil
 }
 
-// InstallSnapshotBlocks wipes existing cold block files and durably installs
-// every block image in blocks through the store's sys.FileStore, syncing the
-// cold directory once at the end. Call Reload or ResetAndRecover afterwards to
-// rebuild in-memory block metadata.
+// InstallSnapshotBlocks wipes existing segment files and durably installs
+// every segment image in blocks through ImportSegmentWriter + CommitInstall.
 func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 	if err := s.Wipe(); err != nil {
 		return err
@@ -459,20 +610,27 @@ func (s *Store) InstallSnapshotBlocks(blocks []RawBlockData) error {
 			return err
 		}
 	}
-	if len(blocks) > 0 {
-		if err := s.SyncColdDir(); err != nil {
-			return err
-		}
+	if err := s.clog.CommitInstall(); err != nil {
+		return err
 	}
+	s.wiped.Store(false)
 	return nil
 }
 
-// Reload re-runs cold recovery over the block files currently on disk,
-// rebuilding the block table, free list, and active block state, and returns
-// all live recovered runs sorted by RunID.
+// Reload re-runs cold recovery over the segments currently on disk and returns
+// all live recovered runs sorted by RunID. If an install is in progress (from
+// Wipe + WriteBlockFile + FinalizeBlockFile), Reload commits the install first.
 func (s *Store) Reload() ([]RecoveredRun, error) {
+	if s.wiped.Load() {
+		if err := s.clog.CommitInstall(); err != nil {
+			return nil, s.mapColdLogWriteErr(err)
+		}
+		s.wiped.Store(false)
+	}
 	var runs []RecoveredRun
-	_, _, _, err := s.recoverInternal(
+	_, _, _, err := s.recoverInternalWithOpts(
+		false,
+		false,
 		false,
 		func(liveCount int) {
 			runs = make([]RecoveredRun, 0, liveCount)
@@ -492,8 +650,7 @@ func (s *Store) Reload() ([]RecoveredRun, error) {
 	return runs, nil
 }
 
-// ResetAndRecover is an alias for Reload that rebuilds all cold store metadata
-// from the installed block files and returns the recovered live runs.
+// ResetAndRecover is an alias for Reload.
 func (s *Store) ResetAndRecover() ([]RecoveredRun, error) {
 	return s.Reload()
 }

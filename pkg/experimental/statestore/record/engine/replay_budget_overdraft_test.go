@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -837,7 +838,7 @@ func TestResetFromColdSnapshotUnderTightBudget(t *testing.T) {
 	}
 	copiedBlocks := 0
 	for _, name := range names {
-		if !strings.HasPrefix(name, "blk-") || !strings.HasSuffix(name, ".dat") {
+		if !cold.IsBlockFileName(name) {
 			continue
 		}
 		srcFile, err := sharedColdFS.Open(name)

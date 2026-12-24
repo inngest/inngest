@@ -3,6 +3,8 @@ package cold
 import (
 	"slices"
 	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 )
 
 const (
@@ -10,28 +12,25 @@ const (
 	defragOldInterval = 8
 )
 
-// DefragBatch keeps a bounded set of sealed blocks for one maintenance worker.
-// the store checks each block again before use because a reader can pin it
-// or another worker can recycle it between calls.
+// DefragBatch keeps a bounded set of sealed segments for one maintenance worker.
+// The store re-checks each segment before use because a reader/snapshot can pin
+// it or another worker can recycle it between calls.
 type DefragBatch struct {
 	refs                   [defragBatchSize]BlockRef
 	next, count, remaining int
-	afterAbort             uint32
+	afterAbort             uint64
 	retired                bool
 	copiedBytes            int64
 	abortDelay             time.Duration
 }
 
 // Remaining estimates how many candidates the worker has yet to try.
-// it includes blocks beyond this batch so the worker can schedule another pass.
 func (b *DefragBatch) Remaining() int { return b.remaining }
 
 // CopiedBytes counts record bytes written by the last DefragNext call.
-// an aborted relocation also uses disk bandwidth.
 func (b *DefragBatch) CopiedBytes() int64 { return b.copiedBytes }
 
 // AbortDelay covers writes that finished before a relocation failed.
-// the worker can service WAL flushes during this delay.
 func (b *DefragBatch) AbortDelay() time.Duration { return b.abortDelay }
 
 func (b *DefragBatch) recordCopy(s *Store, bytes int64) {
@@ -44,17 +43,36 @@ func (b *DefragBatch) recordCopy(s *Store, bytes int64) {
 // Reset discards the saved candidates when the worker changes stores.
 func (b *DefragBatch) Reset() { *b = DefragBatch{} }
 
-func (m *blockSlot) defragEligible(now uint32) bool {
-	if m.State != BlockSealed || m.PinnedCount > 0 || m.readPins.Load() > 0 || m.recycling || now < m.tombRetrySec {
+func (s *Store) segDefragEligibleLocked(info coldlog.SegmentInfo, m *segMetaEntry, now uint32, curRecycleGen uint64) bool {
+	if !info.Sealed || info.EligibleGC || info.ReadPins > 0 || info.SnapPins > 0 || info.MovePins > 0 || info.RelocPins > 0 {
 		return false
 	}
-	return m.LiveBytes < BlockSize/2 || (m.LiveBytes < BlockSize*95/100 &&
-		now >= m.CreatedSec && now-m.CreatedSec >= SleeperForceDefragAgeSec)
+	if info.Flags&coldlog.SegFlagOversizedSingle != 0 || info.StreamKind == StreamKindRunOversized {
+		return false
+	}
+	var (
+		liveBytes  uint64
+		createdSec uint32
+	)
+	if m != nil {
+		if m.defragging || m.eligibleGC {
+			return false
+		}
+		if info.StreamKind == StreamKindRunTomb && m.tombRetrySec > 0 && now < m.tombRetrySec && m.tombRetryRecycleGen == curRecycleGen {
+			return false
+		}
+		liveBytes = m.liveBytes
+		createdSec = m.createdSec
+	} else if info.CreatedMS > 0 {
+		createdSec = uint32(info.CreatedMS / 1000)
+	}
+	return liveBytes < s.segmentTargetBytes/2 || (liveBytes < s.segmentTargetBytes*95/100 &&
+		now >= createdSec && now-createdSec >= SleeperForceDefragAgeSec)
 }
 
 type defragCandidate struct {
 	ref BlockRef
-	key uint32
+	key uint64
 }
 
 func (c defragCandidate) before(other defragCandidate) bool {
@@ -64,8 +82,6 @@ func (c defragCandidate) before(other defragCandidate) bool {
 	return c.ref.BlockID < other.ref.BlockID
 }
 
-// keepCandidate drops the last entry when the list is full so the worker
-// needs the same amount of memory even when every block is eligible.
 func keepCandidate(list []defragCandidate, c defragCandidate) []defragCandidate {
 	if len(list) == cap(list) {
 		if !c.before(list[len(list)-1]) {
@@ -87,45 +103,36 @@ func (b *DefragBatch) fill(s *Store) {
 	small, old := bySize[:0], byAge[:0]
 	after := b.afterAbort
 	b.Reset()
-	consider := func(m *blockSlot) {
-		if m == nil || !m.defragEligible(now) {
-			return
+
+	segs := s.clog.ListSegments()
+
+	s.mu.RLock()
+	curRecycleGen := s.runSegRecycleGen
+	for _, info := range segs {
+		m := s.segMeta[info.SegmentID]
+		if !s.segDefragEligibleLocked(info, m, now, curRecycleGen) {
+			continue
 		}
 		b.remaining++
-		ref := BlockRef{BlockID: m.BlockID, BlockEpoch: m.BlockEpoch}
-		key := m.LiveBytes
+		ref := BlockRef{BlockID: info.SegmentID, BlockEpoch: info.SegmentID}
+		var liveBytes uint64
+		var createdSec uint32
+		if m != nil {
+			liveBytes = m.liveBytes
+			createdSec = m.createdSec
+		} else if info.CreatedMS > 0 {
+			createdSec = uint32(info.CreatedMS / 1000)
+		}
+		key := liveBytes
 		if after != 0 {
-			// rotate only when the previous batch retired nothing.
-			// otherwise an occasional abort would displace older blocks.
-			key = m.BlockID - after - 1
-		} else if m.LiveBytes != 0 {
-			old = keepCandidate(old, defragCandidate{ref, m.CreatedSec})
+			key = info.SegmentID - after - 1
+		} else if liveBytes != 0 {
+			old = keepCandidate(old, defragCandidate{ref: ref, key: uint64(createdSec)})
 		}
-		small = keepCandidate(small, defragCandidate{ref, key})
-	}
-
-	// release the read lock between groups so a large block table does
-	// not stall writers.  use the map for large gaps in recovered file IDs.
-	const group = 256
-	s.mu.RLock()
-	end := min(s.nextBlockID, MaxBlockID+1)
-	if int(end) > 2*len(s.blocks)+group {
-		for _, m := range s.blocks {
-			consider(m)
-		}
-	} else {
-		for id := uint32(1); id < end; id++ {
-			if id%group == 0 {
-				s.mu.RUnlock()
-				s.mu.RLock()
-			}
-			consider(s.blocks[id])
-		}
+		small = keepCandidate(small, defragCandidate{ref: ref, key: key})
 	}
 	s.mu.RUnlock()
 
-	// reserve every eighth slot for an older block with live records.
-	// otherwise new empty blocks can keep those records waiting forever.
 	for len(small) > 0 && b.count < len(b.refs) {
 		var ref BlockRef
 		if (b.count+1)%defragOldInterval == 0 && len(old) > 0 {
@@ -140,16 +147,23 @@ func (b *DefragBatch) fill(s *Store) {
 	}
 }
 
-func (b *DefragBatch) takeLocked(s *Store) *blockSlot {
+func (b *DefragBatch) take(s *Store) (uint64, bool) {
 	now := s.nowSec()
 	for b.next < b.count {
 		ref := b.refs[b.next]
 		b.next++
 		b.remaining--
-		m := s.blocks[ref.BlockID]
-		if m != nil && m.BlockEpoch == ref.BlockEpoch && m.defragEligible(now) {
-			return m
+		info, ok := s.clog.SegmentInfo(ref.BlockID)
+		if !ok {
+			continue
+		}
+		s.mu.RLock()
+		m := s.segMeta[ref.BlockID]
+		eligible := s.segDefragEligibleLocked(info, m, now, s.runSegRecycleGen)
+		s.mu.RUnlock()
+		if eligible {
+			return ref.BlockID, true
 		}
 	}
-	return nil
+	return 0, false
 }

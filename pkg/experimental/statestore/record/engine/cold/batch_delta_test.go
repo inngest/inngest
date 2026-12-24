@@ -93,7 +93,7 @@ func TestWriteBatchNormalDeltaCoalescing(t *testing.T) {
 	}
 
 	// Record all sealed block IDs holding base runs.
-	oldBlocks := make(map[uint32]struct{})
+	oldBlocks := make(map[uint64]struct{})
 	for _, loc := range baseLocs {
 		bid, _, _, isMan, _ := cold.DecodeColdLoc(loc)
 		if isMan {
@@ -336,8 +336,8 @@ func TestWriteBatchPromotionAndManifestDelta(t *testing.T) {
 	}
 	normalBlockID, _, _, _, _ := cold.DecodeColdLoc(baseNormalLocs[0])
 
-	// Base Manifest run M (has a 300 KiB Jumbo step).
-	runM := makeRunData(rng, 4005, 1, 200, 32, 0, 128, []int{300 << 10})
+	// Base Manifest run M (has an oversized 5 MiB step).
+	runM := makeRunData(rng, 4005, 1, 200, 32, 0, 128, []int{5 << 20})
 	locM, err := st.WriteRun(runM)
 	if err != nil {
 		t.Fatalf("WriteRun(M): %v", err)
@@ -350,15 +350,15 @@ func TestWriteBatchPromotionAndManifestDelta(t *testing.T) {
 
 	// Build mixed WriteBatch:
 	// 0: normal delta on A (stays normal)
-	// 1: normal delta on B with 300 KiB step -> promotes to Manifest + Jumbo!
+	// 1: normal delta on B with 5 MiB step -> promotes to Manifest + Oversized!
 	// 2: new normal run N1
-	// 3: manifest delta on M with compact 8 KiB step -> RecDeltaSegment (no new Jumbo!)
+	// 3: manifest delta on M with compact 8 KiB step -> RecDeltaSegment (no new Oversized!)
 	// 4: normal delta on C (stays normal)
 	// 5: normal delta on D (stays normal)
-	// 6: new Manifest run L1 (320 KiB step)
+	// 6: new Manifest run L1 (5 MiB step -> Oversized)
 	stepA := cold.ColdStep{ID: "a-delta", Data: rng.Bytes(256), StackIndex: 1}
 	metaA := rng.Bytes(210)
-	stepB := cold.ColdStep{ID: "b-jumbo", Data: rng.Bytes(300 << 10), StackIndex: 1}
+	stepB := cold.ColdStep{ID: "b-jumbo", Data: rng.Bytes(5 << 20), StackIndex: 1}
 	metaB := rng.Bytes(210)
 	runN1 := makeRunData(rng, 4010, 1, 180, 16, 0, 64, []int{64})
 	stepM := cold.ColdStep{ID: "m-compact", Data: rng.Bytes(8 << 10), StackIndex: 1}
@@ -367,7 +367,7 @@ func TestWriteBatchPromotionAndManifestDelta(t *testing.T) {
 	metaC := rng.Bytes(210)
 	stepD := cold.ColdStep{ID: "d-delta", Data: rng.Bytes(256), StackIndex: 1}
 	metaD := rng.Bytes(210)
-	runL1 := makeRunData(rng, 4011, 1, 180, 16, 0, 64, []int{320 << 10})
+	runL1 := makeRunData(rng, 4011, 1, 180, 16, 0, 64, []int{5 << 20})
 
 	ops := []cold.BatchWriteOp{
 		{Delta: &cold.ColdDeltaWrite{OldLoc: baseNormalLocs[0], NewGen: 2, UpdatedMeta: metaA, NewSteps: []cold.ColdStep{stepA}, Summary: makeSummary(1)}},
@@ -468,7 +468,7 @@ func TestWriteBatchPromotionAndManifestDelta(t *testing.T) {
 func TestWriteBatchManifest255SegmentCompactionRecyclesJumbos(t *testing.T) {
 	st, _, _, rng := newTestEnv(t, 9104)
 
-	run := makeRunData(rng, 5001, 1, 200, 0, 0, 128, []int{300 << 10})
+	run := makeRunData(rng, 5001, 1, 200, 0, 0, 128, []int{5 << 20})
 	loc, err := st.WriteRun(run)
 	if err != nil {
 		t.Fatalf("WriteRun: %v", err)
@@ -536,8 +536,8 @@ func TestWriteBatchErrInvalidColdLocSkipsWithoutLosingValidItems(t *testing.T) {
 	if err := st.SealActiveBlock(); err != nil {
 		t.Fatalf("SealActiveBlock: %v", err)
 	}
-	bid, poff, pcnt, isMan, bgen := cold.DecodeColdLoc(baseLocs[1])
-	staleLoc := cold.EncodeColdLoc(bid, poff, pcnt, isMan, bgen+1) // wrong block generation
+	bid, poff, pcnt, isMan, isOver := cold.DecodeColdLoc(baseLocs[1])
+	staleLoc := cold.EncodeColdLoc(bid+999, poff, pcnt, isMan, isOver) // non-existent segment ID
 
 	// Pre-open active block so the valid items coalesce into 1 Fdatasync.
 	if _, err := st.WriteRun(makeRunData(rng, 6000, 1, 64, 0, 0, 64, []int{32})); err != nil {
@@ -621,7 +621,7 @@ func TestWriteBatchPartialIOFailureRollbackAndLiveBytes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WriteRun(warm): %v", err)
 		}
-		blk2Name := fmt.Sprintf("blk-%06d.dat", warmLoc.BlockID())
+		blk2Name := fmt.Sprintf("seg-%06d.dat", warmLoc.BlockID())
 
 		deltas := make([]cold.ColdDeltaWrite, count)
 		for i := 0; i < count; i++ {
@@ -809,9 +809,9 @@ func TestWriteBatchDeltaCrashPowerLossRecovery(t *testing.T) {
 			t.Fatalf("seed %d AppendDeltasBatch err = %v, want ErrColdHalted", seed, err)
 		}
 		if seed%2 == 0 {
-			rawFile, oErr := fs.Open("blk-000002.dat")
+			rawFile, oErr := fs.Open("seg-000002.dat")
 			if oErr != nil {
-				t.Fatalf("seed %d open blk-000002.dat: %v", seed, oErr)
+				t.Fatalf("seed %d open seg-000002.dat: %v", seed, oErr)
 			}
 			torn := make([]byte, cold.PageSize)
 			for i := 0; i < 64; i++ {

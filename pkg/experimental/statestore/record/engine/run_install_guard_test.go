@@ -66,9 +66,9 @@ func TestRunColdBlockChunkNeedsInstall(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_910_000, 0))
 	e := newCutTestEngine(t, clk, 74, sim.NewSimFS(sim.NewRand(7411)), sim.NewSimFS(sim.NewRand(7412)))
 	defer func() { _ = e.Close() }()
-	require.ErrorIs(t, e.WriteColdBlockChunk("blk-000001.dat", 0, []byte("x")), errRunInstallNotActive)
-	require.ErrorIs(t, e.FinalizeColdBlock("blk-000001.dat"), errRunInstallNotActive)
-	require.ErrorIs(t, e.FinalizeColdBlockWithChecksum("blk-000001.dat", 0), errRunInstallNotActive)
+	require.ErrorIs(t, e.WriteColdBlockChunk("seg-000001.dat", 0, []byte("x")), errRunInstallNotActive)
+	require.ErrorIs(t, e.FinalizeColdBlock("seg-000001.dat"), errRunInstallNotActive)
+	require.ErrorIs(t, e.FinalizeColdBlockWithChecksum("seg-000001.dat", 0), errRunInstallNotActive)
 }
 
 // copyPinnedSnapshotForTest copies the cold blocks and run.cut of snap from
@@ -114,7 +114,7 @@ func TestRunInstallIgnoresForeignBlockLikeFile(t *testing.T) {
 	require.NotEmpty(t, snap.ColdBlocks)
 
 	follCold := sim.NewSimFS(sim.NewRand(7425))
-	f, err := follCold.Open("blk-backup.dat")
+	f, err := follCold.Open("seg-backup.dat")
 	require.NoError(t, err)
 	_, err = f.Pwrite([]byte("not a block"), 0)
 	require.NoError(t, err)

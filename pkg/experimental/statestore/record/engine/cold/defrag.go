@@ -1,16 +1,16 @@
 package cold
 
 import (
-	"bytes"
+	"context"
 	"errors"
-	"io"
 	"sort"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/oklog/ulid/v2"
 )
 
-// BlockState tracks the lifecycle state of a 4 MiB block in BlockTable.
+// BlockState tracks the lifecycle state of a cold segment.
 type BlockState uint8
 
 const (
@@ -21,17 +21,15 @@ const (
 	BlockDefragging
 )
 
-// BlockRef uniquely identifies a specific incarnation of a 4 MiB block for
-// Tombstone GC tracking and LargeRunBlocks accounting.
+// BlockRef uniquely identifies a coldlog segment for Tombstone GC tracking.
 type BlockRef struct {
-	BlockID    uint32
+	BlockID    uint64
 	BlockEpoch uint64
 }
 
-// BlockMeta is the per-block BlockTable entry tracking liveness, epoch, age,
-// directory-sync durability, and catchup/reader pins.
+// BlockMeta is the per-segment metadata snapshot returned by BlockMetaCopy.
 type BlockMeta struct {
-	BlockID     uint32
+	BlockID     uint64
 	State       BlockState
 	BlockEpoch  uint64
 	LiveBytes   uint32
@@ -43,39 +41,29 @@ type BlockMeta struct {
 }
 
 // DefragCallbacks integrates Store defragmentation with the caller's RunIndex
-// (e.g., pkg/experimental/statestore/record/engine) to verify liveness and atomically relocate
-// ColdLoc pointers without keeping Store locks across callbacks.
+// without holding any RunCold* or ColdLog* locks across callbacks.
 type DefragCallbacks struct {
 	// IsLive reports whether (runID, gen, oldLoc) is still the live cold record
 	// for runID. If nil, all non-tombstoned records found are treated as live.
 	IsLive func(runID ulid.ULID, gen uint32, oldLoc ColdLoc) bool
 
 	// LookupCurrentLoc resolves the authoritative (ColdLoc, Generation, ok) for
-	// runID. Used for safe RecDeltaSegment back-pointer defragmentation. When
-	// nil, Store falls back to its internal LargeRunBlocks map.
+	// runID. Used for safe RecDeltaSegment back-pointer defragmentation.
 	LookupCurrentLoc func(runID ulid.ULID) (loc ColdLoc, gen uint32, ok bool)
 
 	// Relocate atomically updates RunIndex[runID] from (gen, oldLoc) to newLoc.
 	// Returning false signals that runID was concurrently updated, deleted, or
 	// is temporarily un-relocatable (e.g. TierFlushing).
-	//
-	// Callers implementing IsTombstoneNeeded MUST record oldLoc as a superseded
-	// cold block upon Relocate returning true, because if a subsequent record in
-	// the same block triggers ErrDefragAborted, the old block remains sealed on
-	// disk with the old copy intact.
 	Relocate func(runID ulid.ULID, gen uint32, oldLoc, newLoc ColdLoc) bool
 
 	// IsTombstoneNeeded reports whether a RecTombstoneBatch entry (runID, gen)
-	// in the block being defragged must be preserved (rewritten and synced to
-	// the active block before recycling) because an earlier dead record for
-	// runID may still sit in another non-free block. When nil, tombstones are
-	// preserved whenever any other non-free standard block exists.
+	// must be preserved before recycling the tombstone segment.
 	IsTombstoneNeeded func(runID ulid.ULID, gen uint32) bool
 }
 
-// DefragResult summarizes one completed DefragOneBlock cycle.
+// DefragResult summarizes one completed DefragNext cycle.
 type DefragResult struct {
-	BlockID             uint32
+	BlockID             uint64
 	OldEpoch            uint64
 	NewEpoch            uint64
 	RecordsRelocated    int
@@ -85,51 +73,80 @@ type DefragResult struct {
 	BytesCopied         int64
 }
 
-// IsBlockRecycled reports whether the block incarnation identified by ref has
-// been defragged/freed and recycled to a newer BlockEpoch, satisfying Tombstone
-// GC's per-block safety rule.
+// IsBlockRecycled reports whether the segment identified by ref has been
+// physically unlinked and removed from coldlog.
 func (s *Store) IsBlockRecycled(ref BlockRef) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if meta, ok := s.blocks[ref.BlockID]; ok && meta.BlockEpoch > ref.BlockEpoch {
-		return true
+	if s.clog == nil || ref.BlockID == 0 {
+		return false
 	}
-	if maxOld, ok := s.recycledMaxEpoch[ref.BlockID]; ok && maxOld >= ref.BlockEpoch {
-		return true
-	}
-	return false
+	_, exists := s.clog.SegmentInfo(ref.BlockID)
+	return !exists
 }
 
-// DefragEligible lists unpinned sealed blocks in order of live bytes and block ID.
-// blocks waiting for a tombstone check are skipped until the next retry.
-func (s *Store) DefragEligible() []uint32 {
+// DefragEligible lists unpinned sealed segments in order of live bytes and segment ID.
+func (s *Store) DefragEligible() []uint64 {
+	s.reconcileRecycledSegments()
+	if s.clog == nil {
+		return nil
+	}
 	now := s.nowSec()
+	segs := s.clog.ListSegments()
+
 	var cands []defragCandidate
 	s.mu.RLock()
-	for _, m := range s.blocks {
-		if m.defragEligible(now) {
-			cands = append(cands, defragCandidate{BlockRef{m.BlockID, m.BlockEpoch}, m.LiveBytes})
+	curRecycleGen := s.runSegRecycleGen
+	for _, info := range segs {
+		m := s.segMeta[info.SegmentID]
+		if !s.segDefragEligibleLocked(info, m, now, curRecycleGen) {
+			continue
 		}
+		var liveBytes uint64
+		if m != nil {
+			liveBytes = m.liveBytes
+		}
+		cands = append(cands, defragCandidate{
+			ref: BlockRef{BlockID: info.SegmentID, BlockEpoch: info.SegmentID},
+			key: liveBytes,
+		})
 	}
 	s.mu.RUnlock()
+
 	sort.Slice(cands, func(i, j int) bool { return cands[i].before(cands[j]) })
-	out := make([]uint32, len(cands))
+	out := make([]uint64, len(cands))
 	for i, c := range cands {
 		out[i] = c.ref.BlockID
 	}
 	return out
 }
 
-func (s *Store) sparsestLocked() *blockSlot {
+func (s *Store) sparsestEligible() (uint64, bool) {
 	now := s.nowSec()
-	var best *blockSlot
-	for _, m := range s.blocks {
-		if m.defragEligible(now) && (best == nil || m.LiveBytes < best.LiveBytes ||
-			m.LiveBytes == best.LiveBytes && m.BlockID < best.BlockID) {
-			best = m
+	segs := s.clog.ListSegments()
+
+	var (
+		bestID    uint64
+		bestLive  uint64
+		foundBest bool
+	)
+	s.mu.RLock()
+	curRecycleGen := s.runSegRecycleGen
+	for _, info := range segs {
+		m := s.segMeta[info.SegmentID]
+		if !s.segDefragEligibleLocked(info, m, now, curRecycleGen) {
+			continue
+		}
+		var live uint64
+		if m != nil {
+			live = m.liveBytes
+		}
+		if !foundBest || live < bestLive || (live == bestLive && info.SegmentID < bestID) {
+			bestID = info.SegmentID
+			bestLive = live
+			foundBest = true
 		}
 	}
-	return best
+	s.mu.RUnlock()
+	return bestID, foundBest
 }
 
 func (s *Store) defragDelay(copiedBytes int64, elapsed time.Duration) time.Duration {
@@ -162,55 +179,15 @@ func (s *Store) paceDefrag(copiedBytes int64, elapsed time.Duration) error {
 	}
 }
 
-// readDefragPages skips large gaps between live records.  the records
-// keep their page offsets in buf so one write can sync several reads.
-func (s *Store) readDefragPages(blockID uint32, entries []FooterEntry, buf []byte) (int, error) {
-	h, err := s.acquireHandle(blockID)
-	if err != nil {
-		return 0, err
-	}
-	defer s.releaseHandle(h)
-
-	base := int(entries[0].PageOff)
-	total := 0
-	for len(entries) > 0 {
-		start := int(entries[0].PageOff)
-		end := start + int(entries[0].PageCnt)
-		entries = entries[1:]
-		for len(entries) > 0 {
-			next := int(entries[0].PageOff)
-			if next-end > metaBatchMaxGapPages {
-				break
-			}
-			end = max(end, next+int(entries[0].PageCnt))
-			entries = entries[1:]
-		}
-		dst := buf[(start-base)*PageSize : (end-base)*PageSize]
-		offset := int64(start) * PageSize
-		n, err := s.io.Pread(h.file, dst, offset)
-		if n > 0 {
-			adviseDontNeed(h.file, offset, int64(n))
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, err
-		}
-		if n != len(dst) || err != nil {
-			return 0, ErrCorruptData
-		}
-		total += n
-	}
-	return total, nil
-}
-
-// DefragOneBlock moves live records and required tombstones out of the
-// sparsest eligible block before recycling its file.
+// DefragOneBlock relocates live records and required tombstones out of the
+// sparsest eligible sealed segment before committing coldlog relocation.
 func (s *Store) DefragOneBlock(cb DefragCallbacks) (DefragResult, error) {
 	return s.DefragNext(cb, nil)
 }
 
-// DefragNext tries one block and refills the batch when it runs out.
-// it returns ErrNoEligibleBlock if candidates became unavailable or must wait for tombstone cleanup.
-// a nil batch selects the sparsest block on each call.
+// DefragNext relocates one sealed segment using off-lock coldlog BeginRelocate /
+// ForEachRecordMeta / CommitRelocate / AbortRelocate. Holds zero RunCold* and
+// zero ColdLog* locks across all DefragCallbacks.
 func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResult, retErr error) {
 	if batch != nil {
 		batch.copiedBytes = 0
@@ -224,36 +201,78 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 	}
 	defer s.endOp()
 
-	// the tombstone flusher drains the jumbo queue.  taking the entire
-	// queue here can delay a WAL flush for hundreds of file syncs.
+	if err := s.checkWritable(); err != nil {
+		return DefragResult{}, err
+	}
+
+	// Reconcile any pin-deferred deletes before evaluating HasOnDiskBlocks or
+	// selecting the next defrag candidate.
+	s.reconcileRecycledSegments()
+
 	if batch == nil {
-		if _, err := s.recycleQueuedBlocks(); err != nil {
+		if _, err := s.RecycleFreedBlocks(); err != nil {
 			return DefragResult{}, err
 		}
 	} else if batch.next == batch.count {
 		batch.fill(s)
 	}
 
+	var (
+		targetID uint64
+		found    bool
+	)
+	if batch == nil {
+		targetID, found = s.sparsestEligible()
+	} else {
+		targetID, found = batch.take(s)
+	}
+	if !found {
+		return DefragResult{}, ErrNoEligibleBlock
+	}
+
+	// Pin target segment in coldlog via BeginRelocate (refcounted relocPin).
+	relocHandle, err := s.clog.BeginRelocate(targetID)
+	if err != nil {
+		if errors.Is(err, coldlog.ErrSegmentNotFound) ||
+			errors.Is(err, coldlog.ErrSegmentNotSealed) ||
+			errors.Is(err, coldlog.ErrSegmentRelocating) {
+			return DefragResult{}, ErrNoEligibleBlock
+		}
+		return DefragResult{}, s.mapColdLogWriteErr(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			relocHandle.Abort()
+		}
+	}()
+
 	s.mu.Lock()
 	if err := s.checkWritableLocked(); err != nil {
 		s.mu.Unlock()
 		return DefragResult{}, err
 	}
-	var meta *blockSlot
-	if batch == nil {
-		meta = s.sparsestLocked()
-	} else {
-		meta = batch.takeLocked(s)
-	}
-	if meta == nil {
+	segInfo := relocHandle.Info()
+	m := s.ensureSegMetaLocked(targetID, segInfo.StreamKind, segInfo.Flags&coldlog.SegFlagOversizedSingle != 0)
+	if m.defragging || m.eligibleGC {
 		s.mu.Unlock()
 		return DefragResult{}, ErrNoEligibleBlock
 	}
-	targetID := meta.BlockID
-	meta.State = BlockDefragging
-	oldEpoch := meta.BlockEpoch
-	otherRunBlocksExist := cb.IsTombstoneNeeded == nil && s.hasOtherRunBlocksLocked(targetID)
+	m.defragging = true
+	otherRunSegsExist := cb.IsTombstoneNeeded == nil && s.hasOtherRunSegsLocked(targetID)
+	startRecycleGen := s.runSegRecycleGen
 	s.mu.Unlock()
+
+	defer func() {
+		if !committed {
+			s.mu.Lock()
+			if cur, ok := s.segMeta[targetID]; ok {
+				cur.defragging = false
+			}
+			s.mu.Unlock()
+		}
+	}()
+
 	if batch != nil {
 		defer func() {
 			if retErr == nil {
@@ -268,253 +287,252 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 		}()
 	}
 
-	restoreOnErr := func(err error) (DefragResult, error) {
-		s.mu.Lock()
-		if m, ok := s.blocks[targetID]; ok && m.State == BlockDefragging {
-			m.State = BlockSealed
-		}
-		s.mu.Unlock()
-		return DefragResult{}, err
+	type metaItem struct {
+		entry    coldlog.RecordMetaEntry
+		recType  RecordType
+		recFlags uint8
+		runID    ulid.ULID
+		gen      uint32
+		summary  Summary
+		pageOff  uint16
+		pageCnt  uint16
+		aligned  uint64
 	}
 
-	entries, err := s.readSealedBlockFooter(targetID, oldEpoch)
-	if err != nil {
-		return restoreOnErr(err)
-	}
+	var (
+		allCount        int
+		liveNormals     []metaItem
+		tombEntries     []metaItem
+		manifestEntries []metaItem
+		deltaEntries    []metaItem
+		pruneRunIDs     []ulid.ULID
+	)
 
 	res := DefragResult{
 		BlockID:  targetID,
-		OldEpoch: oldEpoch,
+		OldEpoch: targetID,
+		NewEpoch: targetID + 1,
 	}
-	neededTombstones := make(map[ulid.ULID]uint32)
-	oldBlockGen := epochToBlockGen(oldEpoch)
 
-	// Partition entries so live RecNormalRuns can be read and written in
-	// coalesced 1 MiB chunks off s.mu (1 Fdatasync per chunk instead of per run).
-	var (
-		liveNormals     []FooterEntry
-		tombEntries     []FooterEntry
-		manifestEntries []FooterEntry
-		deltaEntries    []FooterEntry
-		pruneRunIDs     = make([]ulid.ULID, 0, len(entries))
-	)
-	for _, e := range entries {
-		switch e.RecordType {
-		case RecNormalRun:
-			pruneRunIDs = append(pruneRunIDs, e.RunID)
-			oldLoc := EncodeColdLoc(targetID, e.PageOff, e.PageCnt, false, oldBlockGen)
-			if cb.IsLive != nil && !cb.IsLive(e.RunID, e.Generation, oldLoc) {
-				res.RecordsDropped++
-				continue
-			}
-			liveNormals = append(liveNormals, e)
+	ctx := context.Background()
+	// Phase 1: Scan ONLY the Meta Index Block (zero payload reads for dead records,
+	// zero RunCold* and ColdLog* locks across callbacks).
+	if err := relocHandle.ForEachRecordMeta(ctx, func(e coldlog.RecordMetaEntry) error {
+		allCount++
+		rt, rf := unpackRecordFlags(e.Flags)
+		alignedBytes := alignUpPage64(uint64(e.Ref.Length))
+		pageOff := uint16(e.Ref.Offset / PageSize)
+		pageCnt := uint16(alignedBytes / PageSize)
+
+		switch rt {
 		case RecTombstoneBatch:
-			tombEntries = append(tombEntries, e)
+			tombEntries = append(tombEntries, metaItem{
+				entry:    e,
+				recType:  rt,
+				recFlags: rf,
+				pageOff:  pageOff,
+				pageCnt:  pageCnt,
+				aligned:  alignedBytes,
+			})
+		case RecNormalRun:
+			runID, gen, sum, decErr := decodeRunRecordMeta(e.Meta)
+			if decErr != nil {
+				return s.latchHaltBoth(decErr)
+			}
+			pruneRunIDs = append(pruneRunIDs, runID)
+			oldLoc := EncodeColdLoc(targetID, pageOff, pageCnt, false, false)
+			if cb.IsLive != nil && !cb.IsLive(runID, gen, oldLoc) {
+				res.RecordsDropped++
+				return nil
+			}
+			liveNormals = append(liveNormals, metaItem{
+				entry:    e,
+				recType:  rt,
+				recFlags: rf,
+				runID:    runID,
+				gen:      gen,
+				summary:  sum,
+				pageOff:  pageOff,
+				pageCnt:  pageCnt,
+				aligned:  alignedBytes,
+			})
 		case RecManifest:
-			pruneRunIDs = append(pruneRunIDs, e.RunID)
-			manifestEntries = append(manifestEntries, e)
+			runID, gen, sum, decErr := decodeRunRecordMeta(e.Meta)
+			if decErr != nil {
+				return s.latchHaltBoth(decErr)
+			}
+			pruneRunIDs = append(pruneRunIDs, runID)
+			manifestEntries = append(manifestEntries, metaItem{
+				entry:    e,
+				recType:  rt,
+				recFlags: rf,
+				runID:    runID,
+				gen:      gen,
+				summary:  sum,
+				pageOff:  pageOff,
+				pageCnt:  pageCnt,
+				aligned:  alignedBytes,
+			})
 		case RecDeltaSegment:
-			pruneRunIDs = append(pruneRunIDs, e.RunID)
-			deltaEntries = append(deltaEntries, e)
+			runID, gen, sum, decErr := decodeRunRecordMeta(e.Meta)
+			if decErr != nil {
+				return s.latchHaltBoth(decErr)
+			}
+			pruneRunIDs = append(pruneRunIDs, runID)
+			deltaEntries = append(deltaEntries, metaItem{
+				entry:    e,
+				recType:  rt,
+				recFlags: rf,
+				runID:    runID,
+				gen:      gen,
+				summary:  sum,
+				pageOff:  pageOff,
+				pageCnt:  pageCnt,
+				aligned:  alignedBytes,
+			})
+		default:
+			return s.latchHaltBoth(ErrCorruptData)
 		}
+		return nil
+	}); err != nil {
+		return DefragResult{}, s.mapColdLogReadErr(err)
 	}
 
-	// Step 1: Coalesced sequential Pread + coalesced off-lock batch Pwrite/Fdatasync
-	// for all live RecNormalRuns.
+	// Step 1: Relocate live RecNormalRun entries in bounded coalesced chunks.
 	if len(liveNormals) > 0 {
-		sort.Slice(liveNormals, func(i, j int) bool {
-			return liveNormals[i].PageOff < liveNormals[j].PageOff
-		})
-		for _, e := range liveNormals {
-			if e.PageOff == 0 || e.PageCnt == 0 || int(e.PageOff)+int(e.PageCnt) > BlockPages {
-				return restoreOnErr(ErrCorruptData)
-			}
+		type relocatedNormal struct {
+			item    metaItem
+			oldLoc  ColdLoc
+			newRef  coldlog.PayloadRef
+			newLoc  ColdLoc
+			newOver bool
+			newAlgn uint64
 		}
 
-		type decodedNormal struct {
-			oldLoc ColdLoc
-			oldCnt uint16
-			spec   batchRecordSpec
-		}
-		var readBuf []byte
 		for i := 0; i < len(liveNormals); {
-			chunkStart := int(liveNormals[i].PageOff)
-			chunkEnd := chunkStart + int(liveNormals[i].PageCnt)
-			j := i + 1
-			for j < len(liveNormals) {
-				nextStart := int(liveNormals[j].PageOff)
-				nextEnd := nextStart + int(liveNormals[j].PageCnt)
-				newEnd := max(chunkEnd, nextEnd)
-				if newEnd-chunkStart > metaBatchMaxChunkPages {
+			chunkStart := s.clock.MonoNow()
+			type loadedNormal struct {
+				item    metaItem
+				payload []byte
+			}
+			var loaded []loadedNormal
+			var chunkBytes uint64
+			for i < len(liveNormals) {
+				it := liveNormals[i]
+				if len(loaded) > 0 && chunkBytes+it.aligned > coldBatchWriteMaxBytes {
 					break
 				}
-				chunkEnd = newEnd
-				j++
-			}
-
-			chunkStartTime := s.clock.MonoNow()
-			needBytes := (chunkEnd - chunkStart) * PageSize
-			if cap(readBuf) < needBytes {
-				readBuf = make([]byte, needBytes)
-			} else {
-				readBuf = readBuf[:needBytes]
-			}
-			readBytes, err := s.readDefragPages(targetID, liveNormals[i:j], readBuf)
-			if err != nil {
-				return restoreOnErr(err)
-			}
-
-			decoded := make([]decodedNormal, 0, j-i)
-			for k := i; k < j; k++ {
-				e := liveNormals[k]
-				relOff := (int(e.PageOff) - chunkStart) * PageSize
-				frameLen := int(e.PageCnt) * PageSize
-				rh, payload, err := verifyRecordFrame(readBuf[relOff : relOff+frameLen])
-				if err != nil || rh.BlockEpoch != oldEpoch || rh.PageCount != e.PageCnt || rh.RecordType != RecNormalRun {
-					return restoreOnErr(ErrCorruptData)
+				payload, rErr := s.clog.ReadPayload(ctx, 0, it.entry.Ref)
+				if rErr != nil {
+					return DefragResult{}, s.mapColdLogReadErr(rErr)
 				}
-				decoded = append(decoded, decodedNormal{
-					oldLoc: EncodeColdLoc(targetID, e.PageOff, e.PageCnt, false, oldBlockGen),
-					oldCnt: e.PageCnt,
-					spec: batchRecordSpec{
-						recType:        RecNormalRun,
-						runID:          rh.RunID,
-						gen:            rh.Generation,
-						flags:          rh.Flags,
-						summary:        rh.Summary,
-						payload:        payload,
-						pageCnt:        e.PageCnt,
-						countLiveBytes: true,
-					},
-				})
+				loaded = append(loaded, loadedNormal{item: it, payload: payload})
+				chunkBytes += it.aligned
+				i++
 			}
 
-			// Write decoded records in bounded coalesced chunks (up to 1 MiB or
-			// remaining active block space) using only writeMu across disk I/O,
-			// releasing writeMu BEFORE invoking cb.Relocate.
-			for off := 0; off < len(decoded); {
+			// Write chunk under writeMu, then Sync, then release writeMu BEFORE cb.Relocate.
+			written := make([]relocatedNormal, 0, len(loaded))
+			if err := func() error {
 				s.writeMu.Lock()
+				defer s.writeMu.Unlock()
 				if err := s.checkWritable(); err != nil {
-					s.writeMu.Unlock()
-					return restoreOnErr(err)
+					return err
 				}
-
-				firstPageCnt := decoded[off].spec.pageCnt
-				s.mu.RLock()
-				activeID := s.activeBlockID
-				activeCursor := s.activeCursor
-				activeEntryCnt := len(s.activeEntries)
-				s.mu.RUnlock()
-
-				if activeID != 0 {
-					neededFooter := footerPagesForEntries(activeEntryCnt + 1)
-					if int(activeCursor)+int(firstPageCnt) > BlockPages-int(neededFooter) {
-						if err := s.sealActiveBlockWriteLocked(); err != nil {
-							s.writeMu.Unlock()
-							return restoreOnErr(err)
-						}
-						activeID = 0
+				for _, ln := range loaded {
+					meta36 := encodeRunRecordMeta(ln.item.runID, ln.item.gen, ln.item.summary)
+					walSeq := summaryFlushedLSN(ln.item.summary)
+					ref, wErr := s.clog.AppendPageAligned(StreamKindRunData, walSeq, packRecordFlags(RecNormalRun, ln.item.recFlags), meta36[:], ln.payload)
+					if wErr != nil {
+						return s.mapColdLogWriteErr(wErr)
 					}
+					newLoc, newOver, newAlgn := s.locFromPayloadRef(ref, false)
+					written = append(written, relocatedNormal{
+						item:    ln.item,
+						oldLoc:  EncodeColdLoc(targetID, ln.item.pageOff, ln.item.pageCnt, false, false),
+						newRef:  ref,
+						newLoc:  newLoc,
+						newOver: newOver,
+						newAlgn: newAlgn,
+					})
 				}
-				if activeID == 0 {
-					if err := s.initStandardBlockWriteLocked(); err != nil {
-						s.writeMu.Unlock()
-						return restoreOnErr(err)
-					}
-					s.mu.RLock()
-					activeCursor = s.activeCursor
-					activeEntryCnt = len(s.activeEntries)
-					s.mu.RUnlock()
+				if err := s.clog.Sync(StreamKindRunData); err != nil {
+					return s.mapColdLogWriteErr(err)
 				}
-
-				var (
-					subSpecs []batchRecordSpec
-					subEnd   = off
-					subBytes int
-					subPages uint16
-				)
-				for subEnd < len(decoded) {
-					sp := decoded[subEnd].spec
-					frameBytes := int(sp.pageCnt) * PageSize
-					if len(subSpecs) > 0 && subBytes+frameBytes > coldBatchWriteMaxBytes {
-						break
-					}
-					neededFooter := footerPagesForEntries(activeEntryCnt + len(subSpecs) + 1)
-					if int(activeCursor)+int(subPages)+int(sp.pageCnt) > BlockPages-int(neededFooter) {
-						break
-					}
-					subSpecs = append(subSpecs, sp)
-					subBytes += frameBytes
-					subPages += sp.pageCnt
-					subEnd++
-				}
-
-				written, err := s.flushStandardBatchChunkWriteLocked(subSpecs, nil)
-				s.writeMu.Unlock()
-				if err != nil {
-					return restoreOnErr(err)
-				}
-
-				batch.recordCopy(s, int64(subBytes))
-				var targetDecPages uint16
-				for k, w := range written {
-					dn := decoded[off+k]
-					newLoc := EncodeColdLoc(w.blockID, w.pageOff, w.pageCnt, false, epochToBlockGen(w.blockEpoch))
-					if cb.Relocate != nil && !cb.Relocate(dn.spec.runID, dn.spec.gen, dn.oldLoc, newLoc) {
-						s.mu.Lock()
-						s.decLiveBytesByEpochLocked(w.blockID, w.blockEpoch, w.pageCnt)
+				s.mu.Lock()
+				for _, w := range written {
+					s.addLiveBytesLocked(w.newRef.SegmentID, StreamKindRunData, w.newOver, w.newAlgn)
+					if err := s.recordRunSegLocked(w.item.runID, w.newRef.SegmentID); err != nil {
 						s.mu.Unlock()
-						if cb.IsLive != nil && cb.IsLive(dn.spec.runID, dn.spec.gen, dn.oldLoc) {
-							s.mu.Lock()
-							if targetDecPages > 0 {
-								s.decLiveBytesByEpochLocked(targetID, oldEpoch, targetDecPages)
-							}
-							for rem := k + 1; rem < len(written); rem++ {
-								rw := written[rem]
-								s.decLiveBytesByEpochLocked(rw.blockID, rw.blockEpoch, rw.pageCnt)
-							}
-							s.mu.Unlock()
-							return restoreOnErr(ErrDefragAborted)
-						}
-						res.RecordsDropped++
-						continue
+						return s.latchHalt(err)
 					}
-					targetDecPages += dn.oldCnt
-					res.RecordsRelocated++
-					res.BytesCopied += int64(w.pageCnt) * PageSize
+					s.maybeKickRotationLocked(w.newRef.SegmentID, StreamKindRunData)
 				}
-				if targetDecPages > 0 {
-					s.mu.Lock()
-					s.decLiveBytesByEpochLocked(targetID, oldEpoch, targetDecPages)
-					s.mu.Unlock()
-				}
-				off = subEnd
+				s.mu.Unlock()
+				return nil
+			}(); err != nil {
+				return DefragResult{}, err
 			}
 
-			if err := s.paceDefrag(int64(readBytes), s.clock.MonoNow()-chunkStartTime); err != nil {
-				return restoreOnErr(err)
+			var copiedChunk int64
+			for _, w := range written {
+				copiedChunk += int64(w.newAlgn)
 			}
-			i = j
+			batch.recordCopy(s, copiedChunk)
+
+			var targetDec uint64
+			for k, w := range written {
+				if cb.Relocate != nil && !cb.Relocate(w.item.runID, w.item.gen, w.oldLoc, w.newLoc) {
+					s.mu.Lock()
+					s.decLiveBytesLocked(w.newRef.SegmentID, w.newAlgn)
+					s.mu.Unlock()
+					if cb.IsLive != nil && cb.IsLive(w.item.runID, w.item.gen, w.oldLoc) {
+						s.mu.Lock()
+						if targetDec > 0 {
+							s.decLiveBytesLocked(targetID, targetDec)
+						}
+						for rem := k + 1; rem < len(written); rem++ {
+							s.decLiveBytesLocked(written[rem].newRef.SegmentID, written[rem].newAlgn)
+						}
+						s.mu.Unlock()
+						return DefragResult{}, ErrDefragAborted
+					}
+					res.RecordsDropped++
+					continue
+				}
+				targetDec += w.item.aligned
+				res.RecordsRelocated++
+				res.BytesCopied += int64(w.newAlgn)
+			}
+			if targetDec > 0 {
+				s.mu.Lock()
+				s.decLiveBytesLocked(targetID, targetDec)
+				s.mu.Unlock()
+			}
+			if err := s.paceDefrag(copiedChunk, s.clock.MonoNow()-chunkStart); err != nil {
+				return DefragResult{}, err
+			}
 		}
 	}
 
-	// Step 2: Inspect RecTombstoneBatch entries to collect still-needed tombstones
-	// and all tombstone runIDs in targetID for post-recycle index pruning.
-	var pruneTombRunIDs []ulid.ULID
-	for _, e := range tombEntries {
-		// Never drop tombstones that may still suppress dead records sitting
-		// in other non-free blocks (e.g. 60%-live sleeper blocks).
-		_, payload, err := s.readRecordFrame(targetID, oldEpoch, e.PageOff, e.PageCnt)
-		if err != nil {
-			return restoreOnErr(err)
+	// Step 2: Inspect RecTombstoneBatch entries to collect still-needed tombstones.
+	neededTombstones := make(map[ulid.ULID]uint32)
+	var (
+		pruneTombRunIDs []ulid.ULID
+		droppedTombs    int
+	)
+	for _, it := range tombEntries {
+		payload, rErr := s.clog.ReadPayload(ctx, 0, it.entry.Ref)
+		if rErr != nil {
+			return DefragResult{}, s.mapColdLogReadErr(rErr)
 		}
-		tsEntries, err := decodeTombstoneBatch(payload)
-		if err != nil {
-			return restoreOnErr(err)
+		tsEntries, decErr := decodeTombstoneBatch(payload)
+		if decErr != nil {
+			return DefragResult{}, s.latchHaltBoth(decErr)
 		}
 		for _, te := range tsEntries {
 			pruneTombRunIDs = append(pruneTombRunIDs, te.RunID)
-			needed := otherRunBlocksExist
+			needed := otherRunSegsExist
 			if cb.IsTombstoneNeeded != nil {
 				needed = cb.IsTombstoneNeeded(te.RunID, te.Generation)
 			}
@@ -522,40 +540,42 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 				if prev, ok := neededTombstones[te.RunID]; !ok || te.Generation > prev {
 					neededTombstones[te.RunID] = te.Generation
 				}
+			} else {
+				droppedTombs++
 			}
 		}
 	}
 
-	// a file full of required tombstones has zero live bytes.  moving
-	// them can seal another eligible file and wake the worker forever.
-	if batch != nil && len(tombEntries) == len(entries) && len(neededTombstones) >= MaxTombstonesPerPage*BlockPages/2 {
+	// A tombstone-only segment where tombstones are still needed (no drops or
+	// >= half-segment full) would copy endlessly until a run segment is recycled.
+	// Defer until runSegRecycleGen advances or retry timeout expires.
+	if batch != nil && len(tombEntries) == allCount && len(neededTombstones) > 0 &&
+		(droppedTombs == 0 || len(neededTombstones) >= MaxTombstonesPerPage*BlockPages/2) {
 		s.mu.Lock()
-		meta.tombRetrySec = s.nowSec() + 60
-		meta.State = BlockSealed
+		if cur, ok := s.segMeta[targetID]; ok {
+			cur.tombRetrySec = s.nowSec() + 60
+			cur.tombRetryRecycleGen = startRecycleGen
+		}
 		s.mu.Unlock()
 		return DefragResult{}, ErrNoEligibleBlock
 	}
 
 	// Step 3: Relocate live RecManifest entries off s.mu.
-	//
-	// keepDeadManifest reports whether the manifest e must stay in targetID
-	// although its record is not live.  a manifest of a run that is not live
-	// can be the newest copy of a deleted run, which Recover reads after a
-	// crash until a durable tombstone covers it.
-	keepDeadManifest := func(e FooterEntry) bool {
+	keepDeadManifest := func(it metaItem) bool {
 		if cb.LookupCurrentLoc != nil {
-			if _, _, runLive := cb.LookupCurrentLoc(e.RunID); runLive {
+			if _, _, runLive := cb.LookupCurrentLoc(it.runID); runLive {
 				return false
 			}
 		}
-		return s.deadRecordNeeded(e.RunID, e.Generation)
+		return s.deadRecordNeeded(it.runID, it.gen)
 	}
-	for _, e := range manifestEntries {
-		oldLoc := EncodeColdLoc(targetID, e.PageOff, e.PageCnt, true, oldBlockGen)
+
+	for _, it := range manifestEntries {
+		oldLoc := EncodeColdLoc(targetID, it.pageOff, it.pageCnt, true, false)
 		if cb.IsLive != nil {
-			if !cb.IsLive(e.RunID, e.Generation, oldLoc) {
-				if keepDeadManifest(e) {
-					return restoreOnErr(ErrDefragAborted)
+			if !cb.IsLive(it.runID, it.gen, oldLoc) {
+				if keepDeadManifest(it) {
+					return DefragResult{}, ErrDefragAborted
 				}
 				res.RecordsDropped++
 				continue
@@ -570,66 +590,91 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 			}
 		}
 
-		startTime := s.clock.MonoNow()
-		rh, payload, err := s.readRecordFrame(targetID, oldEpoch, e.PageOff, e.PageCnt)
-		if err != nil {
-			return restoreOnErr(err)
+		opStart := s.clock.MonoNow()
+		payload, rErr := s.clog.ReadPayload(ctx, 0, it.entry.Ref)
+		if rErr != nil {
+			return DefragResult{}, s.mapColdLogReadErr(rErr)
 		}
 
-		s.writeMu.Lock()
-		s.mu.RLock()
-		if err := s.checkWritableLocked(); err != nil {
+		var (
+			oldAcct *largeRunAccounting
+			newAcct *largeRunAccounting
+			newLoc  ColdLoc
+			newRef  coldlog.PayloadRef
+			newAlgn uint64
+			skipped bool
+		)
+		if err := func() error {
+			s.writeMu.Lock()
+			defer s.writeMu.Unlock()
+			s.mu.RLock()
+			if err := s.checkWritableLocked(); err != nil {
+				s.mu.RUnlock()
+				return err
+			}
+			var hasOld bool
+			oldAcct, hasOld = s.largeRuns[oldLoc]
+			hasPeer := hasOld && oldAcct.relocPeer != 0
 			s.mu.RUnlock()
-			s.writeMu.Unlock()
-			return restoreOnErr(err)
+			if !hasOld {
+				skipped = true
+				return nil
+			}
+			if hasPeer {
+				return ErrDefragAborted
+			}
+
+			meta36 := encodeRunRecordMeta(it.runID, it.gen, it.summary)
+			walSeq := summaryFlushedLSN(it.summary)
+			ref, wErr := s.clog.AppendPageAligned(StreamKindRunData, walSeq, packRecordFlags(RecManifest, it.recFlags), meta36[:], payload)
+			if wErr != nil {
+				return s.mapColdLogWriteErr(wErr)
+			}
+			var newOver bool
+			newLoc, newOver, newAlgn = s.locFromPayloadRef(ref, true)
+			if !newOver {
+				if sErr := s.clog.Sync(StreamKindRunData); sErr != nil {
+					return s.mapColdLogWriteErr(sErr)
+				}
+			}
+			newRef = ref
+
+			s.mu.Lock()
+			s.addLiveBytesLocked(ref.SegmentID, StreamKindRunData, newOver, newAlgn)
+			if err := s.recordRunSegLocked(it.runID, ref.SegmentID); err != nil {
+				s.mu.Unlock()
+				return s.latchHalt(err)
+			}
+			newAcct = &largeRunAccounting{
+				RunID:                oldAcct.RunID,
+				ManifestLoc:          newLoc,
+				ManifestAlignedBytes: newAlgn,
+				Generation:           oldAcct.Generation,
+				OversizedSegs:        append([]uint64(nil), oldAcct.OversizedSegs...),
+				DeltaRefs:            append([]deltaSegRef(nil), oldAcct.DeltaRefs...),
+				relocPeer:            oldLoc,
+				isRelocTarget:        true,
+			}
+			oldAcct.relocPeer = newLoc
+			s.putLargeRunLocked(newLoc, newAcct)
+			s.maybeKickRotationLocked(ref.SegmentID, StreamKindRunData)
+			s.mu.Unlock()
+			return nil
+		}(); err != nil {
+			return DefragResult{}, err
 		}
-		oldAcct, hasOldAcct := s.largeRuns[oldLoc]
-		hasPeer := hasOldAcct && oldAcct.relocPeer != 0
-		s.mu.RUnlock()
-		if !hasOldAcct {
-			s.writeMu.Unlock()
-			if cb.IsLive != nil && (cb.IsLive(e.RunID, e.Generation, oldLoc) || keepDeadManifest(e)) {
-				return restoreOnErr(ErrDefragAborted)
+		if skipped {
+			if cb.IsLive != nil && (cb.IsLive(it.runID, it.gen, oldLoc) || keepDeadManifest(it)) {
+				return DefragResult{}, ErrDefragAborted
 			}
 			res.RecordsDropped++
 			continue
 		}
-		if hasPeer {
-			s.writeMu.Unlock()
-			return restoreOnErr(ErrDefragAborted)
-		}
 
-		newBID, newBEpoch, newPOff, newPCnt, err := s.appendStandardRecordWriteLocked(
-			RecManifest, rh.RunID, rh.Generation, rh.Flags, &rh.Summary, payload, true,
-		)
-		if err != nil {
-			s.writeMu.Unlock()
-			return restoreOnErr(err)
-		}
-		batch.recordCopy(s, int64(newPCnt)*PageSize)
-		newLoc := EncodeColdLoc(newBID, newPOff, newPCnt, true, epochToBlockGen(newBEpoch))
-
-		// Register newLoc as a linked relocation peer BEFORE releasing writeMu
-		// so concurrent DeleteRun(newLoc), AppendDelta(newLoc), or
-		// PinRunBlocks(newLoc) during cb.Relocate see valid accounting.
-		s.mu.Lock()
-		newAcct := &largeRunAccounting{
-			RunID:         oldAcct.RunID,
-			ManifestLoc:   newLoc,
-			Generation:    oldAcct.Generation,
-			JumboBlocks:   append([]BlockRef(nil), oldAcct.JumboBlocks...),
-			DeltaRefs:     append([]deltaBlockRef(nil), oldAcct.DeltaRefs...),
-			relocPeer:     oldLoc,
-			isRelocTarget: true,
-		}
-		oldAcct.relocPeer = newLoc
-		s.putLargeRunLocked(newLoc, newAcct)
-		s.mu.Unlock()
-		s.writeMu.Unlock()
-
-		if cb.Relocate != nil && !cb.Relocate(rh.RunID, rh.Generation, oldLoc, newLoc) {
+		batch.recordCopy(s, int64(newAlgn))
+		if cb.Relocate != nil && !cb.Relocate(it.runID, it.gen, oldLoc, newLoc) {
 			s.mu.Lock()
-			s.decLiveBytesByEpochLocked(newBID, newBEpoch, newPCnt)
+			s.decLiveBytesLocked(newRef.SegmentID, newAlgn)
 			if curNew, ok := s.largeRuns[newLoc]; ok && curNew == newAcct {
 				curNew.relocPeer = 0
 				s.deleteLargeRunLocked(newLoc)
@@ -638,15 +683,15 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 				curOld.relocPeer = 0
 			}
 			s.mu.Unlock()
-			if cb.IsLive != nil && (cb.IsLive(rh.RunID, rh.Generation, oldLoc) || keepDeadManifest(e)) {
-				return restoreOnErr(ErrDefragAborted)
+			if cb.IsLive != nil && (cb.IsLive(it.runID, it.gen, oldLoc) || keepDeadManifest(it)) {
+				return DefragResult{}, ErrDefragAborted
 			}
 			res.RecordsDropped++
 			continue
 		}
 
 		s.mu.Lock()
-		s.decLiveBytesByEpochLocked(targetID, oldEpoch, e.PageCnt)
+		s.decLiveBytesLocked(targetID, it.aligned)
 		if curOld, ok := s.largeRuns[oldLoc]; ok && curOld == oldAcct {
 			curOld.relocPeer = 0
 			s.deleteLargeRunLocked(oldLoc)
@@ -656,61 +701,42 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 			curNew.isRelocTarget = false
 		}
 		s.mu.Unlock()
-		copied := int64(newPCnt) * PageSize
+
 		res.RecordsRelocated++
-		res.BytesCopied += copied
-		if err := s.paceDefrag(copied, s.clock.MonoNow()-startTime); err != nil {
-			return restoreOnErr(err)
+		res.BytesCopied += int64(newAlgn)
+		if err := s.paceDefrag(int64(newAlgn), s.clock.MonoNow()-opStart); err != nil {
+			return DefragResult{}, err
 		}
 	}
 
 	// Step 4: Safe Back-Pointer Defrag for live RecDeltaSegment entries.
-	findDeltaSeg := func(m *parsedManifest, pageOff uint16) int {
+	findDeltaSeg := func(m *parsedManifest, offset uint32) int {
 		for i, seg := range m.Segments {
-			if seg.Flags&SegFlagDelta != 0 &&
-				seg.BlockID == targetID &&
-				seg.BlockEpoch == (oldEpoch&MaxSegmentEpoch) &&
-				seg.PageOff == pageOff {
+			if seg.Flags&SegFlagDelta != 0 && seg.SegID == targetID && seg.Offset == offset {
 				return i
 			}
 		}
 		return -1
 	}
 
-	for _, e := range deltaEntries {
-		// Resolve the current live Manifest for e.RunID; if it still points
-		// to this DeltaSegment in targetID@oldEpoch, copy the delta into the
-		// active block and rewrite an updated Manifest pointing to the new
-		// delta location before recycling targetID. If Relocate loses a race
-		// to a concurrent AppendDelta/FlushRun, retry against the updated
-		// Manifest and abort defrag (restoring BlockSealed) if still
-		// referenced so targetID is NEVER recycled while referenced.
+	for _, it := range deltaEntries {
 		lookupDeltaOwner := func() (ColdLoc, uint32, bool) {
 			if cb.LookupCurrentLoc != nil {
-				return cb.LookupCurrentLoc(e.RunID)
+				return cb.LookupCurrentLoc(it.runID)
 			}
 			s.mu.RLock()
-			loc, gen, ok := s.lookupLargeRunByDeltaLocked(e.RunID, targetID, oldEpoch, e.PageOff)
+			loc, gen, ok := s.lookupLargeRunByDeltaLocked(it.runID, targetID, it.entry.Ref.Offset)
 			s.mu.RUnlock()
 			return loc, gen, ok
 		}
 
-		// checkInFlightDeltaOwner guards against dropping a freshly written
-		// RecDeltaSegment while a concurrent FlushRun/AppendDelta is in
-		// TierFlushing (its new Manifest is already in s.largeRuns or still
-		// inside AppendDelta's writeMu, while RunIndex still points to oldLoc).
 		checkInFlightDeltaOwner := func(curManLoc ColdLoc, curLive bool) bool {
-			// When the run is not live, the newest Manifest on disk can still
-			// reference this delta (even if a stale durable tombstone covers the
-			// delta's creation generation). Until every pending tombstone for
-			// runID is durable and a durable tombstone covers e.Generation,
-			// recycling the delta would make Recover fail for the run after a crash.
-			if !curLive && s.deadRecordNeeded(e.RunID, e.Generation) {
+			if !curLive && s.deadRecordNeeded(it.runID, it.gen) {
 				return true
 			}
 			s.writeMu.Lock()
 			s.mu.RLock()
-			acctLoc, acctGen, hasAcct := s.lookupLargeRunByDeltaLocked(e.RunID, targetID, oldEpoch, e.PageOff)
+			acctLoc, acctGen, hasAcct := s.lookupLargeRunByDeltaLocked(it.runID, targetID, it.entry.Ref.Offset)
 			s.mu.RUnlock()
 			s.writeMu.Unlock()
 			if !hasAcct {
@@ -719,410 +745,395 @@ func (s *Store) DefragNext(cb DefragCallbacks, batch *DefragBatch) (_ DefragResu
 			if curLive && curManLoc != acctLoc {
 				return true
 			}
-			if cb.IsLive != nil && cb.IsLive(e.RunID, acctGen, acctLoc) {
+			if cb.IsLive != nil && cb.IsLive(it.runID, acctGen, acctLoc) {
 				return true
 			}
 			return false
 		}
 
-		readCurrentManifest := func(curManLoc ColdLoc) (manBID uint32, manEpoch uint64, manPCnt uint16, curMan *parsedManifest, stale bool, rErr error) {
-			manBID, manPOff, manPCnt, _, manBGen := DecodeColdLoc(curManLoc)
-			slot, epoch, pErr := s.pinBlockForRead(manBID, manBGen)
-			if pErr != nil {
-				if errors.Is(pErr, ErrInvalidColdLoc) {
-					return 0, 0, 0, nil, true, nil
-				}
-				return 0, 0, 0, nil, false, pErr
-			}
-			curMan, rErr = s.readManifest(manBID, epoch, manPOff, manPCnt)
-			s.unpinBlockForRead(slot)
-			return manBID, epoch, manPCnt, curMan, false, rErr
-		}
-
 		curManLoc, curGen, live := lookupDeltaOwner()
 		if !live || curManLoc.IsZero() || !curManLoc.IsManifest() {
 			if checkInFlightDeltaOwner(curManLoc, live) {
-				return restoreOnErr(ErrDefragAborted)
+				return DefragResult{}, ErrDefragAborted
 			}
 			res.RecordsDropped++
 			continue
 		}
 
-		manBID, manEpoch, manPCnt, curMan, stale, err := readCurrentManifest(curManLoc)
-		if err != nil {
-			return restoreOnErr(err)
-		}
-		if stale {
-			// Re-check once in case curManLoc raced with another update.
-			curManLoc, curGen, live = lookupDeltaOwner()
-			if !live || curManLoc.IsZero() || !curManLoc.IsManifest() {
-				if checkInFlightDeltaOwner(curManLoc, live) {
-					return restoreOnErr(ErrDefragAborted)
+		curMan, mErr := s.readManifest(ctx, curManLoc)
+		if mErr != nil {
+			if errors.Is(mErr, ErrInvalidColdLoc) {
+				curManLoc, curGen, live = lookupDeltaOwner()
+				if !live || curManLoc.IsZero() || !curManLoc.IsManifest() {
+					if checkInFlightDeltaOwner(curManLoc, live) {
+						return DefragResult{}, ErrDefragAborted
+					}
+					res.RecordsDropped++
+					continue
 				}
-				res.RecordsDropped++
-				continue
-			}
-			manBID, manEpoch, manPCnt, curMan, stale, err = readCurrentManifest(curManLoc)
-			if err != nil {
-				return restoreOnErr(err)
-			}
-			if stale {
-				return restoreOnErr(ErrDefragAborted)
+				curMan, mErr = s.readManifest(ctx, curManLoc)
+				if mErr != nil {
+					if errors.Is(mErr, ErrInvalidColdLoc) {
+						return DefragResult{}, ErrDefragAborted
+					}
+					return DefragResult{}, mErr
+				}
+			} else {
+				return DefragResult{}, mErr
 			}
 		}
 
-		segIdx := findDeltaSeg(curMan, e.PageOff)
+		segIdx := findDeltaSeg(curMan, it.entry.Ref.Offset)
 		if segIdx < 0 {
 			if checkInFlightDeltaOwner(curManLoc, live) {
-				return restoreOnErr(ErrDefragAborted)
+				return DefragResult{}, ErrDefragAborted
 			}
 			res.RecordsDropped++
 			continue
 		}
 
-		startTime := s.clock.MonoNow()
-		// Read the live delta payload from targetID once.
-		_, deltaPayload, err := s.readRecordFrame(targetID, oldEpoch, e.PageOff, e.PageCnt)
-		if err != nil {
-			return restoreOnErr(err)
+		opStart := s.clock.MonoNow()
+		deltaPayload, rErr := s.clog.ReadPayload(ctx, 0, it.entry.Ref)
+		if rErr != nil {
+			return DefragResult{}, s.mapColdLogReadErr(rErr)
 		}
 
-		// Write relocated RecDeltaSegment once into active block off s.mu.
-		s.writeMu.Lock()
-		if err := s.checkWritable(); err != nil {
-			s.writeMu.Unlock()
-			return restoreOnErr(err)
-		}
-		newDBID, newDEpoch, newDPOff, newDPCnt, err := s.appendStandardRecordWriteLocked(
-			RecDeltaSegment, e.RunID, curGen, e.Flags, &Summary{}, deltaPayload, true,
+		// Write relocated RecDeltaSegment once into StreamKindRunDelta.
+		var (
+			newDeltaRef coldlog.PayloadRef
+			newDeltaAlg uint64
 		)
-		s.writeMu.Unlock()
-		if err != nil {
-			return restoreOnErr(err)
-		}
-
-		batch.recordCopy(s, int64(newDPCnt)*PageSize)
-		const maxDeltaRelocateAttempts = 4 // 1 initial + 3 retries
-		relocated := false
-		dropped := false
-		for attempt := 0; attempt < maxDeltaRelocateAttempts; attempt++ {
-			curMan.Segments[segIdx] = SegmentEntry{
-				BlockID:    newDBID,
-				PageOff:    newDPOff,
-				PageCnt:    newDPCnt,
-				Flags:      SegFlagDelta,
-				BlockEpoch: newDEpoch,
-			}
-			newManPayload, err := encodeManifestPayload(curMan)
-			if err != nil {
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				return restoreOnErr(err)
-			}
-
+		if err := func() error {
 			s.writeMu.Lock()
-			s.mu.RLock()
-			if err := s.checkWritableLocked(); err != nil {
-				s.mu.RUnlock()
-				s.writeMu.Unlock()
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				return restoreOnErr(err)
+			defer s.writeMu.Unlock()
+			if err := s.checkWritable(); err != nil {
+				return err
 			}
-			oldAcct, hasOldAcct := s.largeRuns[curManLoc]
-			canRelocate := hasOldAcct && oldAcct.relocPeer == 0
-			s.mu.RUnlock()
+			meta36 := encodeRunRecordMeta(it.runID, curGen, Summary{})
+			ref, wErr := s.clog.AppendPageAligned(StreamKindRunDelta, 0, packRecordFlags(RecDeltaSegment, it.recFlags), meta36[:], deltaPayload)
+			if wErr != nil {
+				return s.mapColdLogWriteErr(wErr)
+			}
+			if sErr := s.clog.Sync(StreamKindRunDelta); sErr != nil {
+				return s.mapColdLogWriteErr(sErr)
+			}
+			newDeltaRef = ref
+			newDeltaAlg = alignUpPage64(uint64(ref.Length))
+			s.mu.Lock()
+			s.addLiveBytesLocked(ref.SegmentID, StreamKindRunDelta, false, newDeltaAlg)
+			if err := s.recordRunSegLocked(it.runID, ref.SegmentID); err != nil {
+				s.mu.Unlock()
+				return s.latchHalt(err)
+			}
+			s.mu.Unlock()
+			return nil
+		}(); err != nil {
+			return DefragResult{}, err
+		}
+		batch.recordCopy(s, int64(newDeltaAlg))
+
+		// Rewrite Manifest pointing segIdx to newDeltaRef and CAS-relocate in RunIndex.
+		const maxManifestRetries = 4
+		relocatedDelta := false
+		for attempt := 0; attempt < maxManifestRetries; attempt++ {
+			if attempt > 0 {
+				curManLoc, curGen, live = lookupDeltaOwner()
+				if !live || curManLoc.IsZero() || !curManLoc.IsManifest() {
+					if checkInFlightDeltaOwner(curManLoc, live) {
+						s.mu.Lock()
+						s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+						s.mu.Unlock()
+						return DefragResult{}, ErrDefragAborted
+					}
+					s.mu.Lock()
+					s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+					s.mu.Unlock()
+					relocatedDelta = true
+					res.RecordsDropped++
+					break
+				}
+				curMan, mErr = s.readManifest(ctx, curManLoc)
+				if mErr != nil {
+					s.mu.Lock()
+					s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+					s.mu.Unlock()
+					if errors.Is(mErr, ErrInvalidColdLoc) {
+						return DefragResult{}, ErrDefragAborted
+					}
+					return DefragResult{}, mErr
+				}
+				segIdx = findDeltaSeg(curMan, it.entry.Ref.Offset)
+				if segIdx < 0 {
+					s.mu.Lock()
+					s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+					s.mu.Unlock()
+					if checkInFlightDeltaOwner(curManLoc, live) {
+						return DefragResult{}, ErrDefragAborted
+					}
+					relocatedDelta = true
+					res.RecordsDropped++
+					break
+				}
+			}
+
+			updatedSegs := append([]SegmentEntry(nil), curMan.Segments...)
+			updatedSegs[segIdx] = SegmentEntry{
+				SegID:         newDeltaRef.SegmentID,
+				Offset:        newDeltaRef.Offset,
+				Length:        uint32(len(deltaPayload)),
+				PayloadCRC32C: newDeltaRef.CRC32C,
+				Flags:         SegFlagDelta,
+			}
+			updatedMan := &parsedManifest{
+				RunID:        curMan.RunID,
+				Generation:   curMan.Generation,
+				Summary:      curMan.Summary,
+				Header:       curMan.Header,
+				MetaBytes:    curMan.MetaBytes,
+				DeferBytes:   curMan.DeferBytes,
+				StepInBytes:  curMan.StepInBytes,
+				InlineEvents: curMan.InlineEvents,
+				StackIDs:     curMan.StackIDs,
+				Segments:     updatedSegs,
+				StepDir:      curMan.StepDir,
+			}
+			manPayload, encErr := encodeManifestPayload(updatedMan)
+			if encErr != nil {
+				s.mu.Lock()
+				s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+				s.mu.Unlock()
+				return DefragResult{}, encErr
+			}
 
 			var (
-				newMBID   uint32
-				newMEpoch uint64
-				newMPOff  uint16
-				newMPCnt  uint16
-				newManLoc ColdLoc
-				newAcct   *largeRunAccounting
+				oldAcct *largeRunAccounting
+				newAcct *largeRunAccounting
+				newMLoc ColdLoc
+				newMRef coldlog.PayloadRef
+				newMAlg uint64
+				noOld   bool
 			)
-			if canRelocate {
-				newMBID, newMEpoch, newMPOff, newMPCnt, err = s.appendStandardRecordWriteLocked(
-					RecManifest, e.RunID, curGen, 0, &curMan.Summary, newManPayload, true,
-				)
-				if err != nil {
-					s.writeMu.Unlock()
-					s.mu.Lock()
-					s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-					s.mu.Unlock()
-					return restoreOnErr(err)
+			if err := func() error {
+				s.writeMu.Lock()
+				defer s.writeMu.Unlock()
+				s.mu.RLock()
+				if err := s.checkWritableLocked(); err != nil {
+					s.mu.RUnlock()
+					return err
 				}
-				batch.recordCopy(s, int64(newMPCnt)*PageSize)
-				newManLoc = EncodeColdLoc(newMBID, newMPOff, newMPCnt, true, epochToBlockGen(newMEpoch))
+				var hasOld bool
+				oldAcct, hasOld = s.largeRuns[curManLoc]
+				hasPeer := hasOld && oldAcct.relocPeer != 0
+				s.mu.RUnlock()
+				if !hasOld {
+					noOld = true
+					return nil
+				}
+				if hasPeer {
+					return ErrDefragAborted
+				}
 
-				s.mu.Lock()
-				newDeltas := append([]deltaBlockRef(nil), oldAcct.DeltaRefs...)
+				meta36 := encodeRunRecordMeta(curMan.RunID, curMan.Generation, curMan.Summary)
+				walSeq := summaryFlushedLSN(curMan.Summary)
+				ref, wErr := s.clog.AppendPageAligned(StreamKindRunData, walSeq, packRecordFlags(RecManifest, 0), meta36[:], manPayload)
+				if wErr != nil {
+					return s.mapColdLogWriteErr(wErr)
+				}
+				var newMOver bool
+				newMLoc, newMOver, newMAlg = s.locFromPayloadRef(ref, true)
+				if !newMOver {
+					if sErr := s.clog.Sync(StreamKindRunData); sErr != nil {
+						return s.mapColdLogWriteErr(sErr)
+					}
+				}
+				newMRef = ref
+
+				newDeltas := make([]deltaSegRef, 0, len(oldAcct.DeltaRefs))
 				replaced := false
-				for i, dr := range newDeltas {
-					if dr.BlockID == targetID && dr.BlockEpoch == oldEpoch && dr.PageOff == e.PageOff {
-						newDeltas[i] = deltaBlockRef{
-							BlockID:    newDBID,
-							BlockEpoch: newDEpoch,
-							PageOff:    newDPOff,
-							PageCnt:    newDPCnt,
-						}
+				for _, dr := range oldAcct.DeltaRefs {
+					if !replaced && dr.SegID == targetID && dr.Offset == it.entry.Ref.Offset {
+						newDeltas = append(newDeltas, deltaSegRef{
+							SegID:        newDeltaRef.SegmentID,
+							Offset:       newDeltaRef.Offset,
+							Length:       uint32(len(deltaPayload)),
+							AlignedBytes: newDeltaAlg,
+						})
 						replaced = true
-						break
+					} else {
+						newDeltas = append(newDeltas, dr)
 					}
 				}
 				if !replaced {
-					newDeltas = append(newDeltas, deltaBlockRef{
-						BlockID:    newDBID,
-						BlockEpoch: newDEpoch,
-						PageOff:    newDPOff,
-						PageCnt:    newDPCnt,
+					newDeltas = append(newDeltas, deltaSegRef{
+						SegID:        newDeltaRef.SegmentID,
+						Offset:       newDeltaRef.Offset,
+						Length:       uint32(len(deltaPayload)),
+						AlignedBytes: newDeltaAlg,
 					})
 				}
-				// Register newManLoc as a linked relocation peer BEFORE
-				// releasing writeMu so concurrent DeleteRun/AppendDelta/PinRunBlocks
-				// on newManLoc during cb.Relocate see valid accounting.
+
+				s.mu.Lock()
+				s.addLiveBytesLocked(ref.SegmentID, StreamKindRunData, newMOver, newMAlg)
+				if err := s.recordRunSegLocked(curMan.RunID, ref.SegmentID); err != nil {
+					s.mu.Unlock()
+					return s.latchHalt(err)
+				}
 				newAcct = &largeRunAccounting{
-					RunID:         oldAcct.RunID,
-					ManifestLoc:   newManLoc,
-					Generation:    curGen,
-					JumboBlocks:   append([]BlockRef(nil), oldAcct.JumboBlocks...),
-					DeltaRefs:     newDeltas,
-					relocPeer:     curManLoc,
-					isRelocTarget: true,
+					RunID:                oldAcct.RunID,
+					ManifestLoc:          newMLoc,
+					ManifestAlignedBytes: newMAlg,
+					Generation:           oldAcct.Generation,
+					OversizedSegs:        append([]uint64(nil), oldAcct.OversizedSegs...),
+					DeltaRefs:            newDeltas,
+					relocPeer:            curManLoc,
+					isRelocTarget:        true,
 				}
-				oldAcct.relocPeer = newManLoc
-				s.putLargeRunLocked(newManLoc, newAcct)
+				oldAcct.relocPeer = newMLoc
+				s.putLargeRunLocked(newMLoc, newAcct)
+				s.maybeKickRotationLocked(ref.SegmentID, StreamKindRunData)
 				s.mu.Unlock()
-			}
-			s.writeMu.Unlock()
-
-			if canRelocate && (cb.Relocate == nil || cb.Relocate(e.RunID, curGen, curManLoc, newManLoc)) {
-				// Old Manifest and old DeltaSegment are superseded; finalize
-				// per-ColdLoc LargeRunBlocks accounting.
+				return nil
+			}(); err != nil {
 				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(manBID, manEpoch, manPCnt)
-				s.decLiveBytesByEpochLocked(targetID, oldEpoch, e.PageCnt)
-				if curOld, ok := s.largeRuns[curManLoc]; ok && curOld == oldAcct {
-					curOld.relocPeer = 0
-					s.deleteLargeRunLocked(curManLoc)
-				}
-				if curNew, ok := s.largeRuns[newManLoc]; ok && curNew == newAcct {
-					curNew.relocPeer = 0
-					curNew.isRelocTarget = false
-				}
+				s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
 				s.mu.Unlock()
-
-				copied := int64(newDPCnt+newMPCnt) * PageSize
-				res.DeltasRelocated++
-				res.BytesCopied += copied
-				relocated = true
-				if err := s.paceDefrag(copied, s.clock.MonoNow()-startTime); err != nil {
-					return restoreOnErr(err)
-				}
-				break
+				return DefragResult{}, err
+			}
+			if noOld {
+				continue
 			}
 
-			// Relocate returned false (or curManLoc was concurrently invalidated):
-			// discard any aborted Manifest write and re-check whether the run
-			// still references targetID@oldEpoch.
-			if canRelocate {
+			batch.recordCopy(s, int64(newMAlg))
+			if cb.Relocate != nil && !cb.Relocate(curMan.RunID, curGen, curManLoc, newMLoc) {
 				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newMBID, newMEpoch, newMPCnt)
-				if curNew, ok := s.largeRuns[newManLoc]; ok && curNew == newAcct {
+				s.decLiveBytesLocked(newMRef.SegmentID, newMAlg)
+				if curNew, ok := s.largeRuns[newMLoc]; ok && curNew == newAcct {
 					curNew.relocPeer = 0
-					s.deleteLargeRunLocked(newManLoc)
+					s.deleteLargeRunLocked(newMLoc)
 				}
 				if curOld, ok := s.largeRuns[curManLoc]; ok && curOld == oldAcct {
 					curOld.relocPeer = 0
 				}
 				s.mu.Unlock()
+				continue
 			}
 
-			curManLoc, curGen, live = lookupDeltaOwner()
-			if !live || curManLoc.IsZero() || !curManLoc.IsManifest() {
-				if checkInFlightDeltaOwner(curManLoc, live) {
-					s.mu.Lock()
-					s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-					s.mu.Unlock()
-					return restoreOnErr(ErrDefragAborted)
-				}
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				res.RecordsDropped++
-				dropped = true
-				break
-			}
-			manBID, manEpoch, manPCnt, curMan, stale, err = readCurrentManifest(curManLoc)
-			if err != nil {
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				return restoreOnErr(err)
-			}
-			if stale {
-				// Manifest moved again concurrently; abort cleanly if retries exhausted.
-				if attempt == maxDeltaRelocateAttempts-1 {
-					break
-				}
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				return restoreOnErr(ErrDefragAborted)
-			}
-			segIdx = findDeltaSeg(curMan, e.PageOff)
-			if segIdx < 0 {
-				if checkInFlightDeltaOwner(curManLoc, live) {
-					s.mu.Lock()
-					s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-					s.mu.Unlock()
-					return restoreOnErr(ErrDefragAborted)
-				}
-				s.mu.Lock()
-				s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
-				s.mu.Unlock()
-				res.RecordsDropped++
-				dropped = true
-				break
-			}
-		}
-		if !relocated && !dropped {
-			// Live Manifest still references targetID@oldEpoch after retries.
-			// Never recycle targetID while referenced!
 			s.mu.Lock()
-			s.decLiveBytesByEpochLocked(newDBID, newDEpoch, newDPCnt)
+			s.decLiveBytesLocked(curManLoc.SegID(), oldAcct.ManifestAlignedBytes)
+			s.decLiveBytesLocked(targetID, it.aligned)
+			if curOld, ok := s.largeRuns[curManLoc]; ok && curOld == oldAcct {
+				curOld.relocPeer = 0
+				s.deleteLargeRunLocked(curManLoc)
+			}
+			if curNew, ok := s.largeRuns[newMLoc]; ok && curNew == newAcct {
+				curNew.relocPeer = 0
+				curNew.isRelocTarget = false
+			}
 			s.mu.Unlock()
-			return restoreOnErr(ErrDefragAborted)
+
+			copied := int64(newDeltaAlg + newMAlg)
+			res.DeltasRelocated++
+			res.BytesCopied += copied
+			relocatedDelta = true
+			if err := s.paceDefrag(copied, s.clock.MonoNow()-opStart); err != nil {
+				return DefragResult{}, err
+			}
+			break
+		}
+		if !relocatedDelta {
+			s.mu.Lock()
+			s.decLiveBytesLocked(newDeltaRef.SegmentID, newDeltaAlg)
+			s.mu.Unlock()
+			return DefragResult{}, ErrDefragAborted
 		}
 	}
 
-	// Step 5: Re-write and Fdatasync any still-needed tombstones to the active
-	// block in coalesced batches BEFORE recycling targetID so a crash can never
-	// resurrect deleted runs whose older records still sit in other blocks.
+	// Step 5: Preserve required tombstones durably in StreamKindRunTomb BEFORE
+	// committing relocation of targetID.
 	if len(neededTombstones) > 0 {
-		preserved := make([]TombstoneEntry, 0, len(neededTombstones))
+		tombList := make([]TombstoneEntry, 0, len(neededTombstones))
 		for runID, gen := range neededTombstones {
-			preserved = append(preserved, TombstoneEntry{RunID: runID, Generation: gen})
+			tombList = append(tombList, TombstoneEntry{RunID: runID, Generation: gen})
 		}
-		sort.Slice(preserved, func(i, j int) bool {
-			return bytes.Compare(preserved[i].RunID[:], preserved[j].RunID[:]) < 0
+		sort.Slice(tombList, func(i, j int) bool {
+			return tombList[i].RunID.Compare(tombList[j].RunID) < 0
 		})
-		s.writeMu.Lock()
-		if err := s.checkWritable(); err != nil {
-			s.writeMu.Unlock()
-			return restoreOnErr(err)
+		if err := func() error {
+			s.writeMu.Lock()
+			defer s.writeMu.Unlock()
+			if err := s.checkWritable(); err != nil {
+				return err
+			}
+			type writtenTomb struct {
+				segID   uint64
+				entries []TombstoneEntry
+			}
+			var written []writtenTomb
+			for off := 0; off < len(tombList); off += MaxTombstonesPerPage {
+				end := min(off+MaxTombstonesPerPage, len(tombList))
+				chunk := tombList[off:end]
+				payload := encodeTombstoneBatch(chunk)
+				meta36, maxLSN := encodeTombBatchMeta(chunk)
+				ref, wErr := s.clog.AppendPageAligned(StreamKindRunTomb, maxLSN, packRecordFlags(RecTombstoneBatch, 0), meta36[:], payload)
+				if wErr != nil {
+					return s.mapColdLogWriteErr(wErr)
+				}
+				written = append(written, writtenTomb{segID: ref.SegmentID, entries: chunk})
+			}
+			if err := s.clog.Sync(StreamKindRunTomb); err != nil {
+				return s.mapColdLogWriteErr(err)
+			}
+			s.mu.Lock()
+			for _, wt := range written {
+				s.ensureSegMetaLocked(wt.segID, StreamKindRunTomb, false)
+				if err := s.recordTombstoneBatchLocked(wt.segID, wt.entries); err != nil {
+					s.mu.Unlock()
+					return s.latchHalt(err)
+				}
+			}
+			s.mu.Unlock()
+			return nil
+		}(); err != nil {
+			return DefragResult{}, err
 		}
-		err := s.writeTombstonePagesWriteLocked(preserved, nil)
-		s.writeMu.Unlock()
-		if err != nil {
-			return restoreOnErr(err)
-		}
-		res.TombstonesPreserved = len(preserved)
+		res.TombstonesPreserved = len(tombList)
+		tombCopied := int64(((len(tombList) + MaxTombstonesPerPage - 1) / MaxTombstonesPerPage) * PageSize)
+		batch.recordCopy(s, tombCopied)
+		res.BytesCopied += tombCopied
 	}
 
-	// Step 6: Recycle targetID with BlockEpoch++ (off s.mu) so Tombstone GC
-	// sees IsBlockRecycled == true.  this step does not take writeMu, so
-	// writers never wait while it waits for readers of targetID.
-	s.mu.Lock()
-	if err := s.checkWritableLocked(); err != nil {
-		if m, ok := s.blocks[targetID]; ok && m.State == BlockDefragging {
-			m.State = BlockSealed
-		}
-		s.mu.Unlock()
-		return DefragResult{}, err
+	// Step 6: Commit relocation in coldlog (deletes immediately if unpinned, or
+	// marks pin-deferred until the last reader/snapshot/move pin drops).
+	if err := s.clog.CommitRelocate(relocHandle); err != nil {
+		return DefragResult{}, s.mapColdLogWriteErr(err)
 	}
-	m, ok := s.blocks[targetID]
-	if !ok || m.State != BlockDefragging {
-		s.mu.Unlock()
-		return DefragResult{}, ErrDefragAborted
-	}
-	if m.PinnedCount > 0 {
-		m.State = BlockSealed
-		s.mu.Unlock()
-		return DefragResult{}, ErrDefragAborted
-	}
-	m.recycling = true
-	s.mu.Unlock()
+	committed = true
 
-	s.waitBlockReadUnpinned(m)
-
-	newEpoch, err := s.recycleClaimedBlock(m, pruneRunIDs, pruneTombRunIDs)
-	if err != nil {
-		s.mu.Lock()
-		m.recycling = false
-		if cur, exists := s.blocks[targetID]; exists && cur.State == BlockDefragging {
-			cur.State = BlockSealed
-		}
-		s.mu.Unlock()
-		return DefragResult{}, err
-	}
-
+	// Zero-Resurrection Guarantee: NEVER prune coldRunSegIndex / coldTombSegIndex
+	// until coldlog.SegmentInfo(targetID) returns (_, false) (post Remove+SyncDir).
+	_, stillPresent := s.clog.SegmentInfo(targetID)
 	s.mu.Lock()
 	s.defraggedBlocks++
+	if !stillPresent {
+		s.pruneSegRunsLocked(targetID, pruneRunIDs)
+		s.pruneSegTombstonesLocked(targetID, pruneTombRunIDs)
+		if len(pruneRunIDs) > 0 {
+			s.runSegRecycleGen++
+		}
+		delete(s.segMeta, targetID)
+		delete(s.pendingPruneSegs, targetID)
+	} else {
+		if cur, ok := s.segMeta[targetID]; ok {
+			cur.defragging = false
+			cur.eligibleGC = true
+		}
+		s.pendingPruneSegs[targetID] = &pendingPruneEntry{
+			runIDs:     pruneRunIDs,
+			tombRunIDs: pruneTombRunIDs,
+			hasRuns:    len(pruneRunIDs) > 0,
+		}
+	}
 	s.mu.Unlock()
-	res.NewEpoch = newEpoch
+
 	return res, nil
-}
-
-// deadRecordNeeded reports whether a record of runID at gen must stay on disk
-// after the run is no longer live.  until every pending tombstone of runID is
-// durable and a durable tombstone covers gen, Recover reads the record after a
-// crash and fails if its block was recycled.
-func (s *Store) deadRecordNeeded(runID ulid.ULID, gen uint32) bool {
-	return s.hasPendingTombstone(runID) || !s.hasDurableTombstone(runID, gen)
-}
-
-// hasDurableTombstone reports whether a durable tombstone deletes runID at gen
-// or later.
-func (s *Store) hasDurableTombstone(runID ulid.ULID, gen uint32) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	found := false
-	s.tombBlockIdx.forEach(runID, func(_ uint32, tombGen uint32) bool {
-		if tombGen >= gen {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func (s *Store) readSealedBlockFooter(blockID uint32, wantEpoch uint64) ([]FooterEntry, error) {
-	h, err := s.acquireHandle(blockID)
-	if err != nil {
-		return nil, err
-	}
-	defer s.releaseHandle(h)
-
-	page1023 := make([]byte, PageSize)
-	n, err := s.io.Pread(h.file, page1023, int64(BlockPages-1)*PageSize)
-	if err != nil || n != PageSize {
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		return nil, ErrCorruptData
-	}
-	bt, err := decodeBlockTrailer(page1023)
-	if err != nil || bt.BlockEpoch != wantEpoch {
-		return nil, ErrCorruptData
-	}
-	footerBuf := page1023
-	if bt.FooterPageCount > 1 {
-		extra := int(bt.FooterPageCount-1) * PageSize
-		footerBuf = make([]byte, int(bt.FooterPageCount)*PageSize)
-		startPage := BlockPages - int(bt.FooterPageCount)
-		n2, err := s.io.Pread(h.file, footerBuf[:extra], int64(startPage)*PageSize)
-		if err != nil || n2 != extra {
-			if err != nil && !errors.Is(err, io.EOF) {
-				return nil, err
-			}
-			return nil, ErrCorruptData
-		}
-		copy(footerBuf[extra:], page1023)
-	}
-	adviseDontNeed(h.file, 0, 0)
-	return decodeFooterEntries(footerBuf, bt)
 }

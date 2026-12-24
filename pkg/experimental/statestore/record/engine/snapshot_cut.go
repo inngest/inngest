@@ -23,8 +23,8 @@ const runCutFileName = RunCutFileName
 const runCutFileSize = 4096
 
 const (
-	runCutVersion   = 1
-	runCutHeaderLen = 30
+	runCutVersion   = 2
+	runCutHeaderLen = 38
 )
 
 var runCutMagic = [4]byte{'R', 'C', 'U', 'T'}
@@ -37,10 +37,17 @@ var errRunCutMissing = errors.New("engine: run snapshot cut file is missing")
 // cold blocks can contain runs flushed above SnapLSN, but never above
 // MaxFlushedLSN.
 type runSnapshotCut struct {
-	ShardID       uint32
-	SnapLSN       uint64
-	MaxFlushedLSN uint64
-	BlockCount    uint32
+	ShardID        uint32
+	SnapLSN        uint64
+	MaxFlushedLSN  uint64
+	BlockCount     uint32
+	SegmentsDigest uint64
+}
+
+// EncodeEmptyRunSnapshotCut encodes a valid empty run.cut v2 page for shardID
+// at SnapLSN 0 (zero cold segments).
+func EncodeEmptyRunSnapshotCut(shardID uint32) []byte {
+	return encodeRunSnapshotCut(runSnapshotCut{ShardID: shardID})
 }
 
 func encodeRunSnapshotCut(c runSnapshotCut) []byte {
@@ -51,7 +58,8 @@ func encodeRunSnapshotCut(c runSnapshotCut) []byte {
 	binary.LittleEndian.PutUint64(buf[10:18], c.SnapLSN)
 	binary.LittleEndian.PutUint64(buf[18:26], c.MaxFlushedLSN)
 	binary.LittleEndian.PutUint32(buf[26:30], c.BlockCount)
-	binary.LittleEndian.PutUint32(buf[30:34], crc32.Checksum(buf[:runCutHeaderLen], runSnapCRC32Table))
+	binary.LittleEndian.PutUint64(buf[30:38], c.SegmentsDigest)
+	binary.LittleEndian.PutUint32(buf[38:42], crc32.Checksum(buf[:runCutHeaderLen], runSnapCRC32Table))
 	return buf
 }
 
@@ -65,14 +73,15 @@ func decodeRunSnapshotCut(buf []byte) (runSnapshotCut, error) {
 	if v := binary.LittleEndian.Uint16(buf[4:6]); v != runCutVersion {
 		return runSnapshotCut{}, fmt.Errorf("%w: run cut file version %d", cold.ErrCorruptData, v)
 	}
-	if got, want := crc32.Checksum(buf[:runCutHeaderLen], runSnapCRC32Table), binary.LittleEndian.Uint32(buf[30:34]); got != want {
+	if got, want := crc32.Checksum(buf[:runCutHeaderLen], runSnapCRC32Table), binary.LittleEndian.Uint32(buf[38:42]); got != want {
 		return runSnapshotCut{}, fmt.Errorf("%w: run cut file checksum 0x%08x != 0x%08x", cold.ErrCorruptData, got, want)
 	}
 	return runSnapshotCut{
-		ShardID:       binary.LittleEndian.Uint32(buf[6:10]),
-		SnapLSN:       binary.LittleEndian.Uint64(buf[10:18]),
-		MaxFlushedLSN: binary.LittleEndian.Uint64(buf[18:26]),
-		BlockCount:    binary.LittleEndian.Uint32(buf[26:30]),
+		ShardID:        binary.LittleEndian.Uint32(buf[6:10]),
+		SnapLSN:        binary.LittleEndian.Uint64(buf[10:18]),
+		MaxFlushedLSN:  binary.LittleEndian.Uint64(buf[18:26]),
+		BlockCount:     binary.LittleEndian.Uint32(buf[26:30]),
+		SegmentsDigest: binary.LittleEndian.Uint64(buf[30:38]),
 	}, nil
 }
 

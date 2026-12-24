@@ -650,7 +650,7 @@ func TestVerifyCutAndPrefixHashRejectBeforeResetOrMarkerRemoval(t *testing.T) {
 	// Case B: write a bogus unsealed/corrupt cold block file and retry with a
 	// non-zero PrefixHash. OpenInstalledSnapshot/VerifyCut must reject BEFORE
 	// RecShardReset or removing install.inprogress.
-	f, err := coldFS.Open("blk-000001.dat")
+	f, err := coldFS.Open("seg-000001.dat")
 	require.NoError(t, err)
 	_, err = f.Pwrite([]byte("not-a-valid-cold-block-header"), 0)
 	require.NoError(t, err)
@@ -1463,7 +1463,7 @@ type crashAfterColdWipeFS struct {
 
 func (f *crashAfterColdWipeFS) Remove(name string) error {
 	err := f.SimFS.Remove(name)
-	if strings.HasPrefix(name, "blk-") {
+	if strings.HasPrefix(name, "seg-") {
 		f.mu.Lock()
 		f.removed = true
 		f.mu.Unlock()
@@ -1668,9 +1668,9 @@ func TestInstallChunkWriteRejectsHaltedWAL(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, eng.Runtime().WALHalted(), "expected WAL to be permanently halted")
 
-	require.ErrorIs(t, eng.WriteColdBlockChunk("blk-000001.dat", 0, []byte("x")), shard.ErrWALHalted)
-	require.ErrorIs(t, eng.FinalizeColdBlock("blk-000001.dat"), shard.ErrWALHalted)
-	require.ErrorIs(t, eng.FinalizeColdBlockWithChecksum("blk-000001.dat", 0), shard.ErrWALHalted)
+	require.ErrorIs(t, eng.WriteColdBlockChunk("seg-000001.dat", 0, []byte("x")), shard.ErrWALHalted)
+	require.ErrorIs(t, eng.FinalizeColdBlock("seg-000001.dat"), shard.ErrWALHalted)
+	require.ErrorIs(t, eng.FinalizeColdBlockWithChecksum("seg-000001.dat", 0), shard.ErrWALHalted)
 	_ = ctx
 }
 

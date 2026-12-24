@@ -16,7 +16,7 @@ const (
 	EventsInlineSegIdx uint8 = 0xFF
 
 	// MaxTombstonesPerPage is the number of 32-byte TombstoneEntries that fit
-	// inside a single 4 KiB RecTombstoneBatch record (4096 - 72) / 32 = 125.
+	// inside a single 4 KiB RecTombstoneBatch record (4096 - 68) / 32 = 125.
 	MaxTombstonesPerPage = (PageSize - RecordHeaderSize) / TombstoneEntrySize
 )
 
@@ -64,40 +64,46 @@ type TombstoneEntry struct {
 	WALlsn     uint64
 }
 
-// SegmentEntry is a 16-byte Manifest SegmentTable descriptor pointing to either
-// a whole 4 MiB Jumbo block (SegFlagJumbo) or a compact DeltaSegment inside a
-// standard write-block (SegFlagDelta).
+// SegmentEntry is a 24-byte Manifest SegmentTable descriptor pointing to either
+// a dedicated oversized single-record segment (SegFlagOversized) or a packed
+// RecDeltaSegment inside StreamKindRunDelta (SegFlagDelta):
+//
+//	[SegID:8][Offset:4][Length:4][PayloadCRC32C:4][Flags:1][Reserved:3]
 type SegmentEntry struct {
-	BlockID    uint32
-	PageOff    uint16
-	PageCnt    uint16
-	Flags      uint8
-	BlockEpoch uint64
+	SegID         uint64
+	Offset        uint32 // page-aligned coldlog record offset in segment (>= HeaderSize)
+	Length        uint32 // payload byte length (after 68 B RecordHeaderSize)
+	PayloadCRC32C uint32 // coldlog payload CRC32C
+	Flags         uint8
 }
 
 func encodeSegmentEntry(dst []byte, s SegmentEntry) {
-	binary.LittleEndian.PutUint32(dst[0:4], s.BlockID)
-	binary.LittleEndian.PutUint16(dst[4:6], s.PageOff)
-	binary.LittleEndian.PutUint16(dst[6:8], s.PageCnt)
-	packed := (uint64(s.Flags) << 56) | (s.BlockEpoch & MaxSegmentEpoch)
-	binary.LittleEndian.PutUint64(dst[8:16], packed)
+	binary.LittleEndian.PutUint64(dst[0:8], s.SegID)
+	binary.LittleEndian.PutUint32(dst[8:12], s.Offset)
+	binary.LittleEndian.PutUint32(dst[12:16], s.Length)
+	binary.LittleEndian.PutUint32(dst[16:20], s.PayloadCRC32C)
+	dst[20] = s.Flags
+	dst[21] = 0
+	dst[22] = 0
+	dst[23] = 0
 }
 
-func decodeSegmentEntry(src []byte) SegmentEntry {
-	packed := binary.LittleEndian.Uint64(src[8:16])
-	return SegmentEntry{
-		BlockID:    binary.LittleEndian.Uint32(src[0:4]),
-		PageOff:    binary.LittleEndian.Uint16(src[4:6]),
-		PageCnt:    binary.LittleEndian.Uint16(src[6:8]),
-		Flags:      uint8(packed >> 56),
-		BlockEpoch: packed & MaxSegmentEpoch,
+func decodeSegmentEntry(src []byte) (SegmentEntry, error) {
+	if src[21] != 0 || src[22] != 0 || src[23] != 0 {
+		return SegmentEntry{}, ErrCorruptData
 	}
+	return SegmentEntry{
+		SegID:         binary.LittleEndian.Uint64(src[0:8]),
+		Offset:        binary.LittleEndian.Uint32(src[8:12]),
+		Length:        binary.LittleEndian.Uint32(src[12:16]),
+		PayloadCRC32C: binary.LittleEndian.Uint32(src[16:20]),
+		Flags:         src[20],
+	}, nil
 }
 
 // StepDirEntry is a 24-byte sorted index entry locating a single framed step
 // within either a NormalRun's Steps section (SegIdx == 0) or a Manifest's
-// SegmentTable (starting at seg[SegIdx], spanning consecutive Jumbo blocks if
-// Len > JumboUsableBytes).
+// SegmentTable (at seg[SegIdx], OffsetInSeg).
 type StepDirEntry struct {
 	StepIDHash  uint64
 	SegIdx      uint8
@@ -131,6 +137,10 @@ func decodeStepDirEntry(src []byte) StepDirEntry {
 		StackIndex:  binary.LittleEndian.Uint16(src[20:22]),
 		Flags:       binary.LittleEndian.Uint16(src[22:24]),
 	}
+}
+
+func stepIDHash(id string) uint64 {
+	return xxhash.Sum64String(id)
 }
 
 func sortStepDir(dir []StepDirEntry) {
@@ -856,7 +866,11 @@ func decodeManifestPayload(runID ulid.ULID, gen uint32, payload []byte) (*parsed
 	}
 	segments := make([]SegmentEntry, mh.SegCount)
 	for i := range segments {
-		segments[i] = decodeSegmentEntry(payload[segS+i*SegmentEntrySize : segE])
+		se, err := decodeSegmentEntry(payload[segS+i*SegmentEntrySize : segE])
+		if err != nil {
+			return nil, err
+		}
+		segments[i] = se
 	}
 	dirLen := uint64(mh.StepCount) * StepDirEntrySize
 	dirS, dirE, err := checkSliceRange64(len(payload), uint64(mh.StepDirOff), dirLen)

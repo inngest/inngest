@@ -1260,7 +1260,7 @@ func BenchmarkMaintenanceTick5MColdRuns(b *testing.B) {
 			binary.LittleEndian.PutUint32(rid[4:8], uint32(j))
 			slot := sp.bumpSlot
 			sp.bumpSlot++
-			sp.entries[slot] = makeRunIndexEntry(rid, uint64(cold.EncodeColdLoc(1, 0, 1, false, 1)), 1, TierCold, false)
+			sp.entries[slot] = makeRunIndexEntry(rid, uint64(cold.EncodeColdLoc(1, 1, 1, false, false)), 1, TierCold, false)
 		}
 		sp.liveCount.Add(uint32(perSprig))
 		sp.mu.Unlock()

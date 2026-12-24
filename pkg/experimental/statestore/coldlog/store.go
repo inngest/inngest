@@ -197,24 +197,28 @@ func (e *segmentEntry) toInfo() SegmentInfo {
 }
 
 type activeSegment struct {
-	segID         uint64
-	name          string
-	partitionID   uint32
-	streamKind    StreamKind
-	flags         uint16
-	createdMS     int64
-	epoch         uint64
-	openedAt      time.Duration
-	bufBaseOff    uint64
-	buf           []byte
-	metaIndexBuf  []byte
-	writeOff      uint64
-	flushedOff    uint64
-	dirtyTailPage bool
-	recordCount   uint64
-	minWALSeq     uint64
-	maxWALSeq     uint64
-	runningCRC    uint32
+	segID              uint64
+	name               string
+	partitionID        uint32
+	streamKind         StreamKind
+	flags              uint16
+	createdMS          int64
+	epoch              uint64
+	openedAt           time.Duration
+	bufBaseOff         uint64
+	buf                []byte
+	metaIndexBuf       []byte
+	writeOff           uint64
+	flushedOff         uint64
+	dirtyTailPage      bool
+	recordCount        uint64
+	minWALSeq          uint64
+	maxWALSeq          uint64
+	runningCRC         uint32
+	flushedMetaLen     int
+	flushedRecordCount uint64
+	flushedMinWALSeq   uint64
+	flushedMaxWALSeq   uint64
 }
 
 // Store is the shared 4 KiB-aligned write-once physical segment log substrate.
@@ -963,10 +967,14 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		metaIndexBuf: metaIndexBuf,
 		writeOff:     validEndOff,
 		flushedOff:   validEndOff,
-		recordCount:  recordCount,
-		minWALSeq:    minWALSeq,
-		maxWALSeq:    maxWALSeq,
-		runningCRC:   crc32.Checksum(data, crc32cTable),
+		recordCount:        recordCount,
+		minWALSeq:          minWALSeq,
+		maxWALSeq:          maxWALSeq,
+		runningCRC:         crc32.Checksum(data, crc32cTable),
+		flushedMetaLen:     len(metaIndexBuf),
+		flushedRecordCount: recordCount,
+		flushedMinWALSeq:   minWALSeq,
+		flushedMaxWALSeq:   maxWALSeq,
 	}
 	return recoveredSegment{entry: entry, active: act}, nil
 }
@@ -1666,6 +1674,10 @@ func (s *Store) flushActiveWriteLocked(as *activeSegment) error {
 		as.bufBaseOff += uint64(fullBytes)
 	}
 	as.flushedOff = as.writeOff
+	as.flushedMetaLen = len(as.metaIndexBuf)
+	as.flushedRecordCount = as.recordCount
+	as.flushedMinWALSeq = as.minWALSeq
+	as.flushedMaxWALSeq = as.maxWALSeq
 	as.dirtyTailPage = false
 
 	s.metaMu.Lock()
@@ -1782,6 +1794,10 @@ func (s *Store) syncActiveStreams(kind StreamKind, all bool) error {
 				as.buf = as.buf[:0]
 				as.writeOff = as.bufBaseOff
 				as.flushedOff = as.bufBaseOff
+				as.flushedMetaLen = len(as.metaIndexBuf)
+				as.flushedRecordCount = as.recordCount
+				as.flushedMinWALSeq = as.minWALSeq
+				as.flushedMaxWALSeq = as.maxWALSeq
 				as.dirtyTailPage = false
 			}
 
@@ -2127,6 +2143,48 @@ func (s *Store) Sync(kind StreamKind) error {
 // for spans covered by the completed sync.
 func (s *Store) SyncAll() error {
 	return s.syncActiveStreams(0, true)
+}
+
+// RollbackUnflushed discards any buffered-but-unflushed records in the active
+// segment for kind (e.g., after Sync(kind) returns ErrNoSpace on pwrite before
+// any bytes of the buffered tail became durable). Already-flushed bytes are
+// preserved intact.
+func (s *Store) RollbackUnflushed(kind StreamKind) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	as := s.active[kind]
+	if as == nil || as.writeOff <= as.flushedOff {
+		return
+	}
+	var keepBuf int
+	if as.flushedOff > as.bufBaseOff {
+		keepBuf = int(as.flushedOff - as.bufBaseOff)
+	}
+	if keepBuf <= len(as.buf) {
+		as.buf = as.buf[:keepBuf]
+	} else {
+		as.buf = as.buf[:0]
+	}
+	if as.flushedMetaLen <= len(as.metaIndexBuf) {
+		as.metaIndexBuf = as.metaIndexBuf[:as.flushedMetaLen]
+	}
+	as.writeOff = as.flushedOff
+	as.recordCount = as.flushedRecordCount
+	as.minWALSeq = as.flushedMinWALSeq
+	as.maxWALSeq = as.flushedMaxWALSeq
+
+	s.metaMu.Lock()
+	if seg, ok := s.segments[as.segID]; ok {
+		seg.validEndOff = as.writeOff
+		seg.recordCount = as.recordCount
+		seg.minWALSeq = as.minWALSeq
+		seg.maxWALSeq = as.maxWALSeq
+		if as.flushedOff == seg.syncedOff {
+			seg.openMinWALSeq = 0
+		}
+	}
+	s.metaMu.Unlock()
 }
 
 // Seal seals the active segment for kind if it is non-empty.
