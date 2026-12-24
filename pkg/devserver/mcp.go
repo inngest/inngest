@@ -156,6 +156,8 @@ type MCPHandler struct {
 	data   cqrs.Manager
 	tick   time.Duration
 	v2     http.Handler
+	// session records tool calls for telemetry.  nil records nothing.
+	session *Session
 
 	serverOnce sync.Once
 	server     *mcp.Server
@@ -265,6 +267,7 @@ func (h *MCPHandler) createMCPServer() *mcp.Server {
 			},
 		},
 	)
+	server.AddReceivingMiddleware(h.session.mcpMiddleware)
 	h.addCompatibilityTools(server)
 	h.addDocsTools(server)
 	h.endpoints = apiv2mcp.Register(server, apiv2mcp.Options{

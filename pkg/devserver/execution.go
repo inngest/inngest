@@ -332,6 +332,7 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 					EventTopic: topic,
 				},
 				run.NewTraceLifecycleListener(nil),
+				sessionListener{session: p.Opts.Session},
 			}, metrics.NewLifecycleListeners()...)...,
 		),
 		executor.WithEventLifecycleListeners(execution.NoopEventLifecycleListener{}),
