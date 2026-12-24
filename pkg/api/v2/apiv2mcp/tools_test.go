@@ -220,6 +220,7 @@ func TestToolAnnotations(t *testing.T) {
 		openWorld   bool
 	}{
 		{method: "GetFunctions", readOnly: true, destructive: false, openWorld: false},
+		{method: "ListFunctions", readOnly: true, destructive: false, openWorld: false},
 		{method: "QueryInsights", readOnly: true, destructive: false, openWorld: false},
 		{method: "WaitSandboxProcess", readOnly: true, destructive: false, openWorld: false},
 		{method: "SendEvent", readOnly: false, destructive: true, openWorld: true},
@@ -574,4 +575,30 @@ func TestComputeUploadTools(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListFunctionsTool(t *testing.T) {
+	endpoint := endpointByMethod(t, "ListFunctions")
+	tool := Tool(endpoint)
+	require.Equal(t, "list_env_functions", tool.Name)
+	require.True(t, tool.Annotations.ReadOnlyHint)
+	require.True(t, tool.Annotations.IdempotentHint)
+	require.False(t, *tool.Annotations.DestructiveHint)
+
+	properties := InputSchema(endpoint)["properties"].(map[string]any)
+	require.NotContains(t, properties, "appId")
+	require.Contains(t, properties["metadataType"].(map[string]any)["description"], "metadata.type equals this value")
+	require.Contains(t, properties["archived"].(map[string]any)["description"], "archived functions instead of active")
+
+	req, err := Request(t.Context(), endpoint, map[string]any{
+		"env": "branch-a", "metadataType": "agent", "archived": true, "limit": 50, "cursor": "11111111-1111-1111-1111-111111111111",
+	}, Options{EnvHeader: "X-Inngest-Env"})
+	require.NoError(t, err)
+	require.Equal(t, http.MethodGet, req.Method)
+	require.Equal(t, "true", req.URL.Query().Get("archived"))
+	require.Equal(t, "/api/v2/functions", req.URL.Path)
+	require.Equal(t, "branch-a", req.Header.Get("X-Inngest-Env"))
+	require.Equal(t, "agent", req.URL.Query().Get("metadataType"))
+	require.Equal(t, "50", req.URL.Query().Get("limit"))
+	require.Equal(t, "11111111-1111-1111-1111-111111111111", req.URL.Query().Get("cursor"))
 }

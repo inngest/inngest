@@ -2,13 +2,15 @@
 import {
   cleanup,
   fireEvent,
-  render,
+  render as renderUI,
   renderHook,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { PropsWithChildren } from 'react';
+import type { PropsWithChildren, ReactElement } from 'react';
 import { ComputeOverview } from './ComputeOverview';
 import { EnvironmentType } from '@/utils/environments';
 import { useComputeOverviewAccess } from './useComputeOverviewAccess';
@@ -41,6 +43,44 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@/components/Apps/useComputeDiscovery', () => ({
   useComputeDiscovery: () => ({ track }),
 }));
+// The API answers 404 until it has the compute allowance endpoint.
+const apiFetch = vi.hoisted(() =>
+  vi.fn(async (_path: string) => new Response(null, { status: 404 })),
+);
+vi.mock('@/queries/useInngestAPIFetch', () => ({
+  useInngestAPIFetch: () => apiFetch,
+}));
+
+function render(ui: ReactElement) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  return { ...renderUI(ui, { wrapper }), client };
+}
+
+// The allowance bar: 'full', the width of its fill, or null without a bar.
+function allowanceBar() {
+  const card = screen.getByRole('heading', {
+    name: 'Monthly free compute allowance',
+  }).parentElement!.parentElement!;
+  const bar = card.querySelector<HTMLElement>('[aria-hidden="true"]');
+  if (!bar) return null;
+  const fill = bar.firstElementChild as HTMLElement | null;
+  return fill ? fill.style.width : 'full';
+}
+
+function expectStaticCard() {
+  expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
+  expect(
+    screen.getByText(
+      'Included every month on the Free plan. Card verification is free.',
+    ),
+  ).toBeTruthy();
+  expect(allowanceBar()).toBe('full');
+}
 
 afterEach(() => {
   cleanup();
@@ -88,7 +128,16 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
       envSlug="production"
     />,
   );
-  for (const name of ['Free to start', 'Secure', 'Fast', 'Simple']) {
+  expect(
+    screen.getByRole('heading', { name: 'Monthly free compute allowance' }),
+  ).toBeTruthy();
+  expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
+  expect(screen.queryByText(/remaining this month|% left/)).toBeNull();
+  for (const name of [
+    'Private by default',
+    'Automatic setup',
+    'Starts in under 1s',
+  ]) {
     expect(screen.getByText(name)).toBeTruthy();
   }
   expect(screen.getByRole('heading', { name: 'Get started' })).toBeTruthy();
@@ -102,6 +151,136 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
   expect(screen.getByText('npx inngest-cli@latest deploy')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Deploy app' })).toBeNull();
 });
+
+// Before the API has the endpoint, and on any failed read, the card is the
+// static Free plan allowance.
+it.each([
+  { name: 'is not released', status: 404 },
+  { name: 'fails', status: 500 },
+])(
+  'shows the Free plan allowance when the allowance read $name',
+  async ({ status }) => {
+    apiFetch.mockResolvedValueOnce(new Response(null, { status }));
+    const { client } = render(
+      <ComputeOverview
+        tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+        envSlug="production"
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        client.getQueryState(['compute-allowance', 'acct'])?.status,
+      ).not.toBe('pending'),
+    );
+    expect(apiFetch).toHaveBeenCalledWith('/v2/account/compute-allowance');
+    expectStaticCard();
+  },
+);
+
+it('shows the Free plan allowance while the allowance loads', () => {
+  apiFetch.mockReturnValueOnce(new Promise(() => {}));
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  expectStaticCard();
+});
+
+const resetsAt = '2027-01-01T00:00:00Z';
+it.each([
+  {
+    name: 'no usage',
+    data: {
+      applies: true,
+      cutOff: false,
+      vcpuHoursUsed: 0,
+      vcpuHoursLimit: '100',
+      resetsAt,
+    },
+    label: '100 of 100 vCPU-hours left',
+    bar: 'full',
+    line: /^Included every month on the Free plan\. Resets /,
+  },
+  {
+    // Rounded down: 62.58 left shows as 62.5, never as more than is left.
+    name: 'some usage',
+    data: {
+      applies: true,
+      cutOff: false,
+      vcpuHoursUsed: 37.42,
+      vcpuHoursLimit: '100',
+      resetsAt,
+    },
+    label: '62.5 of 100 vCPU-hours left',
+    bar: '62.5%',
+    line: /^Included every month on the Free plan\. Resets /,
+  },
+  {
+    // Memory can run out first, so cutOff wins over the vCPU-hours left.
+    name: 'cut off',
+    data: {
+      applies: true,
+      cutOff: true,
+      vcpuHoursUsed: 40,
+      vcpuHoursLimit: '100',
+      resetsAt,
+    },
+    label: 'Used up',
+    bar: '0%',
+    line: /can’t run until the allowance resets/,
+  },
+  {
+    name: 'usage unreadable',
+    data: { applies: true, cutOff: false, vcpuHoursLimit: '100', resetsAt },
+    label: '100 vCPU-hours',
+    bar: null,
+    line: /This month’s usage couldn’t be loaded\./,
+  },
+  {
+    name: 'no allowance',
+    data: { applies: false, cutOff: false, resetsAt },
+    label: null,
+    bar: 'full',
+    line: /^No monthly limit during early access\.$/,
+  },
+  {
+    // An account that just upgraded stays cut off until the cutoff job
+    // restores it, within 5 minutes; it isn't told to upgrade.
+    name: 'upgraded, not yet restored',
+    data: {
+      applies: false,
+      cutOff: true,
+      vcpuHoursUsed: 100.3,
+      vcpuHoursLimit: '100',
+      resetsAt,
+    },
+    label: null,
+    bar: 'full',
+    line: /^No monthly limit during early access\.$/,
+  },
+])(
+  'shows the account’s compute allowance: $name',
+  async ({ data, label, bar, line }) => {
+    apiFetch.mockResolvedValueOnce(Response.json({ data }));
+    render(
+      <ComputeOverview
+        tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+        envSlug="production"
+      />,
+    );
+    expect(await screen.findByText(line)).toBeTruthy();
+    if (label) expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByText(/vCPU-hours/)).toBe(
+      label?.includes('vCPU-hours') ? screen.getByText(label) : null,
+    );
+    expect(!!screen.queryByText('Upgrade for more compute')).toBe(
+      data.cutOff && data.applies,
+    );
+    expect(allowanceBar()).toBe(bar);
+  },
+);
 
 it('shows how to deploy to an environment other than Production', () => {
   env.current = { id: 'staging-id', name: 'Staging', slug: 'staging' };
@@ -171,7 +350,7 @@ it('shows only hosted apps and keeps deployment available', () => {
   );
   expect(within(screen.getByRole('table')).getByText('Success')).toBeTruthy();
   expect(screen.queryByText('External')).toBeNull();
-  expect(screen.queryByText('Free to start')).toBeNull();
+  expect(screen.queryByText('Monthly free compute allowance')).toBeNull();
   const target = screen
     .getByText('Start manually')
     .closest('[tabindex]') as HTMLElement;

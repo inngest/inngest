@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/cqrs"
+	"github.com/inngest/inngest/pkg/enums"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,5 +164,14 @@ func TestSessionsEndToEnd(t *testing.T) {
 		require.ErrorContains(t, err, "cannot exceed 100")
 		_, err = qr.Sessions(t.Context(), "user", nil, nil, 0, nil)
 		require.ErrorContains(t, err, "at least 1")
+	})
+
+	t.Run("SkippedRunStatus", func(t *testing.T) {
+		require.Equal(t, "SKIPPED", sessionRunStatusString(enums.RunStatusSkipped))
+		insertGQLSessionRun(t, db, appID, functionID, "r-skipped", "user", "u-skipped", "Skipped", now)
+		runs, err := qr.SessionRuns(t.Context(), "user", "u-skipped", nil, 10, nil)
+		require.NoError(t, err)
+		require.Len(t, runs.Nodes, 1)
+		require.Equal(t, "SKIPPED", runs.Nodes[0].Status)
 	})
 }

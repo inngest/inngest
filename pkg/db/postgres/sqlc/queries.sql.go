@@ -1073,16 +1073,20 @@ JOIN apps ON apps.id = functions.app_id
 WHERE ($1::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.app_id = $1::uuid::text)
   AND ($2::text = '' OR apps.name = $2::text)
   AND ($3::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.id > $3::uuid::text)
-  AND functions.archived_at IS NULL
+  AND (
+    ($4::boolean AND functions.archived_at IS NOT NULL)
+    OR (NOT $4::boolean AND functions.archived_at IS NULL)
+  )
   AND apps.archived_at IS NULL
 ORDER BY functions.id ASC
-LIMIT CASE WHEN $4::int > 0 THEN $4::int END
+LIMIT CASE WHEN $5::int > 0 THEN $5::int END
 `
 
 type GetFunctionsByAppParams struct {
 	AppID     uuid.UUID
 	AppName   string
 	Cursor    uuid.UUID
+	Archived  bool
 	LimitRows int32
 }
 
@@ -1091,6 +1095,7 @@ func (q *Queries) GetFunctionsByApp(ctx context.Context, arg GetFunctionsByAppPa
 		arg.AppID,
 		arg.AppName,
 		arg.Cursor,
+		arg.Archived,
 		arg.LimitRows,
 	)
 	if err != nil {

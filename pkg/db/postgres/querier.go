@@ -191,6 +191,7 @@ func (pq *pgQuerier) GetFunctionsByApp(ctx context.Context, arg db.GetFunctionsB
 		AppName:   arg.AppName,
 		Cursor:    arg.Cursor,
 		LimitRows: int32(arg.LimitRows),
+		Archived:  arg.Archived,
 	})
 	if err != nil {
 		return nil, err

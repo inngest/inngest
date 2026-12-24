@@ -46,8 +46,8 @@ export const announcements: Announcement[] = [
       },
       ' or ',
       {
-        label: 'register for the webinar',
-        href: 'https://luma.com/inngest-yb97',
+        label: 'watch the webinar',
+        href: 'https://www.youtube.com/watch?v=RtA7hDh7ZGs',
       },
       '.',
     ],

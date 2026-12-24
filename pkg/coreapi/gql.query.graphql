@@ -62,6 +62,17 @@ type Query {
     after: String
   ): SessionRunsConnection!
 
+  scoreNames(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+  ): [Score!]!
+  scoreTimeSeries(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+    scoreNames: [String!]
+    bucketSeconds: Int
+  ): [ScoreSeries!]!
+
   workerConnections(
     first: Int! = 100
     after: String

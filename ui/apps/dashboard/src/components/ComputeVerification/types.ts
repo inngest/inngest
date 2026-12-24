@@ -27,6 +27,7 @@ export type VerificationState = {
   originatingAccount?: AccountContext;
   entrySource: EntrySource;
   canVerify: boolean;
+  isFreePlan?: boolean;
   status:
     | 'complete'
     | 'rate-limited'
@@ -55,6 +56,9 @@ export type VerificationState = {
 
 type Action = () => void | Promise<void>;
 export type VerificationActions = {
+  onRequestAccess?: () => void;
+  onStart?: () => void;
+  onCardViewed?: () => void;
   onSendCode: (phone: string) => void | Promise<void>;
   onVerifyCode: (code: string) => void | Promise<void>;
   onResendCode: Action;

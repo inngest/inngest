@@ -143,6 +143,29 @@ type FunctionArchiver interface {
 	UnarchiveFunction(context.Context, inngest.DeployedFunction) (inngest.DeployedFunction, error)
 }
 
+// FunctionLister lists functions across every app in an environment.
+type FunctionLister interface {
+	// ListFunctions returns a stable, ID-ordered page of functions across all
+	// apps in the environment. Functions in archived apps are not returned.
+	// Active functions are returned unless opts.Archived is set.
+	ListFunctions(ctx context.Context, opts ListFunctionsOpts) (*ListFunctionsResult, error)
+}
+
+type ListFunctionsOpts struct {
+	Cursor uuid.UUID
+	Limit  int
+	// MetadataType, if set, only returns functions whose metadata.type equals it.
+	MetadataType string
+	// Archived returns archived functions instead of active ones. Functions in
+	// archived apps are excluded either way.
+	Archived bool
+}
+
+type ListFunctionsResult struct {
+	Functions []inngest.DeployedFunction
+	HasMore   bool
+}
+
 type GetRunOpts struct {
 	IncludeOutput bool
 }

@@ -24,7 +24,10 @@ const mocks = vi.hoisted(() => ({
   mutation: vi.fn(),
   rateLimited: false,
 }));
-vi.mock('urql', () => ({ useClient: () => mocks }));
+vi.mock('urql', () => ({
+  useClient: () => mocks,
+  useQuery: () => [{ data: { account: { plan: { isFree: true } } } }],
+}));
 vi.mock('@clerk/tanstack-react-start', () => ({
   useOrganizationList: () => ({ userMemberships: { data: [] } }),
   useUser: () => ({ user: { externalId: 'user' } }),
@@ -62,6 +65,7 @@ const profile = {
 };
 let account: ComputeVerificationQuery['account'];
 beforeEach(() => {
+  localStorage.clear();
   account = {
     id: 'target',
     name: 'Team',
@@ -89,10 +93,10 @@ beforeEach(() => {
         document === CheckVerificationEmailDocument
           ? Kind.Email
           : document === CheckVerificationCodeDocument
-          ? Kind.Phone
-          : document === AddVerificationCardDocument
-          ? Kind.Card
-          : undefined;
+            ? Kind.Phone
+            : document === AddVerificationCardDocument
+              ? Kind.Card
+              : undefined;
       if (kind)
         account.computeVerification!.checks.find(
           (check) => check.kind === kind,
@@ -132,6 +136,9 @@ function setup(target = 'target') {
   );
 }
 async function verifyPhone() {
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Start verification' }),
+  );
   await screen.findByRole('heading', { name: 'Verify your phone' });
   fireEvent.change(screen.getByLabelText('Mobile number'), {
     target: { value: '4155550100' },
@@ -153,7 +160,7 @@ describe('connected verification page', () => {
     setup();
     await verifyPhone();
     fireEvent.click(screen.getByRole('button', { name: 'Verify card' }));
-    await screen.findByRole('heading', { name: 'Verification completed!' });
+    await screen.findByRole('heading', { name: 'Account verified' });
     expect(mocks.mutation).toHaveBeenCalledTimes(4);
     expect(mocks.mutation.mock.calls[2][1]).toEqual({
       phoneNumber: '+14155550100',
@@ -161,8 +168,10 @@ describe('connected verification page', () => {
     });
     expect(send.mock.calls.map(([event]) => event.name)).toEqual([
       'app/compute.verification.opened',
+      'app/compute.verification.started',
       'app/compute.verification.code_sent',
       'app/compute.verification.phone_verified',
+      'app/compute.verification.card_viewed',
       'app/compute.verification.card_submitted',
       'app/compute.verification.verified',
     ]);
@@ -183,11 +192,11 @@ describe('connected verification page', () => {
       name: 'Too many verification attempts',
     });
     expect(
-      screen.queryByRole('heading', { name: 'Verification completed!' }),
+      screen.queryByRole('heading', { name: 'Account verified' }),
     ).toBeNull();
     mocks.rateLimited = false;
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    await screen.findByRole('heading', { name: 'Verification completed!' });
+    await screen.findByRole('heading', { name: 'Account verified' });
     expect(
       mocks.mutation.mock.calls.filter(
         ([document]) => document === AddVerificationCardDocument,

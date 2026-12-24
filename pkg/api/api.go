@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -50,6 +52,10 @@ type Options struct {
 	// the server will still boot but core actions such as syncing, runs, and
 	// ingesting events will not work.
 	RequireKeys bool
+
+	// Middleware runs for every request, on every mount.  CORS preflight
+	// requests do not reach it.
+	Middleware []func(http.Handler) http.Handler
 }
 
 func NewAPI(o Options) (chi.Router, error) {
@@ -60,6 +66,7 @@ func NewAPI(o Options) (chi.Router, error) {
 		config:         o.Config,
 		handler:        o.EventHandler,
 		log:            logger,
+		server:         &atomic.Pointer[http.Server]{},
 		localEventKeys: o.LocalEventKeys,
 		requireKeys:    o.RequireKeys,
 	}
@@ -74,6 +81,8 @@ func NewAPI(o Options) (chi.Router, error) {
 	})
 	api.Use(cors.Handler)
 	api.Use(headers.StaticHeadersMiddleware(o.Config.GetServerKind()))
+	// chi panics when middleware is added after a route.
+	api.Use(o.Middleware...)
 
 	api.Get(HealthPath, api.HealthCheck)
 	api.Post("/e/{key}", api.ReceiveEvent)
@@ -90,7 +99,7 @@ type API struct {
 	handler EventHandler
 	log     logger.Logger
 
-	server *http.Server
+	server *atomic.Pointer[http.Server]
 
 	// localEventKeys are the keys used to send events to the local event API
 	// from an app. If this is set, only keys that match one of these values
@@ -108,32 +117,46 @@ func (a *API) AddRoutes() {
 }
 
 func (a *API) Start(ctx context.Context) error {
-	a.server = &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", a.config.EventAPI.Addr, a.config.EventAPI.Port),
-		Handler: a.Router,
+	if a.server == nil {
+		a.server = &atomic.Pointer[http.Server]{}
 	}
-	a.log.Info("starting server", "addr", a.server.Addr)
+	srv := &http.Server{
+		Addr:        fmt.Sprintf("%s:%d", a.config.EventAPI.Addr, a.config.EventAPI.Port),
+		Handler:     a.Router,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	a.server.Store(srv)
 
-	lerrChan := make(chan error)
+	a.log.Info("starting server", "addr", srv.Addr)
+
+	lerrChan := make(chan error, 1)
 	go func() {
-		lerrChan <- a.server.ListenAndServe()
+		lerrChan <- srv.ListenAndServe()
 	}()
 
 	select {
 	case <-ctx.Done():
 		a.log.Info("shutting down server")
-		return a.server.Shutdown(ctx)
+		return srv.Shutdown(ctx)
 	case err := <-lerrChan:
 		return err
 	}
 }
 
-func (a API) Stop(ctx context.Context) error {
+func (a *API) Stop(ctx context.Context) error {
 	if a.server == nil {
 		return nil
 	}
+	srv := a.server.Load()
+	if srv == nil {
+		return nil
+	}
 
-	return a.server.Shutdown(ctx)
+	if err := srv.Shutdown(ctx); err != nil {
+		a.log.Warn("graceful server shutdown timed out, forcing close", "error", err)
+		return srv.Close()
+	}
+	return nil
 }
 
 func (a API) HealthCheck(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +169,6 @@ func (a API) HealthCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	defer r.Body.Close()
 
 	// If self hosting and keys are not defined, error.
@@ -192,7 +214,8 @@ func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
+	reqCtx := r.Context()
+	ctx, cancel := context.WithCancel(reqCtx)
 	defer cancel()
 
 	// Create a new trace that may have a link to a previous one
@@ -246,9 +269,13 @@ func (a API) ReceiveEvent(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// A body that fails to parse stops the batch, since the events after it
-	// can't be read.
+	// can't be read. ParseStream also returns nil when the request context is
+	// canceled mid-batch (e.g. during graceful shutdown), so never report HTTP
+	// 200 if the request context was canceled before the batch finished.
 	if err := eg.Wait(); err != nil && firstErr == nil {
 		status, firstErr = http.StatusBadRequest, err
+	} else if firstErr == nil && reqCtx.Err() != nil {
+		status, firstErr = http.StatusServiceUnavailable, reqCtx.Err()
 	}
 
 	if max+1 > len(ids) {

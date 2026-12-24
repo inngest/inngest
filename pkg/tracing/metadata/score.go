@@ -47,16 +47,30 @@ func validateScoreName(name string) error {
 }
 
 // validateScoreKindValues applies the value-shape rules for a per name
-// inngest.score.<name> kind: the values hold a single "value" field w/ a finite
-// number or boolean.
+// inngest.score.<name> kind: the values hold a required "value" field w/ a
+// finite number or boolean, and an optional non-empty "experiment" string
+// associating run-scoped score emissions with a specific experiment.
 func validateScoreKindValues(name string, values Values) error {
 	if err := validateScoreName(name); err != nil {
 		return fmt.Errorf("invalid score value: %w", err)
 	}
 
 	raw, ok := values["value"]
-	if !ok || len(values) != 1 {
+	if !ok {
 		return fmt.Errorf("invalid score value: %w", ErrScoreValueInvalid)
+	}
+	for k, v := range values {
+		switch k {
+		case "value":
+			continue
+		case "experiment":
+			var exp string
+			if err := json.Unmarshal(v, &exp); err != nil || strings.TrimSpace(exp) == "" || len(exp) > MaxScoreNameByteLength {
+				return fmt.Errorf("invalid score value: %w", ErrScoreValueInvalid)
+			}
+		default:
+			return fmt.Errorf("invalid score value: %w", ErrScoreValueInvalid)
+		}
 	}
 
 	return validateScoreValue(raw)
