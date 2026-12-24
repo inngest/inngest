@@ -53,11 +53,33 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 	}
 
 	readOnly := endpoint.HTTPMethod == http.MethodGet
+	// read-only despite post
+	switch endpoint.MethodName {
+	case "QueryInsights", "WaitSandboxProcess":
+		readOnly = true
+	}
 	idempotent := readOnly || endpoint.HTTPMethod == http.MethodPut || endpoint.HTTPMethod == http.MethodDelete
 	// idempotent despite post
 	switch endpoint.MethodName {
 	case "PauseFunction", "ResumeFunction", "ArchiveFunction", "UnarchiveFunction", "PauseFunctions", "ResumeFunctions", "UpdateWebhook":
 		idempotent = true
+	}
+	// Writes are destructive unless known to be additive or reversible, so new endpoints fail safe.
+	destructive := !readOnly
+	switch endpoint.MethodName {
+	case "CreateEnv", "CreateWebhook", "CreateSandboxSnapshot", "SubmitFeedback",
+		"PauseFunction", "ResumeFunction", "PauseFunctions", "ResumeFunctions", "ArchiveFunction", "UnarchiveFunction":
+		destructive = false
+	}
+	// Writes are open-world unless known to neither run user code nor reach external systems.
+	openWorld := !readOnly
+	switch endpoint.MethodName {
+	case "CreateEnv", "PatchEnv", "CreateWebhook", "UpdateWebhook", "CreateScore",
+		"PauseFunction", "PauseFunctions", "ArchiveFunction", "UnarchiveFunction",
+		"CancelRun", "CreateCancellation", "CancelBuild", "CancelDeploy", "DeleteApp",
+		"PauseSandbox", "DestroySandbox", "CreateSandboxSnapshot", "DeleteSandboxSnapshot",
+		"WriteSandboxFile", "SignalSandboxProcess":
+		openWorld = false
 	}
 	return &mcp.Tool{
 		Name:        endpoint.ToolName,
@@ -66,9 +88,9 @@ func tool(endpoint apiv2endpoint.Endpoint, includeEnv bool) *mcp.Tool {
 		InputSchema: inputSchema(endpoint, includeEnv),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
-			DestructiveHint: new(!readOnly),
+			DestructiveHint: new(destructive),
 			IdempotentHint:  idempotent,
-			OpenWorldHint:   new(false),
+			OpenWorldHint:   new(openWorld),
 		},
 	}
 }
