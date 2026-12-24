@@ -2,11 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.60.0] - 2026-12-24
+
+### 🚀 Features
+
+- *(api)* Add ListComputeLogs to the v2 API (#5477)
+- *(sdk)* Store function metadata from sync (#5503)
+- *(api)* Add `ListFunctions` to API v2 (#5507)
+- *(clickhouse)* Add ClickHouse driver, trace v3 migrations, and CLI download (#5407)
+- *(clickhouse)* Add trace v3 inserter and ClickHouse Insights SQL engine (#5408)
+- *(clickhouse)* Add ClickHouse CQRS query layer, Sessions dashboard, and E2E tests (#5409)
+- *(devserver)* Wire ClickHouse trace v3 backend into devserver, CoreAPI, API v2, and CLI (#5410)
+- *(api)* Serve experiments from the dev server's ClickHouse (#5411)
+- *(api)* Serve scores from the dev server's ClickHouse (#5412)
+- *(ui)* Regenerate Dev Server Insights schema for ClickHouse (#5427)
+- *(ui,cqrs)* Support external event.id deep links and exact event.id CEL filtering (#5524)
+- *(devserver)* Add sessions (#5526)
+
+### 🐛 Bug Fixes
+
+- *(duckdb/tracing)* Set triggering event name, step attempt, and pause userland attrs (#5400)
+
+### 🚜 Refactor
+
+- *(tracing/v3)* Extract backend-neutral trace v3 listener and batcher (#5450)
+
 ## [v1.59.0] - 2026-12-21
 
 ### 🚀 Features
 
 - *(cli)* Let hosted apps use environment secrets (#5505)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.59.0 (#5508)
 
 ## [v1.58.1] - 2026-12-21
 
