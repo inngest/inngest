@@ -43,9 +43,8 @@ type APIServiceOptions struct {
 
 	Logger logger.Logger
 
-	// Events, when set, stores each accepted event before it is published.
-	// HTTP 200 then means the event row exists even if the process dies
-	// before the runner handles the in-memory message.
+	// Events, when set, stores each event before it is acknowledged, so that the
+	// runner can pick it up again if the process dies before handling it.
 	Events cqrs.Manager
 }
 
@@ -137,7 +136,9 @@ func (a *Server) handleEvent(
 	)
 
 	if a.events != nil {
-		if err := a.events.InsertEvent(ctx, cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())); err != nil {
+		evt := cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())
+		evt.Pending = true
+		if err := a.events.InsertEvent(ctx, evt); err != nil {
 			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
 			span.SetStatus(codes.Error, err.Error())
 			return "", err
@@ -156,16 +157,17 @@ func (a *Server) handleEvent(
 			Timestamp: time.Now(),
 			Metadata: map[string]any{
 				consts.OtelPropagationKey: carrier,
+				consts.EventPendingKey:    a.events != nil,
 			},
 		},
 	)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		if a.events != nil {
-			// The row is already durable. Acknowledge the sender so a retry
-			// does not mint a second internal ID for the same request.
-			l.Error("error publishing persisted event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
-			return trackedEvent.GetInternalID().String(), nil
+			// The sender gets an error and may retry, so don't run this one too.
+			if err := a.events.FinishPendingEvent(ctx, trackedEvent.GetInternalID()); err != nil {
+				l.Error("error finishing pending event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			}
 		}
 	}
 

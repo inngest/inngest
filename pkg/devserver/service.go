@@ -451,7 +451,9 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 	)
 
 	if d.Data != nil {
-		if err := d.Data.InsertEvent(ctx, cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())); err != nil {
+		evt := cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())
+		evt.Pending = true
+		if err := d.Data.InsertEvent(ctx, evt); err != nil {
 			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
 			return "", err
 		}
@@ -469,12 +471,15 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 			Timestamp: time.Now(),
 			Metadata: map[string]any{
 				consts.OtelPropagationKey: carrier,
+				consts.EventPendingKey:    d.Data != nil,
 			},
 		},
 	)
 	if err != nil && d.Data != nil {
-		l.Error("error publishing persisted event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
-		return trackedEvent.GetInternalID().String(), nil
+		// The sender gets an error and may retry, so don't run this one too.
+		if err := d.Data.FinishPendingEvent(ctx, trackedEvent.GetInternalID()); err != nil {
+			l.Error("error finishing pending event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+		}
 	}
 
 	return trackedEvent.GetInternalID().String(), err

@@ -35,6 +35,7 @@ import (
 	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/propagation"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -200,6 +201,13 @@ func (s *svc) Run(ctx context.Context) error {
 		return err
 	}
 
+	startedAt := time.Now()
+	go func() {
+		if err := s.recoverEvents(ctx, startedAt); err != nil {
+			s.log.Error("error recovering events", "error", err)
+		}
+	}()
+
 	s.log.Info("subscribing to events", "topic", s.config.EventStream.Service.TopicName())
 	// Use SubscribeN with concurrency to allow parallel event handling.
 	// This is necessary for batch buffering - when Append() blocks waiting for
@@ -325,6 +333,11 @@ func (s *svc) handleMessage(ctx context.Context, m pubsub.Message) error {
 		return fmt.Errorf("error creating event: %w", err)
 	}
 
+	// The event API has already stored pending events.
+	if pending, _ := m.Metadata[consts.EventPendingKey].(bool); pending {
+		return s.handlePendingEvent(ctx, tracked)
+	}
+
 	// Write the event to our CQRS manager for long-term storage.
 	err = s.cqrs.InsertEvent(
 		ctx,
@@ -333,6 +346,41 @@ func (s *svc) handleMessage(ctx context.Context, m pubsub.Message) error {
 	if err != nil {
 		return err
 	}
+	return s.handleEvent(ctx, tracked)
+}
+
+// recoverEvents handles the events that were accepted before the last shutdown
+// but not fully handled. Scheduling is idempotent, so an event that was partly
+// handled doesn't start the same function twice.
+func (s *svc) recoverEvents(ctx context.Context, before time.Time) error {
+	// Past the idempotency period an event could start a second run.
+	if err := s.cqrs.FinishPendingEventsBefore(ctx, before.Add(-consts.FunctionIdempotencyPeriod)); err != nil {
+		return err
+	}
+	evts, err := s.cqrs.GetPendingEventsBefore(ctx, before)
+	if err != nil || len(evts) == 0 {
+		return err
+	}
+	s.log.Info("recovering events", "count", len(evts))
+
+	eg := errgroup.Group{}
+	eg.SetLimit(100)
+	for _, evt := range evts {
+		eg.Go(func() error {
+			return s.handlePendingEvent(ctx, event.NewBaseTrackedEventWithID(evt.Event(), evt.ID))
+		})
+	}
+	return eg.Wait()
+}
+
+func (s *svc) handlePendingEvent(ctx context.Context, tracked event.TrackedEvent) error {
+	if err := s.handleEvent(ctx, tracked); err != nil {
+		return err
+	}
+	return s.cqrs.FinishPendingEvent(ctx, tracked.GetInternalID())
+}
+
+func (s *svc) handleEvent(ctx context.Context, tracked event.TrackedEvent) error {
 	s.notifySyncLifecyclesEventReceived(ctx, tracked)
 
 	l := s.log.With(

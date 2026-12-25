@@ -229,8 +229,17 @@ SELECT * FROM function_finishes WHERE run_id IN (sqlc.slice('run_ids'));
 
 -- name: InsertEvent :exec
 INSERT INTO events
-	(internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts) VALUES
-	(?, ?, ?, ?, ?, ?, ?, ?);
+	(internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending) VALUES
+	(?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: FinishPendingEvent :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id = ?;
+
+-- name: FinishPendingEventsBefore :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id < ?;
+
+-- name: GetPendingEventsBefore :many
+SELECT * FROM events WHERE pending AND internal_id < ? ORDER BY internal_id;
 
 -- name: InsertEventBatch :exec
 INSERT INTO event_batches
