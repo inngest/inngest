@@ -268,8 +268,24 @@ func (pq *pgQuerier) InsertEvent(ctx context.Context, arg db.InsertEventParams) 
 		InternalID: arg.InternalID, ReceivedAt: arg.ReceivedAt,
 		EventID: arg.EventID, EventName: arg.EventName,
 		EventData: arg.EventData, EventUser: arg.EventUser,
-		EventV: arg.EventV, EventTs: arg.EventTs,
+		EventV: arg.EventV, EventTs: arg.EventTs, Pending: arg.Pending,
 	})
+}
+
+func (pq *pgQuerier) FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error {
+	return pq.q.FinishPendingEvent(ctx, internalID)
+}
+
+func (pq *pgQuerier) FinishPendingEventsBefore(ctx context.Context, before ulid.ULID) error {
+	return pq.q.FinishPendingEventsBefore(ctx, before)
+}
+
+func (pq *pgQuerier) GetPendingEventsBefore(ctx context.Context, before ulid.ULID) ([]*db.Event, error) {
+	rows, err := pq.q.GetPendingEventsBefore(ctx, before)
+	if err != nil {
+		return nil, err
+	}
+	return convertSlice(rows, eventFromPG), nil
 }
 
 func (pq *pgQuerier) GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*db.Event, error) {

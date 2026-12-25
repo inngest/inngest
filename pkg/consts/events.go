@@ -4,6 +4,10 @@ const (
 	EventReceivedName  = "event/event.received"
 	InternalNamePrefix = "inngest/"
 
+	// EventPendingKey is set in the metadata of messages whose event is already
+	// stored and marked as pending.
+	EventPendingKey = "pending"
+
 	FnFailedName        = InternalNamePrefix + "function.failed"
 	FnFinishedName      = InternalNamePrefix + "function.finished"
 	FnCancelledName     = InternalNamePrefix + "function.cancelled"

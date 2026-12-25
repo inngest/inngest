@@ -195,6 +195,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		LocalEventKeys: p.Opts.EventKeys,
 		Middleware:     []func(http.Handler) http.Handler{p.Opts.Session.middleware},
 		Logger:         p.Log,
+		Events:         p.CQRS,
 	})
 	if err != nil {
 		return servicefx.Task{}, err

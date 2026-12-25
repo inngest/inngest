@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/inngest/inngest/pkg/config"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/pubsub"
@@ -44,6 +45,10 @@ type APIServiceOptions struct {
 	Middleware []func(http.Handler) http.Handler
 
 	Logger logger.Logger
+
+	// Events, when set, stores each event before it is acknowledged, so that the
+	// runner can pick it up again if the process dies before handling it.
+	Events cqrs.Manager
 }
 
 // NewServer creates the HTTP server of the event API, with every mount in
@@ -53,6 +58,7 @@ func NewServer(ctx context.Context, opts APIServiceOptions) (*Server, error) {
 	s := &Server{
 		config: opts.Config,
 		log:    opts.Logger,
+		events: opts.Events,
 	}
 
 	api, err := NewAPI(Options{
@@ -89,6 +95,7 @@ type Server struct {
 	api       *API
 	publisher pubsub.Publisher
 	log       logger.Logger
+	events    cqrs.Manager
 }
 
 // Run serves HTTP until ctx is done.
@@ -132,6 +139,16 @@ func (a *Server) handleEvent(
 		"event", trackedEvent.GetEvent(),
 	)
 
+	if a.events != nil {
+		evt := cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())
+		evt.Pending = true
+		if err := a.events.InsertEvent(ctx, evt); err != nil {
+			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			span.SetStatus(codes.Error, err.Error())
+			return "", err
+		}
+	}
+
 	carrier := itrace.NewTraceCarrier()
 	itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 
@@ -144,11 +161,18 @@ func (a *Server) handleEvent(
 			Timestamp: time.Now(),
 			Metadata: map[string]any{
 				consts.OtelPropagationKey: carrier,
+				consts.EventPendingKey:    a.events != nil,
 			},
 		},
 	)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
+		if a.events != nil {
+			// The sender gets an error and may retry, so don't run this one too.
+			if err := a.events.FinishPendingEvent(ctx, trackedEvent.GetInternalID()); err != nil {
+				l.Error("error finishing pending event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			}
+		}
 	}
 
 	return trackedEvent.GetInternalID().String(), err

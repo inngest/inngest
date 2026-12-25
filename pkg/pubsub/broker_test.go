@@ -192,3 +192,69 @@ func TestCancellation(t *testing.T) {
 	<-time.After(time.Second)
 	require.EqualValues(t, 1, i)
 }
+
+func TestPrepareSubscriptionKeepsPublishBeforeReceive(t *testing.T) {
+	b, topic := testbroker(t)
+	ctx := context.Background()
+
+	require.NoError(t, b.PrepareSubscription(ctx, topic))
+
+	sent := Message{Name: "early", Data: "{}"}
+	require.NoError(t, b.Publish(ctx, topic, sent))
+
+	ok := make(chan Message, 1)
+	go func() {
+		_ = b.Subscribe(ctx, topic, func(_ context.Context, m Message) error {
+			ok <- m
+			return nil
+		})
+	}()
+
+	select {
+	case <-time.After(2 * time.Second):
+		t.Fatal("event published after PrepareSubscription was dropped")
+	case received := <-ok:
+		require.EqualValues(t, sent, received)
+	}
+}
+
+func TestSubscribeNWaitsForInFlightHandler(t *testing.T) {
+	b, topic := testbroker(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		done <- b.Subscribe(ctx, topic, func(context.Context, Message) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+
+	// Subscribe opens the topic asynchronously.
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, b.Publish(context.Background(), topic, Message{Name: "slow", Data: "{}"}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("Subscribe returned before in-flight handler finished: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Subscribe did not return after in-flight handler finished")
+	}
+}
