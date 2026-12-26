@@ -2964,8 +2964,11 @@ func (e *executor) handlePausesAllNaively(ctx context.Context, iter state.PauseI
 				return
 			}
 
-			// Skip pauses created after the event. They can't be a valid match.
-			if pause.CreatedAfter(evtTime) {
+			// Skip non-cancel pauses created after the event. Cancellation pauses
+			// may be persisted seconds after the triggering event when run
+			// scheduling is delayed, so isCancelEventBeforePauseOrigin enforces
+			// their chronological boundary against TriggeringEventID.
+			if !pause.Cancel && pause.CreatedAfter(evtTime) {
 				return
 			}
 
@@ -3068,8 +3071,10 @@ func (e *executor) handleAggregatePauses(ctx context.Context, evt event.TrackedE
 		// Copy pause into function
 		pause := *i
 
-		// Skip pauses created after the event. They can't be a valid match.
-		if pause.CreatedAfter(evtTime) {
+		// Skip non-cancel pauses created after the event. Cancellation pauses
+		// may be persisted seconds after the triggering event when run
+		// scheduling is delayed; handlePause checks TriggeringEventID.
+		if !pause.Cancel && pause.CreatedAfter(evtTime) {
 			continue
 		}
 

@@ -165,11 +165,14 @@ func (a *staticExprAggregator) RemovePause(context.Context, expragg.EventEvaluab
 }
 
 func TestHandlePausesCancelComparesAgainstTriggeringEventID(t *testing.T) {
-	baseMs := uint64(time.Now().Add(-10 * time.Second).UnixMilli())
+	baseMs := uint64(time.Now().Add(-20 * time.Second).UnixMilli())
 	triggerID := ulid.MustNew(baseMs, rand.Reader)
 	cancelAfterTriggerBeforeRunID := ulid.MustNew(baseMs+1000, rand.Reader)
 	cancelBeforeTriggerID := ulid.MustNew(baseMs-1000, rand.Reader)
-	runIDMintedLate := ulid.MustNew(baseMs+3000, rand.Reader)
+	// Simulate scheduling delay >5s where pause.CreatedAt is saved at t+8s
+	// (exceeding CreatedAfter's 5s fudge window relative to cancel at t+1s).
+	runIDMintedLate := ulid.MustNew(baseMs+8000, rand.Reader)
+	pauseSavedAt := time.UnixMilli(int64(baseMs + 8000))
 
 	triggerStr := triggerID.String()
 
@@ -190,6 +193,7 @@ func TestHandlePausesCancelComparesAgainstTriggeringEventID(t *testing.T) {
 				Cancel:            true,
 				Expires:           state.Time(time.Now().Add(time.Hour)),
 				TriggeringEventID: &triggerStr,
+				CreatedAt:         pauseSavedAt,
 			}
 			pm := &singlePauseManager{pause: p, aggregated: aggregated}
 			e := &executor{
@@ -249,8 +253,9 @@ func TestHandlePausesCancelComparesAgainstTriggeringEventID(t *testing.T) {
 					FunctionID: uuid.New(),
 					AccountID:  uuid.New(),
 				},
-				Cancel:  true,
-				Expires: state.Time(time.Now().Add(time.Hour)),
+				Cancel:    true,
+				Expires:   state.Time(time.Now().Add(time.Hour)),
+				CreatedAt: pauseSavedAt,
 			}
 			pm := &singlePauseManager{pause: p, aggregated: aggregated}
 			e := &executor{
