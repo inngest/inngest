@@ -43,6 +43,12 @@ type TracerProvider interface {
 	CreateSpan(ctx context.Context, name string, opts *CreateSpanOptions) (*meta.SpanReference, error)
 	CreateDroppableSpan(ctx context.Context, name string, opts *CreateSpanOptions) (*DroppableSpan, error)
 	UpdateSpan(ctx context.Context, opts *UpdateSpanOptions) error
+	// ForceFlush drains any batched spans synchronously. Callers that need
+	// a span to be visible to a follow-up read (notably `Schedule` → root
+	// span → `runProvider.GetRun`) should call this between the span write
+	// and the read. Without it, `BatchSpanProcessor` can leave the span
+	// queued past the read, producing a "run not found" response.
+	ForceFlush(ctx context.Context) error
 	// Shutdown flushes the exporter and releases the underlying
 	// TracerProvider. Call it during process shutdown so pending spans are
 	// written and the SpanProcessor's internal goroutines exit cleanly.
@@ -160,6 +166,15 @@ func (tp *otelTracerProvider) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	return tp.otelTP.Shutdown(ctx)
+}
+
+// ForceFlush drains any batched spans synchronously. Returns nil if the
+// provider was never fully constructed.
+func (tp *otelTracerProvider) ForceFlush(ctx context.Context) error {
+	if tp == nil || tp.otelTP == nil {
+		return nil
+	}
+	return tp.otelTP.ForceFlush(ctx)
 }
 
 // getTracer returns the single shared Tracer. The md argument is ignored

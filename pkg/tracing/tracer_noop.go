@@ -36,6 +36,11 @@ func (n *noopTracerProvider) UpdateSpan(ctx context.Context, opts *UpdateSpanOpt
 	return nil
 }
 
+// ForceFlush implements TracerProvider. Noop has nothing to drain.
+func (n *noopTracerProvider) ForceFlush(ctx context.Context) error {
+	return nil
+}
+
 // Shutdown implements TracerProvider. Noop has nothing to flush or release.
 func (n *noopTracerProvider) Shutdown(ctx context.Context) error {
 	return nil

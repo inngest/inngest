@@ -214,12 +214,14 @@ func TestMetadataFlowsViaContextAcrossRuns(t *testing.T) {
 	// Short batch timeout so the batcher flushes within the test window.
 	tp := NewOtelTracerProvider(rec, 5*time.Millisecond)
 
-	mdA := &statev2.Metadata{}
+	// InitConfig materialises the lazy Config.mu mutex; without this,
+	// executionProcessor.OnStart panics on c.mu.RLock() through DebugRunID().
+	mdA := &statev2.Metadata{Config: *statev2.InitConfig(&statev2.Config{})}
 	mdA.ID.Tenant.AccountID = uuid.New()
 	mdA.ID.Tenant.EnvID = uuid.New()
 	mdA.ID.Tenant.AppID = uuid.New()
 
-	mdB := &statev2.Metadata{}
+	mdB := &statev2.Metadata{Config: *statev2.InitConfig(&statev2.Config{})}
 	mdB.ID.Tenant.AccountID = uuid.New()
 	mdB.ID.Tenant.EnvID = uuid.New()
 	mdB.ID.Tenant.AppID = uuid.New()
