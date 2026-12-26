@@ -127,6 +127,10 @@ func TestExecutionProcessorStepStartWhenQueued(t *testing.T) {
 		_, err := tp.CreateSpan(ctx, meta.SpanNameStep, &opts)
 		require.NoError(t, err)
 
+		// Drain the batch before reading — BatchSpanProcessor can delay the
+		// export past this read even with WithBatchTimeout(1ms).
+		require.NoError(t, tp.ForceFlush(ctx))
+
 		spans := exp.GetSpans()
 		require.Len(t, spans, 1)
 
