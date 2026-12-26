@@ -2981,7 +2981,7 @@ func (e *executor) handlePausesAllNaively(ctx context.Context, iter state.PauseI
 			// was received before the run (due to eg. latency in a bad case).
 			//
 			// NOTE: Fast path this before handling the expression.
-			if pause.Cancel && bytes.Compare(evtID[:], pause.Identifier.RunID[:]) <= 0 {
+			if isCancelEventBeforePauseOrigin(evtID, pause) {
 				return
 			}
 
@@ -3101,6 +3101,19 @@ func (e *executor) handleAggregatePauses(ctx context.Context, evt event.TrackedE
 	return res, goerr
 }
 
+func isCancelEventBeforePauseOrigin(evtID ulid.ULID, pause *state.Pause) bool {
+	if !pause.Cancel {
+		return false
+	}
+	originID := pause.Identifier.RunID
+	if pause.TriggeringEventID != nil && *pause.TriggeringEventID != "" {
+		if parsed, err := ulid.Parse(*pause.TriggeringEventID); err == nil {
+			originID = parsed
+		}
+	}
+	return bytes.Compare(evtID[:], originID[:]) <= 0
+}
+
 func (e *executor) handlePause(
 	ctx context.Context,
 	evt event.TrackedEvent,
@@ -3111,7 +3124,7 @@ func (e *executor) handlePause(
 ) error {
 	// If this is a cancellation, ensure that we're not handling an event that
 	// was received before the run (due to eg. latency in a bad case).
-	if pause.Cancel && bytes.Compare(evtID[:], pause.Identifier.RunID[:]) <= 0 {
+	if isCancelEventBeforePauseOrigin(evtID, pause) {
 		return nil
 	}
 
