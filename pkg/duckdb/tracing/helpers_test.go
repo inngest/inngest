@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"os/exec"
 	"testing"
-	"time"
 
 	"github.com/inngest/inngest/pkg/db/duckdb"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
@@ -33,13 +32,4 @@ func newTestDuckDB(t *testing.T) (*sql.DB, func()) {
 		t.Fatalf("migrating duckdb: %v", err)
 	}
 	return db, func() { _ = db.Close() }
-}
-
-func timeAfter() <-chan struct{} {
-	ch := make(chan struct{})
-	go func() {
-		<-time.After(time.Second)
-		close(ch)
-	}()
-	return ch
 }

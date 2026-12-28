@@ -9,7 +9,7 @@ describe('canonicalMetadataKind', () => {
     [{ kind: 'userland.foo' }, 'userland.foo'],
     [{ kind: 'inngest.score', isUser: false }, 'inngest.score'],
     [{ kind: 'userland.foo', isUser: true }, 'userland.foo'],
-    // Prefix-stripped kinds from the DuckDB read path.
+    // Prefix-stripped kinds from the ClickHouse/DuckDB trace read paths.
     [{ kind: 'score', isUser: false }, 'inngest.score'],
     [{ kind: 'score.accuracy', isUser: false }, 'inngest.score.accuracy'],
     [{ kind: 'foo', isUser: true }, 'userland.foo'],

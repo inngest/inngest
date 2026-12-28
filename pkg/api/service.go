@@ -40,6 +40,9 @@ type APIServiceOptions struct {
 	// ingesting events will not work.
 	RequireKeys bool
 
+	// Middleware runs for every request, on every mount.
+	Middleware []func(http.Handler) http.Handler
+
 	Logger logger.Logger
 }
 
@@ -58,6 +61,7 @@ func NewServer(ctx context.Context, opts APIServiceOptions) (*Server, error) {
 		EventHandler:   s.handleEvent,
 		LocalEventKeys: opts.LocalEventKeys,
 		RequireKeys:    opts.RequireKeys,
+		Middleware:     opts.Middleware,
 	})
 	if err != nil {
 		return nil, err

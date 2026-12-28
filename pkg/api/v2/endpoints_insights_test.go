@@ -9,6 +9,7 @@ import (
 	"github.com/inngest/inngest/pkg/duckdb/icebergcatalog/icebergtest"
 
 	"github.com/google/uuid"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/db/duckdb"
 	"github.com/inngest/inngest/pkg/duckdb/driver"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
@@ -118,8 +119,8 @@ func TestQueryInsights_ExecutesRealQuery(t *testing.T) {
 }
 
 func TestListInsightsTables(t *testing.T) {
-	// No DuckDB dependency -- insights.AllTableSchemas() is a static
-	// registry, so this works without --duckdb dual-write enabled.
+	// Static registry -- works without dual-write enabled and defaults to the
+	// backwards-compatible DuckDB schema when ClickHouse is not configured.
 	service := NewService(ServiceOptions{})
 
 	resp, err := service.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
@@ -136,6 +137,7 @@ func TestListInsightsTables(t *testing.T) {
 }
 
 func TestListInsightsTables_RunsTableColumns(t *testing.T) {
+	// Default (neither backend configured) preserves backwards-compatible DuckDB schema.
 	service := NewService(ServiceOptions{})
 
 	resp, err := service.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
@@ -153,22 +155,30 @@ func TestListInsightsTables_RunsTableColumns(t *testing.T) {
 	require.Equal(t, "run_id", runs.Columns[0].Name)
 	require.Equal(t, "STRING", runs.Columns[0].Type)
 	require.NotEmpty(t, runs.Columns[0].Description)
+
+	// When ClickHouse is configured, ListInsightsTables serves the ClickHouse schema.
+	chService := NewService(ServiceOptions{ClickHouse: &chdriver.Handle{}})
+	chResp, err := chService.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
+	require.NoError(t, err)
+
+	var chRuns *apiv2.InsightsTable
+	for _, tbl := range chResp.Data {
+		if tbl.Name == "runs" {
+			chRuns = tbl
+		}
+	}
+	require.NotNil(t, chRuns)
+	require.NotEmpty(t, chRuns.Columns)
+	require.Equal(t, "id", chRuns.Columns[0].Name)
+	require.Equal(t, "STRING", chRuns.Columns[0].Type)
 }
 
-// QueryInsightsPrompt and ListInsightsEventSchemas have no backing
-// implementation anywhere in this codebase (no NL->SQL capability, no
-// event-schema-catalog concept in pkg/duckdb/insights) -- they stay 501
-// stubs regardless of DuckDB availability.
-func TestInsightsPromptAndEventSchemasStillStubbed(t *testing.T) {
+// ListInsightsEventSchemas has no backing event-schema-catalog implementation
+// in pkg/duckdb/insights and stays a 501 stub regardless of DuckDB availability.
+func TestInsightsEventSchemasStillStubbed(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 	service := NewService(ServiceOptions{DuckDB: db})
-
-	t.Run("QueryInsightsPrompt", func(t *testing.T) {
-		_, err := service.QueryInsightsPrompt(context.Background(), &apiv2.QueryInsightsPromptRequest{Prompt: "top functions by failure rate"})
-		require.Equal(t, codes.Unimplemented, status.Code(err))
-		require.ErrorContains(t, err, "Insights not implemented in OSS")
-	})
 
 	t.Run("ListInsightsEventSchemas", func(t *testing.T) {
 		_, err := service.ListInsightsEventSchemas(context.Background(), &apiv2.ListInsightsEventSchemasRequest{})
@@ -302,4 +312,18 @@ func TestQueryInsights_EncodesUnrepresentableNumbers(t *testing.T) {
 	require.Equal(t, "NaN", v[2].GetStringValue())
 	require.Equal(t, "9007199254740993", v[3].GetStringValue())
 	require.Equal(t, float64(42), v[4].GetNumberValue())
+}
+
+func TestQueryInsights_ClickHouseRequiresReadOnlyDSN(t *testing.T) {
+	service := NewService(ServiceOptions{
+		ClickHouse: &chdriver.Handle{Mode: chdriver.ModeRemote, ReadOnly: nil},
+	})
+
+	resp, err := service.QueryInsights(context.Background(), &apiv2.QueryInsightsRequest{
+		Query: "SELECT id FROM runs",
+	})
+	require.Nil(t, resp)
+	require.Error(t, err)
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.Contains(t, err.Error(), "--clickhouse-readonly-dsn")
 }

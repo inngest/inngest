@@ -283,3 +283,7 @@ func (m capacityReleaseTestManager) Release(context.Context, *constraintapi.Capa
 	}
 	return &constraintapi.CapacityReleaseResponse{}, nil
 }
+
+func (capacityReleaseTestManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

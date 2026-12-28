@@ -1981,8 +1981,9 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 		EnvID:         workspaceID.String(),
 	})
 
+	skippedRunID := ulid.MustNew(ulid.Now(), rand.Reader).String()
 	insertTestSpan(t, cm, testSpanFields{
-		RunID:         ulid.MustNew(ulid.Now(), rand.Reader).String(),
+		RunID:         skippedRunID,
 		DynamicSpanID: "dyn-skipped",
 		Name:          "executor.run",
 		Status:        enums.RunStatusSkipped.String(),
@@ -1992,6 +1993,20 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 		FunctionID:    functionID.String(),
 		EnvID:         workspaceID.String(),
 	})
+	// Mirror the skipped run into trace_runs as well so the ENDED_AT fast path
+	// (newRunsQueryBuilder) is exercised alongside the spans path.
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skipped",
+		RunID:       skippedRunID,
+		QueuedAt:    baseTime.Add(time.Second),
+		StartedAt:   baseTime.Add(time.Second),
+		EndedAt:     baseTime.Add(time.Second),
+		Status:      enums.RunStatusSkipped,
+	}))
 
 	runs, err := cm.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
 		Filter: cqrs.GetTraceRunFilter{
@@ -2010,6 +2025,38 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1, "Skipped runs should be excluded from the runs list")
 	assert.Equal(t, completedRunID, runs[0].RunID)
+
+	// Explicitly requesting skipped runs (with IncludeSkipped, as GraphQL
+	// toRunsQueryOpt sets when status=[SKIPPED]) must return and count them on
+	// both the spans path (QUEUED_AT) and the ENDED_AT fast path.
+	for _, tf := range []enums.TraceRunTime{enums.TraceRunTimeQueuedAt, enums.TraceRunTimeEndedAt} {
+		t.Run("include_skipped_"+tf.String(), func(t *testing.T) {
+			opt := cqrs.GetTraceRunOpt{
+				Filter: cqrs.GetTraceRunFilter{
+					AccountID:   accountID,
+					WorkspaceID: workspaceID,
+					FunctionID:  []uuid.UUID{functionID},
+					TimeField:   tf,
+					From:        baseTime.Add(-time.Hour),
+					Until:       baseTime.Add(time.Hour),
+					Status:      []enums.RunStatus{enums.RunStatusSkipped},
+				},
+				Order: []cqrs.GetTraceRunOrder{
+					{Field: tf, Direction: enums.TraceRunOrderDesc},
+				},
+				Preview:        true,
+				IncludeSkipped: true,
+			}
+			skippedRuns, err := cm.GetTraceRuns(ctx, opt)
+			require.NoError(t, err)
+			require.Len(t, skippedRuns, 1)
+			require.Equal(t, enums.RunStatusSkipped, skippedRuns[0].Status)
+
+			skippedCount, err := cm.GetTraceRunsCount(ctx, opt)
+			require.NoError(t, err)
+			require.Equal(t, 1, skippedCount)
+		})
+	}
 }
 
 func TestCQRSGetTraceRunsPreviewScopesRootLookupAndCount(t *testing.T) {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/coocood/freecache"
@@ -107,6 +109,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		AuthMiddleware: authMiddleware,
 		Data:           p.DualWrite.data,
 		DuckDB:         p.DualWrite.readDB,
+		ClickHouse:     p.DualWrite.clickHouse,
 		Config:         p.Opts.Config,
 		Logger:         p.Log,
 		Runner:         p.Runner,
@@ -154,6 +157,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 	}
 
 	mcpHandler := newMCPHandler(p.Devserver.HandleEvent, p.CQRS, p.Opts.Tick, apiv2Handler)
+	mcpHandler.session = p.Opts.Session
 	addMCPRoute(devAPI, mcpHandler)
 
 	mounts := []api.Mount{
@@ -163,7 +167,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		{At: "/v2/operations", Handler: http.HandlerFunc(mcpHandler.Operations)},
 		{At: "/api/v2", Handler: apiv2Handler},
 		{At: "/v2", Handler: apiv2Handler},
-		{At: "/debug", Handler: middleware.Profiler()},
+		{At: "/debug", Handler: safeDebugProfiler()},
 		{At: "/metrics", Router: metricsAPI.Router},
 	}
 
@@ -189,6 +193,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Config:         p.Opts.Config,
 		Mounts:         mounts,
 		LocalEventKeys: p.Opts.EventKeys,
+		Middleware:     []func(http.Handler) http.Handler{p.Opts.Session.middleware},
 		Logger:         p.Log,
 	})
 	if err != nil {
@@ -199,6 +204,23 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Run:  server.Run,
 		Stop: server.Stop,
 	}, nil
+}
+
+// safeDebugProfiler wraps chi's pprof profiler while blocking
+// /debug/pprof/cmdline and /debug/vars, which otherwise expose raw os.Args
+// (including CLI secrets such as --clickhouse-dsn and --clickhouse-readonly-dsn
+// credentials) over the unauthenticated dev server API.
+func safeDebugProfiler() http.Handler {
+	base := middleware.Profiler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleaned := strings.TrimSuffix(path.Clean("/"+r.URL.Path), "/")
+		switch cleaned {
+		case "/debug/pprof/cmdline", "/pprof/cmdline", "/debug/vars", "/vars":
+			http.NotFound(w, r)
+			return
+		}
+		base.ServeHTTP(w, r)
+	})
 }
 
 // addV1Routes adds the REST API v1 to r.
@@ -252,6 +274,7 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 		Apps:                NewAppProvider(p.CQRS),
 		Functions:           p.Functions,
 		FunctionPauser:      p.Functions,
+		FunctionLister:      p.Functions,
 		Cancellations:       NewCancellationProvider(cancellation.NewRedisWriter(p.Clients.unsharded, p.Queue, "")),
 		Runs:                NewRunProvider(p.DualWrite.data, p.Executor),
 		Events:              NewEventProvider(p.DualWrite.data),
@@ -262,13 +285,15 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 		Executor:       p.Executor,
 		EventPublisher: p.Runner,
 		// nil means QueryInsights returns an error instead of an empty result.
-		DuckDB: p.DualWrite.readDB,
+		DuckDB:     p.DualWrite.readDB,
+		ClickHouse: p.DualWrite.clickHouse,
 		EventSender: func(ctx context.Context, evt *event.Event) (string, error) {
 			return p.Devserver.HandleEvent(ctx, evt, nil)
 		},
 		Scores: apiv2.NewStateScoreProvider(apiv2.StateScoreProviderOptions{
-			State:          p.RunService,
-			TracerProvider: p.TracerProvider,
+			State:                  p.RunService,
+			TracerProvider:         p.TracerProvider,
+			SyncLifecycleListeners: p.DualWrite.listeners,
 			Auth: func(ctx context.Context) (uuid.UUID, uuid.UUID, error) {
 				return consts.DevServerAccountID, consts.DevServerEnvID, nil
 			},

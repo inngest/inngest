@@ -251,18 +251,18 @@ func TestQueueSemaphoreDisableFlagSkipsSemaphoreOnlyValidCapacityLeaseAcquire(t 
 	testCases := []struct {
 		name                      string
 		disableSemaphoreChecks    bool
-		expectedAcquireCalls      int
+		expectedUpdateCalls       int
 		expectedFilteredEmptyCall bool
 	}{
 		{
-			name:                      "disabled flag off documents downstream empty acquire",
-			expectedAcquireCalls:      1,
+			name:                      "disabled flag off attempts atomic semaphore update",
+			expectedUpdateCalls:       1,
 			expectedFilteredEmptyCall: true,
 		},
 		{
-			name:                   "disabled flag on skips semaphore-only acquire with valid lease",
+			name:                   "disabled flag on skips semaphore update with valid lease",
 			disableSemaphoreChecks: true,
-			expectedAcquireCalls:   0,
+			expectedUpdateCalls:    0,
 		},
 	}
 
@@ -364,12 +364,11 @@ func TestQueueSemaphoreDisableFlagSkipsSemaphoreOnlyValidCapacityLeaseAcquire(t 
 			}
 
 			require.Equal(t, accountID, flagAccountID)
-			require.Len(t, cm.acquireCalls, tc.expectedAcquireCalls)
-			require.Len(t, cm.filteredAcquireCalls, tc.expectedAcquireCalls)
+			require.Empty(t, cm.acquireCalls)
+			require.Len(t, cm.updateCalls, tc.expectedUpdateCalls)
 			if tc.expectedFilteredEmptyCall {
-				require.Len(t, cm.acquireCalls[0].Constraints, 1)
-				require.Equal(t, constraintapi.ConstraintKindSemaphore, cm.acquireCalls[0].Constraints[0].Kind)
-				require.Empty(t, cm.filteredAcquireCalls[0].Constraints)
+				require.Len(t, cm.updateCalls[0], 1)
+				require.Equal(t, constraintapi.ConstraintKindSemaphore, cm.updateCalls[0][0].Kind)
 			}
 		})
 	}
@@ -901,34 +900,18 @@ func newFailingCapacityManager(acquireCallCounter *int64) constraintapi.Capacity
 }
 
 type semaphoreFilteringCapacityManager struct {
-	acquireCalls         []*constraintapi.CapacityAcquireRequest
-	filteredAcquireCalls []*constraintapi.CapacityAcquireRequest
+	acquireCalls []*constraintapi.CapacityAcquireRequest
+	updateCalls  [][]constraintapi.ConstraintItem
 }
 
-func (f *semaphoreFilteringCapacityManager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
+func (f *semaphoreFilteringCapacityManager) Acquire(_ context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
 	f.acquireCalls = append(f.acquireCalls, req)
+	return nil, errs.Wrap(0, false, "unexpected second acquire")
+}
 
-	filteredReq := *req
-	filteredReq.Constraints = make([]constraintapi.ConstraintItem, 0, len(req.Constraints))
-	for _, item := range req.Constraints {
-		if item.Kind == constraintapi.ConstraintKindSemaphore {
-			continue
-		}
-		filteredReq.Constraints = append(filteredReq.Constraints, item)
-	}
-	f.filteredAcquireCalls = append(f.filteredAcquireCalls, &filteredReq)
-
-	if len(filteredReq.Constraints) == 0 {
-		return nil, errs.Wrap(0, false, "invalid request: 1 error occurred:\n\t* must provide constraints")
-	}
-
-	leaseID := ulid.MustNew(ulid.Timestamp(req.CurrentTime.Add(req.Duration)), rand.Reader)
-	return &constraintapi.CapacityAcquireResponse{
-		Leases: []constraintapi.CapacityLease{{
-			LeaseID:        leaseID,
-			IdempotencyKey: req.LeaseIdempotencyKeys[0],
-		}},
-	}, nil
+func (f *semaphoreFilteringCapacityManager) AddLeaseConstraints(_ context.Context, _ *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	f.updateCalls = append(f.updateCalls, constraints)
+	return nil, nil, errs.Wrap(0, false, "must provide constraints")
 }
 
 func (f *semaphoreFilteringCapacityManager) Check(ctx context.Context, req *constraintapi.CapacityCheckRequest) (*constraintapi.CapacityCheckResponse, errs.UserError, errs.InternalError) {
@@ -941,4 +924,8 @@ func (f *semaphoreFilteringCapacityManager) ExtendLease(ctx context.Context, req
 
 func (f *semaphoreFilteringCapacityManager) Release(ctx context.Context, req *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
 	return nil, errs.Wrap(0, false, "not implemented")
+}
+
+func (*failingCapacityManagerImpl) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	return nil, nil, errs.Wrap(0, false, "fake err")
 }

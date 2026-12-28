@@ -112,3 +112,7 @@ func (wrappedConstraintAPIInternalError) RetryAfter() time.Duration {
 }
 
 func (wrappedConstraintAPIInternalError) InternalError() {}
+
+func (backlogRefillMissingAccountCapacityManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

@@ -4,6 +4,7 @@ import { trackEvent, useTrackingUser } from '@/utils/tracking';
 import {
   announcements as allAnnouncements,
   type Announcement,
+  type AnnouncementCTA,
 } from './announcements';
 
 const STORAGE_KEY = 'dismissedAnnouncements';
@@ -77,7 +78,7 @@ export function isWithinWindow(a: Announcement, now: number): boolean {
 export function useAnnouncements(): {
   announcements: Announcement[];
   dismiss: (id: string) => void;
-  trackClick: (id: string) => void;
+  trackClick: (id: string, cta: AnnouncementCTA) => void;
   trackView: (id: string) => void;
   isReady: boolean;
 } {
@@ -122,12 +123,11 @@ export function useAnnouncements(): {
   );
 
   const trackClick = useCallback(
-    (id: string) => {
+    (id: string, { label, href }: AnnouncementCTA) => {
       if (!trackingUser) return;
-      const cta = allAnnouncements.find((a) => a.id === id)?.cta;
       trackEvent({
         name: 'app/announcement.clicked',
-        data: { id, cta: cta?.label, href: cta?.href },
+        data: { id, cta: label, href },
         user: trackingUser,
         v: TRACK_VERSION,
       });
@@ -137,7 +137,7 @@ export function useAnnouncements(): {
 
   const trackView = useCallback(
     (id: string) => {
-      if (!trackingUser) return;
+      if (!trackingUser || !window.inngest) return;
       const next = nextViewedAfter(readViewed(), id);
       if (!next) return;
       try {

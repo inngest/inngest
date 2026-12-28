@@ -1,4 +1,3 @@
-import { usePermissions } from '@/queries/usePermissions';
 import { useState, type ReactNode } from 'react';
 import { Alert } from '@inngest/components/Alert';
 import {
@@ -7,7 +6,6 @@ import {
 } from '@inngest/components/HelperPanelControl';
 import { AlertModal } from '@inngest/components/Modal';
 import { cn } from '@inngest/components/utils/classNames';
-import { useOrganization } from '@clerk/tanstack-react-start';
 import { RiKey2Line } from '@remixicon/react';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
@@ -16,11 +14,11 @@ import {
   SandboxSecretsPanel,
   type SecretsView,
 } from './Secrets/SandboxSecretsPanel';
+import { useSecretPermissions } from './Secrets/useSecretPermissions';
 
 export function SandboxesLayout({ children }: { children: ReactNode }) {
   const environment = useEnvironment();
-  const { membership, isLoaded } = useOrganization();
-  const can = usePermissions();
+  const { isLoaded, canList, canManage } = useSecretPermissions();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<SecretsView>({ kind: 'list' });
   const [dirty, setDirty] = useState(false);
@@ -66,10 +64,7 @@ export function SandboxesLayout({ children }: { children: ReactNode }) {
               <div className="flex justify-center p-8">
                 <LoadingIcon />
               </div>
-            ) : !can(
-                'env_secrets:read:list',
-                membership?.role === 'org:admin',
-              ) ? (
+            ) : !canList ? (
               <div className="p-4">
                 <Alert severity="info">
                   Your role doesn’t allow you to view secrets.
@@ -77,11 +72,19 @@ export function SandboxesLayout({ children }: { children: ReactNode }) {
               </div>
             ) : (
               <SandboxSecretsPanel
-                canManage={can(
-                  'env_secrets:write:manage',
-                  membership?.role === 'org:admin',
-                )}
+                canManage={canManage}
                 environmentID={environment.id}
+                description={
+                  <>
+                    <p className="text-subtle text-sm">
+                      Store credentials for your sandboxes. Select a saved name
+                      at launch to use it as an environment variable.
+                    </p>
+                    <code className="border-subtle bg-canvasSubtle text-basis mt-3 block overflow-x-auto rounded border px-3 py-2.5 text-xs">
+                      {'secrets: ["OPENAI_API_KEY"]'}
+                    </code>
+                  </>
+                }
                 view={view}
                 onViewChange={setView}
                 onBack={() => requestNavigation('list')}

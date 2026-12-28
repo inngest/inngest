@@ -24,11 +24,15 @@ var commandNames = map[string]string{
 	"ListRuns":     "get-function-runs",
 	"ListEvents":   "list-events",
 	"ListAppSyncs": "list-app-syncs",
+	// GetFunctions already owns the default get-functions command for one app.
+	"ListFunctions": "list-functions",
 }
 
 var toolNames = map[string]string{
 	"FetchAccountEnvs": "list_envs",
 	"GetFunctions":     "list_functions",
+	// GetFunctions already owns list_functions for one app.
+	"ListFunctions":    "list_env_functions",
 	"GetFunctionRun":   "get_run",
 	"GetFunctionTrace": "get_run_trace",
 }

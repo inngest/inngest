@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -117,7 +118,11 @@ func (qr *queryResolver) Run(ctx context.Context, runID string) (*models.Functio
 		return nil, fmt.Errorf("error parsing runID: %w", err)
 	}
 
-	run, err := qr.Data.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runid})
+	run, err := qr.Data.GetTraceRun(ctx, cqrs.TraceRunIdentifier{
+		AccountID:   consts.DevServerAccountID,
+		WorkspaceID: consts.DevServerEnvID,
+		RunID:       runid,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("error retrieving run: %w", err)
 	}
@@ -219,7 +224,11 @@ func (qr *queryResolver) RunTrigger(ctx context.Context, runID string) (*models.
 		return nil, fmt.Errorf("error parsing runID: %w", err)
 	}
 
-	run, err := qr.Data.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runid})
+	run, err := qr.Data.GetTraceRun(ctx, cqrs.TraceRunIdentifier{
+		AccountID:   consts.DevServerAccountID,
+		WorkspaceID: consts.DevServerEnvID,
+		RunID:       runid,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("error retrieving run: %w", err)
 	}
@@ -349,6 +358,8 @@ func toRunsQueryOpt(
 				status = enums.RunStatusCancelled
 			case models.FunctionRunStatusFailed:
 				status = enums.RunStatusFailed
+			case models.FunctionRunStatusSkipped:
+				status = enums.RunStatusSkipped
 			default:
 				// unknown status
 				continue
@@ -420,9 +431,10 @@ func toRunsQueryOpt(
 			CEL:         cel,
 			IsDeferred:  filter.IsDeferred,
 		},
-		Order:   orderBy,
-		Cursor:  cursor,
-		Items:   uint(items),
-		Preview: true,
+		Order:          orderBy,
+		Cursor:         cursor,
+		Items:          uint(items),
+		Preview:        true,
+		IncludeSkipped: slices.Contains(statuses, enums.RunStatusSkipped),
 	}
 }
