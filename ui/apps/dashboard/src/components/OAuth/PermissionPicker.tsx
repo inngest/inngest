@@ -25,6 +25,7 @@ export type PermissionLevel = 'none' | 'read' | 'write';
 type Props = {
   groups: PermissionGroup[];
   levels: Record<string, PermissionLevel>;
+  describe?: (group: PermissionGroup) => ReactNode;
   disabled?: boolean;
   onChange: (levels: Record<string, PermissionLevel>) => void;
 };
@@ -36,7 +37,7 @@ const permissionOptions = [
 ] as const;
 
 type PermissionRow = {
-  operations: string[];
+  description: ReactNode;
   resource: string;
   choices: Record<string, ReactNode>;
 };
@@ -51,9 +52,9 @@ const columns: ColumnDef<PermissionRow>[] = [
       return (
         <div className="flex flex-col gap-1 py-2">
           <span className="text-basis text-sm">{copy.label}</span>
-          {row.original.operations.length > 0 && (
+          {row.original.description && (
             <span className="text-subtle text-xs">
-              {row.original.operations.join(' · ')}
+              {row.original.description}
             </span>
           )}
           {copy.description && (
@@ -89,6 +90,7 @@ const columns: ColumnDef<PermissionRow>[] = [
 export function PermissionPicker({
   groups,
   levels,
+  describe,
   disabled = false,
   onChange,
 }: Props) {
@@ -98,11 +100,16 @@ export function PermissionPicker({
     .sort((a, b) => a.resource.localeCompare(b.resource))
     .map((group) => ({
       resource: group.resource,
-      operations: showOperations
-        ? [...group.read, ...group.write]
-            .filter((id) => !id.endsWith(':*'))
-            .map((id) => id.split(':').slice(1).join(' ').replaceAll('_', ' '))
-        : [],
+      description:
+        describe?.(group) ??
+        (showOperations
+          ? [...group.read, ...group.write]
+              .filter((id) => !id.endsWith(':*'))
+              .map((id) =>
+                id.split(':').slice(1).join(' ').replaceAll('_', ' '),
+              )
+              .join(' · ')
+          : null),
       choices: Object.fromEntries(
         permissionOptions.map(({ level, label }) => [
           level,
