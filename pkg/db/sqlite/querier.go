@@ -190,6 +190,7 @@ func (sq *sqliteQuerier) GetFunctionsByApp(ctx context.Context, arg db.GetFuncti
 		AppName:   arg.AppName,
 		Cursor:    arg.Cursor,
 		LimitRows: arg.LimitRows,
+		Archived:  arg.Archived,
 	})
 	if err != nil {
 		return nil, err

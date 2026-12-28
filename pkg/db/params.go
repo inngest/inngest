@@ -71,6 +71,8 @@ type GetFunctionsByAppParams struct {
 	AppName   string
 	Cursor    uuid.UUID
 	LimitRows int64
+	// Archived selects archived functions instead of active ones.
+	Archived bool
 }
 
 // InsertEventParams are the parameters for inserting an event.

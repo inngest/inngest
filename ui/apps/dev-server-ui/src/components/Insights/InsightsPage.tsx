@@ -14,7 +14,8 @@ import { FunctionsSidebar, TableSchemaSidebar } from './TableSchemaSidebar';
 
 const DEFAULT_QUERY = 'SELECT * FROM runs LIMIT 10;';
 
-const TABS_STORAGE_KEY = 'duckdb-insights-tabs-state';
+const TABS_STORAGE_KEY = 'insights-tabs-state';
+const LEGACY_TABS_STORAGE_KEY = 'duckdb-insights-tabs-state';
 
 // Mirrors the dashboard Insights feature's InsightsHelperPanel/constants.ts:
 // one shared side panel, switched between a fixed set of named views rather
@@ -60,7 +61,9 @@ function isTabsStorageState(value: unknown): value is TabsStorageState {
 function getStoredTabs(): TabsStorageState | null {
   if (typeof window === 'undefined') return null;
   try {
-    const stored = window.localStorage.getItem(TABS_STORAGE_KEY);
+    const stored =
+      window.localStorage.getItem(TABS_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_TABS_STORAGE_KEY);
     if (!stored) return null;
     const parsed: unknown = JSON.parse(stored);
     return isTabsStorageState(parsed) ? parsed : null;
@@ -76,6 +79,7 @@ function saveTabsToStorage(tabs: InsightsTabData[], activeTabId: string) {
       TABS_STORAGE_KEY,
       JSON.stringify({ tabs, activeTabId }),
     );
+    window.localStorage.removeItem(LEGACY_TABS_STORAGE_KEY);
   } catch {}
 }
 

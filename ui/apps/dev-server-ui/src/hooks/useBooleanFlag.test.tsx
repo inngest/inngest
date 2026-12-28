@@ -9,7 +9,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// Guards like DuckDBGuard redirect as soon as isReady is true, so it can't
+// Guards like InsightsGuard redirect as soon as isReady is true, so it can't
 // flip before the flags themselves are loaded.
 it('is only ready once the flags are parsed', async () => {
   let resolveBody!: (body: unknown) => void;

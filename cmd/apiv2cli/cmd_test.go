@@ -1425,6 +1425,34 @@ func TestCommandReadsEvents(t *testing.T) {
 	}
 }
 
+func TestCommandListsFunctionsInEnvironment(t *testing.T) {
+	var method, path, env string
+	var query url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path, env, query = r.Method, r.URL.Path, r.Header.Get("X-Inngest-Env"), r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"planner","app":{"id":"agents"},"metadata":{"type":"agent"}}],"page":{"hasMore":false,"limit":50}}`))
+	}))
+	defer srv.Close()
+	cmd := Command()
+	var out bytes.Buffer
+	cmd.Writer = &out
+
+	require.NoError(t, cmd.Run(t.Context(), []string{"api", "list-functions", "--api-host", srv.URL, "--env", "branch-a", "--metadata-type", "agent", "--archived", "--limit", "50"}))
+
+	require.Equal(t, http.MethodGet, method)
+	require.Equal(t, "/api/v2/functions", path)
+	require.Equal(t, "branch-a", env)
+	require.Equal(t, url.Values{"metadataType": {"agent"}, "archived": {"true"}, "limit": {"50"}}, query)
+	require.Contains(t, out.String(), `"metadata"`)
+
+	// the per-app command is unchanged
+	cmd = Command()
+	cmd.Writer = &out
+	require.NoError(t, cmd.Run(t.Context(), []string{"api", "get-functions", "--api-host", srv.URL, "--app-id", "agents"}))
+	require.Equal(t, "/api/v2/apps/agents/functions", path)
+}
+
 func TestListEventsAcceptsLargePayloadPage(t *testing.T) {
 	senderID := strings.Repeat("s", 1024*1024)
 	payload := `{"name":"large","id":"` + senderID + `","data":{"value":"` + strings.Repeat("x", 4*1024*1024-1024) + `"}}`

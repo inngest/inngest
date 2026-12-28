@@ -1546,7 +1546,7 @@ func (c *Client) ExtendLease(ctx context.Context, req *constraintapi.CapacityExt
 	return resp.Extend, nil
 }
 
-// AddLeaseConstraints implements constraintapi.LeaseConstraintAdder.
+// AddLeaseConstraints implements constraintapi.CapacityManager.
 func (c *Client) AddLeaseConstraints(ctx context.Context, req *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
 	if err := constraintapi.ValidateLeaseConstraints(req.AccountID, constraints); err != nil {
 		return nil, nil, errs.Wrap(0, false, "%w", err)

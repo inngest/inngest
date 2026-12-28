@@ -16,4 +16,12 @@ describe('pathCreator', () => {
       );
     });
   });
+
+  describe('eventPopout', () => {
+    it('encodes special characters in custom event IDs', () => {
+      expect(pathCreator.eventPopout({ eventID: 'order#1&2' })).toBe(
+        '/event?eventID=order%231%262',
+      );
+    });
+  });
 });

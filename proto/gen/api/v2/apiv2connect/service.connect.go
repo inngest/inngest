@@ -104,6 +104,8 @@ const (
 	V2ListDeploysProcedure = "/api.v2.V2/ListDeploys"
 	// V2CancelDeployProcedure is the fully-qualified name of the V2's CancelDeploy RPC.
 	V2CancelDeployProcedure = "/api.v2.V2/CancelDeploy"
+	// V2ListComputeLogsProcedure is the fully-qualified name of the V2's ListComputeLogs RPC.
+	V2ListComputeLogsProcedure = "/api.v2.V2/ListComputeLogs"
 	// V2CreateSandboxProcedure is the fully-qualified name of the V2's CreateSandbox RPC.
 	V2CreateSandboxProcedure = "/api.v2.V2/CreateSandbox"
 	// V2ListSandboxesProcedure is the fully-qualified name of the V2's ListSandboxes RPC.
@@ -178,6 +180,8 @@ const (
 	V2ResumeFunctionsProcedure = "/api.v2.V2/ResumeFunctions"
 	// V2GetFunctionsProcedure is the fully-qualified name of the V2's GetFunctions RPC.
 	V2GetFunctionsProcedure = "/api.v2.V2/GetFunctions"
+	// V2ListFunctionsProcedure is the fully-qualified name of the V2's ListFunctions RPC.
+	V2ListFunctionsProcedure = "/api.v2.V2/ListFunctions"
 	// V2ListEventsProcedure is the fully-qualified name of the V2's ListEvents RPC.
 	V2ListEventsProcedure = "/api.v2.V2/ListEvents"
 	// V2GetEventProcedure is the fully-qualified name of the V2's GetEvent RPC.
@@ -191,8 +195,6 @@ const (
 	// V2ListInsightsEventSchemasProcedure is the fully-qualified name of the V2's
 	// ListInsightsEventSchemas RPC.
 	V2ListInsightsEventSchemasProcedure = "/api.v2.V2/ListInsightsEventSchemas"
-	// V2QueryInsightsPromptProcedure is the fully-qualified name of the V2's QueryInsightsPrompt RPC.
-	V2QueryInsightsPromptProcedure = "/api.v2.V2/QueryInsightsPrompt"
 	// V2QueryInsightsProcedure is the fully-qualified name of the V2's QueryInsights RPC.
 	V2QueryInsightsProcedure = "/api.v2.V2/QueryInsights"
 	// V2ListExperimentsProcedure is the fully-qualified name of the V2's ListExperiments RPC.
@@ -252,6 +254,7 @@ type V2Client interface {
 	GetDeploy(context.Context, *connect.Request[v2.GetDeployRequest]) (*connect.Response[v2.DeployResponse], error)
 	ListDeploys(context.Context, *connect.Request[v2.ListDeploysRequest]) (*connect.Response[v2.ListDeploysResponse], error)
 	CancelDeploy(context.Context, *connect.Request[v2.CancelDeployRequest]) (*connect.Response[v2.DeployResponse], error)
+	ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error)
 	CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error)
 	ListSandboxes(context.Context, *connect.Request[v2.ListSandboxesRequest]) (*connect.Response[v2.ListSandboxesResponse], error)
 	GetSandbox(context.Context, *connect.Request[v2.GetSandboxRequest]) (*connect.Response[v2.GetSandboxResponse], error)
@@ -287,13 +290,13 @@ type V2Client interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
 	InvokeFunction(context.Context, *connect.Request[v2.InvokeFunctionRequest]) (*connect.Response[v2.InvokeFunctionResponse], error)
 	ListInsightsTables(context.Context, *connect.Request[v2.ListInsightsTablesRequest]) (*connect.Response[v2.ListInsightsTablesResponse], error)
 	ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error)
-	QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error)
 	QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error)
 	ListExperiments(context.Context, *connect.Request[v2.ListExperimentsRequest]) (*connect.Response[v2.ListExperimentsResponse], error)
 	GetExperiment(context.Context, *connect.Request[v2.GetExperimentRequest]) (*connect.Response[v2.GetExperimentResponse], error)
@@ -520,6 +523,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("CancelDeploy")),
 			connect.WithClientOptions(opts...),
 		),
+		listComputeLogs: connect.NewClient[v2.ListComputeLogsRequest, v2.ListComputeLogsResponse](
+			httpClient,
+			baseURL+V2ListComputeLogsProcedure,
+			connect.WithSchema(v2Methods.ByName("ListComputeLogs")),
+			connect.WithClientOptions(opts...),
+		),
 		createSandbox: connect.NewClient[v2.CreateSandboxRequest, v2.CreateSandboxResponse](
 			httpClient,
 			baseURL+V2CreateSandboxProcedure,
@@ -730,6 +739,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("GetFunctions")),
 			connect.WithClientOptions(opts...),
 		),
+		listFunctions: connect.NewClient[v2.ListFunctionsRequest, v2.ListFunctionsResponse](
+			httpClient,
+			baseURL+V2ListFunctionsProcedure,
+			connect.WithSchema(v2Methods.ByName("ListFunctions")),
+			connect.WithClientOptions(opts...),
+		),
 		listEvents: connect.NewClient[v2.ListEventsRequest, v2.ListEventsResponse](
 			httpClient,
 			baseURL+V2ListEventsProcedure,
@@ -764,12 +779,6 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			httpClient,
 			baseURL+V2ListInsightsEventSchemasProcedure,
 			connect.WithSchema(v2Methods.ByName("ListInsightsEventSchemas")),
-			connect.WithClientOptions(opts...),
-		),
-		queryInsightsPrompt: connect.NewClient[v2.QueryInsightsPromptRequest, v2.QueryInsightsPromptResponse](
-			httpClient,
-			baseURL+V2QueryInsightsPromptProcedure,
-			connect.WithSchema(v2Methods.ByName("QueryInsightsPrompt")),
 			connect.WithClientOptions(opts...),
 		),
 		queryInsights: connect.NewClient[v2.QueryInsightsRequest, v2.QueryInsightsResponse](
@@ -865,6 +874,7 @@ type v2Client struct {
 	getDeploy                  *connect.Client[v2.GetDeployRequest, v2.DeployResponse]
 	listDeploys                *connect.Client[v2.ListDeploysRequest, v2.ListDeploysResponse]
 	cancelDeploy               *connect.Client[v2.CancelDeployRequest, v2.DeployResponse]
+	listComputeLogs            *connect.Client[v2.ListComputeLogsRequest, v2.ListComputeLogsResponse]
 	createSandbox              *connect.Client[v2.CreateSandboxRequest, v2.CreateSandboxResponse]
 	listSandboxes              *connect.Client[v2.ListSandboxesRequest, v2.ListSandboxesResponse]
 	getSandbox                 *connect.Client[v2.GetSandboxRequest, v2.GetSandboxResponse]
@@ -900,13 +910,13 @@ type v2Client struct {
 	pauseFunctions             *connect.Client[v2.PauseFunctionsRequest, v2.PauseFunctionsResponse]
 	resumeFunctions            *connect.Client[v2.ResumeFunctionsRequest, v2.ResumeFunctionsResponse]
 	getFunctions               *connect.Client[v2.GetFunctionsRequest, v2.GetFunctionsResponse]
+	listFunctions              *connect.Client[v2.ListFunctionsRequest, v2.ListFunctionsResponse]
 	listEvents                 *connect.Client[v2.ListEventsRequest, v2.ListEventsResponse]
 	getEvent                   *connect.Client[v2.GetEventRequest, v2.GetEventResponse]
 	sendEvent                  *connect.Client[v2.SendEventRequest, v2.SendEventResponse]
 	invokeFunction             *connect.Client[v2.InvokeFunctionRequest, v2.InvokeFunctionResponse]
 	listInsightsTables         *connect.Client[v2.ListInsightsTablesRequest, v2.ListInsightsTablesResponse]
 	listInsightsEventSchemas   *connect.Client[v2.ListInsightsEventSchemasRequest, v2.ListInsightsEventSchemasResponse]
-	queryInsightsPrompt        *connect.Client[v2.QueryInsightsPromptRequest, v2.QueryInsightsPromptResponse]
 	queryInsights              *connect.Client[v2.QueryInsightsRequest, v2.QueryInsightsResponse]
 	listExperiments            *connect.Client[v2.ListExperimentsRequest, v2.ListExperimentsResponse]
 	getExperiment              *connect.Client[v2.GetExperimentRequest, v2.GetExperimentResponse]
@@ -1088,6 +1098,11 @@ func (c *v2Client) CancelDeploy(ctx context.Context, req *connect.Request[v2.Can
 	return c.cancelDeploy.CallUnary(ctx, req)
 }
 
+// ListComputeLogs calls api.v2.V2.ListComputeLogs.
+func (c *v2Client) ListComputeLogs(ctx context.Context, req *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error) {
+	return c.listComputeLogs.CallUnary(ctx, req)
+}
+
 // CreateSandbox calls api.v2.V2.CreateSandbox.
 func (c *v2Client) CreateSandbox(ctx context.Context, req *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error) {
 	return c.createSandbox.CallUnary(ctx, req)
@@ -1263,6 +1278,11 @@ func (c *v2Client) GetFunctions(ctx context.Context, req *connect.Request[v2.Get
 	return c.getFunctions.CallUnary(ctx, req)
 }
 
+// ListFunctions calls api.v2.V2.ListFunctions.
+func (c *v2Client) ListFunctions(ctx context.Context, req *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return c.listFunctions.CallUnary(ctx, req)
+}
+
 // ListEvents calls api.v2.V2.ListEvents.
 func (c *v2Client) ListEvents(ctx context.Context, req *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {
 	return c.listEvents.CallUnary(ctx, req)
@@ -1291,11 +1311,6 @@ func (c *v2Client) ListInsightsTables(ctx context.Context, req *connect.Request[
 // ListInsightsEventSchemas calls api.v2.V2.ListInsightsEventSchemas.
 func (c *v2Client) ListInsightsEventSchemas(ctx context.Context, req *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error) {
 	return c.listInsightsEventSchemas.CallUnary(ctx, req)
-}
-
-// QueryInsightsPrompt calls api.v2.V2.QueryInsightsPrompt.
-func (c *v2Client) QueryInsightsPrompt(ctx context.Context, req *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error) {
-	return c.queryInsightsPrompt.CallUnary(ctx, req)
 }
 
 // QueryInsights calls api.v2.V2.QueryInsights.
@@ -1382,6 +1397,7 @@ type V2Handler interface {
 	GetDeploy(context.Context, *connect.Request[v2.GetDeployRequest]) (*connect.Response[v2.DeployResponse], error)
 	ListDeploys(context.Context, *connect.Request[v2.ListDeploysRequest]) (*connect.Response[v2.ListDeploysResponse], error)
 	CancelDeploy(context.Context, *connect.Request[v2.CancelDeployRequest]) (*connect.Response[v2.DeployResponse], error)
+	ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error)
 	CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error)
 	ListSandboxes(context.Context, *connect.Request[v2.ListSandboxesRequest]) (*connect.Response[v2.ListSandboxesResponse], error)
 	GetSandbox(context.Context, *connect.Request[v2.GetSandboxRequest]) (*connect.Response[v2.GetSandboxResponse], error)
@@ -1417,13 +1433,13 @@ type V2Handler interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
 	InvokeFunction(context.Context, *connect.Request[v2.InvokeFunctionRequest]) (*connect.Response[v2.InvokeFunctionResponse], error)
 	ListInsightsTables(context.Context, *connect.Request[v2.ListInsightsTablesRequest]) (*connect.Response[v2.ListInsightsTablesResponse], error)
 	ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error)
-	QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error)
 	QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error)
 	ListExperiments(context.Context, *connect.Request[v2.ListExperimentsRequest]) (*connect.Response[v2.ListExperimentsResponse], error)
 	GetExperiment(context.Context, *connect.Request[v2.GetExperimentRequest]) (*connect.Response[v2.GetExperimentResponse], error)
@@ -1646,6 +1662,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("CancelDeploy")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2ListComputeLogsHandler := connect.NewUnaryHandler(
+		V2ListComputeLogsProcedure,
+		svc.ListComputeLogs,
+		connect.WithSchema(v2Methods.ByName("ListComputeLogs")),
+		connect.WithHandlerOptions(opts...),
+	)
 	v2CreateSandboxHandler := connect.NewUnaryHandler(
 		V2CreateSandboxProcedure,
 		svc.CreateSandbox,
@@ -1856,6 +1878,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("GetFunctions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2ListFunctionsHandler := connect.NewUnaryHandler(
+		V2ListFunctionsProcedure,
+		svc.ListFunctions,
+		connect.WithSchema(v2Methods.ByName("ListFunctions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	v2ListEventsHandler := connect.NewUnaryHandler(
 		V2ListEventsProcedure,
 		svc.ListEvents,
@@ -1890,12 +1918,6 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		V2ListInsightsEventSchemasProcedure,
 		svc.ListInsightsEventSchemas,
 		connect.WithSchema(v2Methods.ByName("ListInsightsEventSchemas")),
-		connect.WithHandlerOptions(opts...),
-	)
-	v2QueryInsightsPromptHandler := connect.NewUnaryHandler(
-		V2QueryInsightsPromptProcedure,
-		svc.QueryInsightsPrompt,
-		connect.WithSchema(v2Methods.ByName("QueryInsightsPrompt")),
 		connect.WithHandlerOptions(opts...),
 	)
 	v2QueryInsightsHandler := connect.NewUnaryHandler(
@@ -2022,6 +2044,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListDeploysHandler.ServeHTTP(w, r)
 		case V2CancelDeployProcedure:
 			v2CancelDeployHandler.ServeHTTP(w, r)
+		case V2ListComputeLogsProcedure:
+			v2ListComputeLogsHandler.ServeHTTP(w, r)
 		case V2CreateSandboxProcedure:
 			v2CreateSandboxHandler.ServeHTTP(w, r)
 		case V2ListSandboxesProcedure:
@@ -2092,6 +2116,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ResumeFunctionsHandler.ServeHTTP(w, r)
 		case V2GetFunctionsProcedure:
 			v2GetFunctionsHandler.ServeHTTP(w, r)
+		case V2ListFunctionsProcedure:
+			v2ListFunctionsHandler.ServeHTTP(w, r)
 		case V2ListEventsProcedure:
 			v2ListEventsHandler.ServeHTTP(w, r)
 		case V2GetEventProcedure:
@@ -2104,8 +2130,6 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListInsightsTablesHandler.ServeHTTP(w, r)
 		case V2ListInsightsEventSchemasProcedure:
 			v2ListInsightsEventSchemasHandler.ServeHTTP(w, r)
-		case V2QueryInsightsPromptProcedure:
-			v2QueryInsightsPromptHandler.ServeHTTP(w, r)
 		case V2QueryInsightsProcedure:
 			v2QueryInsightsHandler.ServeHTTP(w, r)
 		case V2ListExperimentsProcedure:
@@ -2269,6 +2293,10 @@ func (UnimplementedV2Handler) CancelDeploy(context.Context, *connect.Request[v2.
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.CancelDeploy is not implemented"))
 }
 
+func (UnimplementedV2Handler) ListComputeLogs(context.Context, *connect.Request[v2.ListComputeLogsRequest]) (*connect.Response[v2.ListComputeLogsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListComputeLogs is not implemented"))
+}
+
 func (UnimplementedV2Handler) CreateSandbox(context.Context, *connect.Request[v2.CreateSandboxRequest]) (*connect.Response[v2.CreateSandboxResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.CreateSandbox is not implemented"))
 }
@@ -2409,6 +2437,10 @@ func (UnimplementedV2Handler) GetFunctions(context.Context, *connect.Request[v2.
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetFunctions is not implemented"))
 }
 
+func (UnimplementedV2Handler) ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListFunctions is not implemented"))
+}
+
 func (UnimplementedV2Handler) ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListEvents is not implemented"))
 }
@@ -2431,10 +2463,6 @@ func (UnimplementedV2Handler) ListInsightsTables(context.Context, *connect.Reque
 
 func (UnimplementedV2Handler) ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListInsightsEventSchemas is not implemented"))
-}
-
-func (UnimplementedV2Handler) QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.QueryInsightsPrompt is not implemented"))
 }
 
 func (UnimplementedV2Handler) QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error) {

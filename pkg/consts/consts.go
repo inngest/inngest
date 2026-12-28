@@ -49,7 +49,7 @@ const (
 
 	// MaxObjectStateSize is the largest object state an ObjectReturn can commit.
 	// a larger state fails the run without retry and commits nothing.
-	MaxObjectStateSize = 512 * 1024
+	MaxObjectStateSize = 4 * 1024 * 1024
 
 	// MaxObjectCardSize is the largest public status card an ObjectReturn can commit.
 	// a larger card fails the run without retry and commits nothing.

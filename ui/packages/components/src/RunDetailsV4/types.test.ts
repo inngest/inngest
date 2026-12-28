@@ -74,7 +74,7 @@ describe('isWarningMetadata', () => {
   );
 });
 
-// The DuckDB read path strips kinds of their prefix and sends isUser instead.
+// The ClickHouse/DuckDB trace read paths strip kinds of their prefix and send isUser instead.
 describe('metadata guards w/ prefix-stripped kinds', () => {
   const md = (kind: string, isUser: boolean) =>
     ({ scope: 'run', kind, isUser, updatedAt: 't', values: {} } as unknown as SpanMetadata);

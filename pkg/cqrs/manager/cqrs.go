@@ -1574,6 +1574,7 @@ func (w wrapper) GetFunctionsByApp(ctx context.Context, opts cqrs.GetFunctionsBy
 		AppName:   opts.AppName,
 		Cursor:    opts.Cursor,
 		LimitRows: int64(opts.Limit),
+		Archived:  opts.Archived,
 	})
 	if err != nil {
 		return nil, err
@@ -1787,8 +1788,13 @@ func (w wrapper) GetEvents(ctx context.Context, accountID uuid.UUID, workspaceID
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	var exactEventID string
+	var hasExactEventID bool
 	if opts.CEL != "" {
-		return nil, fmt.Errorf("CEL event search requires --duckdb")
+		exactEventID, hasExactEventID = parseExactEventIDCEL(opts.CEL)
+		if !hasExactEventID {
+			return nil, fmt.Errorf("CEL event search requires --clickhouse-reads or --duckdb-reads")
+		}
 	}
 	if opts.Cursor == nil {
 		opts.Cursor = &endULID
@@ -1796,6 +1802,9 @@ func (w wrapper) GetEvents(ctx context.Context, accountID uuid.UUID, workspaceID
 
 	builder := newEventsQueryBuilder(ctx, *opts)
 	filter := builder.filter
+	if hasExactEventID {
+		filter = append(filter, sq.C("event_id").Eq(exactEventID))
+	}
 	order := builder.order
 
 	sql, args, err := sq.Dialect(w.dialect()).
@@ -1857,8 +1866,13 @@ func (w wrapper) GetEventsCount(ctx context.Context, accountID uuid.UUID, worksp
 	if err := opts.Validate(); err != nil {
 		return 0, err
 	}
+	var exactEventID string
+	var hasExactEventID bool
 	if opts.CEL != "" {
-		return 0, fmt.Errorf("CEL event search requires --duckdb")
+		exactEventID, hasExactEventID = parseExactEventIDCEL(opts.CEL)
+		if !hasExactEventID {
+			return 0, fmt.Errorf("CEL event search requires --clickhouse-reads or --duckdb-reads")
+		}
 	}
 
 	// We don't want to consider cursor pagination for total count, so overwrite input param
@@ -1866,6 +1880,9 @@ func (w wrapper) GetEventsCount(ctx context.Context, accountID uuid.UUID, worksp
 
 	builder := newEventsQueryBuilder(ctx, opts)
 	filter := builder.filter
+	if hasExactEventID {
+		filter = append(filter, sq.C("event_id").Eq(exactEventID))
+	}
 	// ignore builder.order for count queries, it will error on Postgres
 
 	sql, args, err := sq.Dialect(w.dialect()).
@@ -1913,6 +1930,32 @@ func newEventsQueryBuilder(ctx context.Context, opt cqrs.WorkspaceEventsOpts) *e
 		filter: filter,
 		order:  order,
 	}
+}
+
+// parseExactEventIDCEL recognizes a single exact equality filter of the form
+// `event.id == "<value>"` (issued when resolving external event ID deep links
+// to an internal ULID) so SQLite/Postgres managers can resolve external event
+// IDs even without --clickhouse-reads or --duckdb-reads.
+func parseExactEventIDCEL(cel string) (string, bool) {
+	s := strings.TrimSpace(cel)
+	rest, ok := strings.CutPrefix(s, "event.id")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	rest, ok = strings.CutPrefix(rest, "==")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) < 2 || rest[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal([]byte(rest), &value); err != nil {
+		return "", false
+	}
+	return value, true
 }
 
 func (w wrapper) GetEventsIDbound(
@@ -2547,9 +2590,12 @@ func newRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runsQuer
 		}
 		filter = append(filter, sq.C("status").In(status))
 	}
-	// Skipped runs should only be visible in event-scoped queries, not the runs list
-	for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
-		filter = append(filter, sq.C("status").Neq(skipped))
+	// Skipped runs should only be visible when explicitly requested (e.g.
+	// status=[SKIPPED] or replay selection), not in ordinary run lists.
+	if !opt.IncludeSkipped {
+		for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
+			filter = append(filter, sq.C("status").Neq(skipped))
+		}
 	}
 	tsfield := strings.ToLower(opt.Filter.TimeField.String())
 	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From.UnixMilli()))

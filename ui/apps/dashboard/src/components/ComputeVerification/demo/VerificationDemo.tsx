@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { TooltipProvider } from '@inngest/components/Tooltip';
 import { ComputeVerification } from '../ComputeVerification';
-import { formatPhone } from '../state';
+import { formatPhone, verificationStartKey } from '../state';
 import type { VerificationActions, VerificationState } from '../types';
 import {
   DemoNavigation,
@@ -34,7 +34,18 @@ export function VerificationDemo() {
         window.history.replaceState(null, '', url);
         setScenario(id);
       }}
-      onReset={() => setReset((value) => value + 1)}
+      onReset={() => {
+        if (scenario === 'happy') {
+          try {
+            localStorage.removeItem(
+              verificationStartKey(initialState.selectedAccount),
+            );
+          } catch {
+            // The demo can still remount when browser storage is disabled.
+          }
+        }
+        setReset((value) => value + 1);
+      }}
     />
   );
 }

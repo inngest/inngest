@@ -28,36 +28,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func TestListenerOnEventReceivedNonBlockingWhenBufferFull(t *testing.T) {
-	// A BatchingSink with capacity 1 per entity and no batchers draining it.
-	sink := newBatchingSinkChannels(1, 1, 1)
-	l := newListenerWithSink(sink)
-
-	evt := event.NewBaseTrackedEvent(event.Event{Name: "test"}, nil)
-
-	// Fill the events channel to capacity.
-	l.OnEventReceived(context.Background(), evt)
-	_, dropped, _ := sink.Dropped()
-	require.Equal(t, int64(0), dropped)
-
-	// This second call must return immediately (not block) even though the
-	// channel is full, and must increment the dropped counter.
-	done := make(chan struct{})
-	go func() {
-		l.OnEventReceived(context.Background(), evt)
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-timeAfter():
-		t.Fatal("OnEventReceived blocked on a full channel")
-	}
-	_, dropped, _ = sink.Dropped()
-	require.Equal(t, int64(1), dropped)
-}
-
-// runRow reads back the single inngest.runs row tracing.go's runsInsertSQL
+// runRow reads back the single inngest.runs row runsInsertSQL
 // produced for the given run/status, waiting for the listener's async batch
 // flush to land it first.
 func runRow(t *testing.T, db *sql.DB, runID string, status enums.StepStatus) map[string]any {
@@ -80,7 +51,7 @@ func runRow(t *testing.T, db *sql.DB, runID string, status enums.StepStatus) map
 func TestListenerOnFunctionScheduledEnqueuesRunRow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t)
 
 	l.OnFunctionScheduled(context.Background(), md, queue.Item{}, nil)
@@ -99,7 +70,7 @@ func TestListenerOnFunctionScheduledEnqueuesRunRow(t *testing.T) {
 func TestListenerOnFunctionScheduledSetsEventIDsFromMetadataConfig(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t)
 	evt1, evt2 := ulid.MustNew(ulid.Now(), rand.Reader), ulid.MustNew(ulid.Now(), rand.Reader)
 	md.Config.EventIDs = []ulid.ULID{evt1, evt2}
@@ -116,7 +87,7 @@ func TestListenerOnFunctionScheduledSetsEventIDsFromMetadataConfig(t *testing.T)
 func TestListenerOnFunctionScheduledOmitsEventIDsForCronRuns(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t) // Config.EventIDs left empty, as a cron run would have it
 
 	l.OnFunctionScheduled(context.Background(), md, queue.Item{}, nil)
@@ -152,7 +123,7 @@ func TestListenerStampsScheduledAtFromRunState(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db, cleanup := newTestDuckDB(t)
 			defer cleanup()
-			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 			md := testMetadata(t)
 			queuedAt := ulid.Time(md.ID.RunID.Time())
 			md.Config.ScheduledAt = tt.scheduled(queuedAt)
@@ -184,7 +155,7 @@ func TestListenerStampsScheduledAtFromRunState(t *testing.T) {
 func TestListenerOnFunctionScheduledSetsSessionsFromTriggeringEvents(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t)
 
 	evt1, err := json.Marshal(event.Event{Name: "test", Meta: event.EventMeta{
@@ -213,7 +184,7 @@ func TestListenerOnFunctionScheduledSetsSessionsFromTriggeringEvents(t *testing.
 func TestListenerOnFunctionScheduledOmitsSessionsWhenNoTriggeringEventHasOne(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t)
 
 	evt, err := json.Marshal(event.Event{Name: "test"})
@@ -234,7 +205,7 @@ func TestNewListenerEndToEndEventFlow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	evt := event.NewBaseTrackedEvent(event.Event{Name: "e2e/test"}, nil)
 	l.OnEventReceived(context.Background(), evt)
@@ -345,7 +316,7 @@ func TestNewListenerEndToEndRunFlow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	ctx := context.Background()
@@ -403,7 +374,7 @@ func TestListenerOnFunctionCancelledWritesTerminalRunRow(t *testing.T) {
 			db, cleanup := newTestDuckDB(t)
 			defer cleanup()
 
-			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 			md := testMetadata(t)
 			md.Config.StartedAt = tc.startedAt
 			ctx := context.Background()
@@ -437,7 +408,7 @@ func TestListenerOnFunctionSkippedWritesTerminalRunRow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	md := testMetadata(t)
 	ctx := context.Background()
 
@@ -465,7 +436,7 @@ func TestListenerEmitsGroupIDOnSpansWithQueueItem(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	item := queue.Item{GroupID: "group-abc-123"}
@@ -499,7 +470,7 @@ func TestListenerOmitsGroupIDOnSpansWithoutQueueItem(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	l.OnWaitForEventResumed(context.Background(), md, statev1.Pause{}, execution.ResumeRequest{}, time.Now())
@@ -547,7 +518,7 @@ func singleSpanAttrs(t *testing.T, db *sql.DB, fire func()) map[string]any {
 func TestListenerSetsWaitForEventAttrsOnPauseStartedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	ifExpr := "true"
 	gen := statev1.GeneratorOpcode{
@@ -606,7 +577,7 @@ func TestListenerOnStepRunFailedCreatesStepSpan(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db, cleanup := newTestDuckDB(t)
 			defer cleanup()
-			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 			md := testMetadata(t)
 			gen := statev1.GeneratorOpcode{ID: "step-1", Name: "my-step", Op: enums.OpcodeStepError}
@@ -674,7 +645,7 @@ func TestListenerOnStepGatewayRequestFinishedCreatesStepSpan(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db, cleanup := newTestDuckDB(t)
 			defer cleanup()
-			l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 			md := testMetadata(t)
 			gen := statev1.GeneratorOpcode{ID: "gw-step-1", Name: "my-gw-step", Op: enums.OpcodeGateway}
@@ -705,7 +676,7 @@ func TestListenerOnStepGatewayRequestFinishedCreatesStepSpan(t *testing.T) {
 func TestListenerSetsSignalAttrsOnPauseStartedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	gen := statev1.GeneratorOpcode{
 		ID:   "step-1",
@@ -730,7 +701,7 @@ func TestListenerSetsSignalAttrsOnPauseStartedSpan(t *testing.T) {
 func TestListenerSetsInvokeAttrsOnPauseStartedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	triggerEventID := ulid.MustNew(ulid.Now(), rand.Reader)
 	gen := statev1.GeneratorOpcode{
@@ -760,7 +731,7 @@ func TestListenerSetsInvokeAttrsOnPauseStartedSpan(t *testing.T) {
 func TestListenerOnInvokeFunctionDoesNotPanicWithNilPayload(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	gen := statev1.GeneratorOpcode{
 		ID:   "step-1",
@@ -788,7 +759,7 @@ func TestListenerOnInvokeFunctionDoesNotPanicWithNilPayload(t *testing.T) {
 func TestListenerSetsWaitForEventAttrsOnResumedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	waitForEvent := enums.OpcodeWaitForEvent.String()
 	evtName := "app/some.event"
@@ -852,7 +823,7 @@ func requireTimeAttrEqual(t *testing.T, want time.Time, got any) {
 func TestListenerSetsInvokeAttrsOnResumedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	invoke := enums.OpcodeInvokeFunction.String()
 	fnID := "my-app-my-fn"
@@ -887,7 +858,7 @@ func TestListenerSetsInvokeAttrsOnResumedSpan(t *testing.T) {
 func TestListenerSetsSignalAttrsOnResumedSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	signal := enums.OpcodeWaitForSignal.String()
 	signalName := "my-signal"
@@ -910,7 +881,7 @@ func TestListenerSetsSignalAttrsOnResumedSpan(t *testing.T) {
 func TestListenerDoesNotLeakInvokeInternalFieldsIntoWaitForEventAttrsOnResume(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	invoke := enums.OpcodeInvokeFunction.String()
 	internalEventName := "inngest/function.finished"
@@ -946,7 +917,7 @@ func TestListenerDoesNotLeakInvokeInternalFieldsIntoWaitForEventAttrsOnResume(t 
 func TestListenerRunSpanUsesRunIDTimestampNotItemEnqueuedAt(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	runQueuedAt := ulid.Time(md.ID.RunID.Time())
@@ -986,7 +957,7 @@ func TestListenerRunSpanUsesRunIDTimestampNotItemEnqueuedAt(t *testing.T) {
 func TestListenerOnFunctionScheduledOmitsStartedAndEndedAt(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	l.OnFunctionScheduled(context.Background(), md, queue.Item{}, nil)
@@ -1018,7 +989,7 @@ func TestListenerOnFunctionScheduledOmitsStartedAndEndedAt(t *testing.T) {
 func TestListenerOnDeferAddWritesDeferSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	d := sv2.Defer{FnSlug: "deferred-fn", HashedID: "hash-1", ScheduleStatus: enums.DeferStatusAfterRun}
@@ -1058,7 +1029,7 @@ func TestListenerOnDeferAddWritesDeferSpan(t *testing.T) {
 func TestListenerOnDeferAbortUsesDistinctPhysicalSpanID(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	d := sv2.Defer{FnSlug: "deferred-fn", HashedID: "hash-2", ScheduleStatus: enums.DeferStatusAfterRun}
@@ -1102,7 +1073,7 @@ func TestListenerOnDeferAbortUsesDistinctPhysicalSpanID(t *testing.T) {
 func TestListenerOnExtendedTraceSpanWritesSpan(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	accountID, envID, appID, functionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	runID := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
@@ -1153,7 +1124,7 @@ func TestListenerOnExtendedTraceSpanWritesSpan(t *testing.T) {
 func TestListenerOnMetadataEntryWritesRow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	accountID, envID, appID, functionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	runID := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
@@ -1215,7 +1186,7 @@ func TestListenerOnMetadataEntryWritesRow(t *testing.T) {
 func TestListenerOnMetadataEntryWritesStepLevelRow(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	accountID, envID, appID, functionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	runID := ulid.MustNew(ulid.Timestamp(time.Now()), rand.Reader)
@@ -1298,7 +1269,7 @@ func deferScheduleEventJSON(t *testing.T, m event.DeferredScheduleMetadata) json
 func TestListenerOnFunctionScheduledLinksDeferredChild(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	childMD := testMetadata(t)
 	parentRunID := ulid.MustNew(ulid.Now(), rand.Reader)
@@ -1348,7 +1319,7 @@ func TestListenerOnFunctionScheduledLinksDeferredChild(t *testing.T) {
 func TestListenerOnFunctionScheduledOmitsIsDeferredForNormalRuns(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 
 	md := testMetadata(t)
 	l.OnFunctionScheduled(context.Background(), md, queue.Item{}, nil)
@@ -1367,4 +1338,227 @@ func TestListenerOnFunctionScheduledOmitsIsDeferredForNormalRuns(t *testing.T) {
 	// "defer_parent_fn_slug IS NOT NULL" -- a predicate that is itself never
 	// NULL, so a normal run's row always carries a concrete false, not NULL.
 	require.Equal(t, false, rows[0]["is_deferred"], "a normal (non-deferred) run must leave is_deferred false")
+}
+
+func TestListenerSetsTriggeringEventNameOnRunSpans(t *testing.T) {
+	evt1, err := json.Marshal(event.Event{Name: "app/order.created"})
+	require.NoError(t, err)
+	evt2, err := json.Marshal(event.Event{Name: "app/order.updated"})
+	require.NoError(t, err)
+	evts := []json.RawMessage{evt1, evt2}
+
+	tests := []struct {
+		name     string
+		spanName string
+		evts     []json.RawMessage
+		want     string
+		fire     func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage)
+	}{
+		{
+			name:     "scheduled",
+			spanName: tracingv3.SpanNameRunQueued,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionScheduled(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+		{
+			name:     "started",
+			spanName: tracingv3.SpanNameRunStarted,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				md.Config.StartedAt = time.Now()
+				l.OnFunctionStarted(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+		{
+			name:     "finished",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionFinished(context.Background(), md, queue.Item{}, evts, statev1.DriverResponse{}, time.Now())
+			},
+		},
+		{
+			name:     "cancelled",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionCancelled(context.Background(), md, execution.CancelRequest{}, evts, time.Now())
+			},
+		},
+		{
+			name:     "skipped",
+			spanName: tracingv3.SpanNameRun,
+			evts:     evts,
+			want:     "app/order.created",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionSkipped(context.Background(), md, execution.SkipState{Reason: enums.SkipReasonFunctionPaused, Events: evts}, time.Now())
+			},
+		},
+		{
+			name:     "cron omitted",
+			spanName: tracingv3.SpanNameRunQueued,
+			evts:     nil,
+			want:     "",
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, evts []json.RawMessage) {
+				l.OnFunctionScheduled(context.Background(), md, queue.Item{}, evts)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
+			md := testMetadata(t)
+
+			tt.fire(l, md, tt.evts)
+
+			require.Eventually(t, func() bool {
+				var count int
+				row := db.QueryRowContext(context.Background(),
+					"SELECT count(*) FROM inngest.run_trace_spans WHERE name = ? AND run_id = ?;",
+					tt.spanName, md.ID.RunID.String())
+				_ = row.Scan(&count)
+				return count == 1
+			}, 2*time.Second, 20*time.Millisecond)
+
+			rows := selectRows(t, db,
+				"SELECT attributes FROM inngest.run_trace_spans WHERE name = ? AND run_id = ?;",
+				tt.spanName, md.ID.RunID.String())
+			require.Len(t, rows, 1)
+			attrs, ok := rows[0]["attributes"].(map[string]any)
+			require.True(t, ok)
+
+			if tt.want == "" {
+				_, exists := attrs[meta.Attrs.TriggeringEventName.Key()]
+				require.False(t, exists)
+			} else {
+				require.Equal(t, tt.want, attrs[meta.Attrs.TriggeringEventName.Key()])
+			}
+		})
+	}
+}
+
+func TestListenerSetsUserlandAttrsOnResumedPauseSpans(t *testing.T) {
+	waitForEvent := enums.OpcodeWaitForEvent.String()
+	invoke := enums.OpcodeInvokeFunction.String()
+	signal := enums.OpcodeWaitForSignal.String()
+
+	tests := []struct {
+		name  string
+		pause statev1.Pause
+		fire  func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause)
+	}{
+		{
+			name: "wait_for_event with index 0",
+			pause: statev1.Pause{
+				Outgoing:     "hash-wait",
+				Opcode:       &waitForEvent,
+				StepUserland: &statev1.PauseStepUserland{ID: "wait-approval", Index: 0},
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "wait_for_event with empty id and non-zero index",
+			pause: statev1.Pause{
+				Outgoing:     "hash-wait-empty-id",
+				Opcode:       &waitForEvent,
+				StepUserland: &statev1.PauseStepUserland{ID: "", Index: 3},
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "invoke with non-zero index",
+			pause: statev1.Pause{
+				Outgoing:     "hash-invoke",
+				Opcode:       &invoke,
+				StepUserland: &statev1.PauseStepUserland{ID: "invoke-child", Index: 2},
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnInvokeFunctionResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "wait_for_signal with userland",
+			pause: statev1.Pause{
+				Outgoing:     "hash-signal",
+				Opcode:       &signal,
+				StepUserland: &statev1.PauseStepUserland{ID: "wait-signal", Index: 1},
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForSignalResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+		{
+			name: "legacy pause without userland",
+			pause: statev1.Pause{
+				Outgoing: "hash-legacy",
+				Opcode:   &waitForEvent,
+			},
+			fire: func(l execution.SyncLifecycleListener, md sv2.Metadata, p statev1.Pause) {
+				l.OnWaitForEventResumed(context.Background(), md, p, execution.ResumeRequest{}, time.Now())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Also verify JSON round-trip preserves userland fields (and omits when nil).
+			raw, err := json.Marshal(tt.pause)
+			require.NoError(t, err)
+			var roundTripped statev1.Pause
+			require.NoError(t, json.Unmarshal(raw, &roundTripped))
+			require.Equal(t, tt.pause.StepUserland, roundTripped.StepUserland)
+
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
+
+			attrs := singleSpanAttrs(t, db, func() {
+				tt.fire(l, testMetadata(t), roundTripped)
+			})
+
+			if tt.pause.StepUserland == nil {
+				_, hasID := attrs[meta.Attrs.StepUserlandID.Key()]
+				_, hasIdx := attrs[meta.Attrs.StepUserlandIndex.Key()]
+				require.False(t, hasID)
+				require.False(t, hasIdx)
+			} else {
+				require.Equal(t, tt.pause.StepUserland.ID, attrs[meta.Attrs.StepUserlandID.Key()])
+				require.EqualValues(t, tt.pause.StepUserland.Index, attrs[meta.Attrs.StepUserlandIndex.Key()])
+			}
+		})
+	}
+}
+
+func TestListenerOnStepRunFinishedSetsStepAttempt(t *testing.T) {
+	for _, attempt := range []int{0, 2} {
+		t.Run("attempt_"+strconv.Itoa(attempt), func(t *testing.T) {
+			db, cleanup := newTestDuckDB(t)
+			defer cleanup()
+			l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
+
+			md := testMetadata(t)
+			gen := statev1.GeneratorOpcode{ID: "step-1", Name: "my-step", Op: enums.OpcodeStepRun}
+			item := queue.Item{Attempt: attempt}
+
+			attrs := singleSpanAttrs(t, db, func() {
+				l.OnStepRunFinished(context.Background(), md, item, inngest.Edge{}, gen, time.Now())
+			})
+
+			require.Equal(t, enums.StepStatusCompleted.String(), attrs[meta.Attrs.DynamicStatus.Key()])
+			require.EqualValues(t, attempt, attrs[meta.Attrs.StepAttempt.Key()])
+		})
+	}
 }

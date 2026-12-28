@@ -6,6 +6,7 @@ import (
 	"database/sql"
 
 	"github.com/inngest/inngest/pkg/api"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/coreapi/generated"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/execution"
@@ -30,6 +31,11 @@ type Resolver struct {
 	// to), Query.insights has no fallback: a nil DuckDB means the
 	// field errors instead of resolving.
 	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle Query.insights
+	// and Query.session* execute against when --clickhouse dual-write is
+	// enabled — nil unless --clickhouse dual-write started successfully.
+	ClickHouse *chdriver.Handle
 
 	// LocalSigningKey is the key used to sign events for self-hosted services.
 	LocalSigningKey string

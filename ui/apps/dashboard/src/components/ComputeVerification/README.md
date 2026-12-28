@@ -32,8 +32,8 @@ checks. Production also supports recoverable rate limits and pending finalizatio
 
 Changing account/profile context resets local inputs, errors, and card challenges.
 Account selection remains user-controlled. Early-access request/approval screens
-are deferred. CLI/API completion has no return button; dashboard completion
-returns to the supplied local sandbox path or dashboard.
+are deferred. CLI completion has no return button; dashboard and API completion
+return to the supplied local sandbox path or Apps.
 
 The card adapter receives no raw card values through UI callbacks. General
 server card failures are form-level; only known field validation marks individual

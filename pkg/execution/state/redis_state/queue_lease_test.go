@@ -86,6 +86,8 @@ func TestQueueLease(t *testing.T) {
 		require.NotNil(t, item.LeaseID)
 		require.EqualValues(t, id, item.LeaseID)
 		require.WithinDuration(t, leaseExpiry, ulid.Time(item.LeaseID.Time()), 20*time.Millisecond)
+		require.Equal(t, now.UnixMilli(), item.EarliestPeekTime)
+		firstPeekTime := item.EarliestPeekTime
 
 		t.Run("It should remove from the pending partition queue", func(t *testing.T) {
 			mem, _ := r.ZMembers(partitionZsetKey(p, kg))
@@ -142,6 +144,7 @@ func TestQueueLease(t *testing.T) {
 			require.NotNil(t, item.LeaseID)
 			require.EqualValues(t, id, item.LeaseID)
 			require.WithinDuration(t, now.Add(5*time.Second), ulid.Time(item.LeaseID.Time()), 20*time.Millisecond)
+			require.Equal(t, firstPeekTime, item.EarliestPeekTime)
 
 			t.Run("Leasing an expired key has one in-progress", func(t *testing.T) {
 				count, err := shard.RunningCount(ctx, scope)
@@ -1566,4 +1569,8 @@ func TestQueueLeaseConstraintIdempotency(t *testing.T) {
 			require.False(t, r.Exists(kg.Concurrency("account", accountID.String())))
 		})
 	})
+}
+
+func (*testRolloutManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
 }

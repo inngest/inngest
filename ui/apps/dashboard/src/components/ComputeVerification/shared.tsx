@@ -29,8 +29,8 @@ export function VerificationIcon({
         kind === 'success'
           ? 'bg-primary-3xSubtle h-11 w-11 rounded-full'
           : large || ['calendar', 'lock', 'timer'].includes(kind)
-          ? 'bg-canvasSubtle h-11 w-11 rounded-md'
-          : 'bg-canvasSubtle h-[34px] w-[34px] rounded-md',
+            ? 'bg-canvasSubtle h-11 w-11 rounded-md'
+            : 'bg-canvasSubtle h-[34px] w-[34px] rounded-md',
       )}
     >
       <img
@@ -92,13 +92,24 @@ export function Heading({
 }
 
 /** Tells people without a US phone or card how to ask for access. */
-export function NonUSNote() {
+export function NonUSNote({
+  onRequestAccess,
+  cardOnly = false,
+}: {
+  onRequestAccess?: () => void;
+  cardOnly?: boolean;
+}) {
   return (
     <p className="text-muted text-xs leading-4">
-      Outside the US? Verification needs a US mobile number and a US-issued
-      card.{' '}
-      <a href={nonUSAccessHref} className={defaultLinkStyles}>
-        Email us to request access
+      {cardOnly
+        ? 'Don’t have a US-issued card?'
+        : 'Don’t have a US mobile number or card?'}{' '}
+      <a
+        href={nonUSAccessHref}
+        onClick={onRequestAccess}
+        className={defaultLinkStyles}
+      >
+        Request access
       </a>
       .
     </p>

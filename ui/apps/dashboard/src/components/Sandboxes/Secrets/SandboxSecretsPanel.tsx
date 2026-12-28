@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Alert } from '@inngest/components/Alert';
 import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Button } from '@inngest/components/Button';
@@ -32,6 +32,8 @@ export type SecretsView =
 type Props = {
   canManage: boolean;
   environmentID: string;
+  // description says how the page's users select a secret.
+  description: ReactNode;
   view: SecretsView;
   onViewChange: (view: SecretsView) => void;
   onBack: () => void;
@@ -43,6 +45,7 @@ type Props = {
 export function SandboxSecretsPanel({
   canManage,
   environmentID,
+  description,
   view,
   onViewChange,
   onBack,
@@ -148,13 +151,7 @@ export function SandboxSecretsPanel({
   return (
     <div className="flex flex-col gap-5 p-4">
       <div>
-        <p className="text-subtle text-sm">
-          Store credentials for your sandboxes. Select a saved name at launch to
-          use it as an environment variable.
-        </p>
-        <code className="border-subtle bg-canvasSubtle text-basis mt-3 block overflow-x-auto rounded border px-3 py-2.5 text-xs">
-          {'secrets: ["OPENAI_API_KEY"]'}
-        </code>
+        {description}
         <p className="text-muted mt-2 text-xs">
           Saved values are encrypted and cannot be viewed.
         </p>
@@ -259,7 +256,7 @@ export function SandboxSecretsPanel({
         title={
           archiveTarget ? `Delete ${archiveTarget.name}?` : 'Delete Secret?'
         }
-        description="New sandboxes cannot use this secret. Existing sandboxes and snapshots retain values they already received."
+        description="Sandboxes and app instances that start later cannot use this secret, and an app that names it fails to start. Running ones and snapshots keep the value they already received."
         confirmButtonLabel="Delete Secret"
         cancelButtonLabel="Cancel"
         confirmButtonKind="danger"
