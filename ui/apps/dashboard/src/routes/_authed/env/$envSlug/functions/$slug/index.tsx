@@ -7,6 +7,7 @@ import StepBacklogChart from '@/components/Functions/StepBacklogChart';
 import StepsRunningChart from '@/components/Functions/StepsRunningChart';
 import LoadingIcon from '@/components/Icons/LoadingIcon';
 import { useFunction, useFunctionUsage } from '@/queries';
+import { useCanQuery } from '@/queries/usePermissions';
 import { pathCreator } from '@/utils/urls';
 import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { Alert } from '@inngest/components/Alert';
@@ -65,6 +66,7 @@ function RouteComponent() {
   );
 
   const features = useAccountFeatures();
+  const canReadMetrics = useCanQuery('metrics:read:get');
   const functionSlug = decodeURIComponent(slug);
   const [{ data, fetching: isFetchingFunction }] = useFunction({
     functionSlug,
@@ -119,7 +121,7 @@ function RouteComponent() {
         100
       ).toFixed(2);
 
-  let appRoute = `/env/${envSlug}/apps/${function_.app.externalID}`;
+  const app = function_.app;
   let billingUrl = pathCreator.billing({
     tab: 'plans',
     ref: 'concurrency-limit-popover',
@@ -128,87 +130,93 @@ function RouteComponent() {
   return (
     <>
       <div className="grid-cols-dashboard bg-canvasSubtle grid min-h-0 flex-1">
-        <main className="col-span-3 overflow-y-auto">
-          <div className="border-subtle flex items-center justify-between border-b px-5 py-4">
-            <div className="flex gap-14">
-              <div className="inline-flex gap-3">
-                <h3 className="text-subtle inline-flex items-center gap-2 font-medium">
-                  Runs volume
-                </h3>
-                <span className="text-xl font-medium ">
-                  {usageMetrics?.totalRuns.toLocaleString(undefined, {
-                    notation: 'compact',
-                    compactDisplay: 'short',
-                  })}
-                </span>
+        {canReadMetrics ? (
+          <main className="col-span-3 overflow-y-auto">
+            <div className="border-subtle flex items-center justify-between border-b px-5 py-4">
+              <div className="flex gap-14">
+                <div className="inline-flex gap-3">
+                  <h3 className="text-subtle inline-flex items-center gap-2 font-medium">
+                    Runs volume
+                  </h3>
+                  <span className="text-xl font-medium ">
+                    {usageMetrics?.totalRuns.toLocaleString(undefined, {
+                      notation: 'compact',
+                      compactDisplay: 'short',
+                    })}
+                  </span>
+                </div>
+                <div className="inline-flex gap-3">
+                  <h3 className="text-subtle inline-flex items-center gap-2 font-medium">
+                    Failure rate
+                  </h3>
+                  <span
+                    className={cn(
+                      'text-xl font-medium',
+                      failureRate === '0.00' ? 'text-subtle' : 'text-error',
+                    )}
+                  >{`${failureRate}%`}</span>
+                </div>
               </div>
-              <div className="inline-flex gap-3">
-                <h3 className="text-subtle inline-flex items-center gap-2 font-medium">
-                  Failure rate
-                </h3>
-                <span
-                  className={cn(
-                    'text-xl font-medium',
-                    failureRate === '0.00' ? 'text-subtle' : 'text-error',
-                  )}
-                >{`${failureRate}%`}</span>
+              <div className="flex items-center gap-4">
+                <TimeFilter
+                  defaultValue={
+                    lastDays
+                      ? {
+                          type: 'relative',
+                          duration: parseDuration(lastDays),
+                        }
+                      : startTime && endTime
+                      ? {
+                          type: 'absolute',
+                          start: new Date(startTime),
+                          end: new Date(endTime),
+                        }
+                      : {
+                          type: 'relative',
+                          duration: parseDuration(DEFAULT_TIME),
+                        }
+                  }
+                  daysAgoMax={features.data?.history ?? 7}
+                  onDaysChange={handleDaysChange}
+                />
               </div>
             </div>
-            <div className="flex items-center gap-4">
-              <TimeFilter
-                defaultValue={
-                  lastDays
-                    ? {
-                        type: 'relative',
-                        duration: parseDuration(lastDays),
-                      }
-                    : startTime && endTime
-                    ? {
-                        type: 'absolute',
-                        start: new Date(startTime),
-                        end: new Date(endTime),
-                      }
-                    : {
-                        type: 'relative',
-                        duration: parseDuration(DEFAULT_TIME),
-                      }
-                }
-                daysAgoMax={features.data?.history ?? 7}
-                onDaysChange={handleDaysChange}
-              />
-            </div>
+            <FunctionRunsChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+            <FunctionThroughputChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+            <StepsRunningChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+            <StepBacklogChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+            <SDKRequestThroughputChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+            <FunctionRunRateLimitChart
+              functionSlug={functionSlug}
+              startTime={calculatedStartTime.toISOString()}
+              endTime={endTime ?? currentTime.toISOString()}
+            />
+          </main>
+        ) : (
+          <div className="text-subtle col-span-3 p-5 text-sm">
+            You need access to metrics to see these charts.
           </div>
-          <FunctionRunsChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-          <FunctionThroughputChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-          <StepsRunningChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-          <StepBacklogChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-          <SDKRequestThroughputChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-          <FunctionRunRateLimitChart
-            functionSlug={functionSlug}
-            startTime={calculatedStartTime.toISOString()}
-            endTime={endTime ?? currentTime.toISOString()}
-          />
-        </main>
+        )}
         <aside className="border-subtle bg-canvasSubtle overflow-y-auto">
           <Sentry.ErrorBoundary
             fallback={({ error, resetError }) => (
@@ -233,8 +241,16 @@ function RouteComponent() {
             <div className="bg-canvasBase h-full overflow-y-auto">
               <FunctionConfiguration
                 inngestFunction={function_}
-                deployCreatedAt={function_.app.latestSync?.lastSyncedAt}
-                getAppLink={() => appRoute}
+                deployCreatedAt={app?.latestSync?.lastSyncedAt}
+                getAppLink={
+                  app
+                    ? () =>
+                        pathCreator.app({
+                          envSlug,
+                          externalAppID: app.externalID,
+                        })
+                    : undefined
+                }
                 getBillingUrl={() => billingUrl}
                 getEventLink={(eventName) =>
                   pathCreator.eventType({

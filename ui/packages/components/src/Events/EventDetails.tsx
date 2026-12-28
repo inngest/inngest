@@ -300,7 +300,11 @@ export function EventDetails({
         >
           <div className="px-4 py-2">
             <p className="text-muted mb-4 text-xs font-medium uppercase">Functions Triggered</p>
-            {runsError ? (
+            {cloud && !getEventRuns ? (
+              <p className="text-subtle text-sm">
+                You need access to runs and functions to see this list.
+              </p>
+            ) : runsError ? (
               <ErrorCard error={runsError} reset={() => refetchRuns()} />
             ) : isPendingRuns && !eventRuns ? (
               <Skeleton className="block h-12 w-full p-1.5" />

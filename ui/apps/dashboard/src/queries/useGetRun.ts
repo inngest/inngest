@@ -76,11 +76,11 @@ const traceDetailsFragment = graphql(`
 // attempts in CI traces) aren't shown until span children are loaded lazily.
 // The budget is checked in src/gql/runTraceComplexity.test.ts.
 const query = graphql(`
-  query GetRunTrace($envID: ID!, $runID: String!, $preview: Boolean) {
+  query GetRunTrace($envID: ID!, $runID: String!, $preview: Boolean, $includeFunction: Boolean!, $includeApp: Boolean!) {
     workspace(id: $envID) {
       run(runID: $runID) {
-        function {
-          app {
+        function @include(if: $includeFunction) {
+          app @include(if: $includeApp) {
             name
             externalID
           }
@@ -114,11 +114,22 @@ export function useGetRun() {
   const client = useClient();
 
   return useCallback(
-    async ({ runID, preview }: GetRunPayload): Promise<GetRunResult> => {
+    async ({
+      runID,
+      preview,
+      includeApp,
+      includeFunction,
+    }: GetRunPayload): Promise<GetRunResult> => {
       const result = await client
         .query(
           query,
-          { envID, runID, preview: preview ?? false },
+          {
+            envID,
+            runID,
+            preview: preview ?? false,
+            includeApp,
+            includeFunction,
+          },
           { requestPolicy: 'network-only' },
         )
         .toPromise();
@@ -164,7 +175,7 @@ export function useGetRun() {
         error: undefined,
         data: {
           ...run,
-          app: fn.app,
+          app: fn?.app,
           id: runID,
           fn,
           trace,

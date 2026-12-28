@@ -7,6 +7,11 @@ export async function sendSessionEvents(
 ) {
   const events = Array.isArray(payload) ? payload : [payload];
   if (!events.length) throw new Error('Enter at least one event.');
+  if (events.some((event) => Object.hasOwn(event, 'v'))) {
+    throw new Error(
+      'Remove the "v" field to send events without an event key.',
+    );
+  }
   for (const [index, event] of events.entries()) {
     try {
       const response = await api('/v2/events', {

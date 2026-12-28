@@ -24,7 +24,7 @@ type Sync = {
   id: string;
   lastSyncedAt: Date;
   status: string;
-  syncedFunctions: unknown[];
+  syncedFunctions?: unknown[];
 };
 
 export const SyncList = ({
@@ -77,9 +77,14 @@ export const SyncList = ({
                 </div>
                 <div
                   className="hidden items-center gap-1 align-middle md:p-2 lg:p-4 min-[1120px]:flex"
-                  title={`${sync.syncedFunctions.length} ${
-                    sync.syncedFunctions.length === 1 ? 'function' : 'functions'
-                  }`}
+                  title={
+                    sync.syncedFunctions &&
+                    `${sync.syncedFunctions.length} ${
+                      sync.syncedFunctions.length === 1
+                        ? 'function'
+                        : 'functions'
+                    }`
+                  }
                 ></div>
               </li>
             );

@@ -14,7 +14,7 @@ type QueryVariables = {
   cursor: number | null;
 };
 
-export function useFunctions() {
+export function useFunctions(includeApp: boolean) {
   const envID = useEnvironment().id;
   const client = useClient();
   return useCallback(
@@ -24,6 +24,7 @@ export function useFunctions() {
           GetFunctionsDocument,
           {
             environmentID: envID,
+            includeApp,
             page: cursor ?? 1,
             pageSize: 50,
             archived,
@@ -56,7 +57,7 @@ export function useFunctions() {
         },
       };
     },
-    [client, envID],
+    [client, envID, includeApp],
   );
 }
 

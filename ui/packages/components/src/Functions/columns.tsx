@@ -114,9 +114,11 @@ function StatusIcon({ label, children }: { label: string; children: React.ReactN
 }
 
 export function useColumns({
+  includeApp = true,
   pathCreator,
   getFunctionVolume,
 }: {
+  includeApp?: boolean;
   pathCreator: React.ComponentProps<typeof FunctionsTable>['pathCreator'];
   getFunctionVolume: React.ComponentProps<typeof FunctionsTable>['getFunctionVolume'];
 }) {
@@ -218,6 +220,12 @@ export function useColumns({
       },
       header: 'App',
     }),
+  ].filter((column) => includeApp || column.accessorKey !== 'app');
+
+  if (!getFunctionVolume) return columns;
+
+  return [
+    ...columns,
     columnHelper.accessor('failureRate', {
       cell: (info) => {
         const functionID = info.row.original.id;
@@ -248,6 +256,4 @@ export function useColumns({
       id: ensureColumnID('usage'),
     }),
   ];
-
-  return columns;
 }

@@ -37,3 +37,12 @@ it('stops a batch after an error and reports confirmed sends', async () => {
   ).rejects.toThrow('Confirmed 1 of 3');
   expect(api).toHaveBeenCalledTimes(2);
 });
+
+it('checks the whole batch for unsupported versions before sending', async () => {
+  const api = vi.fn();
+  const batch = [{ name: 'a' }, { name: 'b', v: '1' }];
+  await expect(sendSessionEvents(api, batch)).rejects.toThrow(
+    'Remove the "v" field',
+  );
+  expect(api).not.toHaveBeenCalled();
+});

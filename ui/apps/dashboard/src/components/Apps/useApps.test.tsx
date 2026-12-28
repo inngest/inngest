@@ -5,6 +5,8 @@ import type { PropsWithChildren } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { useApps } from './useApps';
 
+const canQuery = vi.hoisted(() => vi.fn(() => true));
+vi.mock('@/queries/usePermissions', () => ({ useCanQuery: canQuery }));
 const toPromise = vi.hoisted(() => vi.fn());
 vi.mock('urql', () => ({
   useClient: () => ({ query: () => ({ toPromise }) }),
@@ -13,6 +15,7 @@ vi.mock('urql', () => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  canQuery.mockReturnValue(true);
 });
 
 function app(name: string, method: string) {
@@ -68,5 +71,30 @@ it('marks only serve apps deployed on Inngest as deployed on Inngest', async () 
     ['self-hosted', false],
     ['worker', false],
   ]);
+  client.clear();
+});
+
+it('keeps the app when functions are omitted', async () => {
+  canQuery.mockReturnValue(false);
+  toPromise.mockResolvedValue({
+    data: {
+      environment: {
+        apps: [{ ...app('preview', 'SERVE'), functions: undefined }],
+      },
+    },
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const { result } = renderHook(
+    () => useApps({ envID: 'env', isArchived: false, userId: 'user' }),
+    {
+      wrapper: ({ children }: PropsWithChildren) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
+  );
+  await waitFor(() => expect(result.current.data?.[0]?.name).toBe('preview'));
+  expect(result.current.data?.[0]?.functions).toBeUndefined();
   client.clear();
 });

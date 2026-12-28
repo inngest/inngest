@@ -13,7 +13,7 @@ import { usePathCreator } from '../SharedContext/usePathCreator';
 
 type NavProps = {
   standalone: boolean;
-  functionSlug: string;
+  functionSlug?: string;
   runID: string;
 };
 

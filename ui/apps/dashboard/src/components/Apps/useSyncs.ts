@@ -1,8 +1,9 @@
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
 
 const query = graphql(`
-  query AppSyncs($envID: ID!, $externalAppID: String!) {
+  query AppSyncs($envID: ID!, $externalAppID: String!, $includeFunctions: Boolean!) {
     environment: workspace(id: $envID) {
       app: appByExternalID(externalID: $externalAppID) {
         id
@@ -15,16 +16,11 @@ const query = graphql(`
           id
           lastSyncedAt
           platform
-          removedFunctions {
-            id
-            name
-            slug
-          }
           repoURL
           sdkLanguage
           sdkVersion
           status
-          syncedFunctions: deployedFunctions {
+          syncedFunctions: deployedFunctions @include(if: $includeFunctions) {
             id
             name
             slug
@@ -47,9 +43,10 @@ export const useSyncs = ({
   envID: string;
   externalAppID: string;
 }) => {
+  const includeFunctions = useCanQuery('functions:read:list');
   const res = useGraphQLQuery({
     query,
-    variables: { envID, externalAppID },
+    variables: { envID, externalAppID, includeFunctions },
   });
 
   if (res.data) {

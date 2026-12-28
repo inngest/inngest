@@ -3,6 +3,7 @@ import { useClient } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 
 export const eventsQuery = graphql(`
   query GetEventsV2(
@@ -13,6 +14,7 @@ export const eventsQuery = graphql(`
     $celQuery: String = null
     $eventNames: [String!] = null
     $includeInternalEvents: Boolean = false
+    $includeRuns: Boolean!
   ) {
     environment: workspace(id: $envID) {
       eventsV2(
@@ -31,7 +33,7 @@ export const eventsQuery = graphql(`
             name
             id
             receivedAt
-            runs {
+            runs @include(if: $includeRuns) {
               status
               id
               startedAt
@@ -65,7 +67,16 @@ type EventsQueryVariables = {
   includeInternalEvents?: boolean;
 };
 
+function useCanReadEventRuns() {
+  return useCanQuery(
+    'runs:read:list',
+    'functions:read:get',
+    'runs:read:get_trace',
+  );
+}
+
 export function useEvents() {
+  const includeRuns = useCanReadEventRuns();
   const envID = useEnvironment().id;
   const client = useClient();
 
@@ -89,6 +100,7 @@ export function useEvents() {
             celQuery,
             eventNames,
             includeInternalEvents,
+            includeRuns,
           },
           { requestPolicy: 'network-only' },
         )
@@ -106,7 +118,7 @@ export function useEvents() {
       const events = eventsData.edges.map(({ node }) => ({
         ...node,
         receivedAt: new Date(node.receivedAt),
-        runs: node.runs.map((run) => ({
+        runs: node.runs?.map((run) => ({
           fnName: run.function.name,
           fnSlug: run.function.slug,
           status: run.status,
@@ -122,7 +134,7 @@ export function useEvents() {
         totalCount: eventsData.totalCount,
       };
     },
-    [client, envID],
+    [client, envID, includeRuns],
   );
 }
 
@@ -251,8 +263,9 @@ const eventRunsQuery = graphql(`
 export function useEventRuns() {
   const envID = useEnvironment().id;
   const client = useClient();
+  const allowed = useCanReadEventRuns();
 
-  return useCallback(
+  const getRuns = useCallback(
     async ({ eventID }: { eventID: string }) => {
       const result = await client
         .query(
@@ -290,4 +303,5 @@ export function useEventRuns() {
     },
     [client, envID],
   );
+  return allowed ? getRuns : undefined;
 }

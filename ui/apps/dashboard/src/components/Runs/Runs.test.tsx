@@ -3,10 +3,11 @@
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AppFilterDocument } from './queries';
+import { AppFilterDocument, FunctionRunFilterDocument } from './queries';
 import { Runs } from './Runs';
 
 const mocks = vi.hoisted(() => ({
+  appAccess: true,
   appIDs: undefined as string[] | undefined,
   appsRefetch: vi.fn(),
   functionRefetch: vi.fn(),
@@ -84,6 +85,11 @@ vi.mock('@/components/RunDetails/useGetTrigger', () => ({
   useGetTrigger: () => vi.fn(),
 }));
 
+vi.mock('@/queries/usePermissions', () => ({
+  usePermissions: () => (id: string) =>
+    !id.startsWith('apps:') || mocks.appAccess,
+}));
+
 vi.mock('@/queries/functions', () => ({
   useFunction: () => [mocks.functionResult, mocks.functionRefetch],
 }));
@@ -103,6 +109,7 @@ describe('Runs metadata', () => {
     mocks.functionResult.error = undefined;
     mocks.functionResult.fetching = true;
     mocks.appIDs = undefined;
+    mocks.appAccess = true;
     mocks.searchParams = {};
     vi.clearAllMocks();
   });
@@ -134,6 +141,43 @@ describe('Runs metadata', () => {
     );
     expect(mocks.useQuery).toHaveBeenLastCalledWith(
       expect.objectContaining({ pause: false }),
+    );
+  });
+
+  it('keeps the function filter without requesting app details', () => {
+    mocks.appAccess = false;
+    mocks.useQuery
+      .mockImplementationOnce(() => [{ fetching: false }, vi.fn()])
+      .mockImplementationOnce(() => [
+        {
+          data: {
+            workspace: {
+              workflow: {
+                slug: 'app-process',
+                appExternalID: 'app',
+                isPaused: false,
+              },
+            },
+          },
+          fetching: false,
+        },
+        vi.fn(),
+      ]);
+    render(<Runs scope="fn" functionSlug="app-process" />);
+    expect(mocks.useQuery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: FunctionRunFilterDocument,
+        pause: false,
+      }),
+    );
+    expect(mocks.useRunsPagination).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        pause: false,
+        commonQueryVars: expect.objectContaining({
+          functionAppID: 'app',
+          functionSlug: 'app-process',
+        }),
+      }),
     );
   });
 

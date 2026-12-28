@@ -20,6 +20,8 @@ type RouterTo = NonNullable<LinkComponentProps['to']> | string;
 
 export function FunctionsTable({
   getFunctions,
+  includeApp = true,
+  canFilterApps,
   getFunctionVolume,
   pathCreator,
   emptyActions,
@@ -42,7 +44,9 @@ export function FunctionsTable({
     appIDs: string[] | null;
     archived: boolean;
   }) => Promise<{ functions: Omit<Function, 'usage'>[]; pageInfo: PageInfo }>;
-  getFunctionVolume: ({
+  includeApp?: boolean;
+  canFilterApps: boolean;
+  getFunctionVolume?: ({
     functionID,
   }: {
     functionID: string;
@@ -50,15 +54,15 @@ export function FunctionsTable({
   apps?: Option[];
 }) {
   const navigate = useNavigate();
-  const columns = useColumns({ pathCreator, getFunctionVolume });
+  const columns = useColumns({ pathCreator, getFunctionVolume, includeApp });
 
   const [filteredStatus, setFilteredStatus, removeFilteredStatus] = useSearchParam('archived');
   const archived = filteredStatus === 'true';
   const [isScrollable, setIsScrollable] = useState(false);
   const [nameSearch = null, setNameSearch, removeNameSearch] = useSearchParam('nameSearch');
   const [searchInput, setSearchInput] = useState<string>(nameSearch || '');
-  const [filteredApp = [], setFilteredApp, removeFilteredApp] =
-    useStringArraySearchParam('filterApp');
+  const [appFilter, setFilteredApp, removeFilteredApp] = useStringArraySearchParam('filterApp');
+  const filteredApp = canFilterApps && appFilter ? appFilter : [];
   const containerRef = useRef<HTMLDivElement>(null);
 
   const scrollToTop = useCallback(
@@ -116,7 +120,7 @@ export function FunctionsTable({
     refetch,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ['functions', { archived, nameSearch, appIDs: filteredApp }],
+    queryKey: ['functions', { archived, nameSearch, appIDs: filteredApp, includeApp }],
     queryFn: ({ pageParam = 1 }: { pageParam: number }) =>
       getFunctions({
         cursor: pageParam,
@@ -172,7 +176,7 @@ export function FunctionsTable({
           }}
         />
         <FunctionsStatusFilter archived={archived} onStatusChange={onStatusFilterChange} />
-        {apps && (
+        {canFilterApps && apps && (
           <EntityFilter
             type="app"
             onFilterChange={onAppFilterChange}

@@ -2,6 +2,7 @@ import { Client, useQuery, type UseQueryResponse } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { graphql } from '@/gql';
+import { useCanQuery } from '@/queries/usePermissions';
 import type { GetFunctionQuery } from '@/gql/graphql';
 import { useGraphQLQuery } from '@/utils/useGraphQLQuery';
 
@@ -68,6 +69,7 @@ const GetFunctionsDocument = graphql(`
     $archived: Boolean
     $search: String
     $appIDs: [UUID!]
+    $includeApp: Boolean!
     $pageSize: Int
   ) {
     workspace(id: $environmentID) {
@@ -79,7 +81,7 @@ const GetFunctionsDocument = graphql(`
           totalPages
         }
         data {
-          app {
+          app @include(if: $includeApp) {
             name
             externalID
           }
@@ -113,9 +115,11 @@ export function useFunctionsPage({
   page: number;
 }) {
   const pageSize = 50;
+  const includeApp = useCanQuery('apps:read:get');
   const res = useGraphQLQuery({
     query: GetFunctionsDocument,
     variables: {
+      includeApp,
       archived,
       search,
       appIDs: appIDs ?? null,
@@ -152,7 +156,7 @@ export function useFunctionsPage({
 
 // TODO: remove current.triggers from this query after new FunctionConfiguration is fully rolled out
 const GetFunctionDocument = graphql(`
-  query GetFunction($slug: String!, $environmentID: ID!) {
+  query GetFunction($slug: String!, $environmentID: ID!, $includeApp: Boolean!) {
     workspace(id: $environmentID) {
       id
       workflow: workflowBySlug(slug: $slug) {
@@ -161,7 +165,7 @@ const GetFunctionDocument = graphql(`
         slug
         isPaused
         isArchived
-        app {
+        app @include(if: $includeApp) {
           externalID
           name
           latestSync {
@@ -238,13 +242,15 @@ export const useFunction = ({
   pause,
 }: UseFunctionParams): UseQueryResponse<
   GetFunctionQuery,
-  { environmentID: string; slug: string }
+  { environmentID: string; slug: string; includeApp: boolean }
 > => {
   const environment = useEnvironment();
+  const includeApp = useCanQuery('apps:read:get', 'apps:read:get_sync');
   const [result, refetch] = useQuery({
     pause,
     query: GetFunctionDocument,
     variables: {
+      includeApp,
       environmentID: environment.id,
       slug: functionSlug,
     },
@@ -390,6 +396,7 @@ export const useFunctionUsage = ({
   const environment = useEnvironment();
   const [{ data: functionData }] = useFunction({ functionSlug });
   const functionId = functionData?.workspace.workflow?.id;
+  const canReadMetrics = useCanQuery('metrics:read:get');
 
   const [{ data, ...rest }, refetch] = useQuery({
     query: GetFunctionUsageDocument,
@@ -399,7 +406,7 @@ export const useFunctionUsage = ({
       startTime,
       endTime,
     },
-    pause: !functionId,
+    pause: !functionId || !canReadMetrics,
   });
 
   // Combine usage arrays into single array

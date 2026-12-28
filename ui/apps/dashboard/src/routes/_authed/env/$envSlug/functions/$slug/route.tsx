@@ -41,7 +41,7 @@ function FunctionComponent() {
       return trigger.type == FunctionTriggerTypes.Event;
     }) ?? false;
 
-  const externalAppID = data?.workspace.workflow?.app.name;
+  const externalAppID = data?.workspace.workflow?.app?.name;
 
   if (error) {
     throw error;

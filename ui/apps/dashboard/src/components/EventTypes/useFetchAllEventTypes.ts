@@ -7,7 +7,7 @@ import { useEventTypes } from './useEventTypes';
  * Fetches up to MAX_PAGES (5 pages × 40 events = 200 total)
  */
 export function useFetchAllEventTypes() {
-  const getEventTypes = useEventTypes();
+  const getEventTypes = useEventTypes(false);
 
   return useCallback(
     async (search?: string) => {

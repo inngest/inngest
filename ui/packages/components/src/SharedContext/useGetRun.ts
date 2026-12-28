@@ -6,6 +6,8 @@ import { useShared } from './SharedContext';
 
 export type GetRunPayload = {
   runID: string;
+  includeFunction: boolean;
+  includeApp: boolean;
 
   /**
    * If `true`, traces will be fetched using the incoming tracing data.
@@ -14,11 +16,11 @@ export type GetRunPayload = {
 };
 
 export type GetRunData = {
-  app: {
+  app?: {
     externalID: string;
     name: string;
   };
-  fn: {
+  fn?: {
     id: string;
     name: string;
     slug: string;
@@ -49,20 +51,22 @@ export const useGetRun = ({
   enabled = true,
 }: UseGetRunOptions) => {
   const shared = useShared();
+  const includeFunction = !shared.cloud || !!shared.can?.('functions:read:get');
+  const includeApp = !shared.cloud || !!shared.can?.('apps:read:get');
 
   const queryResult = useQuery({
-    queryKey: ['run', runID, { preview }],
+    queryKey: ['run', runID, { preview, includeFunction, includeApp }],
     queryFn: useCallback(async () => {
       if (!runID) {
         console.info('no runID provided, skipping getRun');
         return undefined;
       }
-      const result = await shared.getRun({ runID, preview });
+      const result = await shared.getRun({ runID, preview, includeFunction, includeApp });
       if (result.error) {
         throw result.error;
       }
       return result.data;
-    }, [shared.getRun, runID, preview]),
+    }, [shared.getRun, runID, preview, includeFunction, includeApp]),
     refetchInterval,
     enabled,
   });

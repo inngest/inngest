@@ -31,11 +31,11 @@ type Props = {
 };
 
 type Run = {
-  app: {
+  app?: {
     externalID: string;
     name: string;
   };
-  fn: {
+  fn?: {
     id: string;
     name: string;
     slug: string;
@@ -83,14 +83,16 @@ export const RunInfo = ({
               }`}
             />
             {isLazyDone(run) ? (
-              <span className="text-basis text-sm font-normal">{run.fn.name}</span>
+              <span className="text-basis text-sm font-normal">
+                {run.fn?.name ?? 'Run details'}
+              </span>
             ) : (
               <SkeletonElement />
             )}
           </div>
 
           {isLazyDone(run) && (
-            <Nav standalone={standalone} functionSlug={run.fn.slug} runID={runID} />
+            <Nav standalone={standalone} functionSlug={run.fn?.slug} runID={runID} />
           )}
         </div>
 
@@ -99,7 +101,7 @@ export const RunInfo = ({
             {additionalAction}
             <Actions
               runID={runID}
-              fnID={isLazyDone(run) ? run.fn.id : undefined}
+              fnID={isLazyDone(run) ? run.fn?.id : undefined}
               allowCancel={allowCancel}
               isDurableEndpoint={isDurableEndpoint}
             />
@@ -126,6 +128,7 @@ export const RunInfo = ({
             optimisticChildren={(initialRun: InitialRunData) => <>{initialRun.app.name}</>}
           >
             {(run: Run) => {
+              if (!run.app) return <TextElement>Unavailable</TextElement>;
               return (
                 <LinkElement href={pathCreator.app({ externalAppID: run.app.externalID })}>
                   {run.app.name}
@@ -141,6 +144,7 @@ export const RunInfo = ({
             optimisticChildren={(initialRun: InitialRunData) => <>{initialRun.function.name}</>}
           >
             {(run: Run) => {
+              if (!run.fn) return <TextElement>Unavailable</TextElement>;
               return (
                 <LinkElement href={pathCreator.function({ functionSlug: run.fn.slug })}>
                   {run.fn.name}

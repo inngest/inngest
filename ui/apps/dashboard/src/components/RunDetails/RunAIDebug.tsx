@@ -20,7 +20,7 @@ export function RunAIDebug({
   const canonicalEnvironment = data?.find((env) => env.id === environment.id);
   const accountID = organization?.publicMetadata.accountID;
 
-  if (!organization || run.status !== 'FAILED') return null;
+  if (!organization || !run.fn || run.status !== 'FAILED') return null;
 
   return (
     <RunAIAssistPopover
