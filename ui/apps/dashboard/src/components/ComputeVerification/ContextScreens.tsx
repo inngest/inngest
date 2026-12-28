@@ -6,12 +6,66 @@ import {
   ErrorMessage,
   Heading,
   Panel,
+  NonUSNote,
   useAction,
   VerificationIcon,
 } from './shared';
 import type { VerificationActions, VerificationState } from './types';
 
 type Props = { state: VerificationState; actions: VerificationActions };
+
+export function IntroductionScreen({
+  companyName,
+  onStart,
+  onRequestAccess,
+}: {
+  companyName: string;
+  onStart: () => void;
+  onRequestAccess?: () => void;
+}) {
+  return (
+    <Panel>
+      <VerificationIcon kind="lock" large />
+      <Heading title="Verify your account">
+        Verify <strong className="break-words">{companyName}</strong> once to
+        use Compute and Sandboxes.
+      </Heading>
+      <ol className="flex flex-col gap-4">
+        {[
+          [
+            'Verify your phone',
+            'You’ll need a US mobile number that can receive text messages.',
+          ],
+          ['Verify your card', 'You’ll need a US-issued credit or debit card.'],
+        ].map(([title, detail], index) => (
+          <li key={title} className="flex items-start gap-3">
+            <span
+              aria-hidden="true"
+              className="bg-canvasSubtle flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs"
+            >
+              {index + 1}
+            </span>
+            <div className="text-sm">
+              <p className="text-basis font-medium">{title}</p>
+              <p className="text-muted mt-1">{detail}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+      <div className="border-subtle flex items-start justify-between gap-4 border-t pt-5">
+        <p className="text-subtle text-sm">
+          <strong className="text-basis mb-1 block font-medium">
+            This is a verification check only.
+          </strong>
+          You won’t be charged for verification or while on the Free plan.
+        </p>
+        <span className="text-success shrink-0 text-xl font-medium">$0.00</span>
+      </div>
+      <ActionButton label="Start verification" onClick={onStart} />
+      <NonUSNote onRequestAccess={onRequestAccess} />
+    </Panel>
+  );
+}
 
 export function EmailScreen({ state, actions }: Props) {
   const action = useAction(state.pending);
@@ -107,7 +161,7 @@ export function CompletionScreen({ state, actions }: Props) {
   return (
     <div className="flex flex-col items-center gap-6 pt-8 text-center">
       <VerificationIcon kind="success" />
-      <Heading title="Verification completed!">{copy.description}</Heading>
+      <Heading title="Account verified">{copy.description}</Heading>
       {copy.label && (
         <ActionButton
           className="text-sm"
@@ -177,12 +231,11 @@ export function BlockedScreen({
 }: Props & { screen: keyof typeof blockedCopy }) {
   const copy = blockedCopy[screen];
   const action = useAction(state.pending);
-  const handler =
-    ['unavailable', 'rate-limited', 'finalizing'].includes(screen)
-      ? actions.onRetry
-      : screen === 'admin-required'
-      ? actions.onReturn
-      : actions.onContactSupport;
+  const handler = ['unavailable', 'rate-limited', 'finalizing'].includes(screen)
+    ? actions.onRetry
+    : screen === 'admin-required'
+    ? actions.onReturn
+    : actions.onContactSupport;
   return (
     <Panel>
       <VerificationIcon kind={copy.icon} large />

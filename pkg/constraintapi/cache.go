@@ -332,7 +332,7 @@ func (l *constraintCache) ExtendLease(ctx context.Context, req *CapacityExtendLe
 }
 
 func (l *constraintCache) AddLeaseConstraints(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
-	return AddLeaseConstraints(ctx, l.manager, req, constraints)
+	return l.manager.AddLeaseConstraints(ctx, req, constraints)
 }
 
 func (l *constraintCache) Release(ctx context.Context, req *CapacityReleaseRequest) (*CapacityReleaseResponse, errs.InternalError) {

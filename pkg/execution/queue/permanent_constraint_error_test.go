@@ -275,3 +275,7 @@ func (m permanentConstraintErrorCapacityManager) ExtendLease(context.Context, *c
 func (m permanentConstraintErrorCapacityManager) Release(context.Context, *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
 	return nil, nil
 }
+
+func (permanentConstraintErrorCapacityManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

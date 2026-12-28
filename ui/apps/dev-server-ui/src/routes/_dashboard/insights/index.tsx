@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router';
 
-import { DuckDBGuard } from '@/components/DuckDBGuard';
+import { InsightsGuard } from '@/components/InsightsGuard';
 import InsightsPage from '@/components/Insights/InsightsPage';
 
 export const Route = createFileRoute('/_dashboard/insights/')({
@@ -9,8 +9,8 @@ export const Route = createFileRoute('/_dashboard/insights/')({
 
 function GuardedInsightsPage() {
   return (
-    <DuckDBGuard>
+    <InsightsGuard>
       <InsightsPage />
-    </DuckDBGuard>
+    </InsightsGuard>
   );
 }

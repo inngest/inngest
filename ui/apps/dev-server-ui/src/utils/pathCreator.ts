@@ -4,7 +4,7 @@ export const pathCreator = {
     return '/apps';
   },
   eventPopout({ eventID }: { eventID: string }): string {
-    return `/event?eventID=${eventID}`;
+    return `/event?eventID=${encodeURIComponent(eventID)}`;
   },
   function({ functionSlug }: { functionSlug: string }): string {
     const params = new URLSearchParams({ slug: functionSlug });

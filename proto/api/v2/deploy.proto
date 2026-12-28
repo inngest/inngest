@@ -89,6 +89,11 @@ message DeployConfig {
   // omitted settings use node defaults so the server can change them.
   // serve_config is valid only with serve.
   DeployServeRuntimeConfig serve_config = 5;
+  // secrets names the environment secrets that the app gets.  each one is set
+  // in the app's environment as a variable with the same name when an
+  // instance starts.  the deploy fails when the environment has no secret
+  // with a listed name.  omission gives the app no secrets.
+  repeated string secrets = 6;
 }
 
 message DeploySpec {

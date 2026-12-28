@@ -34,6 +34,9 @@ func init() {
 	client, err = inngestgo.NewClient(inngestgo.ClientOpts{
 		AppID:    "tel",
 		EventKey: &key,
+		// without this, INNGEST_DEV in the user's shell sends our telemetry to
+		// their local dev server.
+		Dev: new(false),
 	})
 	if err != nil {
 		panic(err)
@@ -95,7 +98,7 @@ func (m *Metadata) Event(name string) inngestgo.Event {
 }
 
 func SendEvent(ctx context.Context, name string, m *Metadata) {
-	if isCI() {
+	if !Enabled() {
 		return
 	}
 	evt := m.Event(name)
@@ -129,6 +132,32 @@ func Send(ctx context.Context, e inngestgo.Event) {
 		_, _ = client.Send(ctx, e)
 		defer wg.Done()
 	}()
+}
+
+// SendAndWait sends an event and returns when the send ends or ctx is done.
+// Wait does not wait for this send, so an offline machine cannot block the exit
+// of the process for longer than ctx allows.
+func SendAndWait(ctx context.Context, e inngestgo.Event) {
+	if !Enabled() {
+		return
+	}
+
+	// client.Send ignores ctx and retries, so it runs in its own goroutine.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = client.Send(ctx, e)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// Enabled returns whether SendEvent and SendAndWait send events.  telemetry
+// can be disabled, and only command events are sent from CI.
+func Enabled() bool {
+	return !Disabled() && !isCI()
 }
 
 func Wait() {

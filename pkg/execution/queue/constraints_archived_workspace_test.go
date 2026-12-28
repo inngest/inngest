@@ -88,6 +88,7 @@ func TestArchivedWorkspaceAppSemaphoreBypassPreservesOtherSemaphores(t *testing.
 	tests := []struct {
 		name          string
 		capacityLease *CapacityLease
+		unsupported   bool
 	}{
 		{name: "acquire all item capacity"},
 		{
@@ -97,11 +98,19 @@ func TestArchivedWorkspaceAppSemaphoreBypassPreservesOtherSemaphores(t *testing.
 				IssuedAtMS: now.UnixMilli(),
 			},
 		},
+		{
+			name: "unsupported update never acquires a second lease",
+			capacityLease: &CapacityLease{
+				LeaseID:    ulid.MustNew(ulid.Timestamp(now.Add(2*QueueLeaseDuration)), nil),
+				IssuedAtMS: now.UnixMilli(),
+			},
+			unsupported: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			manager := &archivedWorkspaceCapacityManager{}
+			manager := &archivedWorkspaceCapacityManager{unsupported: tt.unsupported}
 			shard := &mockShardForIterator{name: "test-shard"}
 			registry, err := NewSingleShardRegistry(shard)
 			require.NoError(t, err)
@@ -144,11 +153,24 @@ func TestArchivedWorkspaceAppSemaphoreBypassPreservesOtherSemaphores(t *testing.
 				},
 				now,
 			)
+			if tt.unsupported {
+				require.ErrorIs(t, err, constraintapi.ErrAddLeaseConstraintsUnsupported)
+				require.Empty(t, manager.acquireRequests)
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, result.ArchivedWorkspaceAppSemaphoreBypassed)
-			require.Len(t, manager.acquireRequests, 1)
+			var constraints []constraintapi.ConstraintItem
+			if tt.capacityLease == nil {
+				require.Len(t, manager.acquireRequests, 1)
+				constraints = manager.acquireRequests[0].Constraints
+				require.Equal(t, []constraintapi.Semaphore{functionSemaphore}, manager.acquireRequests[0].Configuration.Semaphores)
+			} else {
+				require.Empty(t, manager.acquireRequests)
+				constraints = manager.addedConstraints
+			}
 			var acquiredSemaphores []constraintapi.SemaphoreConstraint
-			for _, constraint := range manager.acquireRequests[0].Constraints {
+			for _, constraint := range constraints {
 				if constraint.Kind == constraintapi.ConstraintKindSemaphore {
 					require.NotNil(t, constraint.Semaphore)
 					acquiredSemaphores = append(acquiredSemaphores, *constraint.Semaphore)
@@ -156,13 +178,14 @@ func TestArchivedWorkspaceAppSemaphoreBypassPreservesOtherSemaphores(t *testing.
 			}
 			require.Len(t, acquiredSemaphores, 1)
 			require.Equal(t, functionSemaphore.ID, acquiredSemaphores[0].ID)
-			require.Equal(t, []constraintapi.Semaphore{functionSemaphore}, manager.acquireRequests[0].Configuration.Semaphores)
 		})
 	}
 }
 
 type archivedWorkspaceCapacityManager struct {
-	acquireRequests []*constraintapi.CapacityAcquireRequest
+	acquireRequests  []*constraintapi.CapacityAcquireRequest
+	addedConstraints []constraintapi.ConstraintItem
+	unsupported      bool
 }
 
 func (m *archivedWorkspaceCapacityManager) Check(context.Context, *constraintapi.CapacityCheckRequest) (*constraintapi.CapacityCheckResponse, errs.UserError, errs.InternalError) {
@@ -185,4 +208,12 @@ func (m *archivedWorkspaceCapacityManager) ExtendLease(context.Context, *constra
 
 func (m *archivedWorkspaceCapacityManager) Release(context.Context, *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
 	return nil, nil
+}
+
+func (m *archivedWorkspaceCapacityManager) AddLeaseConstraints(_ context.Context, req *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	if m.unsupported {
+		return nil, nil, errs.Wrap(0, false, "%w", constraintapi.ErrAddLeaseConstraintsUnsupported)
+	}
+	m.addedConstraints = constraints
+	return &constraintapi.CapacityExtendLeaseResponse{LeaseID: &req.LeaseID}, nil, nil
 }

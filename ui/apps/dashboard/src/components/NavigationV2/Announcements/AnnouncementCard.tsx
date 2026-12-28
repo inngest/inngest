@@ -1,4 +1,5 @@
 import { Button } from '@inngest/components/Button';
+import { defaultLinkStyles } from '@inngest/components/Link';
 import {
   Tooltip,
   TooltipContent,
@@ -7,19 +8,18 @@ import {
 import { RiSubtractLine } from '@remixicon/react';
 
 import { isSafeCTAURL } from '@/components/ActiveBanners/safeUrl';
-import type { Announcement } from './announcements';
+import type { Announcement, AnnouncementCTA } from './announcements';
 
-// Every card renders at this fixed inner height so the stack and its flip/
-// dismiss transitions never jump between cards with vs. without an image.
-// Kept as a literal class string (not interpolated) so Tailwind can see it.
-export const CARD_CONTENT_HEIGHT_CLASS = 'h-[194px]';
-
-// Fixed height for the top illustration slot. Cards without an image leave it
-// blank so the title/body still line up vertically across cards in the stack.
+// Keep the height consistent as cards move through the stack.
+const CARD_HEIGHT_CLASS = 'h-[206px]';
 const CARD_IMAGE_HEIGHT_CLASS = 'h-[110px]';
 
 const CARD_CLASS =
-  'group text-basis bg-canvasSubtle border-muted block overflow-hidden rounded border leading-tight shadow-md';
+  'group/announcement text-basis bg-canvasSubtle border-muted relative overflow-hidden rounded border leading-tight shadow-md';
+
+function isExternal({ href }: AnnouncementCTA) {
+  return /^https?:/i.test(href);
+}
 
 export default function AnnouncementCard({
   announcement,
@@ -30,16 +30,26 @@ export default function AnnouncementCard({
   announcement: Announcement;
   onDismiss?: () => void;
   /** Fired when the front card's CTA link is clicked. */
-  onCtaClick?: () => void;
+  onCtaClick?: (cta: AnnouncementCTA) => void;
   /** Background (peeking) cards drop their interactive controls — they're occluded. */
   isFront?: boolean;
 }) {
   const { title, body, imageUrl, imageUrlDark, cta } = announcement;
-  const ctaIsSafe = cta ? isSafeCTAURL(cta.href) : false;
-  const ctaIsExternal = cta ? /^https?:/i.test(cta.href) : false;
+  const hasInlineLinks = typeof body !== 'string';
+  const cardLink = isFront && !hasInlineLinks && cta && isSafeCTAURL(cta.href);
 
-  const content = (
-    <div className={`flex ${CARD_CONTENT_HEIGHT_CLASS} flex-col`}>
+  return (
+    <div className={`${CARD_CLASS} ${CARD_HEIGHT_CLASS} flex flex-col`}>
+      {cardLink && (
+        <a
+          href={cta.href}
+          target={isExternal(cta) ? '_blank' : undefined}
+          rel={isExternal(cta) ? 'noopener noreferrer' : undefined}
+          aria-label={`${title}. ${body}`}
+          className="absolute inset-0 z-[1] focus-visible:outline focus-visible:-outline-offset-2"
+          onClick={() => onCtaClick?.(cta)}
+        />
+      )}
       <div className="relative">
         <div
           className={`bg-canvasBase ${CARD_IMAGE_HEIGHT_CLASS} w-full overflow-hidden`}
@@ -67,16 +77,13 @@ export default function AnnouncementCard({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
-                icon={<RiSubtractLine className="text-subtle" />}
+                aria-label="Dismiss announcement"
+                icon={<RiSubtractLine />}
                 kind="secondary"
                 appearance="ghost"
                 size="small"
-                className="absolute right-1 top-1 shrink-0 bg-transparent opacity-0 transition-opacity hover:bg-transparent group-hover:opacity-100"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onDismiss();
-                }}
+                className="bg-canvasSubtle absolute right-1 top-1 z-10 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/announcement:opacity-100"
+                onClick={onDismiss}
               />
             </TooltipTrigger>
             <TooltipContent side="right" className="max-w-40">
@@ -86,28 +93,50 @@ export default function AnnouncementCard({
         )}
       </div>
 
-      <div className="px-2 pb-6">
-        <p className="mt-3 truncate text-base">{title}</p>
+      <div className="px-2 pb-3">
+        <p
+          className={
+            hasInlineLinks
+              ? 'mt-2 line-clamp-2 text-balance text-sm font-medium leading-[18px]'
+              : 'mt-3 truncate text-base'
+          }
+        >
+          {title}
+        </p>
+        <p
+          className={`text-muted ${
+            hasInlineLinks
+              ? 'mt-1 text-xs leading-4'
+              : 'mt-0.5 line-clamp-2 text-[13px]'
+          }`}
+        >
+          {hasInlineLinks
+            ? body.map((part, index) => {
+                if (typeof part === 'string') return part;
+                if (!isFront || !isSafeCTAURL(part.href)) return part.label;
 
-        <p className="text-muted mt-0.5 line-clamp-2 text-[13px]">{body}</p>
+                // A stretched inline link makes the card clickable without nesting links.
+                const external = isExternal(part);
+                return (
+                  <a
+                    key={index}
+                    href={part.href}
+                    target={external ? '_blank' : undefined}
+                    rel={external ? 'noopener noreferrer' : undefined}
+                    className={`${defaultLinkStyles} whitespace-nowrap ${
+                      part.coversCard
+                        ? 'after:absolute after:inset-0 focus-visible:after:outline focus-visible:after:-outline-offset-2'
+                        : 'relative z-10'
+                    }`}
+                    onClick={() => onCtaClick?.(part)}
+                  >
+                    {part.label}
+                  </a>
+                );
+              })
+            : body}
+        </p>
       </div>
     </div>
   );
-
-  // The whole front card acts as the CTA link when one is present and safe.
-  if (isFront && cta && ctaIsSafe) {
-    return (
-      <a
-        href={cta.href}
-        target={ctaIsExternal ? '_blank' : undefined}
-        rel={ctaIsExternal ? 'noopener noreferrer' : undefined}
-        className={`${CARD_CLASS} hover:border-muted transition-colors`}
-        onClick={onCtaClick}
-      >
-        {content}
-      </a>
-    );
-  }
-
-  return <div className={CARD_CLASS}>{content}</div>;
 }

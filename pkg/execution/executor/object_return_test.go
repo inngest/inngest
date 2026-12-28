@@ -322,6 +322,26 @@ func TestObjectReturnCommit(t *testing.T) {
 	require.JSONEq(t, `{"n":2}`, h.finishedResult(t))
 }
 
+func TestObjectReturnMaxState(t *testing.T) {
+	h := newObjectHarness(t)
+	data, err := json.Marshal(strings.Repeat("x", 4*1024*1024-2))
+	require.NoError(t, err)
+	op := objectReturnOp(t, state.ObjectReturn{State: data})
+	require.NoError(t, op.Validate())
+	d := &objectReturnDriver{echo: true, ops: []*state.GeneratorOpcode{op}}
+	_, resp, err := h.runObject(t, d, nil)
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+
+	d = &objectReturnDriver{echo: true, ops: []*state.GeneratorOpcode{
+		objectReturnOp(t, state.ObjectReturn{State: json.RawMessage(`{}`)}),
+	}}
+	_, resp, err = h.runObject(t, d, h.tick(t))
+	require.NoError(t, err)
+	require.Nil(t, resp.Err)
+	require.Equal(t, data, []byte(d.seen.State))
+}
+
 func TestObjectReturnIdleTTL(t *testing.T) {
 	h := newObjectHarness(t)
 	h.req.Function.Object.IdleTTL = time.Hour
@@ -1302,7 +1322,7 @@ func TestObjectReturnWithStepRunCommit(t *testing.T) {
 }
 
 func TestObjectReturnValidation(t *testing.T) {
-	bigState, err := json.Marshal(strings.Repeat("x", consts.MaxObjectStateSize))
+	bigState, err := json.Marshal(strings.Repeat("x", consts.MaxObjectStateSize-1))
 	require.NoError(t, err)
 
 	tests := []struct {

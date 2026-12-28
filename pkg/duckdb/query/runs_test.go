@@ -757,3 +757,70 @@ func TestLatestRunRowTiebreaksOnLifecycleStage(t *testing.T) {
 		require.Equal(t, want[run.RunID], run.Status, "GetTraceRuns %s", run.RunID)
 	}
 }
+
+func TestGetTraceRunsSkippedStatusFilter(t *testing.T) {
+	db, cleanup := newTestDuckDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	m := Wrap(nil, db).(*Manager)
+
+	accountID, envID, appID, functionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	queuedAt := time.Now().UTC().Truncate(time.Millisecond)
+	endedAt := queuedAt.Add(time.Second)
+
+	completedID := ulid.MustNew(ulid.Timestamp(queuedAt), rand.Reader)
+	skippedID := ulid.MustNew(ulid.Timestamp(queuedAt.Add(time.Millisecond)), rand.Reader)
+	completed := enums.StepStatusCompleted
+	skipped := enums.StepStatusSkipped
+
+	seedRunRow(t, ctx, m, accountID, envID, appID, functionID, completedID, queuedAt, &completed, &queuedAt, &endedAt, nil)
+	seedRunRow(t, ctx, m, accountID, envID, appID, functionID, skippedID, queuedAt.Add(time.Millisecond), &skipped, &queuedAt, &endedAt, nil)
+
+	baseFilter := cqrs.GetTraceRunFilter{
+		AccountID:   accountID,
+		WorkspaceID: envID,
+		From:        queuedAt.Add(-time.Hour),
+		Until:       queuedAt.Add(time.Hour),
+	}
+
+	// Unfiltered run list omits skipped runs by default.
+	got, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: baseFilter, Items: 10})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, completedID.String(), got[0].RunID)
+	cnt, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: baseFilter})
+	require.NoError(t, err)
+	require.Equal(t, 1, cnt)
+
+	// Status=[SKIPPED] returns and counts only skipped runs.
+	skippedFilter := baseFilter
+	skippedFilter.Status = []enums.RunStatus{enums.RunStatusSkipped}
+	gotSkipped, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: skippedFilter, Items: 10, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Len(t, gotSkipped, 1)
+	require.Equal(t, skippedID.String(), gotSkipped[0].RunID)
+	require.Equal(t, enums.RunStatusSkipped, gotSkipped[0].Status)
+	cntSkipped, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: skippedFilter, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, cntSkipped)
+
+	// Mixed status filter returns both completed and skipped runs.
+	mixedFilter := baseFilter
+	mixedFilter.Status = []enums.RunStatus{enums.RunStatusCompleted, enums.RunStatusSkipped}
+	gotMixed, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: mixedFilter, Items: 10, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Len(t, gotMixed, 2)
+	cntMixed, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: mixedFilter, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Equal(t, 2, cntMixed)
+
+	// Unmapped status-only filter must match zero rows instead of dropping the status filter.
+	unmappedFilter := baseFilter
+	unmappedFilter.Status = []enums.RunStatus{enums.RunStatusOverflowed}
+	gotNone, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: unmappedFilter, Items: 10})
+	require.NoError(t, err)
+	require.Empty(t, gotNone)
+	cntNone, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: unmappedFilter})
+	require.NoError(t, err)
+	require.Equal(t, 0, cntNone)
+}

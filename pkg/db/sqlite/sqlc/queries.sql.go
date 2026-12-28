@@ -1103,16 +1103,20 @@ JOIN apps ON apps.id = functions.app_id
 WHERE (?1 = '00000000-0000-0000-0000-000000000000' OR functions.app_id = ?1)
   AND (?2 = '' OR apps.name = ?2)
   AND (?3 = '00000000-0000-0000-0000-000000000000' OR functions.id > ?3)
-  AND functions.archived_at IS NULL
+  AND (
+    (?4 AND functions.archived_at IS NOT NULL)
+    OR (NOT ?4 AND functions.archived_at IS NULL)
+  )
   AND apps.archived_at IS NULL
 ORDER BY functions.id ASC
-LIMIT CASE WHEN ?4 > 0 THEN ?4 ELSE -1 END
+LIMIT CASE WHEN ?5 > 0 THEN ?5 ELSE -1 END
 `
 
 type GetFunctionsByAppParams struct {
 	AppID     interface{}
 	AppName   interface{}
 	Cursor    interface{}
+	Archived  interface{}
 	LimitRows interface{}
 }
 
@@ -1121,6 +1125,7 @@ func (q *Queries) GetFunctionsByApp(ctx context.Context, arg GetFunctionsByAppPa
 		arg.AppID,
 		arg.AppName,
 		arg.Cursor,
+		arg.Archived,
 		arg.LimitRows,
 	)
 	if err != nil {

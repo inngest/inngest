@@ -148,7 +148,10 @@ JOIN apps ON apps.id = functions.app_id
 WHERE (@app_id = '00000000-0000-0000-0000-000000000000' OR functions.app_id = @app_id)
   AND (@app_name = '' OR apps.name = @app_name)
   AND (@cursor = '00000000-0000-0000-0000-000000000000' OR functions.id > @cursor)
-  AND functions.archived_at IS NULL
+  AND (
+    (@archived AND functions.archived_at IS NOT NULL)
+    OR (NOT @archived AND functions.archived_at IS NULL)
+  )
   AND apps.archived_at IS NULL
 ORDER BY functions.id ASC
 LIMIT CASE WHEN @limit_rows > 0 THEN @limit_rows ELSE -1 END;

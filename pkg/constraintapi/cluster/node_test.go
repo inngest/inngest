@@ -1341,3 +1341,11 @@ func TestNodeReplicaReturnsNilWhenUnavailable(t *testing.T) {
 	require.Nil(t, n.Replica(6), "out-of-sync follower must return nil")
 	require.Nil(t, n.Replica(7), "closed replica must return nil")
 }
+
+func (rt *testRouter) AddLeaseConstraints(ctx context.Context, req *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	mgr, err := rt.primary(req.AccountID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mgr.AddLeaseConstraints(ctx, req, constraints)
+}
