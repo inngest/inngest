@@ -16,6 +16,7 @@
   "scripts": {
     "dev": "concurrently --prefix-colors \"green.inverse,magenta.inverse,blue.inverse\" pnpm:dev:*",
     "dev:vite": "vite dev",
+    "preview:compute": "vite --config vite.verification.config.ts --port 5194 --open /compute-demo.html",
     "preview:verification": "vite --config vite.verification.config.ts",
     "preview:sandbox-verification": "vite --config vite.sandbox-verification.config.ts",
     "dev:graphql-codegen": "graphql-codegen -w -r dotenv/config",

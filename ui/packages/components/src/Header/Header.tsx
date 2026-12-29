@@ -15,6 +15,7 @@ export type HeaderType = {
   className?: string;
   backNav?: boolean;
   loading?: boolean;
+  showDivider?: boolean;
 };
 
 export const Header = ({
@@ -25,9 +26,14 @@ export const Header = ({
   className = '',
   backNav = false,
   loading,
+  showDivider = true,
 }: HeaderType) => {
   return (
-    <div className="border-subtle sticky top-0 z-50 flex shrink-0 flex-col justify-start border-b">
+    <div
+      className={`sticky top-0 z-50 flex shrink-0 flex-col justify-start ${
+        showDivider ? 'border-subtle border-b' : ''
+      }`}
+    >
       <div
         className={`bg-canvasBase flex h-[48px] flex-row items-center justify-between px-3 ${className}`}
       >
