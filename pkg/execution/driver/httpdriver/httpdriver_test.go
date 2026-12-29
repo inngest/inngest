@@ -119,38 +119,51 @@ func TestRetryAfter(t *testing.T) {
 }
 
 func TestParseRetry(t *testing.T) {
-	now := time.Now().Truncate(time.Second).UTC()
+	// parse calls ParseRetry and returns the window of times that a result
+	// measured from the current time, plus d, may fall in.
+	parse := func(t *testing.T, retry string, d time.Duration) (time.Time, time.Time, time.Time) {
+		t.Helper()
+		before := time.Now().UTC()
+		actual, err := ParseRetry(retry)
+		after := time.Now().UTC()
+		require.NoError(t, err)
+		return actual, before.Add(d), after.Add(d)
+	}
 
 	t.Run("It clips with too much time", func(t *testing.T) {
-		at := now.Add(2 * consts.MaxRetryDuration)
-		actual, err := ParseRetry(at.Format(time.RFC3339))
-		require.NoError(t, err)
-		require.Equal(t, now.Add(consts.MaxRetryDuration), actual)
+		at := time.Now().Add(2 * consts.MaxRetryDuration)
+		actual, lo, hi := parse(t, at.Format(time.RFC3339), consts.MaxRetryDuration)
+		require.WithinRange(t, actual, lo, hi)
 	})
 
 	t.Run("It clips with too many seconds", func(t *testing.T) {
 		at := (2 * consts.MaxRetryDuration)
-		actual, err := ParseRetry(strconv.Itoa(int(at.Seconds())))
-		require.NoError(t, err)
-		require.Equal(t, now.Add(consts.MaxRetryDuration), actual)
+		actual, lo, hi := parse(t, strconv.Itoa(int(at.Seconds())), consts.MaxRetryDuration)
+		require.WithinRange(t, actual, lo, hi)
 	})
 
 	t.Run("It returns a minute in seconds", func(t *testing.T) {
-		actual, err := ParseRetry("60")
-		require.NoError(t, err)
-		require.Equal(t, now.Add(time.Minute), actual)
+		actual, lo, hi := parse(t, "60", time.Minute)
+		require.WithinRange(t, actual, lo, hi)
 	})
 
 	t.Run("It uses minimums in seconds", func(t *testing.T) {
-		actual, err := ParseRetry("1")
-		require.NoError(t, err)
-		require.Equal(t, now.Add(consts.MinRetryDuration), actual)
+		actual, lo, hi := parse(t, "1", consts.MinRetryDuration)
+		require.WithinRange(t, actual, lo, hi)
 	})
 
 	t.Run("It uses minimums with dates", func(t *testing.T) {
-		actual, err := ParseRetry(now.Add(time.Second).Format(time.RFC1123))
-		require.NoError(t, err)
-		require.Equal(t, now.Add(consts.MinRetryDuration), actual)
+		at := time.Now().Add(time.Second)
+		actual, lo, hi := parse(t, at.Format(time.RFC1123), consts.MinRetryDuration)
+		require.WithinRange(t, actual, lo, hi)
+	})
+
+	t.Run("It never retries earlier than the requested seconds", func(t *testing.T) {
+		// Sleep to a point well inside a second so that measuring from the
+		// start of the current second would be visibly early.
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(1500 * time.Millisecond)))
+		actual, lo, hi := parse(t, "5", 5*time.Second)
+		require.WithinRange(t, actual, lo, hi)
 	})
 }
 
