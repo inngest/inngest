@@ -124,7 +124,7 @@ func Start(ctx context.Context, s Service) (err error) {
 		return preErr
 	}
 
-	if runErr := run(ctx, cleanup, s); runErr != nil && runErr != context.Canceled {
+	if runErr := run(ctx, cleanup, s); runErr != nil && !canceledRun(ctx, runErr) {
 		l.Error("service run errored", "error", runErr)
 		err = errors.Join(err, runErr)
 	}
@@ -135,6 +135,22 @@ func Start(ctx context.Context, s Service) (err error) {
 	l.Info("service run finished", "err", err)
 
 	return err
+}
+
+// A scan canceled during shutdown can wrap context.Canceled several times.
+// Only unwrap a single error chain: errors.Is would also hide real failures
+// joined with cancellation. Keep the existing handling of a bare cancellation.
+func canceledRun(ctx context.Context, err error) bool {
+	if ctx.Err() != context.Canceled {
+		return err == context.Canceled
+	}
+	for err != nil {
+		if err == context.Canceled {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 func pre(ctx context.Context, s Service) error {
