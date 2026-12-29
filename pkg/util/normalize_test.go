@@ -32,6 +32,16 @@ func TestNormalizeAppURL(t *testing.T) {
 			expectedURL: "http://localhost:3000/api/inngest?fnId=hello&step=step",
 		},
 		{
+			name:        "127.0.0.1 without a port should translate to 'localhost'",
+			inputURL:    "http://127.0.0.1/api/inngest",
+			expectedURL: "http://localhost/api/inngest",
+		},
+		{
+			name:        "0.0.0.0 without a port should translate to 'localhost'",
+			inputURL:    "http://0.0.0.0/api/inngest",
+			expectedURL: "http://localhost/api/inngest",
+		},
+		{
 			name:        "force https",
 			inputURL:    "http://api.example.com/api/inngest",
 			expectedURL: "https://api.example.com/api/inngest",
@@ -99,4 +109,13 @@ func TestNormalizeAppURL(t *testing.T) {
 			require.Equal(t, test.expectedURL, result)
 		})
 	}
+}
+
+func TestLegacyNormalizeAppURL(t *testing.T) {
+	// Port-less 127.0.0.1 and 0.0.0.0 keep their host, everything else is
+	// normalized as in NormalizeAppURL.
+	require.Equal(t, "http://127.0.0.1/api/inngest?a=1&b=2", LegacyNormalizeAppURL("http://127.0.0.1/api/inngest?b=2&probe=1&a=1", false))
+	require.Equal(t, "http://0.0.0.0/api/inngest", LegacyNormalizeAppURL("http://0.0.0.0/api/inngest?deployId=x", false))
+	require.Equal(t, "http://localhost:3000/api/inngest", LegacyNormalizeAppURL("http://127.0.0.1:3000/api/inngest", false))
+	require.Equal(t, "http://localhost/api/inngest", LegacyNormalizeAppURL("http://127.0.0.1:80/api/inngest", false))
 }

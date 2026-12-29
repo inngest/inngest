@@ -12,6 +12,17 @@ import (
 // NormalizeAppURL normalizes localhost and 127.0.0.1 as the same string.  This
 // ensures that we don't add duplicate apps.
 func NormalizeAppURL(u string, forceHTTPS bool) string {
+	return normalizeAppURL(u, forceHTTPS, true)
+}
+
+// LegacyNormalizeAppURL normalizes the URL as NormalizeAppURL did before
+// 127.0.0.1 and 0.0.0.0 without a port were mapped to localhost.  Use it only
+// to find apps that were saved under that older form.
+func LegacyNormalizeAppURL(u string, forceHTTPS bool) string {
+	return normalizeAppURL(u, forceHTTPS, false)
+}
+
+func normalizeAppURL(u string, forceHTTPS, aliasPortless bool) string {
 	parsed, err := url.Parse(u)
 	if err != nil {
 		return u
@@ -57,6 +68,11 @@ func NormalizeAppURL(u string, forceHTTPS bool) string {
 			}
 			return parsed.String()
 		}
+	}
+
+	// Without a port, unify localhost variants the same way as above.
+	if aliasPortless && (parsed.Host == "127.0.0.1" || parsed.Host == "0.0.0.0") {
+		parsed.Host = "localhost"
 	}
 
 	return parsed.String()
