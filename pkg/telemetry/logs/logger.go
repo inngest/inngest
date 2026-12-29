@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/inngest/inngest/pkg/logger"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/sdk/log"
 	"log/slog"
@@ -83,7 +84,7 @@ func (e exporterHandler) Handle(ctx context.Context, record slog.Record) error {
 	exportRecord.SetSeverity(sev)
 	exportRecord.SetSeverityText(sev.String())
 
-	attrs := make([]otellog.KeyValue, 0)
+	attrs := make([]attribute.KeyValue, 0)
 	eventName := ""
 	record.Attrs(func(attr slog.Attr) bool {
 		// extract event name
@@ -92,15 +93,15 @@ func (e exporterHandler) Handle(ctx context.Context, record slog.Record) error {
 			return true
 		}
 
-		attrs = append(attrs, otellog.KeyValue{
-			Key:   attr.Key,
+		attrs = append(attrs, attribute.KeyValue{
+			Key:   attribute.Key(attr.Key),
 			Value: convertAttr(attr.Value),
 		})
 		return true
 	})
 
 	exportRecord.AddAttributes(attrs...)
-	exportRecord.SetBody(otellog.StringValue(record.Message))
+	exportRecord.SetBody(attribute.StringValue(record.Message))
 
 	if eventName != "" {
 		exportRecord.SetEventName(eventName)
@@ -111,32 +112,32 @@ func (e exporterHandler) Handle(ctx context.Context, record slog.Record) error {
 	return nil
 }
 
-func convertAttr(attr slog.Value) otellog.Value {
+func convertAttr(attr slog.Value) attribute.Value {
 	switch attr.Kind() {
 	case slog.KindString:
-		return otellog.StringValue(attr.String())
+		return attribute.StringValue(attr.String())
 	case slog.KindBool:
-		return otellog.BoolValue(attr.Bool())
+		return attribute.BoolValue(attr.Bool())
 	case slog.KindFloat64:
-		return otellog.Float64Value(attr.Float64())
+		return attribute.Float64Value(attr.Float64())
 	case slog.KindInt64:
-		return otellog.Int64Value(attr.Int64())
+		return attribute.Int64Value(attr.Int64())
 	case slog.KindUint64:
-		return otellog.Int64Value(int64(attr.Uint64()))
+		return attribute.Int64Value(int64(attr.Uint64()))
 	case slog.KindDuration:
-		return otellog.StringValue(attr.Duration().String())
+		return attribute.StringValue(attr.Duration().String())
 	case slog.KindTime:
-		return otellog.StringValue(attr.Time().Format(time.RFC3339))
+		return attribute.StringValue(attr.Time().Format(time.RFC3339))
 	case slog.KindGroup:
 		group := attr.Group()
-		attrs := make([]otellog.KeyValue, len(group))
+		attrs := make([]attribute.KeyValue, len(group))
 		for i, a := range group {
-			attrs[i] = otellog.KeyValue{
-				Key:   a.Key,
+			attrs[i] = attribute.KeyValue{
+				Key:   attribute.Key(a.Key),
 				Value: convertAttr(a.Value),
 			}
 		}
-		return otellog.MapValue(attrs...)
+		return attribute.MapValue(attrs...)
 	case slog.KindLogValuer:
 		lv := attr.LogValuer()
 		val := lv.LogValue()
@@ -145,12 +146,12 @@ func convertAttr(attr slog.Value) otellog.Value {
 	case slog.KindAny:
 		marshaled, err := json.Marshal(attr.Any())
 		if err != nil {
-			return otellog.StringValue("invalid_json")
+			return attribute.StringValue("invalid_json")
 		}
 
-		return otellog.StringValue(string(marshaled))
+		return attribute.StringValue(string(marshaled))
 	default:
-		return otellog.StringValue(fmt.Sprintf("invalid kind %q", attr.Kind().String()))
+		return attribute.StringValue(fmt.Sprintf("invalid kind %q", attr.Kind().String()))
 	}
 
 }
