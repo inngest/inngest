@@ -1,6 +1,7 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
 import { Input } from '@inngest/components/Forms/Input';
 import { Link } from '@inngest/components/Link';
 import { toast } from 'sonner';
@@ -17,6 +18,8 @@ const CreateEnvironmentDocument = graphql(`
 `);
 
 export const CreateEnvironment = () => {
+  const can = usePermissions();
+  const canCreate = can('environments:write:create');
   const navigate = useNavigate();
   const [, createEnvironment] = useMutation(CreateEnvironmentDocument);
   const [isDisabled, setDisabled] = useState(false);
@@ -24,6 +27,7 @@ export const CreateEnvironment = () => {
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canCreate) return;
     setDisabled(true);
 
     const form = new FormData(event.currentTarget);
@@ -81,11 +85,13 @@ export const CreateEnvironment = () => {
           className="min-w-[300px]"
           type="text"
           name="name"
+          disabled={!canCreate}
           placeholder="e.g. Staging, QA"
           required
           error={error}
         />
-        <Button
+        <PermissionButton
+          allowed={canCreate}
           kind="primary"
           type="submit"
           disabled={isDisabled}

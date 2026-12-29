@@ -8,6 +8,7 @@ export const clientFeatureFlags = [
   'clickhouse-reads',
   'clickhouse-sessions',
   'connect-worker-concurrency-metrics',
+  'dashboard-rbac',
   'dedicated-slack-channel',
   // Dev-server only: served by the devserver's /dev features map, not LaunchDarkly.
   'duckdb-insights',

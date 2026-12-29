@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { useEffect, useState } from 'react';
 
 import { Alert } from '@inngest/components/Alert';
@@ -36,6 +38,8 @@ interface FunctionOption extends Option {
 }
 
 export default function InvokeFn() {
+  const can = usePermissions();
+  const canInvoke = can('functions:write:invoke');
   const currentStepName = OnboardingSteps.InvokeFn;
   const { updateCompletedSteps, lastCompletedStep } = useOnboardingStep();
   const [loading, setLoading] = useState(true);
@@ -75,7 +79,7 @@ export default function InvokeFn() {
   }, []);
 
   const handleInvokeFn = async () => {
-    if (!selectedFunction || !selectedFunction.slug) return;
+    if (!canInvoke || !selectedFunction?.slug) return;
     let payload: ReturnType<typeof parseCode>;
     if (hasEventTrigger) {
       payload = parseCode(rawPayload);
@@ -205,7 +209,8 @@ export default function InvokeFn() {
         <div className="mt-6 flex items-center justify-between">
           {!isFnInvoked ? (
             <div className="flex items-center gap-2">
-              <Button
+              <PermissionButton
+                allowed={canInvoke}
                 label="Invoke test function"
                 disabled={!selectedFunction}
                 onClick={() => {

@@ -1,3 +1,4 @@
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { useMemo } from 'react';
 import type { RangeChangeProps } from '@inngest/components/DatePicker/RangePicker';
 import { Error } from '@inngest/components/Error/Error';
@@ -23,8 +24,9 @@ import { useQuery } from 'urql';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { lineColors } from '@/components/Metrics/utils';
+import { useCanQuery } from '@/queries/usePermissions';
 import { graphql } from '@/gql';
-import { GetAccountEntitlementsDocument, ScoreKind } from '@/gql/graphql';
+import { ScoreKind } from '@/gql/graphql';
 import { Legend } from './Legend';
 import { ScoreCard } from './ScoreCard';
 import { ScoresEmptyState } from './ScoresEmptyState';
@@ -48,7 +50,6 @@ const ScoresLookupDocument = graphql(`
     }
   }
 `);
-
 
 export const ScoresDashboard = ({ envSlug }: { envSlug: string }) => {
   const environment = useEnvironment();
@@ -87,16 +88,16 @@ export const ScoresDashboard = ({ envSlug }: { envSlug: string }) => {
     [range],
   );
 
+  const canFilterFunctions = useCanQuery('functions:read:list');
   const [{ data: lookupData, fetching: lookupFetching, error: lookupError }] =
     useQuery({
       query: ScoresLookupDocument,
+      pause: !canFilterFunctions,
       variables: { envSlug, page: 1, pageSize: 1000 },
     });
 
-  const [{ data: accountData }] = useQuery({
-    query: GetAccountEntitlementsDocument,
-  });
-  const daysAgoMax = accountData?.account.entitlements.history.limit ?? 7;
+  const { data: accountData } = useAccountFeatures();
+  const daysAgoMax = accountData?.history ?? 7;
 
   const functions = lookupData?.envBySlug?.workflows.data ?? [];
 
@@ -222,16 +223,19 @@ export const ScoresDashboard = ({ envSlug }: { envSlug: string }) => {
               });
             }}
           />
-          {lookupFetching ? (
-            <Skeleton className="block h-6 w-60" />
-          ) : (
-            <EntityFilter
-              type="function"
-              onFilterChange={(fns) => (fns.length ? setFns(fns) : removeFns())}
-              selectedEntities={selectedFns || []}
-              entities={functions}
-            />
-          )}
+          {canFilterFunctions &&
+            (lookupFetching ? (
+              <Skeleton className="block h-6 w-60" />
+            ) : (
+              <EntityFilter
+                type="function"
+                onFilterChange={(fns) =>
+                  fns.length ? setFns(fns) : removeFns()
+                }
+                selectedEntities={selectedFns || []}
+                entities={functions}
+              />
+            ))}
         </div>
         {filterError && (
           <Error message="There was an error fetching scores filter data." />

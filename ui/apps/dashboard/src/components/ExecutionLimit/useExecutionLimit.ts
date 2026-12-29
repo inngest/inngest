@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { graphql } from '@/gql';
 import { Marketplace } from '@/gql/graphql';
@@ -67,20 +68,23 @@ export function useExecutionLimit(): ExecutionLimitData | null {
     'hobby-execution-limit-ui',
   );
   const enhanced = isReady && enhancedEnabled;
+  const can = usePermissions();
+  const allowed =
+    can('billing:read:get') && (enhanced || can('accounts:read:get'));
 
   const legacyRes = useSkippableGraphQLQuery({
     query: executionLimitQuery,
     variables: {},
-    skip: !isReady || enhanced,
+    skip: !allowed || !isReady || enhanced,
   });
   const capRes = useSkippableGraphQLQuery({
     query: executionCapQuery,
     variables: {},
-    skip: !isReady || !enhanced,
+    skip: !allowed || !isReady || !enhanced,
   });
 
   const account = enhanced ? capRes.data?.account : legacyRes.data?.account;
-  if (!account) return null;
+  if (!allowed || !account) return null;
 
   const cap =
     'executionCap' in account

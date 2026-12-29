@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import {
   RiAddLine,
   RiChat2Line,
@@ -22,6 +23,7 @@ export default function Shortcuts({
   onClose: () => void;
   envSlug: string;
 }) {
+  const can = usePermissions();
   const { theme, setTheme } = useTheme();
   return (
     <>
@@ -63,6 +65,7 @@ export default function Shortcuts({
         className="text-muted mb-4 text-xs [&_[cmdk-group-heading]]:mb-1"
       >
         <ResultItem
+          disabled={!can('apps:write:sync')}
           onClick={onClose}
           path={pathCreator.createApp({ envSlug })}
           text="Sync new app"

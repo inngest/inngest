@@ -4,13 +4,15 @@ import { Modal } from '@inngest/components/Modal';
 import { SlideOver } from '@inngest/components/SlideOver';
 import { RiCloseLine } from '@remixicon/react';
 
-export function APIKeyPanel({
+export function SettingsPanel({
   title,
+  closeLabel,
   children,
   onClose,
   saving = false,
 }: {
   title: string;
+  closeLabel: string;
   children: ReactNode;
   onClose: () => void;
   saving?: boolean;
@@ -34,13 +36,15 @@ export function APIKeyPanel({
               appearance="ghost"
               size="small"
               icon={<RiCloseLine />}
-              aria-label="Close API key panel"
+              aria-label={closeLabel}
               disabled={saving}
               onClick={onClose}
             />
           </span>
         </Modal.Header>
-        <div className="min-h-0 flex-1 overflow-y-auto p-6">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          {children}
+        </div>
       </div>
     </SlideOver>
   );

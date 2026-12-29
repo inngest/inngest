@@ -22,20 +22,24 @@ type Props = {
     data: Record<string, unknown>;
     user: Record<string, unknown> | null;
     meta: { sessions: Record<string, string> } | null;
-  }) => void;
+  }) => void | Promise<void>;
 };
 
 export function InvokeModal({ doesFunctionAcceptPayload, isOpen, onCancel, onConfirm }: Props) {
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
   const [rawPayload, setRawPayload] = useState(getInitialCode());
 
   useEffect(() => {
     // Ensure the component uses the latest stored payload when (re)opened
+    setError(undefined);
     setRawPayload(getInitialCode());
   }, [isOpen]);
 
-  function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
 
     try {
       let payload: ReturnType<typeof parseCode>;
@@ -46,8 +50,8 @@ export function InvokeModal({ doesFunctionAcceptPayload, isOpen, onCancel, onCon
         payload = { data: {}, user: null, meta: null };
       }
 
-      onConfirm(payload);
       setError(undefined);
+      await onConfirm(payload);
     } catch (error) {
       if (!(error instanceof Error)) {
         setError('Unknown error');
@@ -55,6 +59,8 @@ export function InvokeModal({ doesFunctionAcceptPayload, isOpen, onCancel, onCon
       }
 
       setError(error.message);
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -101,7 +107,14 @@ export function InvokeModal({ doesFunctionAcceptPayload, isOpen, onCancel, onCon
 
           <Modal.Footer className="flex justify-end gap-2">
             <Button kind="secondary" appearance="outlined" onClick={onCancel} label="Cancel" />
-            <Button appearance="solid" kind="primary" label="Invoke Function" type="submit" />
+            <Button
+              appearance="solid"
+              kind="primary"
+              label="Invoke Function"
+              type="submit"
+              disabled={submitting}
+              loading={submitting}
+            />
           </Modal.Footer>
         </form>
       </div>

@@ -16,7 +16,6 @@ describe('credential environments', () => {
       isArchived,
       slug: id,
       hasParent: false,
-      webhookSigningKey: '',
       createdAt: '',
       isAutoArchiveEnabled: false,
       lastDeployedAt: null,

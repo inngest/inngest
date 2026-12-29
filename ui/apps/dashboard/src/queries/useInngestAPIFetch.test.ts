@@ -1,8 +1,10 @@
+import { toast } from 'sonner';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { createInngestAPIFetch } from './useInngestAPIFetch';
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -71,4 +73,27 @@ it('falls back to cookie authentication when Clerk has no token', async () => {
   const headers = new Headers(init.headers);
   expect(headers.has('Authorization')).toBe(false);
   expect(headers.has('X-Inngest-Env')).toBe(false);
+});
+
+it('reports forbidden reads without filters and only toasts for writes when enabled', async () => {
+  vi.stubEnv('VITE_API_URL', 'https://api.example.com');
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(null, { status: 403 })),
+  );
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const notify = vi.spyOn(toast, 'error').mockReturnValue('denied');
+  const getToken = vi.fn().mockResolvedValue(null);
+
+  await createInngestAPIFetch(getToken)('/v2/runs');
+  expect(warn).not.toHaveBeenCalled();
+  const apiFetch = createInngestAPIFetch(getToken, undefined, true);
+  expect((await apiFetch('/v2/runs?filter=private')).status).toBe(403);
+  expect(warn).toHaveBeenCalledWith('Dashboard read forbidden', {
+    method: 'GET',
+    path: '/v2/runs',
+  });
+  expect(notify).not.toHaveBeenCalled();
+  await apiFetch('/v2/feedback', { method: 'POST' });
+  expect(notify).toHaveBeenCalledOnce();
 });

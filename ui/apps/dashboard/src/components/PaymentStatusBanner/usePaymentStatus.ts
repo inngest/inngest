@@ -1,6 +1,7 @@
 import { gql } from 'urql';
 
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
+import { useCanQuery } from '@/queries/usePermissions';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { type AccountPaymentStatus } from './types';
 
@@ -51,10 +52,11 @@ export function usePaymentStatus(): AccountPaymentStatus | null {
   // `account.paymentStatus` is live.
   const { value: enabled } = useBooleanFlag('overdue-invoice-banner');
 
+  const allowed = useCanQuery('billing:read:get');
   const res = useSkippableGraphQLQuery({
     query: paymentStatusQuery,
     variables: {},
-    skip: !enabled,
+    skip: !enabled || !allowed,
     // Poll every 5 minutes so a resolved payment clears the banner without a
     // manual refresh, even for users sitting on a single page.
     pollIntervalInMilliseconds: 5 * 60_000,

@@ -25,6 +25,7 @@ import { displayPlanName } from '@/components/Billing/Plans/utils';
 import { sanitizeRedirectUrl } from '@/lib/deepLinkUtils';
 import type { FileRouteTypes } from '@/routeTree.gen';
 import type { ProfileDisplayType } from '@/queries/server/profile';
+import { useCanQuery } from '@/queries/usePermissions';
 import { useSkippableGraphQLQuery } from '@/utils/useGraphQLQuery';
 import { pathCreator } from '@/utils/urls';
 import useOnboardingStep from '../Onboarding/useOnboardingStep';
@@ -74,10 +75,11 @@ export const OrgMenu = ({
   // The top bar renders on every page, so hold the plan query until the menu is
   // actually opened.
   const [open, setOpen] = useState(false);
+  const canReadPlan = useCanQuery('billing:read:get');
   const { data, isLoading } = useSkippableGraphQLQuery({
     query: OrgMenuPlanDocument,
     variables: {},
-    skip: !open,
+    skip: !open || !canReadPlan,
   });
   const rawPlanName = data?.account.plan?.name;
   const planName = rawPlanName && displayPlanName(rawPlanName);

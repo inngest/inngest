@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { ulid } from 'ulid';
 import { gql, useQuery, type TypedDocumentNode } from 'urql';
 
+import { useCanQuery } from '@/queries/usePermissions';
 import {
   trackBannerCTAClicked,
   trackBannerViewed,
@@ -89,12 +90,19 @@ export type ConcurrencyAlert = {
 export function useConcurrencyAlert(
   surface: ConcurrencyAlertSurface,
 ): ConcurrencyAlert | null {
+  const allowed = useCanQuery(
+    'accounts:read:get',
+    'billing:read:get',
+    'metrics:read:get',
+  );
   const [{ data }] = useQuery({
     query: ConcurrencyAlertCheckDocument,
+    pause: !allowed,
     requestPolicy: 'cache-first',
   });
 
-  const burst = data?.account.burstConcurrency;
+  const account = allowed ? data?.account : undefined;
+  const burst = account?.burstConcurrency;
   const bursting = burst?.bursting ?? false;
   const [{ data: usageData }] = useQuery({
     query: ConcurrencyBurstUsageDocument,
@@ -104,9 +112,9 @@ export function useConcurrencyAlert(
 
   const state = alertState({
     boosted: bursting,
-    pressured: data?.account.concurrencyStatus?.limitReached ?? false,
+    pressured: account?.concurrencyStatus?.limitReached ?? false,
   });
-  const accountId = data?.account.id;
+  const accountId = account?.id;
   const impression = useRef<Parameters<typeof trackBannerCTAClicked>[0] | null>(
     null,
   );
@@ -148,7 +156,7 @@ export function useConcurrencyAlert(
   const limit = effectiveLimit({
     state,
     burstLimit: burst?.limit,
-    baseLimit: data?.account.entitlements.concurrency.limit,
+    baseLimit: account?.entitlements.concurrency.limit,
   });
 
   return {

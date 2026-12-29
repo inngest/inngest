@@ -31,10 +31,11 @@ function LaunchDarkly({ children }: { children: React.ReactNode }) {
   const externalID = user?.externalId;
   const userName = user?.fullName;
 
+  const isUnavailable =
+    isUserLoaded && isOrganizationLoaded && (!accountID || !externalID);
+
   useEffect(() => {
-    if (!client || !accountID || !externalID) {
-      return;
-    }
+    if (isUnavailable || clientError) return;
 
     let active = true;
     let settled = false;
@@ -48,6 +49,10 @@ function LaunchDarkly({ children }: { children: React.ReactNode }) {
       );
       setIdentification({ accountID, externalID, status: 'error' });
     }, IDENTIFICATION_TIMEOUT_MS);
+
+    if (!client || !accountID || !externalID) {
+      return () => window.clearTimeout(timeout);
+    }
 
     Promise.resolve()
       .then(() =>
@@ -85,16 +90,22 @@ function LaunchDarkly({ children }: { children: React.ReactNode }) {
       active = false;
       window.clearTimeout(timeout);
     };
-  }, [accountID, client, externalID, organization?.name, userName]);
+  }, [
+    accountID,
+    client,
+    clientError,
+    externalID,
+    isUnavailable,
+    organization?.name,
+    userName,
+  ]);
 
   const status =
     identification?.accountID === accountID &&
     identification?.externalID === externalID
       ? identification?.status
       : undefined;
-  const hasIdentity = Boolean(accountID && externalID);
   const hasError = Boolean(clientError) || status === 'error';
-  const isUnavailable = isUserLoaded && isOrganizationLoaded && !hasIdentity;
 
   return (
     <IdentificationContext.Provider

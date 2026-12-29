@@ -34,6 +34,9 @@ vi.mock('./useOnboardingTracking', () => ({
 vi.mock('../Environments/environment-context', () => ({
   useEnvironment: () => ({ id: 'env' }),
 }));
+vi.mock('@/queries/useSetupKey', () => ({
+  useSetupKey: () => ({ key: 'test-key' }),
+}));
 vi.mock('@/queries/useDefaultEventKey', () => ({
   useDefaultEventKey: () => ({}),
 }));

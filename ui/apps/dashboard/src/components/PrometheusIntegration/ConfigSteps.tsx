@@ -1,3 +1,4 @@
+import { useSetupKey } from '@/queries/useSetupKey';
 import { InlineCode } from '@inngest/components/Code';
 import { RiInformationLine } from '@remixicon/react';
 import { useState } from 'react';
@@ -12,10 +13,11 @@ type Props = {
 
 export default function ConfigSteps({ metricsGranularitySeconds }: Props) {
   const [selectedEnv, setSelectedEnv] = useState<Environment | null>(null);
-  const scrapeConfigContent = scrapeConfigTmpl(
-    selectedEnv,
-    metricsGranularitySeconds,
-  );
+  const setup = useSetupKey(selectedEnv?.id);
+  const scrapeConfigContent =
+    selectedEnv && !setup.key
+      ? setup.message
+      : scrapeConfigTmpl(setup.key, selectedEnv, metricsGranularitySeconds);
   const envName = selectedEnv ? selectedEnv.name : '';
 
   return (
@@ -49,7 +51,7 @@ export default function ConfigSteps({ metricsGranularitySeconds }: Props) {
             <CodeBlock
               header={{ title: `scrape_config (${envName})` }}
               tab={{
-                content: scrapeConfigContent,
+                content: scrapeConfigContent ?? '',
                 readOnly: true,
                 language: 'yaml',
               }}
@@ -62,10 +64,11 @@ export default function ConfigSteps({ metricsGranularitySeconds }: Props) {
 }
 
 function scrapeConfigTmpl(
+  signingKey: string | undefined,
   env: Environment | null,
   metricsGranularitySeconds: number,
 ) {
-  if (!env) {
+  if (!env || !signingKey) {
     return '# add to your Prometheus scrape_configs:';
   }
 
@@ -83,5 +86,5 @@ function scrapeConfigTmpl(
     scheme: 'https'
     authorization:
       type: 'Bearer'
-      credentials: '${env.webhookSigningKey}'`;
+      credentials: '${signingKey}'`;
 }

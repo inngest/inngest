@@ -13,6 +13,7 @@ import { useEnvironment } from '@/components/Environments/environment-context';
 import { renderRunAIDebug } from '@/components/RunDetails/RunAIDebug';
 import { useGetTrigger } from '@/components/RunDetails/useGetTrigger';
 import { RunsOrderByField } from '@/gql/graphql';
+import { usePermissions } from '@/queries/usePermissions';
 import { useFunction } from '@/queries/functions';
 import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { RunAIAssist } from './AIAssist/RunAIAssist';
@@ -69,13 +70,16 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
     pause: scope !== 'fn',
   });
 
+  const can = usePermissions();
+  const canListApps = can('apps:read:list');
   const [appsRes, appsRefetch] = useQuery({
-    pause: scope === 'fn',
+    pause: scope === 'fn' || !canListApps,
     query: AppFilterDocument,
     variables: { envSlug: env.slug },
   });
 
-  const [appIDs] = useStringArraySearchParam('filterApp');
+  const [filterApp] = useStringArraySearchParam('filterApp');
+  const appIDs = canListApps ? filterApp : undefined;
   const [rawFilteredStatus] = useStringArraySearchParam('filterStatus');
   const [rawTimeField = RunsOrderByField.QueuedAt] =
     useSearchParam('timeField');
@@ -218,7 +222,7 @@ export const Runs = forwardRef<RefreshRunsRef, Props>(function Runs(
       : runsInsightsHref({
           envSlug: environment.slug,
           celQuery: search ?? '',
-          functionSlug: scope === 'fn' ? (functionInsightsSlug ?? null) : null,
+          functionSlug: scope === 'fn' ? functionInsightsSlug ?? null : null,
         });
 
   return (

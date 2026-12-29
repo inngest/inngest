@@ -1,12 +1,12 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
-import { APIKeyPermissions } from './APIKeyPermissions';
+import { PermissionSummary } from './PermissionSummary';
 
-describe('API key permissions', () => {
+describe('PermissionSummary', () => {
   it('groups grants by resource and shows readable access levels', () => {
     const html = renderToStaticMarkup(
-      <APIKeyPermissions
+      <PermissionSummary
         permissions={['apps:read:*', 'apps:write:*', 'accounts:read:*']}
       />,
     );
@@ -22,10 +22,12 @@ describe('API key permissions', () => {
 
   it('keeps operation-specific grants explicit', () => {
     const html = renderToStaticMarkup(
-      <APIKeyPermissions permissions={['apps:read:get', 'apps:write:sync']} />,
+      <PermissionSummary
+        permissions={['apps:read:get', 'apps:write:sync_project']}
+      />,
     );
 
     expect(html).toContain('Read: get');
-    expect(html).toContain('Write: sync');
+    expect(html).toContain('Write: sync project');
   });
 });

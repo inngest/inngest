@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { useCallback, useMemo, useState, type UIEventHandler } from 'react';
 import { Button } from '@inngest/components/Button';
 import {
@@ -41,7 +43,10 @@ type PendingDelete = {
 export function CancellationTable({ envSlug, fnSlug }: Props) {
   const [pendingDelete, setPendingDelete] = useState<PendingDelete>();
   const [cancelOpen, setCancelOpen] = useState(false);
-  const columns = useColumns({ setPendingDelete });
+  const can = usePermissions();
+  const canCancel = can('runs:write:bulk_cancel');
+  const canDelete = can('cancellations:write:delete');
+  const columns = useColumns({ setPendingDelete, canDelete });
   const env = useEnvironment();
 
   const {
@@ -79,7 +84,8 @@ export function CancellationTable({ envSlug, fnSlug }: Props) {
                 icon={<RiCloseCircleLine />}
                 actions={
                   <>
-                    <Button
+                    <PermissionButton
+                      allowed={canCancel}
                       label="New cancellation"
                       onClick={() => setCancelOpen(true)}
                       icon={<RiCloseCircleLine />}
@@ -105,9 +111,9 @@ export function CancellationTable({ envSlug, fnSlug }: Props) {
       </div>
       <DeleteCancellationModal
         onClose={() => setPendingDelete(undefined)}
-        pendingDelete={pendingDelete}
+        pendingDelete={canDelete ? pendingDelete : undefined}
       />
-      {cancelOpen && (
+      {canCancel && cancelOpen && (
         <CancelFunctionModal
           envID={env.id}
           functionSlug={fnSlug}
@@ -123,7 +129,9 @@ const columnHelper = createColumnHelper<Cancellation>();
 
 function useColumns({
   setPendingDelete,
+  canDelete,
 }: {
+  canDelete: boolean;
   setPendingDelete: (obj: PendingDelete) => void;
 }) {
   return useMemo(() => {
@@ -175,7 +183,9 @@ function useColumns({
           const data = props.row.original;
 
           return (
-            <Button
+            <PermissionButton
+              allowed={canDelete}
+              aria-label="Delete cancellation"
               appearance="ghost"
               icon={<RiDeleteBinLine className="size-5" />}
               kind="danger"
@@ -186,5 +196,5 @@ function useColumns({
         enableSorting: false,
       }),
     ];
-  }, [setPendingDelete]);
+  }, [canDelete, setPendingDelete]);
 }

@@ -35,7 +35,6 @@ const GetEnvironmentsDocument = graphql(`
       parentID
       test
       type
-      webhookSigningKey
       createdAt
       isArchived
       isAutoArchiveEnabled
@@ -57,7 +56,6 @@ const GetEnvironmentBySlugDocument = graphql(`
       lastDeployedAt
       isArchived
       isAutoArchiveEnabled
-      webhookSigningKey
     }
   }
 `);

@@ -1,10 +1,9 @@
 import { useCallback, useMemo, useState } from 'react';
-import { Button } from '@inngest/components/Button';
 import { RiArrowRightSLine } from '@remixicon/react';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 
-import { Alert } from '../Alert';
+import { PermissionButton } from '../Button/PermissionButton';
 import {
   CodeElement,
   ElementWrapper,
@@ -108,7 +107,7 @@ export const TopInfo = ({
 }: TopInfoProps) => {
   const [expanded, setExpanded] = useState(true);
   const { isRunning, send } = useDevServer();
-  const { invoke, loading: invokeLoading, error: invokeError } = useInvokeRun();
+  const { invoke, canInvoke } = useInvokeRun();
   const [invokeOpen, setInvokeOpen] = useState(false);
 
   const {
@@ -199,35 +198,26 @@ export const TopInfo = ({
 
         {!isDurableEndpoint && !readOnly && (
           <>
-            <Button
+            <PermissionButton
+              allowed={canInvoke}
               kind="primary"
               appearance="outlined"
               size="medium"
               iconSide="right"
               label="Invoke"
-              loading={invokeLoading}
-              disabled={invokeLoading}
               onClick={() => {
                 setInvokeOpen(true);
               }}
             />
 
-            {invokeError && <Alert severity="error">{invokeError.message}</Alert>}
             <InvokeModal
               doesFunctionAcceptPayload={true}
-              isOpen={invokeOpen}
+              isOpen={canInvoke && invokeOpen}
               onCancel={() => setInvokeOpen(false)}
               onConfirm={async ({ data, user }) => {
-                const res = await invoke({
-                  functionSlug: slug || '',
-                  data,
-                  user,
-                });
-
-                if (res?.data) {
-                  setInvokeOpen(false);
-                  toast.success('Function invoked');
-                }
+                await invoke({ functionSlug: slug || '', data, user });
+                setInvokeOpen(false);
+                toast.success('Function invoked');
               }}
             />
           </>

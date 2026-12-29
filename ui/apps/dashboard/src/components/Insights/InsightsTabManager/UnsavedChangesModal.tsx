@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import { Modal } from '@inngest/components/Modal/Modal';
@@ -19,6 +21,7 @@ export function UnsavedChangesModal({
   onDiscardAll,
   onSaveAll,
 }: UnsavedChangesModalProps) {
+  const can = usePermissions();
   const isSingleTab = unsavedTabs.length === 1;
   const discardLabel = isSingleTab ? 'Discard' : 'Discard All';
   const saveLabel = isSingleTab ? 'Save' : 'Save All';
@@ -54,7 +57,12 @@ export function UnsavedChangesModal({
             label={discardLabel}
             onClick={onDiscardAll}
           />
-          <Button kind="primary" label={saveLabel} onClick={onSaveAll} />
+          <PermissionButton
+            allowed={can('insights:write:manage')}
+            kind="primary"
+            label={saveLabel}
+            onClick={onSaveAll}
+          />
         </div>
       </Modal.Footer>
     </Modal>

@@ -13,6 +13,7 @@ import { graphql } from '@/gql';
 import {
   GetBillableExecutionsDocument,
   GetCurrentPlanDocument,
+  GetPlansDocument,
   GetFunctionsDocument,
   GetFunctionsUsageDocument,
   MetricsLookupsDocument,
@@ -20,6 +21,7 @@ import {
   VolumeMetricsDocument,
   type GetCurrentPlanQuery,
 } from '@/gql/graphql';
+import { usePermissions } from '@/queries/usePermissions';
 
 import { INFRA_DASHBOARD_PLACEHOLDERS } from './placeholderData';
 import {
@@ -199,11 +201,22 @@ function writeCache(
   }
 }
 
-export function useInfraDashboardData(
-  timeRange: TimeRangeOption,
-  availablePlans: SelfServePlan[],
-) {
+export function useInfraDashboardData(timeRange: TimeRangeOption) {
   const env = useEnvironment();
+  const can = usePermissions();
+  const access = {
+    billing: can('billing:read:get') && can('accounts:read:get'),
+    usage: can('accounts:read:usage'),
+    events: can('events:read:list'),
+    functions:
+      can('functions:read:list') &&
+      can('functions:read:get') &&
+      can('apps:read:list') &&
+      can('apps:read:get'),
+  };
+  // This cache holds the full dashboard, including plan details, across sign-ins.
+  const canUseCache =
+    access.billing && access.usage && access.events && access.functions;
   const client = useClient();
   const range = useMemo(() => getUtcMonthToDateRange(), [timeRange.id]);
   const key = useMemo(
@@ -213,16 +226,25 @@ export function useInfraDashboardData(
   const [cached, setCached] = useState<InfraDashboardCacheEntry | null>(null);
 
   useEffect(() => {
-    setCached(readCache(key));
-  }, [key]);
+    setCached(canUseCache ? readCache(key) : null);
+  }, [canUseCache, key]);
 
   const [lookups] = useQuery({
     query: MetricsLookupsDocument,
-    variables: { envSlug: env.slug, page: 1, pageSize: 1000 },
+    pause: !access.functions,
+    variables: {
+      envSlug: env.slug,
+      page: 1,
+      pageSize: 1000,
+      withApps: true,
+      withFunctions: true,
+      withAppDetails: true,
+    },
   });
 
   const [functions] = useQuery({
     query: GetFunctionsDocument,
+    pause: !access.functions,
     variables: {
       appIDs: null,
       archived: false,
@@ -235,6 +257,7 @@ export function useInfraDashboardData(
 
   const [functionUsage] = useQuery({
     query: GetFunctionsUsageDocument,
+    pause: !access.functions,
     variables: {
       archived: false,
       environmentID: env.id,
@@ -245,6 +268,7 @@ export function useInfraDashboardData(
 
   const [functionConcurrencyLimit] = useQuery({
     query: InfraDashboardConcurrencyLimitDocument,
+    pause: !access.functions,
     variables: {
       envID: env.id,
       from: getTimestampDaysAgo({
@@ -257,6 +281,7 @@ export function useInfraDashboardData(
 
   const [events] = useQuery({
     query: InfraDashboardEventsCountDocument,
+    pause: !access.events,
     variables: {
       endTime: range.until.toISOString(),
       envID: env.id,
@@ -278,19 +303,27 @@ export function useInfraDashboardData(
 
   const [billableExecutions] = useQuery({
     query: GetBillableExecutionsDocument,
+    pause: !access.usage,
     variables: {
       month: range.month,
       year: range.year,
     },
   });
 
+  const [plans] = useQuery({
+    query: GetPlansDocument,
+    pause: !access.billing,
+  });
+  const availablePlans = plans.data?.plans;
+
   const [currentPlan, refetchCurrentPlan] = useQuery({
     query: GetCurrentPlanDocument,
+    pause: !access.billing,
   });
 
   const liveData = useMemo<InfraDashboardData>(() => {
     const activeApps =
-      lookups.data?.envBySlug?.apps.filter((app) => !app.isArchived) ?? [];
+      lookups.data?.envBySlug?.apps?.filter((app) => !app.isArchived) ?? [];
     const workflowPage = functions.data?.workspace.workflows.page;
     const usageRows = functionUsage.data?.workspace.workflows.data;
     const functionsRan =
@@ -320,7 +353,8 @@ export function useInfraDashboardData(
       proPlan: selfServePlans.pro,
     });
     const billingPlanReady = Boolean(
-      !currentPlan.fetching &&
+      availablePlans &&
+        !currentPlan.fetching &&
         currentPlan.data?.account.plan &&
         currentPlan.data?.account.entitlements,
     );
@@ -330,7 +364,9 @@ export function useInfraDashboardData(
       appsCount: activeApps.length,
       backlogDepth,
       billingActionsReady: Boolean(
-        !currentPlan.fetching && currentPlan.data?.account.plan,
+        availablePlans &&
+          !currentPlan.fetching &&
+          currentPlan.data?.account.plan,
       ),
       billingPlanReady,
       concurrencyAddon: pickInfraConcurrencyAddon({
@@ -347,7 +383,7 @@ export function useInfraDashboardData(
         : runsEnded + stepsRan,
       functionsCount:
         workflowPage?.totalItems ??
-        lookups.data?.envBySlug?.workflows.data.length ??
+        lookups.data?.envBySlug?.workflows?.data.length ??
         0,
       functionsRan: functionsRan || runsEnded,
       hobbyPlan: selfServePlans.hobby,
@@ -395,7 +431,7 @@ export function useInfraDashboardData(
     functionUsage.data?.workspace.workflows.data,
     functions.data?.workspace.workflows.page,
     lookups.data?.envBySlug?.apps,
-    lookups.data?.envBySlug?.workflows.data.length,
+    lookups.data?.envBySlug?.workflows?.data.length,
     volume.data?.workspace.backlog.metrics,
     volume.data?.workspace.runsThroughput.metrics,
     volume.data?.workspace.sdkThroughputEnded.metrics,
@@ -407,7 +443,8 @@ export function useInfraDashboardData(
   ]);
 
   const liveDataReady = Boolean(
-    lookups.data &&
+    availablePlans &&
+      lookups.data &&
       functions.data &&
       functionUsage.data &&
       functionConcurrencyLimit.data &&
@@ -415,6 +452,7 @@ export function useInfraDashboardData(
       volume.data &&
       billableExecutions.data &&
       currentPlan.data &&
+      !plans.fetching &&
       !lookups.fetching &&
       !functions.fetching &&
       !functionUsage.fetching &&
@@ -424,6 +462,7 @@ export function useInfraDashboardData(
       !currentPlan.fetching,
   );
   const liveError =
+    plans.error ||
     lookups.error ||
     functions.error ||
     functionUsage.error ||
@@ -432,7 +471,7 @@ export function useInfraDashboardData(
     volume.error ||
     billableExecutions.error ||
     currentPlan.error;
-  const isUsingCachedData = Boolean(cached && !liveDataReady);
+  const isUsingCachedData = Boolean(canUseCache && cached && !liveDataReady);
   const data = isUsingCachedData && cached ? cached.data : liveData;
   const fetching =
     !isUsingCachedData &&
@@ -442,6 +481,7 @@ export function useInfraDashboardData(
       functionConcurrencyLimit.fetching ||
       volume.fetching ||
       billableExecutions.fetching ||
+      plans.fetching ||
       currentPlan.fetching);
   const loading = isUsingCachedData
     ? {
@@ -455,7 +495,7 @@ export function useInfraDashboardData(
       }
     : {
         backlog: volume.fetching,
-        billing: currentPlan.fetching,
+        billing: plans.fetching || currentPlan.fetching,
         eventsReceived: events.fetching,
         executionsRan:
           billableExecutions.fetching ||
@@ -467,7 +507,7 @@ export function useInfraDashboardData(
       };
 
   useEffect(() => {
-    if (!liveDataReady || liveError) {
+    if (!canUseCache || !liveDataReady || liveError) {
       return;
     }
 
@@ -475,9 +515,10 @@ export function useInfraDashboardData(
     if (entry) {
       setCached(entry);
     }
-  }, [key, liveData, liveDataReady, liveError]);
+  }, [canUseCache, key, liveData, liveDataReady, liveError]);
 
   return {
+    access,
     cacheStatus: {
       cachedAt: cached?.savedAt,
       isUsingCachedData,
@@ -491,6 +532,7 @@ export function useInfraDashboardData(
     loading,
     range,
     refetchBillingData: async () => {
+      if (!access.billing) return;
       await client
         .query(GetCurrentPlanDocument, {}, { requestPolicy: 'network-only' })
         .toPromise();

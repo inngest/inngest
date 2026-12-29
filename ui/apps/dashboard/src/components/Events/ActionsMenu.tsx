@@ -1,3 +1,5 @@
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { usePermissions } from '@/queries/usePermissions';
 import { useMenuInputModality } from '@inngest/components/DropdownMenu/useMenuInputModality';
 import {
   headlessMenuItemClassName,
@@ -14,6 +16,8 @@ export type EventActions = {
 
 export const ActionsMenu = ({ archive }: EventActions) => {
   const keyboardNavigation = useMenuInputModality();
+  const can = usePermissions();
+  const canArchive = can('events:write:archive');
   return (
     <Listbox>
       <Listbox.Button as="div">
@@ -33,10 +37,12 @@ export const ActionsMenu = ({ archive }: EventActions) => {
           )}
         >
           <Listbox.Option
+            disabled={!canArchive}
             className={cn(headlessMenuItemClassName, 'p-0')}
             value="eventsActions"
           >
-            <Button
+            <PermissionButton
+              allowed={canArchive}
               appearance="ghost"
               kind="danger"
               size="medium"

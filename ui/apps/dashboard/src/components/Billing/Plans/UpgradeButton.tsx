@@ -1,3 +1,4 @@
+import { usePermissions } from '@/queries/usePermissions';
 import { useState } from 'react';
 import { useOrganization } from '@clerk/tanstack-react-start';
 import { Button } from '@inngest/components/Button';
@@ -35,7 +36,9 @@ export default function UpgradeButton({
 }) {
   const router = useRouter();
   const { isLoaded: orgLoaded, membership } = useOrganization();
-  const canChangePlan = orgLoaded && membership?.role === 'org:admin';
+  const can = usePermissions();
+  const canChangePlan =
+    orgLoaded && can('billing:write:manage', membership?.role === 'org:admin');
   const [checkoutData, setCheckoutData] = useState<{
     action: 'upgrade' | 'downgrade' | 'cancel';
     items: CheckoutItem[];
@@ -126,8 +129,8 @@ export default function UpgradeButton({
             action: isFreeCard
               ? 'cancel'
               : isLowerPlan
-              ? 'downgrade'
-              : 'upgrade',
+                ? 'downgrade'
+                : 'upgrade',
             item: {
               planSlug: plan.slug,
               name: displayPlanName(plan.name),

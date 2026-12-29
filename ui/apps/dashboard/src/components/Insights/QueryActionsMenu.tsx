@@ -1,3 +1,5 @@
+import { usePermissions } from '@/queries/usePermissions';
+import { PermissionMenuItem } from '@/components/PermissionMenuItem';
 import { menuDangerItemClassName } from '@inngest/components/DropdownMenu/menuStyles';
 import type { ReactElement } from 'react';
 import {
@@ -29,6 +31,8 @@ export function QueryActionsMenu({
   query,
   trigger,
 }: QueryActionsMenuProps) {
+  const can = usePermissions();
+  const canManage = can('insights:write:manage');
   const { shareQuery } = useStoredQueries();
 
   // Try to get editor instance, returns null if context is not available (e.g., in sidebar)
@@ -55,7 +59,8 @@ export function QueryActionsMenu({
           </DropdownMenuItem>
         )}
         {isActualQueryAndUnshared(query) && (
-          <DropdownMenuItem
+          <PermissionMenuItem
+            allowed={canManage}
             onSelect={() => {
               if (query === undefined || isQuerySnapshot(query)) return;
               shareQuery(query.id);
@@ -63,10 +68,11 @@ export function QueryActionsMenu({
           >
             <RiShare2Line className="size-4" />
             <span>Share with your org</span>
-          </DropdownMenuItem>
+          </PermissionMenuItem>
         )}
         {query !== undefined && (
-          <DropdownMenuItem
+          <PermissionMenuItem
+            allowed={isQuerySnapshot(query) || canManage}
             className={menuDangerItemClassName}
             onSelect={() => {
               onSelectDelete(query);
@@ -74,7 +80,7 @@ export function QueryActionsMenu({
           >
             <RiDeleteBinLine className="size-4" />
             <span>Delete query</span>
-          </DropdownMenuItem>
+          </PermissionMenuItem>
         )}
       </DropdownMenuContent>
     </DropdownMenu>

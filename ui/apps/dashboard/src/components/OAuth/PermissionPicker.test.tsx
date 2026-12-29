@@ -1,7 +1,12 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { PermissionPicker, type PermissionLevel } from './PermissionPicker';
+
+const flag = vi.hoisted(() => ({ value: false }));
+vi.mock('@/components/FeatureFlags/hooks', () => ({
+  useBooleanFlag: () => flag,
+}));
 
 describe('permission controls', () => {
   it('omits unavailable access and defaults to none', () => {
@@ -63,3 +68,26 @@ describe('webhook consent', () => {
     },
   );
 });
+
+it.each([false, true])(
+  'shows partial access labels only with dashboard RBAC enabled (%s)',
+  (enabled) => {
+    flag.value = enabled;
+    const html = renderToStaticMarkup(
+      <PermissionPicker
+        groups={[
+          {
+            resource: 'insights',
+            read: ['insights:read:query', 'insights:read:list_tables'],
+            write: [],
+          },
+        ]}
+        levels={{ insights: 'read' }}
+        onChange={() => {}}
+      />,
+    );
+    expect(html.includes('read query')).toBe(enabled);
+    expect(html.includes('read list tables')).toBe(enabled);
+    expect(html).not.toContain('prompt');
+  },
+);

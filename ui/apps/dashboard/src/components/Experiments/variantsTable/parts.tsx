@@ -1,3 +1,5 @@
+import { usePermissions } from '@/queries/usePermissions';
+import { permissionDeniedMessage } from '@inngest/components/Button/PermissionButton';
 import type { ExperimentScoringMetric } from '@inngest/components/Experiments';
 import {
   Popover,
@@ -66,6 +68,8 @@ export function MetricColumnHeader({
   ) => void;
   range?: { min: number; max: number };
 }) {
+  const can = usePermissions();
+  const canConfigure = can('experiments:write:configure');
   const onUpdate = (patch: Partial<ExperimentScoringMetric>) =>
     onUpdateMetric(metric.key, patch);
 
@@ -78,13 +82,21 @@ export function MetricColumnHeader({
         <PopoverTrigger asChild>
           <button
             type="button"
-            className="text-muted hover:text-basis ml-auto flex shrink-0 items-center"
+            disabled={!canConfigure}
+            title={canConfigure ? undefined : permissionDeniedMessage}
+            aria-label="Edit metric settings"
+            className="text-muted hover:text-basis ml-auto flex shrink-0 items-center disabled:text-disabled disabled:cursor-not-allowed"
           >
             <RiSettings3Line className="h-3.5 w-3.5" />
           </button>
         </PopoverTrigger>
         <PopoverContent align="start" className="w-[340px] p-4">
-          <MetricConfigForm metric={metric} range={range} onUpdate={onUpdate} />
+          <MetricConfigForm
+            disabled={!canConfigure}
+            metric={metric}
+            range={range}
+            onUpdate={onUpdate}
+          />
         </PopoverContent>
       </Popover>
     </div>

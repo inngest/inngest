@@ -130,7 +130,7 @@ describe('REST runs pagination refresh', () => {
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(result?.hasNextPage).toBe(true));
 
     await act(async () => {
       focusManager.setFocused(false);

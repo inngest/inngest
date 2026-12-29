@@ -1,3 +1,4 @@
+import { permissionDeniedMessage } from '@inngest/components/Button/PermissionButton';
 import { Pill } from '@inngest/components/Pill';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
 import { EventLogsIcon } from '@inngest/components/icons/sections/EventLogs';
@@ -9,6 +10,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { Command } from 'cmdk';
 
 type Props = {
+  disabled?: boolean;
   isDifferentEnv?: boolean;
   kind?: 'app' | 'event' | 'eventType' | 'function' | 'run';
   onClick: () => unknown;
@@ -23,6 +25,7 @@ function isExternalUrl(path: string): boolean {
 }
 
 export function ResultItem({
+  disabled,
   isDifferentEnv = false,
   kind,
   onClick,
@@ -35,7 +38,9 @@ export function ResultItem({
 
   return (
     <Command.Item
-      className="data-[selected=true]:bg-canvasSubtle/50 text-basis group flex h-10 cursor-pointer items-center gap-2 rounded-md px-2 text-sm"
+      disabled={disabled}
+      title={disabled ? permissionDeniedMessage : undefined}
+      className="data-[disabled=true]:cursor-not-allowed data-[disabled=true]:text-disabled data-[selected=true]:bg-canvasSubtle/50 text-basis group flex h-10 cursor-pointer items-center gap-2 rounded-md px-2 text-sm"
       onSelect={() => {
         if (path) {
           if (isExternalUrl(path)) {

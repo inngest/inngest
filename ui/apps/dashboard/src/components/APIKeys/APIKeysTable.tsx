@@ -1,4 +1,5 @@
-import { Button } from '@inngest/components/Button';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { Table } from '@inngest/components/Table';
 import { Time } from '@inngest/components/Time';
 import { RiDeleteBin6Line, RiPencilLine } from '@remixicon/react';
@@ -22,6 +23,7 @@ type Props = {
 const columnHelper = createColumnHelper<APIKeyRow>();
 
 export function APIKeysTable({ keys, canManage, onRename, onDelete }: Props) {
+  const { value: showRestrictedActions } = useBooleanFlag('dashboard-rbac');
   const columns = [
     columnHelper.accessor('name', {
       header: 'Key',
@@ -58,11 +60,12 @@ export function APIKeysTable({ keys, canManage, onRename, onDelete }: Props) {
       id: 'actions',
       header: () => <span className="sr-only">Actions</span>,
       cell: (info) => {
-        if (!canManage) return null;
+        if (!canManage && !showRestrictedActions) return null;
         const row = info.row.original;
         return (
           <div className="flex justify-end gap-2">
-            <Button
+            <PermissionButton
+              allowed={canManage}
               appearance="outlined"
               kind="secondary"
               size="small"
@@ -70,7 +73,8 @@ export function APIKeysTable({ keys, canManage, onRename, onDelete }: Props) {
               label="Rename"
               onClick={() => onRename(row)}
             />
-            <Button
+            <PermissionButton
+              allowed={canManage}
               appearance="outlined"
               kind="danger"
               size="small"

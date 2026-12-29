@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { Alert } from '@inngest/components/Alert';
 import { Header } from '@inngest/components/Header/Header';
 import { AlertModal } from '@inngest/components/Modal';
-import { useOrganization } from '@clerk/tanstack-react-start';
 import { useBlocker } from '@tanstack/react-router';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
@@ -11,6 +10,7 @@ import {
   SandboxSecretsPanel,
   type SecretsView,
 } from '@/components/Sandboxes/Secrets/SandboxSecretsPanel';
+import { useSecretPermissions } from '@/components/Sandboxes/Secrets/useSecretPermissions';
 import { computeTabs } from './computeTabs';
 
 // ComputeSecrets manages the environment's secrets for hosted apps and
@@ -18,7 +18,7 @@ import { computeTabs } from './computeTabs';
 // manage them too.
 export function ComputeSecrets({ envSlug }: { envSlug: string }) {
   const environment = useEnvironment();
-  const { membership, isLoaded } = useOrganization();
+  const { isLoaded, canList, canManage } = useSecretPermissions();
 
   return (
     <>
@@ -29,10 +29,10 @@ export function ComputeSecrets({ envSlug }: { envSlug: string }) {
             <div className="flex justify-center p-8">
               <LoadingIcon />
             </div>
-          ) : membership?.role !== 'org:admin' ? (
+          ) : !canList ? (
             <div className="p-4">
               <Alert severity="info">
-                Only organization admins can view and manage secrets.
+                Your role doesn’t allow you to view secrets.
               </Alert>
             </div>
           ) : (
@@ -41,6 +41,7 @@ export function ComputeSecrets({ envSlug }: { envSlug: string }) {
             // environment.
             <SecretsEditor
               key={environment.id}
+              canManage={canManage}
               environmentID={environment.id}
               environmentName={environment.name}
             />
@@ -52,9 +53,11 @@ export function ComputeSecrets({ envSlug }: { envSlug: string }) {
 }
 
 function SecretsEditor({
+  canManage,
   environmentID,
   environmentName,
 }: {
+  canManage: boolean;
   environmentID: string;
   environmentName: string;
 }) {
@@ -80,6 +83,7 @@ function SecretsEditor({
   return (
     <>
       <SandboxSecretsPanel
+        canManage={canManage}
         environmentID={environmentID}
         description={
           <p className="text-subtle text-sm">

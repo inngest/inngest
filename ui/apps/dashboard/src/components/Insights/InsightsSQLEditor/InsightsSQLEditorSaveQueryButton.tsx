@@ -1,10 +1,7 @@
-import { Button } from '@inngest/components/Button';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@inngest/components/Tooltip';
+import { usePermissions } from '@/queries/usePermissions';
+import { PermissionButton } from '@inngest/components/Button/PermissionButton';
+import { OptionalTooltip } from '@inngest/components/Tooltip/OptionalTooltip';
+import { TooltipProvider } from '@inngest/components/Tooltip';
 import { cn } from '@inngest/components/utils/classNames';
 import { RiSaveLine } from '@remixicon/react';
 
@@ -20,45 +17,56 @@ type InsightsSQLEditorSaveQueryButtonProps = {
 export function InsightsSQLEditorSaveQueryButton({
   tab,
 }: InsightsSQLEditorSaveQueryButtonProps) {
+  const can = usePermissions();
+  const canManage = can('insights:write:manage');
   const { canSave, isSaving, saveTab } = useSaveTab(tab);
 
-  useDocumentShortcuts([
-    {
-      combo: { alt: true, code: 'KeyS', metaOrCtrl: true },
-      handler: saveTab,
-    },
-  ]);
+  useDocumentShortcuts(
+    canManage
+      ? [
+          {
+            combo: { alt: true, code: 'KeyS', metaOrCtrl: true },
+            handler: saveTab,
+          },
+        ]
+      : [],
+  );
 
   return (
     <TooltipProvider>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            appearance="outlined"
-            className="font-medium"
-            disabled={!canSave}
-            icon={
-              <RiSaveLine
-                className={cn(!canSave ? 'text-disabled' : 'text-muted')}
-                size={16}
-              />
-            }
-            iconSide="left"
-            kind="secondary"
-            label="Save"
-            loading={isSaving}
-            onClick={() => {
-              saveTab();
-            }}
-            size="medium"
-          />
-        </TooltipTrigger>
-        <TooltipContent>
-          <KeyboardShortcutTooltip
-            combo={{ alt: true, key: 'S', metaOrCtrl: true }}
-          />
-        </TooltipContent>
-      </Tooltip>
+      <OptionalTooltip
+        side="top"
+        tooltip={
+          canManage && (
+            <KeyboardShortcutTooltip
+              combo={{ alt: true, key: 'S', metaOrCtrl: true }}
+            />
+          )
+        }
+      >
+        <PermissionButton
+          allowed={canManage}
+          appearance="outlined"
+          className="font-medium"
+          disabled={!canSave}
+          icon={
+            <RiSaveLine
+              className={cn(
+                !canManage || !canSave ? 'text-disabled' : 'text-muted',
+              )}
+              size={16}
+            />
+          }
+          iconSide="left"
+          kind="secondary"
+          label="Save"
+          loading={isSaving}
+          onClick={() => {
+            saveTab();
+          }}
+          size="medium"
+        />
+      </OptionalTooltip>
     </TooltipProvider>
   );
 }
