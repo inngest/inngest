@@ -457,6 +457,15 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 		"event", trackedEvent.GetEvent(),
 	)
 
+	if d.Data != nil {
+		evt := cqrs.ConvertFromEvent(trackedEvent.GetInternalID(), trackedEvent.GetEvent())
+		evt.Pending = true
+		if err := d.Data.InsertEvent(ctx, evt); err != nil {
+			l.Error("error persisting event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+			return "", err
+		}
+	}
+
 	carrier := itrace.NewTraceCarrier()
 	itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 
@@ -469,9 +478,16 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 			Timestamp: time.Now(),
 			Metadata: map[string]any{
 				consts.OtelPropagationKey: carrier,
+				consts.EventPendingKey:    d.Data != nil,
 			},
 		},
 	)
+	if err != nil && d.Data != nil {
+		// The sender gets an error and may retry, so don't run this one too.
+		if err := d.Data.FinishPendingEvent(ctx, trackedEvent.GetInternalID()); err != nil {
+			l.Error("error finishing pending event", "error", err, "internal_id", trackedEvent.GetInternalID().String())
+		}
+	}
 
 	return trackedEvent.GetInternalID().String(), err
 }

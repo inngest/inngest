@@ -70,7 +70,8 @@ CREATE TABLE public.events (
     event_data character varying DEFAULT '{}'::character varying NOT NULL,
     event_user character varying DEFAULT '{}'::character varying NOT NULL,
     event_v character varying,
-    event_ts timestamp without time zone NOT NULL
+    event_ts timestamp without time zone NOT NULL,
+    pending boolean
 );
 
 --
@@ -386,6 +387,12 @@ CREATE INDEX idx_events_internal_id ON public.events USING btree (internal_id);
 --
 
 CREATE INDEX idx_events_internal_id_received_range ON public.events USING btree (internal_id, received_at DESC);
+
+--
+-- Name: idx_events_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_events_pending ON public.events USING btree (internal_id) WHERE pending;
 
 --
 -- Name: idx_events_received_name; Type: INDEX; Schema: public; Owner: -

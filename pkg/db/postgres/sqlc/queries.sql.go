@@ -63,6 +63,24 @@ func (q *Queries) DeleteOldQueueSnapshots(ctx context.Context, limit int32) (int
 	return result.RowsAffected()
 }
 
+const finishPendingEvent = `-- name: FinishPendingEvent :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id = $1
+`
+
+func (q *Queries) FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error {
+	_, err := q.db.ExecContext(ctx, finishPendingEvent, internalID)
+	return err
+}
+
+const finishPendingEventsBefore = `-- name: FinishPendingEventsBefore :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id < $1
+`
+
+func (q *Queries) FinishPendingEventsBefore(ctx context.Context, internalID ulid.ULID) error {
+	_, err := q.db.ExecContext(ctx, finishPendingEventsBefore, internalID)
+	return err
+}
+
 const getAllApps = `-- name: GetAllApps :many
 SELECT id, name, sdk_language, sdk_version, framework, metadata, status, error, checksum, created_at, archived_at, url, method, app_version FROM apps WHERE archived_at IS NULL
 `
@@ -462,7 +480,7 @@ func (q *Queries) GetEventBatchesByEventID(ctx context.Context, dollar_1 string)
 }
 
 const getEventByInternalID = `-- name: GetEventByInternalID :one
-SELECT internal_id, account_id, workspace_id, source, source_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts FROM events WHERE internal_id = $1
+SELECT internal_id, account_id, workspace_id, source, source_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending FROM events WHERE internal_id = $1
 `
 
 func (q *Queries) GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*Event, error) {
@@ -481,12 +499,13 @@ func (q *Queries) GetEventByInternalID(ctx context.Context, internalID ulid.ULID
 		&i.EventUser,
 		&i.EventV,
 		&i.EventTs,
+		&i.Pending,
 	)
 	return &i, err
 }
 
 const getEventsByInternalIDs = `-- name: GetEventsByInternalIDs :many
-SELECT internal_id, account_id, workspace_id, source, source_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts FROM events WHERE internal_id = ANY($1::BYTEA[])
+SELECT internal_id, account_id, workspace_id, source, source_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending FROM events WHERE internal_id = ANY($1::BYTEA[])
 `
 
 func (q *Queries) GetEventsByInternalIDs(ctx context.Context, dollar_1 [][]byte) ([]*Event, error) {
@@ -511,6 +530,7 @@ func (q *Queries) GetEventsByInternalIDs(ctx context.Context, dollar_1 [][]byte)
 			&i.EventUser,
 			&i.EventV,
 			&i.EventTs,
+			&i.Pending,
 		); err != nil {
 			return nil, err
 		}
@@ -526,7 +546,7 @@ func (q *Queries) GetEventsByInternalIDs(ctx context.Context, dollar_1 [][]byte)
 }
 
 const getEventsIDbound = `-- name: GetEventsIDbound :many
-SELECT DISTINCT e.internal_id, e.account_id, e.workspace_id, e.source, e.source_id, e.received_at, e.event_id, e.event_name, e.event_data, e.event_user, e.event_v, e.event_ts
+SELECT DISTINCT e.internal_id, e.account_id, e.workspace_id, e.source, e.source_id, e.received_at, e.event_id, e.event_name, e.event_data, e.event_user, e.event_v, e.event_ts, e.pending
 FROM events AS e
 LEFT OUTER JOIN function_runs AS r ON r.event_id = e.internal_id
 WHERE
@@ -574,6 +594,7 @@ func (q *Queries) GetEventsIDbound(ctx context.Context, arg GetEventsIDboundPara
 			&i.EventUser,
 			&i.EventV,
 			&i.EventTs,
+			&i.Pending,
 		); err != nil {
 			return nil, err
 		}
@@ -1300,6 +1321,47 @@ func (q *Queries) GetLatestQueueSnapshotChunks(ctx context.Context) ([]*GetLates
 	return items, nil
 }
 
+const getPendingEventsBefore = `-- name: GetPendingEventsBefore :many
+SELECT internal_id, account_id, workspace_id, source, source_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending FROM events WHERE pending AND internal_id < $1 ORDER BY internal_id
+`
+
+func (q *Queries) GetPendingEventsBefore(ctx context.Context, internalID ulid.ULID) ([]*Event, error) {
+	rows, err := q.db.QueryContext(ctx, getPendingEventsBefore, internalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*Event
+	for rows.Next() {
+		var i Event
+		if err := rows.Scan(
+			&i.InternalID,
+			&i.AccountID,
+			&i.WorkspaceID,
+			&i.Source,
+			&i.SourceID,
+			&i.ReceivedAt,
+			&i.EventID,
+			&i.EventName,
+			&i.EventData,
+			&i.EventUser,
+			&i.EventV,
+			&i.EventTs,
+			&i.Pending,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, &i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getQueueSnapshotChunks = `-- name: GetQueueSnapshotChunks :many
 
 
@@ -1964,8 +2026,8 @@ const insertEvent = `-- name: InsertEvent :exec
 
 
 INSERT INTO events
-    (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts) VALUES
-    ($1, $2, $3, $4, $5, $6, $7, $8)
+    (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending) VALUES
+    ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 `
 
 type InsertEventParams struct {
@@ -1977,6 +2039,7 @@ type InsertEventParams struct {
 	EventUser  string
 	EventV     sql.NullString
 	EventTs    time.Time
+	Pending    sql.NullBool
 }
 
 // Events
@@ -1990,6 +2053,7 @@ func (q *Queries) InsertEvent(ctx context.Context, arg InsertEventParams) error 
 		arg.EventUser,
 		arg.EventV,
 		arg.EventTs,
+		arg.Pending,
 	)
 	return err
 }

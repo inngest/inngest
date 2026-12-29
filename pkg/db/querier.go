@@ -44,6 +44,9 @@ type Querier interface {
 
 	// Events
 	InsertEvent(ctx context.Context, arg InsertEventParams) error
+	FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error
+	FinishPendingEventsBefore(ctx context.Context, before ulid.ULID) error
+	GetPendingEventsBefore(ctx context.Context, before ulid.ULID) ([]*Event, error)
 	GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*Event, error)
 	GetEventsByInternalIDs(ctx context.Context, ids []ulid.ULID) ([]*Event, error)
 	GetEventsIDbound(ctx context.Context, arg GetEventsIDboundParams) ([]*Event, error)

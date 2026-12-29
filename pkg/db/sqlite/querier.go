@@ -267,8 +267,24 @@ func (sq *sqliteQuerier) InsertEvent(ctx context.Context, arg db.InsertEventPara
 		InternalID: arg.InternalID, ReceivedAt: arg.ReceivedAt,
 		EventID: arg.EventID, EventName: arg.EventName,
 		EventData: arg.EventData, EventUser: arg.EventUser,
-		EventV: arg.EventV, EventTs: arg.EventTs,
+		EventV: arg.EventV, EventTs: arg.EventTs, Pending: arg.Pending,
 	})
+}
+
+func (sq *sqliteQuerier) FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error {
+	return sq.q.FinishPendingEvent(ctx, internalID)
+}
+
+func (sq *sqliteQuerier) FinishPendingEventsBefore(ctx context.Context, before ulid.ULID) error {
+	return sq.q.FinishPendingEventsBefore(ctx, before)
+}
+
+func (sq *sqliteQuerier) GetPendingEventsBefore(ctx context.Context, before ulid.ULID) ([]*db.Event, error) {
+	rows, err := sq.q.GetPendingEventsBefore(ctx, before)
+	if err != nil {
+		return nil, err
+	}
+	return convertSlice(rows, eventFromSQLite), nil
 }
 
 func (sq *sqliteQuerier) GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*db.Event, error) {

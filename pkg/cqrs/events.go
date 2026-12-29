@@ -39,6 +39,9 @@ type Event struct {
 	EventUser    map[string]any `json:"user,omitempty"`
 	EventTS      int64          `json:"ts,omitempty"`
 	EventVersion string         `json:"v,omitempty"`
+	// Pending marks an event that was accepted but not fully handled yet. It is
+	// only used by InsertEvent.
+	Pending bool `json:"-"`
 }
 
 func (e Event) InternalID() ulid.ULID {
@@ -89,6 +92,9 @@ type EventManager interface {
 type EventWriter interface {
 	InsertEvent(ctx context.Context, e Event) error
 	InsertEventBatch(ctx context.Context, eb EventBatch) error
+	FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error
+	// FinishPendingEventsBefore gives up on the pending events older than t.
+	FinishPendingEventsBefore(ctx context.Context, t time.Time) error
 }
 
 type WorkspaceEventsOpts struct {
@@ -131,6 +137,8 @@ func (o *WorkspaceEventsOpts) Validate() error {
 
 type EventReader interface {
 	GetEventByInternalID(ctx context.Context, internalID ulid.ULID) (*Event, error)
+	// GetPendingEventsBefore returns the pending events older than t.
+	GetPendingEventsBefore(ctx context.Context, t time.Time) ([]*Event, error)
 	GetEventsByInternalIDs(ctx context.Context, ids []ulid.ULID) ([]*Event, error)
 	// GetEventsByExpressions retrieves the events that match all the CEL expressions provided.
 	GetEventsByExpressions(ctx context.Context, cel []string) ([]*Event, error)

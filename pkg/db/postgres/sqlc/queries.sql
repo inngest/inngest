@@ -251,8 +251,17 @@ SELECT * FROM function_finishes WHERE run_id = ANY($1::BYTEA[]);
 
 -- name: InsertEvent :exec
 INSERT INTO events
-    (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts) VALUES
-    ($1, $2, $3, $4, $5, $6, $7, $8);
+    (internal_id, received_at, event_id, event_name, event_data, event_user, event_v, event_ts, pending) VALUES
+    ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+
+-- name: FinishPendingEvent :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id = $1;
+
+-- name: FinishPendingEventsBefore :exec
+UPDATE events SET pending = NULL WHERE pending AND internal_id < $1;
+
+-- name: GetPendingEventsBefore :many
+SELECT * FROM events WHERE pending AND internal_id < $1 ORDER BY internal_id;
 
 -- name: InsertEventBatch :exec
 INSERT INTO event_batches

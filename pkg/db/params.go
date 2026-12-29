@@ -85,6 +85,7 @@ type InsertEventParams struct {
 	EventUser  string
 	EventV     sql.NullString
 	EventTs    time.Time
+	Pending    sql.NullBool
 }
 
 // GetEventsIDboundParams are the parameters for querying events by ID bounds.

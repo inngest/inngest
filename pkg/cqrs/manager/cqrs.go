@@ -1644,8 +1644,32 @@ func (w wrapper) InsertEvent(ctx context.Context, e cqrs.Event) error {
 			String: e.EventVersion,
 		},
 		EventTs: time.UnixMilli(e.EventTS),
+		Pending: sql.NullBool{Bool: e.Pending, Valid: e.Pending},
 	}
 	return w.q.InsertEvent(ctx, evt)
+}
+
+func (w wrapper) FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error {
+	return w.q.FinishPendingEvent(ctx, internalID)
+}
+
+func (w wrapper) FinishPendingEventsBefore(ctx context.Context, t time.Time) error {
+	return w.q.FinishPendingEventsBefore(ctx, ulidAt(t))
+}
+
+func (w wrapper) GetPendingEventsBefore(ctx context.Context, t time.Time) ([]*cqrs.Event, error) {
+	objs, err := w.q.GetPendingEventsBefore(ctx, ulidAt(t))
+	if err != nil {
+		return nil, err
+	}
+
+	return domainToCQRSList(objs, domainEvent), nil
+}
+
+// ulidAt returns the lowest ULID for the given time.
+func ulidAt(t time.Time) (id ulid.ULID) {
+	_ = id.SetTime(ulid.Timestamp(t))
+	return id
 }
 
 func (w wrapper) InsertEventBatch(ctx context.Context, eb cqrs.EventBatch) error {

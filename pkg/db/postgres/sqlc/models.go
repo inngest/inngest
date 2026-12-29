@@ -44,6 +44,7 @@ type Event struct {
 	EventUser   string
 	EventV      sql.NullString
 	EventTs     time.Time
+	Pending     sql.NullBool
 }
 
 type EventBatch struct {

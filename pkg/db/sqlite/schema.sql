@@ -33,7 +33,8 @@ CREATE TABLE events (
 	event_data VARCHAR DEFAULT '{}' NOT NULL,
 	event_user VARCHAR DEFAULT '{}' NOT NULL,
 	event_v VARCHAR,
-	event_ts TIMESTAMP NOT NULL
+	event_ts TIMESTAMP NOT NULL,
+	pending BOOLEAN
 );
 CREATE TABLE function_runs (
 	run_id BLOB NOT NULL,
@@ -216,3 +217,4 @@ CREATE UNIQUE INDEX functions_app_id_slug_active_key
 CREATE UNIQUE INDEX apps_name_unique_key
     ON apps (name)
     WHERE name <> '';
+CREATE INDEX idx_events_pending ON events (internal_id) WHERE pending;

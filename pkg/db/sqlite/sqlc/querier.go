@@ -16,6 +16,8 @@ type Querier interface {
 	DeleteFunctionsByAppID(ctx context.Context, appID uuid.UUID) error
 	DeleteFunctionsByIDs(ctx context.Context, ids []uuid.UUID) error
 	DeleteOldQueueSnapshots(ctx context.Context, limit int64) (int64, error)
+	FinishPendingEvent(ctx context.Context, internalID ulid.ULID) error
+	FinishPendingEventsBefore(ctx context.Context, internalID ulid.ULID) error
 	GetAllApps(ctx context.Context) ([]*App, error)
 	GetApp(ctx context.Context, id uuid.UUID) (*App, error)
 	GetAppByChecksum(ctx context.Context, checksum string) (*App, error)
@@ -52,6 +54,7 @@ type Querier interface {
 	GetHistoryItem(ctx context.Context, id ulid.ULID) (*History, error)
 	GetLatestExecutionSpanByStepID(ctx context.Context, arg GetLatestExecutionSpanByStepIDParams) (*GetLatestExecutionSpanByStepIDRow, error)
 	GetLatestQueueSnapshotChunks(ctx context.Context) ([]*GetLatestQueueSnapshotChunksRow, error)
+	GetPendingEventsBefore(ctx context.Context, internalID ulid.ULID) ([]*Event, error)
 	//
 	// Queue snapshots
 	//
