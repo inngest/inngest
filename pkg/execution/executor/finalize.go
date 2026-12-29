@@ -171,6 +171,11 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 
 	finalizationClaim := e.claimFinalization(ctx, opts.Metadata)
 
+	// Record cancellation before workers can observe the deleted state.
+	if e.cancelledRuns != nil && status == enums.StepStatusCancelled {
+		e.cancelledRuns.add(opts.Metadata.ID)
+	}
+
 	// Delete the function state in every case.
 	err = e.smv2.Delete(ctx, opts.Metadata.ID)
 	deleteStatus := runStateDeleteStatusSuccess

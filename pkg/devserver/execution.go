@@ -360,6 +360,7 @@ func newExecutor(p executorParams) (execution.Executor, error) {
 		executor.WithBatcher(p.Batcher),
 		executor.WithShardRegistry(p.Registry),
 		executor.WithTraceReader(p.CQRS),
+		executor.WithCancelledRunCleanup(),
 		executor.WithRealtimeConfig(executor.ExecutorRealtimeConfig{
 			Secret:     consts.DevServerRealtimeJWTSecret,
 			PublishURL: realtimePublishURL(p.Opts),
