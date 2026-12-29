@@ -48,6 +48,8 @@ const (
 	V2FetchAccountProcedure = "/api.v2.V2/FetchAccount"
 	// V2GetAccountUsageProcedure is the fully-qualified name of the V2's GetAccountUsage RPC.
 	V2GetAccountUsageProcedure = "/api.v2.V2/GetAccountUsage"
+	// V2GetComputeAllowanceProcedure is the fully-qualified name of the V2's GetComputeAllowance RPC.
+	V2GetComputeAllowanceProcedure = "/api.v2.V2/GetComputeAllowance"
 	// V2FetchAccountEnvsProcedure is the fully-qualified name of the V2's FetchAccountEnvs RPC.
 	V2FetchAccountEnvsProcedure = "/api.v2.V2/FetchAccountEnvs"
 	// V2FetchAccountEventKeysProcedure is the fully-qualified name of the V2's FetchAccountEventKeys
@@ -227,6 +229,7 @@ type V2Client interface {
 	FetchPartnerAccounts(context.Context, *connect.Request[v2.FetchAccountsRequest]) (*connect.Response[v2.FetchAccountsResponse], error)
 	FetchAccount(context.Context, *connect.Request[v2.FetchAccountRequest]) (*connect.Response[v2.FetchAccountResponse], error)
 	GetAccountUsage(context.Context, *connect.Request[v2.GetAccountUsageRequest]) (*connect.Response[v2.GetAccountUsageResponse], error)
+	GetComputeAllowance(context.Context, *connect.Request[v2.GetComputeAllowanceRequest]) (*connect.Response[v2.GetComputeAllowanceResponse], error)
 	FetchAccountEnvs(context.Context, *connect.Request[v2.FetchAccountEnvsRequest]) (*connect.Response[v2.FetchAccountEnvsResponse], error)
 	FetchAccountEventKeys(context.Context, *connect.Request[v2.FetchAccountEventKeysRequest]) (*connect.Response[v2.FetchAccountEventKeysResponse], error)
 	FetchAccountSigningKeys(context.Context, *connect.Request[v2.FetchAccountSigningKeysRequest]) (*connect.Response[v2.FetchAccountSigningKeysResponse], error)
@@ -359,6 +362,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			httpClient,
 			baseURL+V2GetAccountUsageProcedure,
 			connect.WithSchema(v2Methods.ByName("GetAccountUsage")),
+			connect.WithClientOptions(opts...),
+		),
+		getComputeAllowance: connect.NewClient[v2.GetComputeAllowanceRequest, v2.GetComputeAllowanceResponse](
+			httpClient,
+			baseURL+V2GetComputeAllowanceProcedure,
+			connect.WithSchema(v2Methods.ByName("GetComputeAllowance")),
 			connect.WithClientOptions(opts...),
 		),
 		fetchAccountEnvs: connect.NewClient[v2.FetchAccountEnvsRequest, v2.FetchAccountEnvsResponse](
@@ -847,6 +856,7 @@ type v2Client struct {
 	fetchPartnerAccounts       *connect.Client[v2.FetchAccountsRequest, v2.FetchAccountsResponse]
 	fetchAccount               *connect.Client[v2.FetchAccountRequest, v2.FetchAccountResponse]
 	getAccountUsage            *connect.Client[v2.GetAccountUsageRequest, v2.GetAccountUsageResponse]
+	getComputeAllowance        *connect.Client[v2.GetComputeAllowanceRequest, v2.GetComputeAllowanceResponse]
 	fetchAccountEnvs           *connect.Client[v2.FetchAccountEnvsRequest, v2.FetchAccountEnvsResponse]
 	fetchAccountEventKeys      *connect.Client[v2.FetchAccountEventKeysRequest, v2.FetchAccountEventKeysResponse]
 	fetchAccountSigningKeys    *connect.Client[v2.FetchAccountSigningKeysRequest, v2.FetchAccountSigningKeysResponse]
@@ -961,6 +971,11 @@ func (c *v2Client) FetchAccount(ctx context.Context, req *connect.Request[v2.Fet
 // GetAccountUsage calls api.v2.V2.GetAccountUsage.
 func (c *v2Client) GetAccountUsage(ctx context.Context, req *connect.Request[v2.GetAccountUsageRequest]) (*connect.Response[v2.GetAccountUsageResponse], error) {
 	return c.getAccountUsage.CallUnary(ctx, req)
+}
+
+// GetComputeAllowance calls api.v2.V2.GetComputeAllowance.
+func (c *v2Client) GetComputeAllowance(ctx context.Context, req *connect.Request[v2.GetComputeAllowanceRequest]) (*connect.Response[v2.GetComputeAllowanceResponse], error) {
+	return c.getComputeAllowance.CallUnary(ctx, req)
 }
 
 // FetchAccountEnvs calls api.v2.V2.FetchAccountEnvs.
@@ -1370,6 +1385,7 @@ type V2Handler interface {
 	FetchPartnerAccounts(context.Context, *connect.Request[v2.FetchAccountsRequest]) (*connect.Response[v2.FetchAccountsResponse], error)
 	FetchAccount(context.Context, *connect.Request[v2.FetchAccountRequest]) (*connect.Response[v2.FetchAccountResponse], error)
 	GetAccountUsage(context.Context, *connect.Request[v2.GetAccountUsageRequest]) (*connect.Response[v2.GetAccountUsageResponse], error)
+	GetComputeAllowance(context.Context, *connect.Request[v2.GetComputeAllowanceRequest]) (*connect.Response[v2.GetComputeAllowanceResponse], error)
 	FetchAccountEnvs(context.Context, *connect.Request[v2.FetchAccountEnvsRequest]) (*connect.Response[v2.FetchAccountEnvsResponse], error)
 	FetchAccountEventKeys(context.Context, *connect.Request[v2.FetchAccountEventKeysRequest]) (*connect.Response[v2.FetchAccountEventKeysResponse], error)
 	FetchAccountSigningKeys(context.Context, *connect.Request[v2.FetchAccountSigningKeysRequest]) (*connect.Response[v2.FetchAccountSigningKeysResponse], error)
@@ -1498,6 +1514,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		V2GetAccountUsageProcedure,
 		svc.GetAccountUsage,
 		connect.WithSchema(v2Methods.ByName("GetAccountUsage")),
+		connect.WithHandlerOptions(opts...),
+	)
+	v2GetComputeAllowanceHandler := connect.NewUnaryHandler(
+		V2GetComputeAllowanceProcedure,
+		svc.GetComputeAllowance,
+		connect.WithSchema(v2Methods.ByName("GetComputeAllowance")),
 		connect.WithHandlerOptions(opts...),
 	)
 	v2FetchAccountEnvsHandler := connect.NewUnaryHandler(
@@ -1990,6 +2012,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2FetchAccountHandler.ServeHTTP(w, r)
 		case V2GetAccountUsageProcedure:
 			v2GetAccountUsageHandler.ServeHTTP(w, r)
+		case V2GetComputeAllowanceProcedure:
+			v2GetComputeAllowanceHandler.ServeHTTP(w, r)
 		case V2FetchAccountEnvsProcedure:
 			v2FetchAccountEnvsHandler.ServeHTTP(w, r)
 		case V2FetchAccountEventKeysProcedure:
@@ -2183,6 +2207,10 @@ func (UnimplementedV2Handler) FetchAccount(context.Context, *connect.Request[v2.
 
 func (UnimplementedV2Handler) GetAccountUsage(context.Context, *connect.Request[v2.GetAccountUsageRequest]) (*connect.Response[v2.GetAccountUsageResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetAccountUsage is not implemented"))
+}
+
+func (UnimplementedV2Handler) GetComputeAllowance(context.Context, *connect.Request[v2.GetComputeAllowanceRequest]) (*connect.Response[v2.GetComputeAllowanceResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetComputeAllowance is not implemented"))
 }
 
 func (UnimplementedV2Handler) FetchAccountEnvs(context.Context, *connect.Request[v2.FetchAccountEnvsRequest]) (*connect.Response[v2.FetchAccountEnvsResponse], error) {

@@ -24,6 +24,7 @@ func TestDiscover(t *testing.T) {
 	require.NotContains(t, byMethod, "_SchemaOnly")
 	require.NotContains(t, byMethod, "CreatePartnerAccount")
 	require.NotContains(t, byMethod, "FetchPartnerAccounts")
+	require.NotContains(t, byMethod, "GetComputeAllowance")
 	require.Contains(t, byMethod, "ListFunctionRuns")
 	require.True(t, byMethod["ListRuns"].CommandNameExplicit)
 	require.False(t, byMethod["ListFunctionRuns"].CommandNameExplicit)
