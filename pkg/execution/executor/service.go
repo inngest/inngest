@@ -1124,9 +1124,6 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	)
 	defer span.End()
 
-	// NOTE
-	// should this also handle batching and rate limit like runner.initialize?
-	// seems kinda weird to have those settisngs with cron tbh
 	_, _, err = s.Executor().Schedule(ctx, execution.ScheduleRequest{
 		AccountID:      ci.AccountID,
 		WorkspaceID:    ci.WorkspaceID,
@@ -1145,17 +1142,23 @@ func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 		},
 	})
 
-	if err != nil {
-		if !errors.Is(err, queue.ErrQueueItemExists) &&
-			!errors.Is(err, state.ErrIdentifierExists) &&
-			!errors.Is(err, ErrFunctionSkippedIdempotency) {
-			l.ReportError(err, "error scheduling cron function execution")
-			s.deleteStateOnFinalRoutingError(ctx, item, err)
-			return fmt.Errorf("error scheduling run for cron: %w", err)
-		}
-		l.Trace("cron function run already scheduled")
-	} else {
+	switch {
+	case err == nil:
 		l.Trace("cron function run scheduled", "idempotencyKey", idempotencyKey)
+	case errors.Is(err, queue.ErrQueueItemExists),
+		errors.Is(err, state.ErrIdentifierExists),
+		errors.Is(err, ErrFunctionSkippedIdempotency):
+		l.Trace("cron function run already scheduled")
+	case errors.Is(err, ErrFunctionRateLimited),
+		errors.Is(err, ErrFunctionDebounced),
+		errors.Is(err, ErrFunctionSkipped):
+		// The function's own flow control decided this tick.  Retrying it would
+		// start the run later, at a time that is not on the schedule.
+		l.Debug("cron function run not started", "reason", err)
+	default:
+		l.ReportError(err, "error scheduling cron function execution")
+		s.deleteStateOnFinalRoutingError(ctx, item, err)
+		return fmt.Errorf("error scheduling run for cron: %w", err)
 	}
 
 	// enqueue the next schedule
