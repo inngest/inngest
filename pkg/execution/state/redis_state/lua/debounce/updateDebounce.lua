@@ -52,6 +52,58 @@ local function get_queue_item(queueKey, queueID)
 	return nil
 end
 
+-- set_timeout replaces the top-level "t" value in the debounce JSON without
+-- decoding and re-encoding the whole item.  A cjson round trip would turn
+-- empty arrays in the event data into empty objects, because Lua tables do
+-- not distinguish the two.  Only the top level is scanned, so a "t" key
+-- inside the event data is left alone.
+local function set_timeout(json, timeout)
+	local depth = 0
+	local i = 1
+	while i <= #json do
+		local char = string.sub(json, i, i)
+		if char == '"' then
+			local keyStart = i + 1
+			i = keyStart
+			while i <= #json do
+				local inner = string.sub(json, i, i)
+				if inner == "\\" then
+					i = i + 2
+				elseif inner == '"' then
+					break
+				else
+					i = i + 1
+				end
+			end
+			if depth == 1 and string.sub(json, keyStart, i - 1) == "t" then
+				local j = i + 1
+				while string.sub(json, j, j) == " " do
+					j = j + 1
+				end
+				if string.sub(json, j, j) == ":" then
+					j = j + 1
+					while string.sub(json, j, j) == " " do
+						j = j + 1
+					end
+					local valueStart = j
+					while j <= #json and string.find(string.sub(json, j, j), "[%d%.eE%+%-]") do
+						j = j + 1
+					end
+					return string.sub(json, 1, valueStart - 1) .. tostring(timeout) .. string.sub(json, j)
+				end
+			end
+		elseif char == "{" or char == "[" then
+			depth = depth + 1
+		elseif char == "}" or char == "]" then
+			depth = depth - 1
+		end
+		i = i + 1
+	end
+
+	-- No top-level "t" yet: add one before the closing brace.
+	return string.sub(json, 1, #json - 1) .. ',"t":' .. tostring(timeout) .. "}"
+end
+
 -- Get the debounce
 local existing = redis.call("HGET", keyDbc, debounceID)
 local existingItem = nil
@@ -103,14 +155,12 @@ if existingItem ~= nil then
 			ttl = tonumber(ttl)
 		end
 
-		-- Also set the max within the updated debounce item.  We have to decode
-		-- then re-encode the item to keep the max timeout consistent,
-		-- as we do not know the max when calling update.
-		--
-		-- This makes updates transactional.
-		local next = cjson.decode(debounce)
-		next.t = existingItem.t
-		debounce = cjson.encode(next)
+		-- Also set the max within the updated debounce item to keep the max
+		-- timeout consistent, as we do not know the max when calling update.
+		-- This makes updates transactional.  The JSON is edited in place
+		-- rather than decoded and re-encoded, which would corrupt empty
+		-- arrays in the event data (see set_timeout).
+		debounce = set_timeout(debounce, existingItem.t)
 	end
 end
 

@@ -387,7 +387,12 @@ func TestDebounce(t *testing.T) {
 			FunctionID:  functionId,
 			EventID:     eventId,
 			Event: event.Event{
-				Name:      "test-data",
+				Name: "test-data",
+				Data: map[string]any{
+					"items":  []any{},
+					"nested": map[string]any{"items": []any{}},
+					"t":      float64(123),
+				},
 				ID:        eventId.String(),
 				Timestamp: eventTime.UnixMilli(),
 			},
@@ -410,8 +415,12 @@ func TestDebounce(t *testing.T) {
 
 		debounceId := ulid.MustParse(debounceIds[0])
 
+		rawDebounce := unshardedCluster.HGet(debounceClient.KeyGenerator().Debounce(ctx), debounceIds[0])
+		require.Contains(t, rawDebounce, `"items":[]`)
+		require.NotContains(t, rawDebounce, `"items":{}`)
+
 		var di DebounceItem
-		err = json.Unmarshal([]byte(unshardedCluster.HGet(debounceClient.KeyGenerator().Debounce(ctx), debounceIds[0])), &di)
+		err = json.Unmarshal([]byte(rawDebounce), &di)
 		require.NoError(t, err)
 
 		require.NotEmpty(t, debounceIds[0])
