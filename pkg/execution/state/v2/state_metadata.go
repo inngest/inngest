@@ -65,6 +65,7 @@ func V1FromMetadata(md Metadata) statev1.Identifier {
 		PriorityFactor:        md.Config.PriorityFactor,
 		OriginalRunID:         md.Config.OriginalRunID,
 		Semaphores:            md.Config.Semaphores,
+		SemaphoreOwner:        md.Config.SemaphoreOwner,
 	}
 }
 
@@ -194,6 +195,8 @@ type Config struct {
 	// Semaphores stores the semaphore constraints acquired by the start job.
 	// This is the source of truth for Finalize() to release manual-release semaphores.
 	Semaphores []constraintapi.Semaphore
+	// SemaphoreOwner is set when the run uses durable claims for its manual slots.
+	SemaphoreOwner *constraintapi.SemaphoreOwner
 
 	mu *sync.RWMutex
 }

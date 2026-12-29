@@ -19,15 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConstraintAPI_Check_FullMethodName                   = "/constraintapi.v1.ConstraintAPI/Check"
-	ConstraintAPI_Acquire_FullMethodName                 = "/constraintapi.v1.ConstraintAPI/Acquire"
-	ConstraintAPI_ExtendLease_FullMethodName             = "/constraintapi.v1.ConstraintAPI/ExtendLease"
-	ConstraintAPI_AddLeaseConstraints_FullMethodName     = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraints"
-	ConstraintAPI_Release_FullMethodName                 = "/constraintapi.v1.ConstraintAPI/Release"
-	ConstraintAPI_SetSemaphoreCapacity_FullMethodName    = "/constraintapi.v1.ConstraintAPI/SetSemaphoreCapacity"
-	ConstraintAPI_AdjustSemaphoreCapacity_FullMethodName = "/constraintapi.v1.ConstraintAPI/AdjustSemaphoreCapacity"
-	ConstraintAPI_GetSemaphoreCapacity_FullMethodName    = "/constraintapi.v1.ConstraintAPI/GetSemaphoreCapacity"
-	ConstraintAPI_ReleaseSemaphore_FullMethodName        = "/constraintapi.v1.ConstraintAPI/ReleaseSemaphore"
+	ConstraintAPI_Check_FullMethodName                       = "/constraintapi.v1.ConstraintAPI/Check"
+	ConstraintAPI_Acquire_FullMethodName                     = "/constraintapi.v1.ConstraintAPI/Acquire"
+	ConstraintAPI_ExtendLease_FullMethodName                 = "/constraintapi.v1.ConstraintAPI/ExtendLease"
+	ConstraintAPI_AddLeaseConstraints_FullMethodName         = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraints"
+	ConstraintAPI_Release_FullMethodName                     = "/constraintapi.v1.ConstraintAPI/Release"
+	ConstraintAPI_AcquireForOwner_FullMethodName             = "/constraintapi.v1.ConstraintAPI/AcquireForOwner"
+	ConstraintAPI_AddLeaseConstraintsForOwner_FullMethodName = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraintsForOwner"
+	ConstraintAPI_CloseSemaphoreOwner_FullMethodName         = "/constraintapi.v1.ConstraintAPI/CloseSemaphoreOwner"
+	ConstraintAPI_ListSemaphoreOwners_FullMethodName         = "/constraintapi.v1.ConstraintAPI/ListSemaphoreOwners"
+	ConstraintAPI_SetSemaphoreCapacity_FullMethodName        = "/constraintapi.v1.ConstraintAPI/SetSemaphoreCapacity"
+	ConstraintAPI_AdjustSemaphoreCapacity_FullMethodName     = "/constraintapi.v1.ConstraintAPI/AdjustSemaphoreCapacity"
+	ConstraintAPI_GetSemaphoreCapacity_FullMethodName        = "/constraintapi.v1.ConstraintAPI/GetSemaphoreCapacity"
+	ConstraintAPI_ReleaseSemaphore_FullMethodName            = "/constraintapi.v1.ConstraintAPI/ReleaseSemaphore"
 )
 
 // ConstraintAPIClient is the client API for ConstraintAPI service.
@@ -39,6 +43,11 @@ type ConstraintAPIClient interface {
 	ExtendLease(ctx context.Context, in *CapacityExtendLeaseRequest, opts ...grpc.CallOption) (*CapacityExtendLeaseResponse, error)
 	AddLeaseConstraints(ctx context.Context, in *AddLeaseConstraintsRequest, opts ...grpc.CallOption) (*AddLeaseConstraintsResponse, error)
 	Release(ctx context.Context, in *CapacityReleaseRequest, opts ...grpc.CallOption) (*CapacityReleaseResponse, error)
+	// Owner operations use separate RPCs so older servers reject them explicitly.
+	AcquireForOwner(ctx context.Context, in *AcquireForOwnerRequest, opts ...grpc.CallOption) (*CapacityAcquireResponse, error)
+	AddLeaseConstraintsForOwner(ctx context.Context, in *AddLeaseConstraintsForOwnerRequest, opts ...grpc.CallOption) (*AddLeaseConstraintsResponse, error)
+	CloseSemaphoreOwner(ctx context.Context, in *CloseSemaphoreOwnerRequest, opts ...grpc.CallOption) (*CloseSemaphoreOwnerResponse, error)
+	ListSemaphoreOwners(ctx context.Context, in *SemaphoreOwnerCursor, opts ...grpc.CallOption) (*ListSemaphoreOwnersResponse, error)
 	// Semaphore management
 	SetSemaphoreCapacity(ctx context.Context, in *SemaphoreSetCapacityRequest, opts ...grpc.CallOption) (*SemaphoreResponse, error)
 	AdjustSemaphoreCapacity(ctx context.Context, in *SemaphoreAdjustCapacityRequest, opts ...grpc.CallOption) (*SemaphoreResponse, error)
@@ -104,6 +113,46 @@ func (c *constraintAPIClient) Release(ctx context.Context, in *CapacityReleaseRe
 	return out, nil
 }
 
+func (c *constraintAPIClient) AcquireForOwner(ctx context.Context, in *AcquireForOwnerRequest, opts ...grpc.CallOption) (*CapacityAcquireResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CapacityAcquireResponse)
+	err := c.cc.Invoke(ctx, ConstraintAPI_AcquireForOwner_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *constraintAPIClient) AddLeaseConstraintsForOwner(ctx context.Context, in *AddLeaseConstraintsForOwnerRequest, opts ...grpc.CallOption) (*AddLeaseConstraintsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AddLeaseConstraintsResponse)
+	err := c.cc.Invoke(ctx, ConstraintAPI_AddLeaseConstraintsForOwner_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *constraintAPIClient) CloseSemaphoreOwner(ctx context.Context, in *CloseSemaphoreOwnerRequest, opts ...grpc.CallOption) (*CloseSemaphoreOwnerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CloseSemaphoreOwnerResponse)
+	err := c.cc.Invoke(ctx, ConstraintAPI_CloseSemaphoreOwner_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *constraintAPIClient) ListSemaphoreOwners(ctx context.Context, in *SemaphoreOwnerCursor, opts ...grpc.CallOption) (*ListSemaphoreOwnersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListSemaphoreOwnersResponse)
+	err := c.cc.Invoke(ctx, ConstraintAPI_ListSemaphoreOwners_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *constraintAPIClient) SetSemaphoreCapacity(ctx context.Context, in *SemaphoreSetCapacityRequest, opts ...grpc.CallOption) (*SemaphoreResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SemaphoreResponse)
@@ -153,6 +202,11 @@ type ConstraintAPIServer interface {
 	ExtendLease(context.Context, *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, error)
 	AddLeaseConstraints(context.Context, *AddLeaseConstraintsRequest) (*AddLeaseConstraintsResponse, error)
 	Release(context.Context, *CapacityReleaseRequest) (*CapacityReleaseResponse, error)
+	// Owner operations use separate RPCs so older servers reject them explicitly.
+	AcquireForOwner(context.Context, *AcquireForOwnerRequest) (*CapacityAcquireResponse, error)
+	AddLeaseConstraintsForOwner(context.Context, *AddLeaseConstraintsForOwnerRequest) (*AddLeaseConstraintsResponse, error)
+	CloseSemaphoreOwner(context.Context, *CloseSemaphoreOwnerRequest) (*CloseSemaphoreOwnerResponse, error)
+	ListSemaphoreOwners(context.Context, *SemaphoreOwnerCursor) (*ListSemaphoreOwnersResponse, error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *SemaphoreSetCapacityRequest) (*SemaphoreResponse, error)
 	AdjustSemaphoreCapacity(context.Context, *SemaphoreAdjustCapacityRequest) (*SemaphoreResponse, error)
@@ -182,6 +236,18 @@ func (UnimplementedConstraintAPIServer) AddLeaseConstraints(context.Context, *Ad
 }
 func (UnimplementedConstraintAPIServer) Release(context.Context, *CapacityReleaseRequest) (*CapacityReleaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Release not implemented")
+}
+func (UnimplementedConstraintAPIServer) AcquireForOwner(context.Context, *AcquireForOwnerRequest) (*CapacityAcquireResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AcquireForOwner not implemented")
+}
+func (UnimplementedConstraintAPIServer) AddLeaseConstraintsForOwner(context.Context, *AddLeaseConstraintsForOwnerRequest) (*AddLeaseConstraintsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AddLeaseConstraintsForOwner not implemented")
+}
+func (UnimplementedConstraintAPIServer) CloseSemaphoreOwner(context.Context, *CloseSemaphoreOwnerRequest) (*CloseSemaphoreOwnerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CloseSemaphoreOwner not implemented")
+}
+func (UnimplementedConstraintAPIServer) ListSemaphoreOwners(context.Context, *SemaphoreOwnerCursor) (*ListSemaphoreOwnersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListSemaphoreOwners not implemented")
 }
 func (UnimplementedConstraintAPIServer) SetSemaphoreCapacity(context.Context, *SemaphoreSetCapacityRequest) (*SemaphoreResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetSemaphoreCapacity not implemented")
@@ -306,6 +372,78 @@ func _ConstraintAPI_Release_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConstraintAPI_AcquireForOwner_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AcquireForOwnerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConstraintAPIServer).AcquireForOwner(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConstraintAPI_AcquireForOwner_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConstraintAPIServer).AcquireForOwner(ctx, req.(*AcquireForOwnerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConstraintAPI_AddLeaseConstraintsForOwner_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AddLeaseConstraintsForOwnerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConstraintAPIServer).AddLeaseConstraintsForOwner(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConstraintAPI_AddLeaseConstraintsForOwner_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConstraintAPIServer).AddLeaseConstraintsForOwner(ctx, req.(*AddLeaseConstraintsForOwnerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConstraintAPI_CloseSemaphoreOwner_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CloseSemaphoreOwnerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConstraintAPIServer).CloseSemaphoreOwner(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConstraintAPI_CloseSemaphoreOwner_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConstraintAPIServer).CloseSemaphoreOwner(ctx, req.(*CloseSemaphoreOwnerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConstraintAPI_ListSemaphoreOwners_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SemaphoreOwnerCursor)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConstraintAPIServer).ListSemaphoreOwners(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConstraintAPI_ListSemaphoreOwners_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConstraintAPIServer).ListSemaphoreOwners(ctx, req.(*SemaphoreOwnerCursor))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ConstraintAPI_SetSemaphoreCapacity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SemaphoreSetCapacityRequest)
 	if err := dec(in); err != nil {
@@ -404,6 +542,22 @@ var ConstraintAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Release",
 			Handler:    _ConstraintAPI_Release_Handler,
+		},
+		{
+			MethodName: "AcquireForOwner",
+			Handler:    _ConstraintAPI_AcquireForOwner_Handler,
+		},
+		{
+			MethodName: "AddLeaseConstraintsForOwner",
+			Handler:    _ConstraintAPI_AddLeaseConstraintsForOwner_Handler,
+		},
+		{
+			MethodName: "CloseSemaphoreOwner",
+			Handler:    _ConstraintAPI_CloseSemaphoreOwner_Handler,
+		},
+		{
+			MethodName: "ListSemaphoreOwners",
+			Handler:    _ConstraintAPI_ListSemaphoreOwners_Handler,
 		},
 		{
 			MethodName: "SetSemaphoreCapacity",

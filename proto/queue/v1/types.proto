@@ -2,6 +2,7 @@ syntax = "proto3";
 package queue.v1;
 
 import "google/protobuf/duration.proto";
+import "constraintapi/v1/service.proto";
 
 option go_package = "github.com/inngest/inngest/proto/gen/queue/v1;queue";
 
@@ -55,6 +56,7 @@ message Item {
   string parallel_mode = 16;
   optional string parallel_coalesce_key = 17;
   repeated Semaphore semaphores = 18;
+  constraintapi.v1.SemaphoreOwner semaphore_owner = 19;
 }
 
 message Identifier {
@@ -73,6 +75,7 @@ message Identifier {
   optional int64 priority_factor = 13;
   repeated CustomConcurrency custom_concurrency_keys = 14;
   repeated Semaphore semaphores = 15;
+  constraintapi.v1.SemaphoreOwner semaphore_owner = 16;
 }
 
 message CustomConcurrency {
@@ -86,6 +89,8 @@ enum SemaphoreReleaseMode {
   SEMAPHORE_RELEASE_MODE_UNSPECIFIED = 0;
   SEMAPHORE_RELEASE_MODE_AUTO = 1;
   SEMAPHORE_RELEASE_MODE_MANUAL = 2;
+  reserved 3;
+  reserved "SEMAPHORE_RELEASE_MODE_OWNED";
 }
 
 message Semaphore {

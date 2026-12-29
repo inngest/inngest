@@ -237,6 +237,12 @@ func (s *Service) isUnexpectedRunError(err error) bool {
 
 // Run runs the jobs on the queue until ctx is done.
 func (s *Service) Run(ctx context.Context) error {
+	// Existing owner claims still need cleanup when owned admission is disabled.
+	if exec, ok := s.exec.(*executor); ok {
+		reconcileCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go exec.RunSemaphoreOwnerReconciler(reconcileCtx)
+	}
 	s.log.Info("subscribing to function queue")
 	return s.queueProcessor.Run(logger.WithStdlib(ctx, s.log), func(ctx context.Context, info queue.RunInfo, item queue.Item) (queue.RunResult, error) {
 		// Don't stop the service on errors.

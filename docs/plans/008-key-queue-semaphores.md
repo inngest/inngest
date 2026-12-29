@@ -45,3 +45,32 @@ lose its concurrency slot while still running.
   against authoritative run state. Keep owned mode disabled by default until
   the serving backends, lifecycle recovery, and terminal record retention
   support rollout.
+
+### Ownership rollout
+
+Redis stores each owner's claims by semaphore bucket and records when an owner
+closes to reject late admissions. The owner index supports bounded reconciliation
+against run state. A live or sleeping run keeps its claim. If terminal cleanup
+missed the capacity release and deleted the run state, reconciliation returns it.
+
+Ownership is disabled by default. Cloud's owner RPCs use the Redis capacity
+manager and reject owned admission on the replicated store. The per-account
+Cloud opt-in records a semaphore owner on newly scheduled runs and their start
+items. Both paths use manual release. Existing items and run metadata without
+an owner continue to use the legacy handoff.
+
+Keep opted-in accounts on their existing Redis capacity shard while owned runs
+are active. The client compares the shard of the run owner with the shard of
+the item lease before admitting work. Reconciliation checks authoritative run
+state and closes terminal claims on the shard that listed them. It continues
+when new owned admission is disabled.
+
+Keep the legacy handoff and finalization path until queued legacy starts,
+retries, and active legacy runs have drained.
+
+Run owners can first claim a semaphore for 30 days after their run ID timestamp.
+An outstanding claim can be reused after that window. A closed run is fenced
+until the end of the window, after which an absent owner cannot be admitted.
+Other owner types need their own admission deadline before expiring fences.
+Each Redis capacity store shares a reconciliation cursor and a short scan lease
+across callers. If a caller dies, the next complete scan revisits its page.

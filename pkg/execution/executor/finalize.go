@@ -92,11 +92,16 @@ func (e *executor) Finalize(ctx context.Context, opts execution.FinalizeOpts) er
 	// are gone once the state is deleted below.
 	e.finalizeFailedObjectRun(ctx, opts.Metadata, status, opts.Optional.InputEvents)
 
+	if err := e.closeRunSemaphoreOwner(ctx, opts.Metadata); err != nil {
+		// After state deletion the owner reconciler can retry the close.
+		l.ReportError(err, "could not close run semaphore owner")
+	}
+
 	// release the function concurrency slot of a run that has StartedAt in
 	// run metadata.  a run that was cancelled while queued has no StartedAt
 	// and no slot.  this runs before state deletion because StartedAt is in
 	// run metadata, and the run ID is the idempotency key of the release.
-	if e.semaphoreManager == nil && len(opts.Metadata.Config.Semaphores) > 0 {
+	if opts.Metadata.Config.SemaphoreOwner == nil && e.semaphoreManager == nil && len(constraintapi.ManualReleaseSemaphores(opts.Metadata.Config.Semaphores)) > 0 {
 		l.Error(
 			"semaphore manager is nil but run holds semaphores, leading to deadlock",
 			"run_id", opts.Metadata.ID.RunID,

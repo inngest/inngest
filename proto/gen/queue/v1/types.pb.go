@@ -7,6 +7,7 @@
 package queue
 
 import (
+	v1 "github.com/inngest/inngest/proto/gen/constraintapi/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	durationpb "google.golang.org/protobuf/types/known/durationpb"
@@ -375,6 +376,7 @@ type Item struct {
 	ParallelMode          string                 `protobuf:"bytes,16,opt,name=parallel_mode,json=parallelMode,proto3" json:"parallel_mode,omitempty"`
 	ParallelCoalesceKey   *string                `protobuf:"bytes,17,opt,name=parallel_coalesce_key,json=parallelCoalesceKey,proto3,oneof" json:"parallel_coalesce_key,omitempty"`
 	Semaphores            []*Semaphore           `protobuf:"bytes,18,rep,name=semaphores,proto3" json:"semaphores,omitempty"`
+	SemaphoreOwner        *v1.SemaphoreOwner     `protobuf:"bytes,19,opt,name=semaphore_owner,json=semaphoreOwner,proto3" json:"semaphore_owner,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -535,6 +537,13 @@ func (x *Item) GetSemaphores() []*Semaphore {
 	return nil
 }
 
+func (x *Item) GetSemaphoreOwner() *v1.SemaphoreOwner {
+	if x != nil {
+		return x.SemaphoreOwner
+	}
+	return nil
+}
+
 type Identifier struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	RunId                 string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -552,6 +561,7 @@ type Identifier struct {
 	PriorityFactor        *int64                 `protobuf:"varint,13,opt,name=priority_factor,json=priorityFactor,proto3,oneof" json:"priority_factor,omitempty"`
 	CustomConcurrencyKeys []*CustomConcurrency   `protobuf:"bytes,14,rep,name=custom_concurrency_keys,json=customConcurrencyKeys,proto3" json:"custom_concurrency_keys,omitempty"`
 	Semaphores            []*Semaphore           `protobuf:"bytes,15,rep,name=semaphores,proto3" json:"semaphores,omitempty"`
+	SemaphoreOwner        *v1.SemaphoreOwner     `protobuf:"bytes,16,opt,name=semaphore_owner,json=semaphoreOwner,proto3" json:"semaphore_owner,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -687,6 +697,13 @@ func (x *Identifier) GetCustomConcurrencyKeys() []*CustomConcurrency {
 func (x *Identifier) GetSemaphores() []*Semaphore {
 	if x != nil {
 		return x.Semaphores
+	}
+	return nil
+}
+
+func (x *Identifier) GetSemaphoreOwner() *v1.SemaphoreOwner {
+	if x != nil {
+		return x.SemaphoreOwner
 	}
 	return nil
 }
@@ -1067,7 +1084,7 @@ var File_queue_v1_types_proto protoreflect.FileDescriptor
 
 const file_queue_v1_types_proto_rawDesc = "" +
 	"\n" +
-	"\x14queue/v1/types.proto\x12\bqueue.v1\x1a\x1egoogle/protobuf/duration.proto\"\xb9\x05\n" +
+	"\x14queue/v1/types.proto\x12\bqueue.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1econstraintapi/v1/service.proto\"\xb9\x05\n" +
 	"\tQueueItem\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12,\n" +
 	"\x12earliest_peek_time\x18\x02 \x01(\x03R\x10earliestPeekTime\x12\x13\n" +
@@ -1105,7 +1122,7 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"\rCapacityLease\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12 \n" +
 	"\fissued_at_ms\x18\x02 \x01(\x03R\n" +
-	"issuedAtMs\"\xfd\x06\n" +
+	"issuedAtMs\"\xc8\a\n" +
 	"\x04Item\x12\x1a\n" +
 	"\x06job_id\x18\x01 \x01(\tH\x00R\x05jobId\x88\x01\x01\x12\x19\n" +
 	"\bgroup_id\x18\x02 \x01(\tR\agroupId\x12!\n" +
@@ -1130,7 +1147,8 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"\x15parallel_coalesce_key\x18\x11 \x01(\tH\aR\x13parallelCoalesceKey\x88\x01\x01\x123\n" +
 	"\n" +
 	"semaphores\x18\x12 \x03(\v2\x13.queue.v1.SemaphoreR\n" +
-	"semaphoresB\t\n" +
+	"semaphores\x12I\n" +
+	"\x0fsemaphore_owner\x18\x13 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x0esemaphoreOwnerB\t\n" +
 	"\a_job_idB\x0f\n" +
 	"\r_max_attemptsB\r\n" +
 	"\v_queue_nameB\v\n" +
@@ -1139,7 +1157,7 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"\n" +
 	"_singletonB\x12\n" +
 	"\x10_priority_factorB\x18\n" +
-	"\x16_parallel_coalesce_key\"\xfc\x04\n" +
+	"\x16_parallel_coalesce_key\"\xc7\x05\n" +
 	"\n" +
 	"Identifier\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1f\n" +
@@ -1161,7 +1179,8 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"\x17custom_concurrency_keys\x18\x0e \x03(\v2\x1b.queue.v1.CustomConcurrencyR\x15customConcurrencyKeys\x123\n" +
 	"\n" +
 	"semaphores\x18\x0f \x03(\v2\x13.queue.v1.SemaphoreR\n" +
-	"semaphoresB\v\n" +
+	"semaphores\x12I\n" +
+	"\x0fsemaphore_owner\x18\x10 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x0esemaphoreOwnerB\v\n" +
 	"\t_batch_idB\x12\n" +
 	"\x10_original_run_idB\f\n" +
 	"\n" +
@@ -1196,11 +1215,11 @@ const file_queue_v1_types_proto_rawDesc = "" +
 	"\x15unhashed_throttle_key\x18\x06 \x01(\tR\x13unhashedThrottleKey\"1\n" +
 	"\tSingleton\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x12\n" +
-	"\x04mode\x18\x02 \x01(\tR\x04mode*\x82\x01\n" +
+	"\x04mode\x18\x02 \x01(\tR\x04mode*\xa6\x01\n" +
 	"\x14SemaphoreReleaseMode\x12&\n" +
 	"\"SEMAPHORE_RELEASE_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bSEMAPHORE_RELEASE_MODE_AUTO\x10\x01\x12!\n" +
-	"\x1dSEMAPHORE_RELEASE_MODE_MANUAL\x10\x02B5Z3github.com/inngest/inngest/proto/gen/queue/v1;queueb\x06proto3"
+	"\x1dSEMAPHORE_RELEASE_MODE_MANUAL\x10\x02\"\x04\b\x03\x10\x03*\x1cSEMAPHORE_RELEASE_MODE_OWNEDB5Z3github.com/inngest/inngest/proto/gen/queue/v1;queueb\x06proto3"
 
 var (
 	file_queue_v1_types_proto_rawDescOnce sync.Once
@@ -1229,6 +1248,7 @@ var file_queue_v1_types_proto_goTypes = []any{
 	(*Throttle)(nil),            // 9: queue.v1.Throttle
 	(*Singleton)(nil),           // 10: queue.v1.Singleton
 	(*durationpb.Duration)(nil), // 11: google.protobuf.Duration
+	(*v1.SemaphoreOwner)(nil),   // 12: constraintapi.v1.SemaphoreOwner
 }
 var file_queue_v1_types_proto_depIdxs = []int32{
 	4,  // 0: queue.v1.QueueItem.data:type_name -> queue.v1.Item
@@ -1240,17 +1260,19 @@ var file_queue_v1_types_proto_depIdxs = []int32{
 	10, // 6: queue.v1.Item.singleton:type_name -> queue.v1.Singleton
 	6,  // 7: queue.v1.Item.custom_concurrency_keys:type_name -> queue.v1.CustomConcurrency
 	7,  // 8: queue.v1.Item.semaphores:type_name -> queue.v1.Semaphore
-	6,  // 9: queue.v1.Identifier.custom_concurrency_keys:type_name -> queue.v1.CustomConcurrency
-	7,  // 10: queue.v1.Identifier.semaphores:type_name -> queue.v1.Semaphore
-	0,  // 11: queue.v1.Semaphore.release:type_name -> queue.v1.SemaphoreReleaseMode
-	11, // 12: queue.v1.RunInfo.latency:type_name -> google.protobuf.Duration
-	11, // 13: queue.v1.RunInfo.sojourn_delay:type_name -> google.protobuf.Duration
-	3,  // 14: queue.v1.RunInfo.capacity_lease:type_name -> queue.v1.CapacityLease
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	12, // 9: queue.v1.Item.semaphore_owner:type_name -> constraintapi.v1.SemaphoreOwner
+	6,  // 10: queue.v1.Identifier.custom_concurrency_keys:type_name -> queue.v1.CustomConcurrency
+	7,  // 11: queue.v1.Identifier.semaphores:type_name -> queue.v1.Semaphore
+	12, // 12: queue.v1.Identifier.semaphore_owner:type_name -> constraintapi.v1.SemaphoreOwner
+	0,  // 13: queue.v1.Semaphore.release:type_name -> queue.v1.SemaphoreReleaseMode
+	11, // 14: queue.v1.RunInfo.latency:type_name -> google.protobuf.Duration
+	11, // 15: queue.v1.RunInfo.sojourn_delay:type_name -> google.protobuf.Duration
+	3,  // 16: queue.v1.RunInfo.capacity_lease:type_name -> queue.v1.CapacityLease
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_queue_v1_types_proto_init() }

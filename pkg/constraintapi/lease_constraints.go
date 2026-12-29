@@ -50,6 +50,18 @@ func ValidateLeaseConstraints(accountID uuid.UUID, constraints []ConstraintItem)
 var _ CapacityManager = (*redisCapacityManager)(nil)
 
 func (r *redisCapacityManager) AddLeaseConstraints(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
+	return r.addLeaseConstraints(ctx, req, constraints, nil)
+}
+
+func (r *redisCapacityManager) addLeaseConstraints(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem, owner *SemaphoreOwner) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
+	var ownerKey string
+	if owner != nil {
+		var err error
+		ownerKey, err = owner.key(req.AccountID)
+		if err != nil {
+			return nil, nil, errs.Wrap(0, false, "%w", err)
+		}
+	}
 	if err := ValidateLeaseConstraints(req.AccountID, constraints); err != nil {
 		return nil, nil, errs.Wrap(0, false, "%w", err)
 	}
@@ -61,7 +73,7 @@ func (r *redisCapacityManager) AddLeaseConstraints(ctx context.Context, req *Cap
 			Weight: int(sem.Weight), Release: sem.Release,
 		}
 	}
-	res, err := r.updateLease(ctx, req, additions)
+	res, err := r.updateLease(ctx, req, additions, ownerKey, owner)
 	if err != nil {
 		return nil, nil, err
 	}

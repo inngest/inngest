@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
@@ -26,6 +27,9 @@ func TestScheduleQueueRoutingErrorKeepsState(t *testing.T) {
 		enqueueErr       error
 		createErr        error
 		wantStateExisted bool
+		checkOwner       bool
+		existingOwner    bool
+		admissionEnabled bool
 	}{
 		{
 			name:             "shard not found keeps state created by this call",
@@ -49,19 +53,34 @@ func TestScheduleQueueRoutingErrorKeepsState(t *testing.T) {
 			createErr:        state.ErrIdentifierExists,
 			wantStateExisted: true,
 		},
+		{
+			name:       "retry after ownership is enabled keeps legacy run",
+			enqueueErr: queue.ErrQueueShardUnavailable,
+			createErr:  state.ErrIdentifierExists, wantStateExisted: true,
+			checkOwner: true, admissionEnabled: true,
+		},
+		{
+			name:       "retry after ownership is disabled keeps owned run",
+			enqueueErr: queue.ErrQueueShardUnavailable,
+			createErr:  state.ErrIdentifierExists, wantStateExisted: true,
+			checkOwner: true, existingOwner: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			runService := &queueRoutingRunService{createErr: tt.createErr}
+			var queued queue.Item
 			e := &executor{
 				log: logger.VoidLogger(),
 				queue: queueRoutingErrorQueue{
-					err: tt.enqueueErr,
+					err:  tt.enqueueErr,
+					item: &queued,
 				},
-				smv2:              runService,
-				tracerProvider:    tracing.NewNoopTracerProvider(),
-				conditionalTracer: telemetrytrace.NoopConditionalTracer(),
+				smv2:                      runService,
+				tracerProvider:            tracing.NewNoopTracerProvider(),
+				conditionalTracer:         telemetrytrace.NoopConditionalTracer(),
+				durableSemaphoreOwnership: func(context.Context, uuid.UUID) bool { return tt.admissionEnabled },
 			}
 
 			eventID := ulid.Make()
@@ -88,6 +107,14 @@ func TestScheduleQueueRoutingErrorKeepsState(t *testing.T) {
 				},
 			}
 
+			if tt.checkOwner {
+				req.Function.Concurrency = &inngest.ConcurrencyLimits{Fn: []inngest.FnConcurrency{{Limit: 1}}}
+				runService.overrideOwner = true
+				if tt.existingOwner {
+					owner := constraintapi.RunSemaphoreOwner(runID)
+					runService.owner = &owner
+				}
+			}
 			_, _, err := e.schedule(context.Background(), req, runID, "test-key", false, nil)
 			require.Error(t, err)
 			require.ErrorIs(t, err, tt.enqueueErr)
@@ -101,27 +128,45 @@ func TestScheduleQueueRoutingErrorKeepsState(t *testing.T) {
 			require.Equal(t, req.AccountID, routingErr.ID.Tenant.AccountID)
 
 			require.Empty(t, runService.deleted)
+			if tt.checkOwner {
+				require.Equal(t, runService.owner, queued.SemaphoreOwner)
+			}
 		})
 	}
 }
 
 type queueRoutingErrorQueue struct {
 	queue.Queue
-	err error
+	err  error
+	item *queue.Item
 }
 
-func (q queueRoutingErrorQueue) Enqueue(context.Context, queue.Item, time.Time, queue.EnqueueOpts) error {
+func (q queueRoutingErrorQueue) Enqueue(_ context.Context, item queue.Item, _ time.Time, _ queue.EnqueueOpts) error {
+	if q.item != nil {
+		*q.item = item
+	}
 	return q.err
 }
 
 type queueRoutingRunService struct {
 	sv2.RunService
-	createErr error
-	deleted   []sv2.ID
+	createErr     error
+	deleted       []sv2.ID
+	metadata      sv2.Metadata
+	overrideOwner bool
+	owner         *constraintapi.SemaphoreOwner
 }
 
 func (r *queueRoutingRunService) Create(_ context.Context, s sv2.CreateState) (sv2.State, error) {
-	return sv2.State{Metadata: s.Metadata}, r.createErr
+	r.metadata = s.Metadata
+	if r.overrideOwner {
+		r.metadata.Config.SemaphoreOwner = r.owner
+	}
+	return sv2.State{Metadata: r.metadata}, r.createErr
+}
+
+func (r *queueRoutingRunService) LoadMetadata(context.Context, sv2.ID, ...sv2.LoadMetadataOption) (sv2.Metadata, error) {
+	return r.metadata, nil
 }
 
 func (r *queueRoutingRunService) Delete(_ context.Context, id sv2.ID, _ ...sv2.DeleteOption) error {

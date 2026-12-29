@@ -206,7 +206,8 @@ func (q *queueProcessor) ProcessItem(
 	// semaphore, and goes off only when the run function calls
 	// CapacityLease.KeepManualSemaphores.  the run then has the slot, and
 	// Finalize releases it.
-	forceReleaseSemaphores := hasManualSemaphore(qi.Data.Semaphores)
+	legacyManual := qi.Data.SemaphoreOwner == nil && hasManualSemaphore(qi.Data.Semaphores)
+	forceReleaseSemaphores := legacyManual
 	var keepManualSemaphores atomic.Bool
 	keepSemaphoresIfAsked := func() bool {
 		if !keepManualSemaphores.Load() {
@@ -536,7 +537,7 @@ func (q *queueProcessor) ProcessItem(
 		// an item with a manual semaphore gets no early release.  the early
 		// release deletes the capacity lease and keeps the slot, so an error
 		// after it leaves nothing for the exit to give back.
-		if i.CapacityLease != nil && !hasManualSemaphore(qi.Data.Semaphores) {
+		if i.CapacityLease != nil && !legacyManual {
 			// Provide the release handle
 			i.CapacityLease.release = func() error {
 				// Stop extending capacity lease
@@ -658,7 +659,7 @@ func (q *queueProcessor) ProcessItem(
 				// and takes a slot again when the queue scavenger requeues
 				// it.  give this slot back, or the run has two.
 				releaseCapacityLeaseMu.Lock()
-				forceReleaseSemaphores = hasManualSemaphore(qi.Data.Semaphores)
+				forceReleaseSemaphores = legacyManual
 				releaseCapacityLeaseMu.Unlock()
 
 				l.Error("error requeuing job", "error", requeueErr, "item", requeueItem)

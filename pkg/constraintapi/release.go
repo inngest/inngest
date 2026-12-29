@@ -35,7 +35,7 @@ type releaseScriptResponse struct {
 	} `json:"m,omitempty"`
 
 	ConstraintUsage         flexibleConstraintUsageArray `json:"cu"`
-	StoredConstraints       []SerializedConstraintItem   `json:"sc"`
+	StoredConstraints       flexibleStoredConstraints    `json:"sc"`
 	OperationIdempotencyHit int                          `json:"oih"`
 }
 

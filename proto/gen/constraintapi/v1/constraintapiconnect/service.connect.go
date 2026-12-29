@@ -45,6 +45,18 @@ const (
 	ConstraintAPIAddLeaseConstraintsProcedure = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraints"
 	// ConstraintAPIReleaseProcedure is the fully-qualified name of the ConstraintAPI's Release RPC.
 	ConstraintAPIReleaseProcedure = "/constraintapi.v1.ConstraintAPI/Release"
+	// ConstraintAPIAcquireForOwnerProcedure is the fully-qualified name of the ConstraintAPI's
+	// AcquireForOwner RPC.
+	ConstraintAPIAcquireForOwnerProcedure = "/constraintapi.v1.ConstraintAPI/AcquireForOwner"
+	// ConstraintAPIAddLeaseConstraintsForOwnerProcedure is the fully-qualified name of the
+	// ConstraintAPI's AddLeaseConstraintsForOwner RPC.
+	ConstraintAPIAddLeaseConstraintsForOwnerProcedure = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraintsForOwner"
+	// ConstraintAPICloseSemaphoreOwnerProcedure is the fully-qualified name of the ConstraintAPI's
+	// CloseSemaphoreOwner RPC.
+	ConstraintAPICloseSemaphoreOwnerProcedure = "/constraintapi.v1.ConstraintAPI/CloseSemaphoreOwner"
+	// ConstraintAPIListSemaphoreOwnersProcedure is the fully-qualified name of the ConstraintAPI's
+	// ListSemaphoreOwners RPC.
+	ConstraintAPIListSemaphoreOwnersProcedure = "/constraintapi.v1.ConstraintAPI/ListSemaphoreOwners"
 	// ConstraintAPISetSemaphoreCapacityProcedure is the fully-qualified name of the ConstraintAPI's
 	// SetSemaphoreCapacity RPC.
 	ConstraintAPISetSemaphoreCapacityProcedure = "/constraintapi.v1.ConstraintAPI/SetSemaphoreCapacity"
@@ -66,6 +78,11 @@ type ConstraintAPIClient interface {
 	ExtendLease(context.Context, *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error)
 	AddLeaseConstraints(context.Context, *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
 	Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error)
+	// Owner operations use separate RPCs so older servers reject them explicitly.
+	AcquireForOwner(context.Context, *connect.Request[v1.AcquireForOwnerRequest]) (*connect.Response[v1.CapacityAcquireResponse], error)
+	AddLeaseConstraintsForOwner(context.Context, *connect.Request[v1.AddLeaseConstraintsForOwnerRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
+	CloseSemaphoreOwner(context.Context, *connect.Request[v1.CloseSemaphoreOwnerRequest]) (*connect.Response[v1.CloseSemaphoreOwnerResponse], error)
+	ListSemaphoreOwners(context.Context, *connect.Request[v1.SemaphoreOwnerCursor]) (*connect.Response[v1.ListSemaphoreOwnersResponse], error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreSetCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
 	AdjustSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreAdjustCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
@@ -114,6 +131,30 @@ func NewConstraintAPIClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(constraintAPIMethods.ByName("Release")),
 			connect.WithClientOptions(opts...),
 		),
+		acquireForOwner: connect.NewClient[v1.AcquireForOwnerRequest, v1.CapacityAcquireResponse](
+			httpClient,
+			baseURL+ConstraintAPIAcquireForOwnerProcedure,
+			connect.WithSchema(constraintAPIMethods.ByName("AcquireForOwner")),
+			connect.WithClientOptions(opts...),
+		),
+		addLeaseConstraintsForOwner: connect.NewClient[v1.AddLeaseConstraintsForOwnerRequest, v1.AddLeaseConstraintsResponse](
+			httpClient,
+			baseURL+ConstraintAPIAddLeaseConstraintsForOwnerProcedure,
+			connect.WithSchema(constraintAPIMethods.ByName("AddLeaseConstraintsForOwner")),
+			connect.WithClientOptions(opts...),
+		),
+		closeSemaphoreOwner: connect.NewClient[v1.CloseSemaphoreOwnerRequest, v1.CloseSemaphoreOwnerResponse](
+			httpClient,
+			baseURL+ConstraintAPICloseSemaphoreOwnerProcedure,
+			connect.WithSchema(constraintAPIMethods.ByName("CloseSemaphoreOwner")),
+			connect.WithClientOptions(opts...),
+		),
+		listSemaphoreOwners: connect.NewClient[v1.SemaphoreOwnerCursor, v1.ListSemaphoreOwnersResponse](
+			httpClient,
+			baseURL+ConstraintAPIListSemaphoreOwnersProcedure,
+			connect.WithSchema(constraintAPIMethods.ByName("ListSemaphoreOwners")),
+			connect.WithClientOptions(opts...),
+		),
 		setSemaphoreCapacity: connect.NewClient[v1.SemaphoreSetCapacityRequest, v1.SemaphoreResponse](
 			httpClient,
 			baseURL+ConstraintAPISetSemaphoreCapacityProcedure,
@@ -143,15 +184,19 @@ func NewConstraintAPIClient(httpClient connect.HTTPClient, baseURL string, opts 
 
 // constraintAPIClient implements ConstraintAPIClient.
 type constraintAPIClient struct {
-	check                   *connect.Client[v1.CapacityCheckRequest, v1.CapacityCheckResponse]
-	acquire                 *connect.Client[v1.CapacityAcquireRequest, v1.CapacityAcquireResponse]
-	extendLease             *connect.Client[v1.CapacityExtendLeaseRequest, v1.CapacityExtendLeaseResponse]
-	addLeaseConstraints     *connect.Client[v1.AddLeaseConstraintsRequest, v1.AddLeaseConstraintsResponse]
-	release                 *connect.Client[v1.CapacityReleaseRequest, v1.CapacityReleaseResponse]
-	setSemaphoreCapacity    *connect.Client[v1.SemaphoreSetCapacityRequest, v1.SemaphoreResponse]
-	adjustSemaphoreCapacity *connect.Client[v1.SemaphoreAdjustCapacityRequest, v1.SemaphoreResponse]
-	getSemaphoreCapacity    *connect.Client[v1.SemaphoreGetCapacityRequest, v1.SemaphoreGetCapacityResponse]
-	releaseSemaphore        *connect.Client[v1.SemaphoreReleaseRequest, v1.SemaphoreResponse]
+	check                       *connect.Client[v1.CapacityCheckRequest, v1.CapacityCheckResponse]
+	acquire                     *connect.Client[v1.CapacityAcquireRequest, v1.CapacityAcquireResponse]
+	extendLease                 *connect.Client[v1.CapacityExtendLeaseRequest, v1.CapacityExtendLeaseResponse]
+	addLeaseConstraints         *connect.Client[v1.AddLeaseConstraintsRequest, v1.AddLeaseConstraintsResponse]
+	release                     *connect.Client[v1.CapacityReleaseRequest, v1.CapacityReleaseResponse]
+	acquireForOwner             *connect.Client[v1.AcquireForOwnerRequest, v1.CapacityAcquireResponse]
+	addLeaseConstraintsForOwner *connect.Client[v1.AddLeaseConstraintsForOwnerRequest, v1.AddLeaseConstraintsResponse]
+	closeSemaphoreOwner         *connect.Client[v1.CloseSemaphoreOwnerRequest, v1.CloseSemaphoreOwnerResponse]
+	listSemaphoreOwners         *connect.Client[v1.SemaphoreOwnerCursor, v1.ListSemaphoreOwnersResponse]
+	setSemaphoreCapacity        *connect.Client[v1.SemaphoreSetCapacityRequest, v1.SemaphoreResponse]
+	adjustSemaphoreCapacity     *connect.Client[v1.SemaphoreAdjustCapacityRequest, v1.SemaphoreResponse]
+	getSemaphoreCapacity        *connect.Client[v1.SemaphoreGetCapacityRequest, v1.SemaphoreGetCapacityResponse]
+	releaseSemaphore            *connect.Client[v1.SemaphoreReleaseRequest, v1.SemaphoreResponse]
 }
 
 // Check calls constraintapi.v1.ConstraintAPI.Check.
@@ -177,6 +222,26 @@ func (c *constraintAPIClient) AddLeaseConstraints(ctx context.Context, req *conn
 // Release calls constraintapi.v1.ConstraintAPI.Release.
 func (c *constraintAPIClient) Release(ctx context.Context, req *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error) {
 	return c.release.CallUnary(ctx, req)
+}
+
+// AcquireForOwner calls constraintapi.v1.ConstraintAPI.AcquireForOwner.
+func (c *constraintAPIClient) AcquireForOwner(ctx context.Context, req *connect.Request[v1.AcquireForOwnerRequest]) (*connect.Response[v1.CapacityAcquireResponse], error) {
+	return c.acquireForOwner.CallUnary(ctx, req)
+}
+
+// AddLeaseConstraintsForOwner calls constraintapi.v1.ConstraintAPI.AddLeaseConstraintsForOwner.
+func (c *constraintAPIClient) AddLeaseConstraintsForOwner(ctx context.Context, req *connect.Request[v1.AddLeaseConstraintsForOwnerRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error) {
+	return c.addLeaseConstraintsForOwner.CallUnary(ctx, req)
+}
+
+// CloseSemaphoreOwner calls constraintapi.v1.ConstraintAPI.CloseSemaphoreOwner.
+func (c *constraintAPIClient) CloseSemaphoreOwner(ctx context.Context, req *connect.Request[v1.CloseSemaphoreOwnerRequest]) (*connect.Response[v1.CloseSemaphoreOwnerResponse], error) {
+	return c.closeSemaphoreOwner.CallUnary(ctx, req)
+}
+
+// ListSemaphoreOwners calls constraintapi.v1.ConstraintAPI.ListSemaphoreOwners.
+func (c *constraintAPIClient) ListSemaphoreOwners(ctx context.Context, req *connect.Request[v1.SemaphoreOwnerCursor]) (*connect.Response[v1.ListSemaphoreOwnersResponse], error) {
+	return c.listSemaphoreOwners.CallUnary(ctx, req)
 }
 
 // SetSemaphoreCapacity calls constraintapi.v1.ConstraintAPI.SetSemaphoreCapacity.
@@ -206,6 +271,11 @@ type ConstraintAPIHandler interface {
 	ExtendLease(context.Context, *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error)
 	AddLeaseConstraints(context.Context, *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
 	Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error)
+	// Owner operations use separate RPCs so older servers reject them explicitly.
+	AcquireForOwner(context.Context, *connect.Request[v1.AcquireForOwnerRequest]) (*connect.Response[v1.CapacityAcquireResponse], error)
+	AddLeaseConstraintsForOwner(context.Context, *connect.Request[v1.AddLeaseConstraintsForOwnerRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
+	CloseSemaphoreOwner(context.Context, *connect.Request[v1.CloseSemaphoreOwnerRequest]) (*connect.Response[v1.CloseSemaphoreOwnerResponse], error)
+	ListSemaphoreOwners(context.Context, *connect.Request[v1.SemaphoreOwnerCursor]) (*connect.Response[v1.ListSemaphoreOwnersResponse], error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreSetCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
 	AdjustSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreAdjustCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
@@ -250,6 +320,30 @@ func NewConstraintAPIHandler(svc ConstraintAPIHandler, opts ...connect.HandlerOp
 		connect.WithSchema(constraintAPIMethods.ByName("Release")),
 		connect.WithHandlerOptions(opts...),
 	)
+	constraintAPIAcquireForOwnerHandler := connect.NewUnaryHandler(
+		ConstraintAPIAcquireForOwnerProcedure,
+		svc.AcquireForOwner,
+		connect.WithSchema(constraintAPIMethods.ByName("AcquireForOwner")),
+		connect.WithHandlerOptions(opts...),
+	)
+	constraintAPIAddLeaseConstraintsForOwnerHandler := connect.NewUnaryHandler(
+		ConstraintAPIAddLeaseConstraintsForOwnerProcedure,
+		svc.AddLeaseConstraintsForOwner,
+		connect.WithSchema(constraintAPIMethods.ByName("AddLeaseConstraintsForOwner")),
+		connect.WithHandlerOptions(opts...),
+	)
+	constraintAPICloseSemaphoreOwnerHandler := connect.NewUnaryHandler(
+		ConstraintAPICloseSemaphoreOwnerProcedure,
+		svc.CloseSemaphoreOwner,
+		connect.WithSchema(constraintAPIMethods.ByName("CloseSemaphoreOwner")),
+		connect.WithHandlerOptions(opts...),
+	)
+	constraintAPIListSemaphoreOwnersHandler := connect.NewUnaryHandler(
+		ConstraintAPIListSemaphoreOwnersProcedure,
+		svc.ListSemaphoreOwners,
+		connect.WithSchema(constraintAPIMethods.ByName("ListSemaphoreOwners")),
+		connect.WithHandlerOptions(opts...),
+	)
 	constraintAPISetSemaphoreCapacityHandler := connect.NewUnaryHandler(
 		ConstraintAPISetSemaphoreCapacityProcedure,
 		svc.SetSemaphoreCapacity,
@@ -286,6 +380,14 @@ func NewConstraintAPIHandler(svc ConstraintAPIHandler, opts ...connect.HandlerOp
 			constraintAPIAddLeaseConstraintsHandler.ServeHTTP(w, r)
 		case ConstraintAPIReleaseProcedure:
 			constraintAPIReleaseHandler.ServeHTTP(w, r)
+		case ConstraintAPIAcquireForOwnerProcedure:
+			constraintAPIAcquireForOwnerHandler.ServeHTTP(w, r)
+		case ConstraintAPIAddLeaseConstraintsForOwnerProcedure:
+			constraintAPIAddLeaseConstraintsForOwnerHandler.ServeHTTP(w, r)
+		case ConstraintAPICloseSemaphoreOwnerProcedure:
+			constraintAPICloseSemaphoreOwnerHandler.ServeHTTP(w, r)
+		case ConstraintAPIListSemaphoreOwnersProcedure:
+			constraintAPIListSemaphoreOwnersHandler.ServeHTTP(w, r)
 		case ConstraintAPISetSemaphoreCapacityProcedure:
 			constraintAPISetSemaphoreCapacityHandler.ServeHTTP(w, r)
 		case ConstraintAPIAdjustSemaphoreCapacityProcedure:
@@ -321,6 +423,22 @@ func (UnimplementedConstraintAPIHandler) AddLeaseConstraints(context.Context, *c
 
 func (UnimplementedConstraintAPIHandler) Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.Release is not implemented"))
+}
+
+func (UnimplementedConstraintAPIHandler) AcquireForOwner(context.Context, *connect.Request[v1.AcquireForOwnerRequest]) (*connect.Response[v1.CapacityAcquireResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.AcquireForOwner is not implemented"))
+}
+
+func (UnimplementedConstraintAPIHandler) AddLeaseConstraintsForOwner(context.Context, *connect.Request[v1.AddLeaseConstraintsForOwnerRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.AddLeaseConstraintsForOwner is not implemented"))
+}
+
+func (UnimplementedConstraintAPIHandler) CloseSemaphoreOwner(context.Context, *connect.Request[v1.CloseSemaphoreOwnerRequest]) (*connect.Response[v1.CloseSemaphoreOwnerResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.CloseSemaphoreOwner is not implemented"))
+}
+
+func (UnimplementedConstraintAPIHandler) ListSemaphoreOwners(context.Context, *connect.Request[v1.SemaphoreOwnerCursor]) (*connect.Response[v1.ListSemaphoreOwnersResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.ListSemaphoreOwners is not implemented"))
 }
 
 func (UnimplementedConstraintAPIHandler) SetSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreSetCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error) {

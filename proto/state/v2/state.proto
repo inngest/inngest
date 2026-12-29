@@ -2,6 +2,7 @@ syntax = "proto3";
 package state.v2;
 
 import "google/protobuf/struct.proto";
+import "constraintapi/v1/service.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/inngest/inngest/proto/gen/state/v2;statev2";
@@ -41,6 +42,7 @@ message Config {
   // the state proxy round-trip.
   string                            semaphores_json  = 17;
   google.protobuf.Timestamp         scheduled_at     = 18;
+  constraintapi.v1.SemaphoreOwner   semaphore_owner  = 19;
 }
 
 message ConcurrencyKey {

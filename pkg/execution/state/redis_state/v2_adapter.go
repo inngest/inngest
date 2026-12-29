@@ -113,6 +113,7 @@ func (v v2) Create(ctx context.Context, s state.CreateState) (state.State, error
 			PriorityFactor:        s.Metadata.Config.PriorityFactor,
 			CustomConcurrencyKeys: s.Metadata.Config.CustomConcurrencyKeys,
 			Semaphores:            s.Metadata.Config.Semaphores,
+			SemaphoreOwner:        s.Metadata.Config.SemaphoreOwner,
 			BatchID:               s.Metadata.Config.BatchID,
 		},
 		EventBatchData: batchData,
@@ -235,6 +236,7 @@ func (v v2) Migrate(ctx context.Context, s state.MigrateState) error {
 		PriorityFactor:        cfg.PriorityFactor,
 		CustomConcurrencyKeys: cfg.CustomConcurrencyKeys,
 		Semaphores:            cfg.Semaphores,
+		SemaphoreOwner:        cfg.SemaphoreOwner,
 		BatchID:               cfg.BatchID,
 	}
 
@@ -683,6 +685,7 @@ func (v v2) LoadMetadata(ctx context.Context, id state.ID, _ ...state.LoadMetada
 			PriorityFactor:        md.Identifier.PriorityFactor,
 			CustomConcurrencyKeys: md.Identifier.CustomConcurrencyKeys,
 			Semaphores:            md.Identifier.Semaphores,
+			SemaphoreOwner:        md.Identifier.SemaphoreOwner,
 			Context:               md.Context,
 			ForceStepPlan:         md.DisableImmediateExecution,
 			HasAI:                 md.HasAI,

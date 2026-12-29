@@ -141,6 +141,8 @@ type Identifier struct {
 	// Semaphores stores the semaphore constraints acquired by the start job.
 	// Persisted so that Finalize() can release manual-release semaphores.
 	Semaphores []constraintapi.Semaphore `json:"sem,omitempty"`
+	// SemaphoreOwner identifies the durable owner of the run's manual slots.
+	SemaphoreOwner *constraintapi.SemaphoreOwner `json:"semOwner,omitempty"`
 }
 
 type CustomConcurrency struct {

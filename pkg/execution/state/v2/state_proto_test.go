@@ -126,6 +126,7 @@ func TestMetadataProtoRoundTrip(t *testing.T) {
 	envID := uuid.New()
 	appID := uuid.New()
 	runID := ulid.Make()
+	owner := constraintapi.RunSemaphoreOwner(runID)
 
 	original := Metadata{
 		ID: ID{
@@ -142,6 +143,7 @@ func TestMetadataProtoRoundTrip(t *testing.T) {
 			SpanID:          "test-span",
 			EventIDs:        []ulid.ULID{ulid.Make()},
 			RequestVersion:  2,
+			SemaphoreOwner:  &owner,
 			Semaphores: []constraintapi.Semaphore{
 				{ID: "fn:abc", Weight: 1, Release: constraintapi.SemaphoreReleaseManual},
 			},
@@ -172,6 +174,8 @@ func TestMetadataProtoRoundTrip(t *testing.T) {
 	assert.Equal(t, original.Config.SpanID, roundTripped.Config.SpanID)
 	require.Len(t, roundTripped.Config.Semaphores, 1)
 	assert.Equal(t, original.Config.Semaphores[0], roundTripped.Config.Semaphores[0])
+	require.Equal(t, &owner, roundTripped.Config.SemaphoreOwner)
+	require.Equal(t, &owner, V1FromMetadata(roundTripped).SemaphoreOwner)
 
 	// Metrics
 	assert.Equal(t, original.Metrics.StateSize, roundTripped.Metrics.StateSize)

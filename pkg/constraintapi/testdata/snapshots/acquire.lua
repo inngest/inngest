@@ -186,11 +186,46 @@ local function throttle(key, now_ms, period_ms, limit, burst, quantity)
 	end
 	return result
 end
+local function isOwnedSemaphore(owner, semaphore)
+	return owner ~= nil and semaphore.rel == 1
+end
+local function isSemaphoreOwnerClosed(owner, deadline)
+	if owner == nil then
+		return false
+	end
+	if redis.call("HEXISTS", owner, "closed") == 1 then
+		return true
+	end
+	if deadline and deadline > 0 and redis.call("EXISTS", owner) == 0 then
+		local now = redis.call("TIME")
+		return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) >= deadline
+	end
+	return false
+end
+local function ownedSemaphoreWeight(owner, semaphore)
+	if not isOwnedSemaphore(owner, semaphore) then
+		return nil
+	end
+	return tonumber(redis.call("HGET", owner, semaphore.k))
+end
+local function claimOwnedSemaphore(owner, semaphore, weight, identity, accountID, envID, functionID)
+	redis.call("HSET", owner, semaphore.k, weight)
+	redis.call("HSETNX", "{cs}:sem:owners", owner, cjson.encode({
+		owner = identity,
+		account = accountID,
+		env = envID,
+		fn = functionID,
+	}))
+end
 local requested = requestDetails.r
 local configVersion = requestDetails.cv
 local constraints = requestDetails.s
 if not constraints then
 	return redis.error_reply("ERR constraints array is nil")
+end
+local owner = requestDetails.ow
+if isSemaphoreOwnerClosed(owner, requestDetails.od) then
+	return { 0, cjson.encode({ s = 5 }) }
 end
 local results = call("MGET", keyOperationIdempotency, keyRequestState)
 local opIdempotency = results[1]
@@ -287,8 +322,14 @@ for index, value in ipairs(constraints) do
 		if not weight or weight <= 0 then
 			weight = 1
 		end
+		local ownedWeight = ownedSemaphoreWeight(owner, value.sem)
 		local remaining = capacity - usage
-		if remaining < weight then
+		if ownedWeight ~= nil then
+			if ownedWeight ~= weight then
+				return redis.error_reply("ERR owned semaphore weight changed")
+			end
+			constraintCapacity = requested
+		elseif remaining < weight then
 			constraintCapacity = 0
 		else
 			constraintCapacity = math.floor(remaining / weight)
@@ -373,7 +414,15 @@ for i, value in ipairs(constraints) do
 		if not weight or weight <= 0 then
 			weight = 1
 		end
-		local newUsage = call("INCRBY", value.sem.k, toInteger(weight * granted))
+		local newUsage
+		if ownedSemaphoreWeight(owner, value.sem) ~= nil then
+			newUsage = tonumber(call("GET", value.sem.k)) or 0
+		else
+			newUsage = call("INCRBY", value.sem.k, toInteger(weight * granted))
+			if isOwnedSemaphore(owner, value.sem) then
+				claimOwnedSemaphore(owner, value.sem, weight, requestDetails.oi, accountID, requestDetails.e, requestDetails.f)
+			end
+		end
 		local capacity = tonumber(call("GET", value.sem.ck)) or 0
 		local remaining = capacity - newUsage
 		if remaining < weight then
@@ -424,6 +473,18 @@ end
 call("SET", keyConstraintCheckIdempotency, tostring(nowMS), "EX", tostring(constraintCheckIdempotencyTTL))
 requestDetails.g = availableCapacity
 requestDetails.a = availableCapacity
+if owner ~= nil then
+	local leaseConstraints = {}
+	for _, value in ipairs(constraints) do
+		if value.k ~= 4 or not isOwnedSemaphore(owner, value.sem) then
+			table.insert(leaseConstraints, value)
+		end
+	end
+	requestDetails.s = leaseConstraints
+	requestDetails.ow = nil
+	requestDetails.oi = nil
+	requestDetails.od = nil
+end
 call("SET", keyRequestState, cjson.encode(requestDetails))
 local accountScore = call("ZSCORE", keyScavengerShard, accountID)
 if accountScore == nil or accountScore == false or tonumber(accountScore) > leaseExpiryMS then
