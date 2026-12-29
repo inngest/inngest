@@ -25,6 +25,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/realtime/streamingtypes"
 
 	"github.com/inngest/inngest/pkg/execution/state"
+	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/publicerr"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -423,7 +424,21 @@ func (a checkpointAPI) CheckpointAsyncSteps(w http.ResponseWriter, r *http.Reque
 			logger.StdlibLogger(ctx).Error("error checkpointing async steps", "error", err)
 			status = http.StatusConflict
 		default:
-			logger.StdlibLogger(ctx).Error("error checkpointing async steps", "error", err)
+			l := logger.StdlibLogger(ctx)
+			logError := l.Error
+			if errors.Is(err, state.ErrRunNotFound) || errors.Is(err, sv2.ErrMetadataNotFound) || errors.Is(err, state.ErrEventNotFound) {
+				checker, ok := a.Executor.(interface {
+					IsCancelledRunGone(context.Context, sv2.ID) bool
+				})
+				if ok && checker.IsCancelledRunGone(ctx, sv2.ID{
+					RunID:      input.RunID,
+					FunctionID: input.FnID,
+					Tenant:     sv2.Tenant{AccountID: auth.AccountID(), EnvID: auth.WorkspaceID()},
+				}) {
+					logError = l.Debug
+				}
+			}
+			logError("error checkpointing async steps", "error", err)
 		}
 		_ = publicerr.WriteHTTP(w, publicerr.Error{
 			Message: err.Error(),
