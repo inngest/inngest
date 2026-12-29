@@ -448,6 +448,28 @@ function OAuthAuthorizationForm({
     );
   }
 
+  if (details.permission_groups.length === 0) {
+    return (
+      <Page>
+        <h1 className="text-basis text-2xl">Connect {details.client_name}</h1>
+        <p className="text-subtle">
+          Your role in {details.account_name.trim() || 'this organization'}{' '}
+          doesn’t include any of the permissions this app requested.
+        </p>
+        {allowCodeEntry && initialUserCode && (
+          <SwitchOrganizationLink disabled={submitting} />
+        )}
+        {error && <Alert severity="error">{error}</Alert>}
+        <Button
+          kind="secondary"
+          label="Cancel"
+          onClick={deny}
+          disabled={submitting}
+        />
+      </Page>
+    );
+  }
+
   if (showComputeCard) {
     return (
       <Page>
