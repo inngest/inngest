@@ -26,6 +26,7 @@ import {
   billingDetails as getBillingDetails,
   currentPlan as getCurrentPlan,
   entitlementUsage as getEntitlementUsage,
+  platformAddons as getPlatformAddons,
   upcomingInvoice as getUpcomingInvoice,
 } from '@/queries/server/billing';
 import { pathCreator } from '@/utils/urls';
@@ -54,7 +55,7 @@ export const Route = createFileRoute('/_authed/billing/')({
     // Credit plans get their own overview, which doesn't use the
     // allowance-based entitlement usage below.
     if (currentPlan.billingModel === BillingModel.Credits) {
-      const [upcomingInvoice, billing] = await Promise.all([
+      const [upcomingInvoice, billing, platformAddons] = await Promise.all([
         // The invoice preview calls Stripe, so it's slower and less reliable
         // than the rest of the page. When it fails, only the Current bill
         // card says so.
@@ -63,6 +64,10 @@ export const Route = createFileRoute('/_authed/billing/')({
           return 'failed' as const;
         }),
         getBillingDetails(),
+        getPlatformAddons().catch((error: unknown) => {
+          console.error('Failed to fetch platform add-ons', error);
+          return 'failed' as const;
+        }),
       ]);
       return {
         billingModel: BillingModel.Credits as const,
@@ -70,6 +75,7 @@ export const Route = createFileRoute('/_authed/billing/')({
         currentSubscription,
         upcomingInvoice,
         paymentMethod: billing.paymentMethods?.[0] ?? null,
+        platformAddons,
       };
     }
 
@@ -186,6 +192,7 @@ function BillingComponent() {
         subscription={data.currentSubscription}
         invoice={data.upcomingInvoice}
         paymentMethod={data.paymentMethod}
+        platformAddons={data.platformAddons}
       />
     );
   }

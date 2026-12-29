@@ -9,6 +9,7 @@ import {
   type GetBillingDetailsQuery,
   type GetCurrentPlanQuery,
   type GetPlansQuery,
+  type GetPlatformAddonsQuery,
   type GetUpcomingInvoiceQuery,
 } from '@/gql/graphql';
 import graphqlAPI from '@/queries/graphqlAPI';
@@ -489,6 +490,36 @@ export const upcomingInvoice = createServerFn({
     upcomingInvoiceDocument,
   );
   return res.account.upcomingInvoice ?? null;
+});
+
+const platformAddonsDocument = graphql(`
+  query GetPlatformAddons {
+    account {
+      platformAddons {
+        kind
+        included
+        additional
+        limit
+        usage
+        purchase {
+          quantity
+          increment
+          maxQuantity
+          unitAmountCents
+          monthlyAmountCents
+        }
+      }
+    }
+  }
+`);
+
+export const platformAddons = createServerFn({
+  method: 'GET',
+}).handler(async () => {
+  const res = await graphqlAPI.request<GetPlatformAddonsQuery>(
+    platformAddonsDocument,
+  );
+  return res.account.platformAddons;
 });
 
 export const billingDetailsDocument = graphql(`
