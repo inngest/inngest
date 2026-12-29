@@ -36,6 +36,12 @@ func TestUpdateMetadataIsFieldEmpty(t *testing.T) {
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
 			},
 		},
+		{
+			Name: "Valkey 8",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV8Image),
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -145,152 +151,156 @@ func TestStateStoreLuaCompatibility(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Setup function that returns a state manager backed by Valkey.
-	setupManager := func(t *testing.T) state.Manager {
-		container, err := helper.StartValkey(t, helper.WithValkeyImage(testutil.ValkeyDefaultImage))
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_ = container.Terminate(ctx)
-		})
+	for _, image := range testutil.ValkeyImages {
+		t.Run(image, func(t *testing.T) {
+			// Setup function that returns a state manager backed by Valkey.
+			setupManager := func(t *testing.T) state.Manager {
+				container, err := helper.StartValkey(t, helper.WithValkeyImage(image))
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_ = container.Terminate(ctx)
+				})
 
-		client, err := helper.NewValkeyClient(container.Addr, container.Username, container.Password, false)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			client.Close()
-		})
+				client, err := helper.NewValkeyClient(container.Addr, container.Username, container.Password, false)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					client.Close()
+				})
 
-		// Create unsharded client for state management
-		unsharded := redis_state.NewUnshardedClient(client, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-		sharded := redis_state.NewShardedClient(redis_state.ShardedClientOpts{
-			UnshardedClient:        unsharded,
-			FunctionRunStateClient: client,
-			BatchClient:            client,
-			StateDefaultKey:        redis_state.StateDefaultKey,
-			QueueDefaultKey:        redis_state.QueueDefaultKey,
-			FnRunIsSharded:         redis_state.AlwaysShardOnRun,
-		})
-		pauseMgr := redis_state.NewPauseStore(unsharded.Pauses())
+				// Create unsharded client for state management
+				unsharded := redis_state.NewUnshardedClient(client, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
+				sharded := redis_state.NewShardedClient(redis_state.ShardedClientOpts{
+					UnshardedClient:        unsharded,
+					FunctionRunStateClient: client,
+					BatchClient:            client,
+					StateDefaultKey:        redis_state.StateDefaultKey,
+					QueueDefaultKey:        redis_state.QueueDefaultKey,
+					FnRunIsSharded:         redis_state.AlwaysShardOnRun,
+				})
+				pauseMgr := redis_state.NewPauseStore(unsharded.Pauses())
 
-		// Create state manager
-		mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
-		require.NoError(t, err)
-		return mgr
+				// Create state manager
+				mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
+				require.NoError(t, err)
+				return mgr
+			}
+
+			t.Run("metadata cjson compatibility verification", func(t *testing.T) {
+				accountID := uuid.New()
+				workflowID := uuid.New()
+				workspaceID := uuid.New()
+				appID := uuid.New()
+				runID := ulid.Make()
+
+				valkeyMgr := setupManager(t)
+
+				identifier := state.Identifier{
+					AccountID:       accountID,
+					WorkspaceID:     workspaceID,
+					AppID:           appID,
+					WorkflowID:      workflowID,
+					WorkflowVersion: 5, // Use 5 specifically since this was the problematic value in the original error
+					RunID:           runID,
+				}
+
+				batchData := []map[string]any{
+					{
+						"name": "test/valkey.metadata",
+						"data": map[string]any{
+							"testField":    "valkey_metadata_test",
+							"numericValue": 42,         // Additional numeric data
+							"floatValue":   3.14,       // Float that might affect cjson behavior
+							"largeNumber":  1234567890, // Large number to test parsing limits
+						},
+						"id": ulid.Make().String(),
+					},
+				}
+
+				input := state.Input{
+					Identifier:     identifier,
+					EventBatchData: batchData,
+				}
+
+				// Create state via Lua script (with cjson.decode)
+				_, err := valkeyMgr.New(ctx, input)
+				require.NoError(t, err, "Failed to create state on Valkey")
+
+				// Get metadata - this exercises newRunMetadata parsing
+				metadata, err := valkeyMgr.Metadata(ctx, accountID, runID)
+				require.NoError(t, err, "Failed to get metadata from Valkey")
+
+				// Comprehensive metadata validation
+				require.NotNil(t, metadata, "Valkey metadata should not be nil")
+				require.Equal(t, runID.String(), metadata.Identifier.RunID.String(), "Valkey RunID should match")
+				require.Equal(t, identifier.WorkflowVersion, metadata.Identifier.WorkflowVersion, "Valkey WorkflowVersion should be preserved")
+				require.Equal(t, accountID, metadata.Identifier.AccountID, "Valkey AccountID should match")
+				require.Equal(t, workflowID, metadata.Identifier.WorkflowID, "Valkey WorkflowID should match")
+
+				// Validate status is a valid enum (should be RunStatusScheduled = 5)
+				require.Greater(t, int(metadata.Status), 0, "Status should be a positive value")
+				require.LessOrEqual(t, int(metadata.Status), 10, "Status should be within reasonable enum range")
+				require.Equal(t, 5, int(metadata.Status), "Status should be 5 (RunStatusScheduled) - the original problematic value")
+
+				// Validate version
+				require.GreaterOrEqual(t, metadata.Version, 0, "Version should be non-negative")
+
+				// WorkflowVersion validation (this was set to 5 to test the original problematic value)
+				require.Equal(t, 5, metadata.Identifier.WorkflowVersion, "WorkflowVersion should be 5 as set in test")
+
+				// RunID / UUID format validation
+				require.Len(t, metadata.Identifier.RunID.String(), 26, "RunID should be 26 characters (ULID format)")
+				require.Len(t, metadata.Identifier.AccountID.String(), 36, "AccountID should be UUID format (36 chars with hyphens)")
+				require.Len(t, metadata.Identifier.WorkflowID.String(), 36, "WorkflowID should be UUID format (36 chars with hyphens)")
+			})
+
+			t.Run("update metadata StartedAt field", func(t *testing.T) {
+				accountID := uuid.New()
+				runID := ulid.Make()
+
+				container, err := helper.StartValkey(t, helper.WithValkeyImage(image))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+				client, err := helper.NewValkeyClient(container.Addr, container.Username, container.Password, false)
+				require.NoError(t, err)
+				t.Cleanup(func() { client.Close() })
+
+				unsharded := redis_state.NewUnshardedClient(client, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
+				sharded := redis_state.NewShardedClient(redis_state.ShardedClientOpts{
+					UnshardedClient:        unsharded,
+					FunctionRunStateClient: client,
+					BatchClient:            client,
+					StateDefaultKey:        redis_state.StateDefaultKey,
+					QueueDefaultKey:        redis_state.QueueDefaultKey,
+					FnRunIsSharded:         redis_state.AlwaysShardOnRun,
+				})
+				pauseMgr := redis_state.NewPauseStore(unsharded.Pauses())
+				mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
+				require.NoError(t, err)
+
+				kg := sharded.FunctionRunState().KeyGenerator()
+				key := kg.RunMetadata(ctx, true, runID)
+
+				client.Do(ctx, client.B().Hset().Key(key).FieldValue().
+					FieldValue("id", "{}").FieldValue("die", "0").FieldValue("rv", "1").FieldValue("sat", "0").Build())
+
+				newStartTime := time.Now()
+				err = mgr.UpdateMetadata(ctx, accountID, runID, state.MetadataUpdate{
+					StartedAt:      newStartTime,
+					RequestVersion: 2,
+				})
+				require.NoError(t, err)
+
+				satAfter, _ := client.Do(ctx, client.B().Hget().Key(key).Field("sat").Build()).ToString()
+				rvAfter, _ := client.Do(ctx, client.B().Hget().Key(key).Field("rv").Build()).ToString()
+
+				require.Equal(t, "2", rvAfter)
+				require.NotEmpty(t, satAfter)
+				require.NotEqual(t, "0", satAfter, "StartedAt is zero")
+				require.NotEqual(t, "0.0", satAfter, "StartedAt is zero float")
+			})
+		})
 	}
-
-	t.Run("metadata cjson compatibility verification", func(t *testing.T) {
-		accountID := uuid.New()
-		workflowID := uuid.New()
-		workspaceID := uuid.New()
-		appID := uuid.New()
-		runID := ulid.Make()
-
-		valkeyMgr := setupManager(t)
-
-		identifier := state.Identifier{
-			AccountID:       accountID,
-			WorkspaceID:     workspaceID,
-			AppID:           appID,
-			WorkflowID:      workflowID,
-			WorkflowVersion: 5, // Use 5 specifically since this was the problematic value in the original error
-			RunID:           runID,
-		}
-
-		batchData := []map[string]any{
-			{
-				"name": "test/valkey.metadata",
-				"data": map[string]any{
-					"testField":    "valkey_metadata_test",
-					"numericValue": 42,         // Additional numeric data
-					"floatValue":   3.14,       // Float that might affect cjson behavior
-					"largeNumber":  1234567890, // Large number to test parsing limits
-				},
-				"id": ulid.Make().String(),
-			},
-		}
-
-		input := state.Input{
-			Identifier:     identifier,
-			EventBatchData: batchData,
-		}
-
-		// Create state via Lua script (with cjson.decode)
-		_, err := valkeyMgr.New(ctx, input)
-		require.NoError(t, err, "Failed to create state on Valkey")
-
-		// Get metadata - this exercises newRunMetadata parsing
-		metadata, err := valkeyMgr.Metadata(ctx, accountID, runID)
-		require.NoError(t, err, "Failed to get metadata from Valkey")
-
-		// Comprehensive metadata validation
-		require.NotNil(t, metadata, "Valkey metadata should not be nil")
-		require.Equal(t, runID.String(), metadata.Identifier.RunID.String(), "Valkey RunID should match")
-		require.Equal(t, identifier.WorkflowVersion, metadata.Identifier.WorkflowVersion, "Valkey WorkflowVersion should be preserved")
-		require.Equal(t, accountID, metadata.Identifier.AccountID, "Valkey AccountID should match")
-		require.Equal(t, workflowID, metadata.Identifier.WorkflowID, "Valkey WorkflowID should match")
-
-		// Validate status is a valid enum (should be RunStatusScheduled = 5)
-		require.Greater(t, int(metadata.Status), 0, "Status should be a positive value")
-		require.LessOrEqual(t, int(metadata.Status), 10, "Status should be within reasonable enum range")
-		require.Equal(t, 5, int(metadata.Status), "Status should be 5 (RunStatusScheduled) - the original problematic value")
-
-		// Validate version
-		require.GreaterOrEqual(t, metadata.Version, 0, "Version should be non-negative")
-
-		// WorkflowVersion validation (this was set to 5 to test the original problematic value)
-		require.Equal(t, 5, metadata.Identifier.WorkflowVersion, "WorkflowVersion should be 5 as set in test")
-
-		// RunID / UUID format validation
-		require.Len(t, metadata.Identifier.RunID.String(), 26, "RunID should be 26 characters (ULID format)")
-		require.Len(t, metadata.Identifier.AccountID.String(), 36, "AccountID should be UUID format (36 chars with hyphens)")
-		require.Len(t, metadata.Identifier.WorkflowID.String(), 36, "WorkflowID should be UUID format (36 chars with hyphens)")
-	})
-
-	t.Run("update metadata StartedAt field", func(t *testing.T) {
-		accountID := uuid.New()
-		runID := ulid.Make()
-
-		container, err := helper.StartValkey(t, helper.WithValkeyImage(testutil.ValkeyDefaultImage))
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = container.Terminate(ctx) })
-
-		client, err := helper.NewValkeyClient(container.Addr, container.Username, container.Password, false)
-		require.NoError(t, err)
-		t.Cleanup(func() { client.Close() })
-
-		unsharded := redis_state.NewUnshardedClient(client, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
-		sharded := redis_state.NewShardedClient(redis_state.ShardedClientOpts{
-			UnshardedClient:        unsharded,
-			FunctionRunStateClient: client,
-			BatchClient:            client,
-			StateDefaultKey:        redis_state.StateDefaultKey,
-			QueueDefaultKey:        redis_state.QueueDefaultKey,
-			FnRunIsSharded:         redis_state.AlwaysShardOnRun,
-		})
-		pauseMgr := redis_state.NewPauseStore(unsharded.Pauses())
-		mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(sharded), redis_state.WithPauseDeleter(pauseMgr))
-		require.NoError(t, err)
-
-		kg := sharded.FunctionRunState().KeyGenerator()
-		key := kg.RunMetadata(ctx, true, runID)
-
-		client.Do(ctx, client.B().Hset().Key(key).FieldValue().
-			FieldValue("id", "{}").FieldValue("die", "0").FieldValue("rv", "1").FieldValue("sat", "0").Build())
-
-		newStartTime := time.Now()
-		err = mgr.UpdateMetadata(ctx, accountID, runID, state.MetadataUpdate{
-			StartedAt:      newStartTime,
-			RequestVersion: 2,
-		})
-		require.NoError(t, err)
-
-		satAfter, _ := client.Do(ctx, client.B().Hget().Key(key).Field("sat").Build()).ToString()
-		rvAfter, _ := client.Do(ctx, client.B().Hget().Key(key).Field("rv").Build()).ToString()
-
-		require.Equal(t, "2", rvAfter)
-		require.NotEmpty(t, satAfter)
-		require.NotEqual(t, "0", satAfter, "StartedAt is zero")
-		require.NotEqual(t, "0.0", satAfter, "StartedAt is zero float")
-	})
 }
 
 // TestSavePauseLuaCompatibility tests that the savePause Lua script works correctly
@@ -320,6 +330,12 @@ func TestSavePauseLuaCompatibility(t *testing.T) {
 			Name: "Valkey",
 			ValkeyOpts: []helper.ValkeyOption{
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
+			},
+		},
+		{
+			Name: "Valkey 8",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV8Image),
 			},
 		},
 	}
@@ -515,6 +531,12 @@ func TestDeletePauseLuaCompatibility(t *testing.T) {
 			Name: "Valkey",
 			ValkeyOpts: []helper.ValkeyOption{
 				helper.WithValkeyImage(testutil.ValkeyDefaultImage),
+			},
+		},
+		{
+			Name: "Valkey 8",
+			ValkeyOpts: []helper.ValkeyOption{
+				helper.WithValkeyImage(testutil.ValkeyV8Image),
 			},
 		},
 	}
