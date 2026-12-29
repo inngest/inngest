@@ -579,7 +579,16 @@ func (c checkpointer) checkpointAsyncSteps(ctx context.Context, input AsyncCheck
 				continue
 			}
 			if err != nil {
-				l.Error("error saving checkpointed step state", "error", err)
+				logError := l.Error
+				if errors.Is(err, sv1.ErrRunNotFound) || errors.Is(err, state.ErrMetadataNotFound) || errors.Is(err, sv1.ErrEventNotFound) {
+					checker, ok := c.Executor.(interface {
+						IsCancelledRunGone(context.Context, state.ID) bool
+					})
+					if ok && checker.IsCancelledRunGone(ctx, md.ID) {
+						logError = l.Debug
+					}
+				}
+				logError("error saving checkpointed step state", "error", err)
 				return fmt.Errorf("failed to save step %s: %w", op.ID, err)
 			}
 

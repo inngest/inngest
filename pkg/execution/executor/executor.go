@@ -241,6 +241,7 @@ type executor struct {
 	shards queue.ShardRegistry
 
 	traceReader    cqrs.TraceReader
+	cancelledRuns  *cancelledRunCache
 	tracerProvider tracing.TracerProvider
 
 	clock clockwork.Clock

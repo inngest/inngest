@@ -315,6 +315,9 @@ func (s *Service) handleQueueItem(ctx context.Context, item queue.Item) (bool, e
 	if errors.Is(err, state.ErrFunctionCancelled) {
 		return false, nil
 	}
+	if s.isCancelledRunItem(ctx, item, err) {
+		return false, nil
+	}
 
 	if errors.Is(err, state.ErrFunctionPaused) {
 		return false, queue.AlwaysRetryError(err)
@@ -382,7 +385,27 @@ func (s *Service) handlePauseTimeout(ctx context.Context, item queue.Item) error
 
 	l.Debug("resuming timed out step")
 
-	return s.exec.ResumePauseTimeout(ctx, pauseTimeout.Pause, r)
+	err := s.exec.ResumePauseTimeout(ctx, pauseTimeout.Pause, r)
+	if s.isCancelledRunItem(ctx, item, err) {
+		return nil
+	}
+	return err
+}
+
+func (s *Service) isCancelledRunItem(ctx context.Context, item queue.Item, err error) bool {
+	if !isRunStateGone(err) {
+		return false
+	}
+	checker, ok := s.exec.(interface {
+		IsCancelledRunGone(context.Context, sv2.ID) bool
+	})
+	if !ok || !checker.IsCancelledRunGone(ctx, sv2.IDFromV1(item.Identifier)) {
+		return false
+	}
+	if s.log != nil {
+		s.log.Debug("dropping queue item for cancelled run", "run_id", item.Identifier.RunID.String(), "kind", item.Kind)
+	}
+	return true
 }
 
 // handleScheduledBatch checks for

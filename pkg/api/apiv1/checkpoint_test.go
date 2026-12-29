@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -22,7 +24,9 @@ import (
 	"github.com/inngest/inngest/pkg/execution/apiresult"
 	"github.com/inngest/inngest/pkg/execution/checkpoint"
 	"github.com/inngest/inngest/pkg/execution/executor"
+	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngestgo"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
@@ -72,6 +76,143 @@ func TestCheckpointAsyncStepsRouteAfterDecode(t *testing.T) {
 			require.Equal(t, !tc.handled && tc.status == http.StatusOK, checkpointer.called)
 		})
 	}
+}
+
+type failingAsyncCheckpointer struct {
+	asyncCheckpointRecorder
+	err error
+}
+
+func (m *failingAsyncCheckpointer) CheckpointAsyncSteps(ctx context.Context, input checkpoint.AsyncCheckpoint) error {
+	_ = m.asyncCheckpointRecorder.CheckpointAsyncSteps(ctx, input)
+	return m.err
+}
+
+type checkpointCancelledRunExecutor struct {
+	execution.Executor
+	cancelled bool
+	checked   []sv2.ID
+}
+
+func (e *checkpointCancelledRunExecutor) IsCancelledRunGone(_ context.Context, id sv2.ID) bool {
+	e.checked = append(e.checked, id)
+	return e.cancelled
+}
+
+func TestCheckpointAsyncStepsCancelledRunLogsDebug(t *testing.T) {
+	for _, err := range []error{state.ErrRunNotFound, state.ErrEventNotFound, sv2.ErrMetadataNotFound} {
+		t.Run(err.Error(), func(t *testing.T) {
+			checkpointer := &failingAsyncCheckpointer{err: err}
+			exec := &checkpointCancelledRunExecutor{cancelled: true}
+			id, logs := checkpointAsyncStepsError(t, exec, checkpointer, err)
+			require.Contains(t, logs, `"level":"DEBUG","msg":"error checkpointing async steps"`)
+			require.NotContains(t, logs, `"level":"ERROR"`)
+			require.Equal(t, []sv2.ID{id}, exec.checked)
+		})
+	}
+}
+
+func TestCheckpointAsyncStepsUnknownRunLogsError(t *testing.T) {
+	checkpointer := &failingAsyncCheckpointer{err: state.ErrRunNotFound}
+	exec := &checkpointCancelledRunExecutor{}
+	id, logs := checkpointAsyncStepsError(t, exec, checkpointer, checkpointer.err)
+	require.Contains(t, logs, `"level":"ERROR","msg":"error checkpointing async steps"`)
+	require.Equal(t, []sv2.ID{id}, exec.checked)
+}
+
+func TestCheckpointAsyncStepsTransientErrorLogsError(t *testing.T) {
+	checkpointer := &failingAsyncCheckpointer{err: errors.New("redis unavailable")}
+	exec := &checkpointCancelledRunExecutor{cancelled: true}
+	_, logs := checkpointAsyncStepsError(t, exec, checkpointer, checkpointer.err)
+	require.Contains(t, logs, `"level":"ERROR","msg":"error checkpointing async steps"`)
+	require.Empty(t, exec.checked)
+}
+
+func TestCheckpointAsyncStepsWithoutCancellationCheckerLogsError(t *testing.T) {
+	checkpointer := &failingAsyncCheckpointer{err: state.ErrRunNotFound}
+	_, logs := checkpointAsyncStepsError(t, scheduleErrExecutor{}, checkpointer, checkpointer.err)
+	require.Contains(t, logs, `"level":"ERROR","msg":"error checkpointing async steps"`)
+}
+
+type checkpointSaveStepError struct {
+	sv2.RunService
+	err error
+}
+
+func (s checkpointSaveStepError) LoadMetadata(_ context.Context, id sv2.ID, _ ...sv2.LoadMetadataOption) (sv2.Metadata, error) {
+	return sv2.Metadata{ID: id}, nil
+}
+
+func (s checkpointSaveStepError) SaveStep(context.Context, sv2.ID, string, []byte) (bool, error) {
+	return false, s.err
+}
+
+func TestCheckpointAsyncStepsSaveStepAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		cancelled bool
+		level     string
+		checks    int
+	}{
+		{name: "cancelled run", err: state.ErrRunNotFound, cancelled: true, level: "DEBUG", checks: 2},
+		{name: "unknown run", err: state.ErrRunNotFound, level: "ERROR", checks: 2},
+		{name: "storage error", err: errors.New("redis unavailable"), cancelled: true, level: "ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &checkpointCancelledRunExecutor{cancelled: tc.cancelled}
+			checkpointer := checkpoint.New(checkpoint.Opts{Executor: exec, State: checkpointSaveStepError{err: tc.err}})
+			wantErr := fmt.Errorf("failed to save step step: %w", tc.err)
+			id, logs := checkpointAsyncStepsError(t, exec, checkpointer, wantErr)
+			require.Contains(t, logs, fmt.Sprintf(`"level":"%s","msg":"error saving checkpointed step state"`, tc.level))
+			require.Contains(t, logs, fmt.Sprintf(`"level":"%s","msg":"error checkpointing async steps"`, tc.level))
+			if tc.level == "DEBUG" {
+				require.NotContains(t, logs, `"level":"ERROR"`)
+			}
+			require.Len(t, exec.checked, tc.checks)
+			for _, checked := range exec.checked {
+				require.Equal(t, id, checked)
+			}
+		})
+	}
+}
+
+func checkpointAsyncStepsError(t *testing.T, exec execution.Executor, checkpointer checkpoint.Checkpointer, wantErr error) (sv2.ID, string) {
+	t.Helper()
+	api := &checkpointAPI{
+		Opts:         Opts{AuthFinder: apiv1auth.NilAuthFinder, Executor: exec},
+		checkpointer: checkpointer,
+	}
+	input := CheckpointAsyncStepsRequest{
+		RunID: ulid.Make(),
+		FnID:  uuid.New(),
+		Steps: []sv2.GeneratorOpcode{{ID: "step", Op: enums.OpcodeStepRun, Data: json.RawMessage(`"output"`)}},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/v1/checkpoint/run/async", bytes.NewReader(body))
+	var buf bytes.Buffer
+	l := logger.FromSlog(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), slog.LevelDebug)
+	rec := httptest.NewRecorder()
+	api.CheckpointAsyncSteps(rec, req.WithContext(logger.WithStdlib(req.Context(), l)))
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var response struct {
+		Message string `json:"error"`
+		Status  int    `json:"status"`
+		Data    struct {
+			RunID ulid.ULID `json:"run_id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	require.Equal(t, wantErr.Error(), response.Message)
+	require.Equal(t, http.StatusBadRequest, response.Status)
+	require.Equal(t, input.RunID, response.Data.RunID)
+	return sv2.ID{
+		RunID:      input.RunID,
+		FunctionID: input.FnID,
+		Tenant:     sv2.Tenant{AccountID: consts.DevServerAccountID, EnvID: consts.DevServerEnvID},
+	}, buf.String()
 }
 
 // mockOutputReader implements RunOutputReader for testing
