@@ -66,6 +66,23 @@ func newCQRS(db database) cqrsResult {
 	}
 }
 
-func newTracerProvider(db database) tracing.TracerProvider {
-	return tracing.NewSqlcTracerProvider(db.Q())
+func newTracerProvider(db database, lifecycle fx.Lifecycle) tracing.TracerProvider {
+	tp := tracing.NewSqlcTracerProvider(db.Q())
+	// Flush pending spans and release the shared OTel SpanProcessor goroutines
+	// on shutdown. Part of the #3892 fix: without the shared TracerProvider the
+	// SpanProcessor goroutines accumulated unboundedly; with the shared provider
+	// they exit here. The 5-second detached timeout matches the one the parent
+	// servicefx.Runner enforces on worker stop.
+	lifecycle.Append(fx.Hook{
+		OnStop: func(ctx context.Context) error {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := tp.Shutdown(stopCtx); err != nil {
+				// Best-effort; shutdown is idempotent and safe to ignore.
+				_ = err
+			}
+			return nil
+		},
+	})
+	return tp
 }

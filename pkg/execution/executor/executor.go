@@ -1167,6 +1167,18 @@ func (e *executor) schedule(
 				)
 			}
 		}
+
+		// Drain the shared BatchSpanProcessor so the just-sent root span is
+		// durable before this function returns. `runProvider.GetRun` reads the
+		// root span from SQL on a follow-up GET; without the flush, the span
+		// can still be queued in the batch and the GET sees "run not found".
+		if err := e.tracerProvider.ForceFlush(ctx); err != nil {
+			l.Warn(
+				"error flushing tracer provider after schedule",
+				"error", err,
+				"run_id", runID,
+			)
+		}
 	}
 
 	// Handle span dropping. The drops will be noops if the spans were sent

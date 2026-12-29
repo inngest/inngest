@@ -97,6 +97,18 @@ func (p *metadataTracerProvider) UpdateSpan(_ context.Context, opts *tracing.Upd
 	return nil
 }
 
+// ForceFlush satisfies the TracerProvider interface. No batched spans in
+// this in-memory test fixture.
+func (p *metadataTracerProvider) ForceFlush(_ context.Context) error {
+	return nil
+}
+
+// Shutdown satisfies the TracerProvider interface. No underlying resources
+// to release for this in-memory test fixture.
+func (p *metadataTracerProvider) Shutdown(_ context.Context) error {
+	return nil
+}
+
 // newRunID returns a ULID with the current time (new path).
 func newRunID() ulid.ULID {
 	return ulid.Make()
