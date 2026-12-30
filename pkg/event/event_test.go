@@ -2,6 +2,7 @@ package event
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -180,4 +181,85 @@ func TestEventValidateSessions(t *testing.T) {
 
 		require.EqualError(t, evt.Validate(t.Context()), "event session keys cannot be empty")
 	})
+}
+
+func TestEventValidateTimestamp(t *testing.T) {
+	tests := []struct {
+		name    string
+		ts      int64
+		wantErr string
+	}{
+		{
+			name: "zero timestamp is allowed",
+			ts:   0,
+		},
+		{
+			name: "valid timestamp",
+			ts:   1700000000000,
+		},
+		{
+			name: "exact start boundary",
+			ts:   startTimestamp.UnixMilli(),
+		},
+		{
+			name: "exact end boundary",
+			ts:   endTimestamp.UnixMilli(),
+		},
+		{
+			name:    "just before start boundary",
+			ts:      startTimestamp.UnixMilli() - 1,
+			wantErr: "timestamp is before Jan 1, 1980",
+		},
+		{
+			name:    "just after end boundary",
+			ts:      endTimestamp.UnixMilli() + 1,
+			wantErr: "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:    "small positive timestamp before 1980",
+			ts:      1,
+			wantErr: "timestamp is before Jan 1, 1980",
+		},
+		{
+			name:    "negative timestamp",
+			ts:      -1,
+			wantErr: "timestamp is before Jan 1, 1980",
+		},
+		{
+			name:    "large positive timestamp that overflows nanosecond multiplication into valid range",
+			ts:      3616724959280246832,
+			wantErr: "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:    "first positive timestamp that overflows int64 nanosecond multiplication",
+			ts:      math.MaxInt64/1_000_000 + 1,
+			wantErr: "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:    "max int64 timestamp",
+			ts:      math.MaxInt64,
+			wantErr: "timestamp is after Jan 1, 2100",
+		},
+		{
+			name:    "large negative timestamp that overflows nanosecond multiplication into valid range",
+			ts:      -16746744073709,
+			wantErr: "timestamp is before Jan 1, 1980",
+		},
+		{
+			name:    "min int64 timestamp",
+			ts:      math.MinInt64,
+			wantErr: "timestamp is before Jan 1, 1980",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (Event{Name: "app/user.created", Timestamp: tt.ts}).Validate(t.Context())
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
 }
