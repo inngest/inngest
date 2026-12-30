@@ -56,6 +56,7 @@ describe('summarizeBill', () => {
         taxCents: 0,
         balanceAppliedCents: 0,
         amountDueCents: 9900 + 6230 + 7500 + 900 - Math.min(9930, 6230) - 500,
+        grantedUsageCents: null,
         credits: [grant(9930), discount(500)],
         lines: [
           line(InvoiceLineKind.Plan, 9900),
@@ -76,6 +77,7 @@ describe('summarizeBill', () => {
         taxCents: 825,
         balanceAppliedCents: -2000,
         amountDueCents: 9900 + 6230 + 7500 - 5000 - 500 + 825 - 2000,
+        grantedUsageCents: null,
         credits: [grant(5000), discount(500)],
         lines: [
           line(InvoiceLineKind.Plan, 9900),
@@ -93,6 +95,7 @@ describe('summarizeBill', () => {
         taxCents: 0,
         balanceAppliedCents: 1500,
         amountDueCents: 2900 + 1500,
+        grantedUsageCents: null,
         credits: [],
         lines: [line(InvoiceLineKind.Other, 2900)],
       },
