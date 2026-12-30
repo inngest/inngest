@@ -33,6 +33,15 @@ func TestResponseEnumMarshalerShortensAPIEnumPrefixes(t *testing.T) {
 	run := body["data"].(map[string]any)
 	require.Equal(t, "COMPLETED", run["status"])
 	require.Equal(t, "FUNCTION_RUN_STATUS_FAILED", run["output"].(map[string]any)["literal"])
+
+	data, err = marshaler.Marshal(&apiv2.GetFunctionRunResponse{
+		Data: &apiv2.FunctionRun{
+			Id:     "run-id",
+			Status: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_UNKNOWN,
+		},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":{"id":"run-id","status":"UNKNOWN"}}`, string(data))
 }
 
 func TestResponseEnumMarshalerShortensTraceEnumPrefixes(t *testing.T) {
@@ -67,6 +76,27 @@ func TestResponseEnumMarshalerShortensTraceEnumPrefixes(t *testing.T) {
 	require.Equal(t, "WAITING", root["children"].([]any)[0].(map[string]any)["status"])
 }
 
+func TestResponseEnumMarshalerShortensComputeLogLines(t *testing.T) {
+	marshaler := newResponseEnumMarshaler()
+	data, err := marshaler.Marshal(&apiv2.ListComputeLogsResponse{Data: []*apiv2.ComputeLogLine{{
+		Kind:   apiv2.ComputeLogKind_COMPUTE_LOG_KIND_APP,
+		Stream: apiv2.ComputeLogStream_COMPUTE_LOG_STREAM_STDOUT,
+		Body:   "SANDBOX_STATUS_RUNNING <b>",
+	}}})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":[{"kind":"APP","stream":"STDOUT","body":"SANDBOX_STATUS_RUNNING <b>","instanceId":"","partial":false}]}`, string(data))
+	require.Contains(t, string(data), "<b>")
+
+	data, err = marshaler.Marshal(&apiv2.ListComputeLogsResponse{})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":[]}`, string(data))
+
+	// other responses keep user strings that look like compute log enums.
+	data, err = marshaler.Marshal(&apiv2.GetFunctionResponse{Data: &apiv2.Function{Name: "COMPUTE_LOG_KIND_APP"}})
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"name":"COMPUTE_LOG_KIND_APP"`)
+}
+
 func TestResponseEnumMarshalerLeavesNonProtoValuesUnchanged(t *testing.T) {
 	marshaler := newResponseEnumMarshaler()
 
@@ -78,6 +108,26 @@ func TestResponseEnumMarshalerLeavesNonProtoValuesUnchanged(t *testing.T) {
 	var body map[string]string
 	require.NoError(t, json.Unmarshal(data, &body))
 	require.Equal(t, "FUNCTION_RUN_STATUS_COMPLETED", body["status"])
+}
+
+func TestResponseEnumMarshalerShortensStreamResults(t *testing.T) {
+	marshaler := newResponseEnumMarshaler()
+	response := &apiv2.StreamSandboxLogsResponse{
+		Data: &apiv2.SandboxLogChunk{Stream: apiv2.SandboxLogStream_SANDBOX_LOG_STREAM_STDOUT},
+	}
+	data, err := marshaler.Marshal(map[string]any{"result": response})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"result":{"data":{"stream":"STDOUT"}}}`, string(data))
+	require.Equal(t, "application/x-ndjson", marshaler.(interface{ StreamContentType(any) string }).StreamContentType(response))
+}
+
+func TestResponseEnumMarshalerShortensSandboxSnapshotStatus(t *testing.T) {
+	marshaler := newResponseEnumMarshaler()
+	data, err := marshaler.Marshal(&apiv2.GetSandboxSnapshotResponse{
+		Data: &apiv2.SandboxSnapshot{Status: apiv2.SandboxSnapshotStatus_SANDBOX_SNAPSHOT_STATUS_READY},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":{"status":"READY"}}`, string(data))
 }
 
 func TestResponseEnumMarshalerReturnsMarshalErrors(t *testing.T) {
@@ -159,6 +209,22 @@ func TestShortenResponseEnumNamesHandlesNestedArraysAndSkipsPayloads(t *testing.
 	require.Equal(t, "TRACE_SPAN_STATUS_COMPLETED", body["input"])
 	require.Equal(t, "FUNCTION_RUN_STATUS_FAILED", body["output"])
 	require.Equal(t, "WAITING", body["metadata"].([]any)[0].(map[string]any)["status"])
+}
+
+func TestShortenResponseEnumNamesLeavesFunctionMetadataUntouched(t *testing.T) {
+	data, err := shortenResponseEnumNames([]byte(`{
+		"triggers": [{"type": "FUNCTION_TRIGGER_TYPE_EVENT"}],
+		"metadata": {"type": "agent", "card": {"status": "FUNCTION_RUN_STATUS_FAILED", "tags": ["TRACE_SPAN_STATUS_WAITING"]}}
+	}`))
+	require.NoError(t, err)
+
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(data, &body))
+
+	require.Equal(t, "EVENT", body["triggers"].([]any)[0].(map[string]any)["type"])
+	card := body["metadata"].(map[string]any)["card"].(map[string]any)
+	require.Equal(t, "FUNCTION_RUN_STATUS_FAILED", card["status"])
+	require.Equal(t, "TRACE_SPAN_STATUS_WAITING", card["tags"].([]any)[0])
 }
 
 func TestShortenResponseEnumNamesReturnsDecodeErrors(t *testing.T) {

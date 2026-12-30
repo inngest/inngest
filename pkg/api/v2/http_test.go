@@ -1,11 +1,13 @@
 package apiv2
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/inngest"
+	v2pb "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -97,6 +100,167 @@ func TestHTTPGateway_Health(t *testing.T) {
 	})
 }
 
+func TestHTTPGateway_RejectsUnexpectedRequestBodyFields(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "top-level field",
+			path: "/api/v2/envs",
+			body: `{"name":"test","unexpected":"secret-value"}`,
+		},
+		{
+			name: "nested field",
+			path: "/api/v2/runs/01hp1zx8m3ng9vp6qn0xk7j4cy/rerun",
+			body: `{"fromStep":{"stepId":"step-1","unexpected":"secret-value"}}`,
+		},
+		{
+			name: "field-specific body binding",
+			path: "/api/v2/runs/01hp1zx8m3ng9vp6qn0xk7j4cy/scores",
+			body: `[{"name":"accuracy","value":0.5,"unexpected":"secret-value"}]`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{}, HTTPHandlerOptions{})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(test.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var body errorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			require.Equal(t, []errorItem{{
+				Code:    apiv2base.ErrorInvalidRequest,
+				Message: `Unexpected request body field "unexpected"`,
+			}}, body.Errors)
+			require.NotContains(t, rec.Body.String(), "secret-value")
+		})
+	}
+}
+
+func TestHTTPGateway_RejectsUnknownRequestFields(t *testing.T) {
+	handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		body        string
+		wantMessage string
+	}{
+		{
+			name:        "unknown query parameter alongside a mapped parameter",
+			method:      http.MethodGet,
+			path:        "/api/v2/apps?limit=10&unsupportedQueryParam=value",
+			wantMessage: `unknown query parameter \"unsupportedQueryParam\"`,
+		},
+		{
+			name:        "one query parameter on a queryless endpoint",
+			method:      http.MethodGet,
+			path:        "/api/v2/health?unsupportedQueryParam=value",
+			wantMessage: `unknown query parameter \"unsupportedQueryParam\"`,
+		},
+		{
+			name:        "one body field on a bodyless endpoint",
+			method:      http.MethodPost,
+			path:        "/api/v2/sandboxes/sandbox-id/processes/process-id/wait",
+			body:        `{"unsupportedField":"value"}`,
+			wantMessage: "request body is not allowed for this HTTP binding",
+		},
+		{
+			name:        "unknown body field on an endpoint with a body mapping",
+			method:      http.MethodPost,
+			path:        "/api/v2/events",
+			body:        `{"name":"test/event","unsupportedField":"value"}`,
+			wantMessage: `Unexpected request body field \"unsupportedField\"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			if tt.body != "" {
+				request.Header.Set("Content-Type", "application/json")
+			}
+			response := httptest.NewRecorder()
+
+			handler.ServeHTTP(response, request)
+
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), tt.wantMessage)
+		})
+	}
+}
+
+func TestHTTPGateway_SandboxesNotImplementedInDevServer(t *testing.T) {
+	handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name string
+		path string
+	}{
+		{name: "unary", path: "/api/v2/sandboxes"},
+		{name: "streaming", path: "/api/v2/sandboxes/sandbox-id/logs"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path, nil))
+
+			require.Equal(t, http.StatusNotImplemented, response.Code)
+			var body errorResponse
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			require.Len(t, body.Errors, 1)
+			require.Equal(t, "api_error", body.Errors[0].Code)
+		})
+	}
+}
+
+func TestHTTPGateway_CreateScoreAcceptsArrayBody(t *testing.T) {
+	ctx := context.Background()
+	runID := ulid.MustParse("01KVDHCS8VTWZHBAHTMYJHBPKJ")
+	stepID := "b436f063682815df5b5fd9780200a9e4e8d4f0b3"
+	provider := &fakeScoreProvider{}
+	handler, err := newTestHTTPHandler(ctx, ServiceOptions{Scores: provider}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+
+	body := `[{"name":"accuracy","value":0.95,"step_id":"` + stepID + `"}]`
+	req := httptest.NewRequest(http.MethodPost, "/v2/runs/"+runID.String()+"/scores", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotNil(t, provider.params)
+	require.Equal(t, runID, provider.params.RunID)
+	require.Len(t, provider.params.Scores, 1)
+	require.Equal(t, &stepID, provider.params.Scores[0].StepID)
+	require.Equal(t, "accuracy", provider.params.Scores[0].Name)
+	require.Equal(t, 0.95, provider.params.Scores[0].Value)
+
+	var response struct {
+		Data []struct {
+			RunID  string  `json:"runId"`
+			Name   string  `json:"name"`
+			Value  float64 `json:"value"`
+			StepID string  `json:"stepId"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	require.Len(t, response.Data, 1)
+	require.Equal(t, runID.String(), response.Data[0].RunID)
+	require.Equal(t, "accuracy", response.Data[0].Name)
+	require.Equal(t, 0.95, response.Data[0].Value)
+	require.Equal(t, stepID, response.Data[0].StepID)
+}
+
 func TestHTTPGateway_RunEnumsUseShortJSONNames(t *testing.T) {
 	ctx := context.Background()
 	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
@@ -150,6 +314,123 @@ func TestHTTPGateway_RunEnumsUseShortJSONNames(t *testing.T) {
 	require.Equal(t, "COMPLETED", run["status"])
 }
 
+func TestHTTPGateway_RunListRoutes(t *testing.T) {
+	t.Run("binds list filters with canonical include", func(t *testing.T) {
+		isDeferred := true
+		runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+		runs := &mockRunProvider{}
+		runs.On("GetRuns", mock.Anything, GetRunsOpts{
+			Limit:         3,
+			IncludeOutput: true,
+			TimeField:     RunTimeFieldStartedAt,
+			Status:        []v2pb.FunctionRunStatus{v2pb.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED, v2pb.FunctionRunStatus_FUNCTION_RUN_STATUS_FAILED},
+			AppIDs:        []string{"my-app"},
+			FunctionIDs:   []string{"teams/member.created"},
+			IsDeferred:    &isDeferred,
+			Order:         OrderDirectionAsc,
+			CEL:           `event.data.userId == "123"`,
+			Include:       []RunListInclude{RunListIncludeDeferredFrom},
+		}).Return(&GetRunsResult{Runs: []*RunListItem{{
+			RunID:  runID,
+			Output: json.RawMessage(`{"ok":true}`),
+			DeferredFrom: &RunDeferredFrom{
+				FunctionSlug: "parent-function",
+			},
+		}}}, nil).Once()
+
+		handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{Runs: runs}, HTTPHandlerOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() { runs.AssertExpectations(t) })
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/runs?limit=3&timeField=STARTED_AT&status=COMPLETED&status=FAILED&appId=my-app&functionId=teams%2Fmember.created&isDeferred=true&order=ASC&query=event.data.userId%20%3D%3D%20%22123%22&include=deferredFrom&include=output", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		data := body["data"].([]any)
+		run := data[0].(map[string]any)
+		deferredFrom := run["deferredFrom"].(map[string]any)
+		require.Equal(t, "parent-function", deferredFrom["functionSlug"])
+		require.Equal(t, true, run["output"].(map[string]any)["ok"])
+		require.NotContains(t, run, "deferred_from")
+	})
+
+	t.Run("accepts legacy snake case include", func(t *testing.T) {
+		runs := &mockRunProvider{}
+		runs.On("GetRuns", mock.Anything, GetRunsOpts{
+			Limit:         defaultRunsLimit,
+			IncludeOutput: true,
+			TimeField:     RunTimeFieldQueuedAt,
+			Status:        []v2pb.FunctionRunStatus{},
+			AppIDs:        []string{"my-app"},
+			FunctionIDs:   []string{"test-fn"},
+			Order:         OrderDirectionDesc,
+			CEL:           `output.status == "sent"`,
+			Include:       []RunListInclude{RunListIncludeDeferredFrom},
+		}).Return(&GetRunsResult{}, nil).Once()
+
+		handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{Runs: runs}, HTTPHandlerOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() { runs.AssertExpectations(t) })
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/apps/my-app/functions/test-fn/runs?query=output.status%20%3D%3D%20%22sent%22&include=deferred_from&includeOutput=true", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	t.Run("rejects unsupported include", func(t *testing.T) {
+		runs := &mockRunProvider{}
+		handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{Runs: runs}, HTTPHandlerOptions{})
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/runs?include=unknown", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), `unsupported include value \"unknown\"`)
+		runs.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+	})
+
+	t.Run("rejects non-ULID cursor ID with 400", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: int64(1700000000000000)},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		eventID := ulid.MustParse("01hp1zyb8p2nb5kvm2a6x1h9ae")
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "ListRuns", path: "/api/v2/runs"},
+			{name: "ListFunctionRuns", path: "/api/v2/apps/my-app/functions/test-fn/runs"},
+			{name: "GetEventRuns", path: "/api/v2/events/" + eventID.String() + "/runs"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runs := &mockRunProvider{}
+				handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{Runs: runs}, HTTPHandlerOptions{})
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodGet, tc.path+"?cursor="+url.QueryEscape(sqliCursor), nil)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "Cursor is invalid")
+				runs.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+			})
+		}
+	})
+}
+
 func TestHTTPGateway_Rerun(t *testing.T) {
 	ctx := context.Background()
 	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
@@ -179,9 +460,10 @@ func TestHTTPGateway_Rerun(t *testing.T) {
 	require.Equal(t, newRunID.String(), data["runId"])
 }
 
-func TestHTTPGateway_RerunFromStepNotImplemented(t *testing.T) {
+func TestHTTPGateway_RerunFromStep(t *testing.T) {
 	ctx := context.Background()
 	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+	newRunID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4d0")
 	body, err := json.Marshal(map[string]any{
 		"fromStep": map[string]any{
 			"stepId": "step-1",
@@ -193,6 +475,12 @@ func TestHTTPGateway_RerunFromStepNotImplemented(t *testing.T) {
 	require.NoError(t, err)
 
 	rerun := &mockRunProvider{}
+	rerun.On("Rerun", mock.Anything, runID, RerunOpts{
+		FromStep: &RerunFromStep{
+			StepID: "step-1",
+			Input:  json.RawMessage(`[{"foo":"bar"}]`),
+		},
+	}).Return(newRunID, nil).Once()
 	handler, err := newTestHTTPHandler(ctx, ServiceOptions{Runs: rerun}, HTTPHandlerOptions{})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -206,13 +494,84 @@ func TestHTTPGateway_RerunFromStepNotImplemented(t *testing.T) {
 
 	handler.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusNotImplemented, rec.Code)
+	require.Equal(t, http.StatusOK, rec.Code)
 
-	var response errorResponse
+	var response map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
-	require.Len(t, response.Errors, 1)
-	require.Equal(t, apiv2base.ErrorNotImplemented, response.Errors[0].Code)
-	require.Equal(t, "Rerun from step is not yet implemented", response.Errors[0].Message)
+	data := response["data"].(map[string]any)
+	require.Equal(t, newRunID.String(), data["runId"])
+}
+
+func TestHTTPGateway_RerunFromStepErrors(t *testing.T) {
+	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+	tests := []struct {
+		name    string
+		stepID  string
+		err     error
+		message string
+	}{
+		{name: "missing step", stepID: "missing", err: ErrRerunStepNotFound, message: "Step not found in original run"},
+		{name: "ambiguous step", stepID: "duplicate", err: ErrRerunStepAmbiguous, message: "Step name matches multiple steps in original run"},
+		{name: "object run", stepID: "step", err: ErrObjectRerunFromStep, message: "An object run cannot be rerun from a step. Rerun the whole run instead"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rerun := &mockRunProvider{}
+			rerun.On("Rerun", mock.Anything, runID, RerunOpts{
+				FromStep: &RerunFromStep{StepID: tt.stepID},
+			}).Return(ulid.ULID{}, tt.err).Once()
+			t.Cleanup(func() {
+				rerun.AssertExpectations(t)
+			})
+
+			handler, err := newTestHTTPHandler(context.Background(), ServiceOptions{Runs: rerun}, HTTPHandlerOptions{})
+			require.NoError(t, err)
+			body, err := json.Marshal(map[string]any{
+				"fromStep": map[string]any{"stepId": tt.stepID},
+			})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v2/runs/"+runID.String()+"/rerun", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			var response errorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+			require.Equal(t, apiv2base.ErrorInvalidRequest, response.Errors[0].Code)
+			require.Equal(t, tt.message, response.Errors[0].Message)
+		})
+	}
+}
+
+func TestHTTPGateway_CancelRun(t *testing.T) {
+	ctx := context.Background()
+	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+
+	provider := &mockRunProvider{}
+	provider.On("Cancel", mock.Anything, runID).Return(nil).Once()
+
+	handler, err := newTestHTTPHandler(ctx, ServiceOptions{Runs: provider}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		provider.AssertExpectations(t)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/runs/"+runID.String()+"/cancel", nil)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	data := response["data"].(map[string]any)
+	require.Equal(t, runID.String(), data["runId"])
 }
 
 func TestHTTPGateway_GetApp(t *testing.T) {
@@ -269,6 +628,49 @@ func TestHTTPGateway_GetApp(t *testing.T) {
 	require.NotContains(t, data, "isArchived")
 	require.NotContains(t, latestSync, "framework")
 	require.NotContains(t, latestSync, "error")
+}
+
+func TestHTTPGateway_GetApps(t *testing.T) {
+	ctx := context.Background()
+	appID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	apps := &mockAppProvider{}
+	apps.On("GetApps", mock.Anything, GetAppsOpts{
+		Limit:    1,
+		Archived: true,
+	}).Return(&GetAppsResult{
+		Apps: []App{{
+			ID:         "my-app",
+			InternalID: appID,
+			Name:       "My app",
+		}},
+		HasMore: true,
+	}, nil).Once()
+
+	handler, err := newTestHTTPHandler(ctx, ServiceOptions{Apps: apps}, HTTPHandlerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		apps.AssertExpectations(t)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v2/apps?limit=1&archived=true", nil)
+	req.Header.Set("Accept", "*/*")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	data := body["data"].([]any)
+	item := data[0].(map[string]any)
+	require.Equal(t, "my-app", item["id"])
+	require.Equal(t, "My app", item["name"])
+
+	page := body["page"].(map[string]any)
+	require.True(t, page["hasMore"].(bool))
+	require.Equal(t, appID.String(), page["cursor"])
+	require.Equal(t, float64(1), page["limit"])
 }
 
 func TestHTTPGateway_GetFunction(t *testing.T) {

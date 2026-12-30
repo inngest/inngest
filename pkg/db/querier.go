@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/google/uuid"
 	"github.com/oklog/ulid/v2"
@@ -22,7 +21,8 @@ type Querier interface {
 	GetAppByID(ctx context.Context, id uuid.UUID) (*App, error)
 	GetAppByName(ctx context.Context, name string) (*App, error)
 	GetAppByURL(ctx context.Context, url string) (*App, error)
-	GetApps(ctx context.Context) ([]*App, error)
+	GetApps(ctx context.Context, arg GetAppsParams) ([]*App, error)
+	GetAppFunctionCounts(ctx context.Context, appIDs []uuid.UUID) ([]AppFunctionCount, error)
 	UpsertApp(ctx context.Context, arg UpsertAppParams) (*App, error)
 	UpsertAppByName(ctx context.Context, arg UpsertAppParams) (*App, error)
 	UpdateAppError(ctx context.Context, arg UpdateAppErrorParams) (*App, error)
@@ -38,6 +38,7 @@ type Querier interface {
 	GetFunctionBySlug(ctx context.Context, slug string) (*Function, error)
 	GetFunctionByAppNameAndSlug(ctx context.Context, appName string, slug string) (*Function, error)
 	GetFunctions(ctx context.Context) ([]*Function, error)
+	GetFunctionsBySlugs(ctx context.Context, slugs []string) ([]*Function, error)
 	UpsertFunction(ctx context.Context, arg UpsertFunctionParams) (*Function, error)
 	UpdateFunctionConfig(ctx context.Context, arg UpdateFunctionConfigParams) (*Function, error)
 
@@ -58,7 +59,6 @@ type Querier interface {
 	GetFunctionRun(ctx context.Context, runID ulid.ULID) (*FunctionRunRow, error)
 	GetFunctionRuns(ctx context.Context) ([]*FunctionRunRow, error)
 	GetFunctionRunsFromEvents(ctx context.Context, eventIds []ulid.ULID) ([]*FunctionRunRow, error)
-	GetRuns(ctx context.Context, arg GetRunsParams) ([]*RunListItemRow, error)
 	GetFunctionRunsTimebound(ctx context.Context, arg GetFunctionRunsTimeboundParams) ([]*FunctionRunRow, error)
 	GetFunctionRunFinishesByRunIDs(ctx context.Context, runIds []ulid.ULID) ([]*FunctionFinish, error)
 
@@ -78,8 +78,6 @@ type Querier interface {
 	InsertSpan(ctx context.Context, arg InsertSpanParams) error
 	GetSpansByRunID(ctx context.Context, runID string) ([]*SpanRow, error)
 	GetSpansByRunIDsAndName(ctx context.Context, runIDs []string, name string) ([]*SpanRow, error)
-	GetSpansByDebugRunID(ctx context.Context, debugRunID sql.NullString) ([]*SpanRow, error)
-	GetSpansByDebugSessionID(ctx context.Context, debugSessionID sql.NullString) ([]*SpanRow, error)
 	GetRunSpanByRunID(ctx context.Context, arg GetRunSpanByRunIDParams) (*SpanRow, error)
 	GetSpanBySpanID(ctx context.Context, arg GetSpanBySpanIDParams) (*SpanRow, error)
 	GetStepSpanByStepID(ctx context.Context, arg GetStepSpanByStepIDParams) (*SpanRow, error)

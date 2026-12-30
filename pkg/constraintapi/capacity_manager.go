@@ -13,8 +13,27 @@ type CapacityManager interface {
 	Check(ctx context.Context, req *CapacityCheckRequest) (*CapacityCheckResponse, errs.UserError, errs.InternalError)
 	Acquire(ctx context.Context, req *CapacityAcquireRequest) (*CapacityAcquireResponse, errs.InternalError)
 	ExtendLease(ctx context.Context, req *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, errs.InternalError)
+	// AddLeaseConstraints atomically adds constraints and renews the lease. A denial leaves the original lease untouched.
+	AddLeaseConstraints(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError)
 	Release(ctx context.Context, req *CapacityReleaseRequest) (*CapacityReleaseResponse, errs.InternalError)
 }
+
+// CommitLevel says how many copies of a write must exist before the caller
+// is answered.  only a replicated store reads it.  the Redis manager and an
+// unreplicated memory manager ignore it.
+type CommitLevel uint8
+
+const (
+	// CommitLevelDefault uses the default of the operation.
+	CommitLevelDefault CommitLevel = iota
+	// CommitLevelPrimary answers when the primary has applied the write.
+	CommitLevelPrimary
+	// CommitLevelTwo answers when the primary and one in-sync follower have
+	// the write.
+	CommitLevelTwo
+	// CommitLevelAll answers when every in-sync replica has the write.
+	CommitLevelAll
+)
 
 type CapacityCheckRequest struct {
 	AccountID uuid.UUID
@@ -162,6 +181,10 @@ type CapacityAcquireRequest struct {
 	// May be zero, in which case the cache treats the request as unanchored and
 	// honors any non-expired entry.
 	RequestTime time.Time
+
+	// CommitLevel overrides how many copies of this write must exist before
+	// the caller is answered.  zero uses the default of the operation.
+	CommitLevel CommitLevel
 }
 
 // CapacityLease represents the tuple of LeaseID <-> IdempotencyKey which identifies the leased resource (event, queue item, etc.).
@@ -194,6 +217,13 @@ type CapacityAcquireResponse struct {
 
 	// FairnessReduction specifies the capacity that was reserved for fairness reasons.
 	FairnessReduction int
+
+	// Usage contains current usage for constraints evaluated by Acquire.
+	Usage []ConstraintUsage
+
+	// OperationIdempotencyHit is true when this response was replayed from the
+	// operation idempotency cache instead of applying a new state mutation.
+	OperationIdempotencyHit bool
 
 	RetryAfter time.Time
 
@@ -228,11 +258,27 @@ type CapacityExtendLeaseRequest struct {
 	// LeaseIssuedAt represents the time the initial lease was issued.
 	// This can be used for routing lease extension request to the same shard.
 	LeaseIssuedAt time.Time
+
+	// CommitLevel overrides how many copies of this write must exist before
+	// the caller is answered.  zero uses the default of the operation.
+	CommitLevel CommitLevel
 }
 
 type CapacityExtendLeaseResponse struct {
 	// LeaseID is set to the next lease ID. If this is unset, the lease may have already expired.
 	LeaseID *ulid.ULID
+
+	AccountID  uuid.UUID
+	EnvID      uuid.UUID
+	AppID      uuid.UUID
+	FunctionID uuid.UUID
+
+	// Usage contains current usage for constraints associated with the lease.
+	Usage []ConstraintUsage
+
+	// OperationIdempotencyHit is true when this response was replayed from the
+	// operation idempotency cache instead of applying a new state mutation.
+	OperationIdempotencyHit bool
 
 	internalDebugState extendLeaseScriptResponse
 }
@@ -256,15 +302,35 @@ type CapacityReleaseRequest struct {
 	// LeaseIssuedAt represents the time the initial lease was issued.
 	// This can be used for routing the lease release request to the same shard.
 	LeaseIssuedAt time.Time
+
+	// CommitLevel overrides how many copies of this write must exist before
+	// the caller is answered.  zero uses the default of the operation.
+	CommitLevel CommitLevel
+
+	// ForceReleaseSemaphores decrements manual-release semaphores on this
+	// lease as if they were auto-release.  the queue sets it when a start
+	// item exits and its run has not started.  Finalize releases only for a
+	// run that has StartedAt in run metadata, so without it the slot stays
+	// taken.
+	ForceReleaseSemaphores bool
 }
 
 type CapacityReleaseResponse struct {
 	AccountID  uuid.UUID
 	EnvID      uuid.UUID
+	AppID      uuid.UUID
 	FunctionID uuid.UUID
 
 	// CreationSource returns where this lease was created
 	CreationSource LeaseSource
+
+	// Usage contains current usage for constraints associated with the lease
+	// after the release mutation has been applied.
+	Usage []ConstraintUsage
+
+	// OperationIdempotencyHit is true when this response was replayed from the
+	// operation idempotency cache instead of applying a new state mutation.
+	OperationIdempotencyHit bool
 
 	internalDebugState releaseScriptResponse
 }

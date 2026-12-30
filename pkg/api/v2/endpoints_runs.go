@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
+	"github.com/inngest/inngest/pkg/api/v2/apiv2endpoint"
 	loader "github.com/inngest/inngest/pkg/coreapi/graph/loaders"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/cqrs"
@@ -24,6 +25,22 @@ import (
 const (
 	defaultEventRunsLimit = 20
 	maxEventRunsLimit     = 40
+	defaultRunsLimit      = 20
+	maxRunsLimit          = 100
+	// This is an intentionally arbitrary, conservative URL compatibility limit,
+	// not a constraint imposed by CEL or the run storage backend.
+	maxRunsCELBytes = 2048
+)
+
+var runsCELTooLongMessage = fmt.Sprintf("Query cannot exceed %d bytes", maxRunsCELBytes)
+
+var (
+	listRunsProviderIncludes = map[ListRunsInclude]RunListInclude{
+		ListRunsIncludeDeferredFrom: RunListIncludeDeferredFrom,
+	}
+	listFunctionRunsProviderIncludes = map[ListFunctionRunsInclude]RunListInclude{
+		ListFunctionRunsIncludeDeferredFrom: RunListIncludeDeferredFrom,
+	}
 )
 
 func (s *Service) GetFunctionRun(ctx context.Context, req *apiv2.GetFunctionRunRequest) (*apiv2.GetFunctionRunResponse, error) {
@@ -40,7 +57,16 @@ func (s *Service) GetFunctionRun(ctx context.Context, req *apiv2.GetFunctionRunR
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Run ID must be a valid ULID")
 	}
 
-	includeOutput := req.GetIncludeOutput()
+	includeOutput, _, err := runIncludesFromAPI(
+		getFunctionRunIncludeSelector,
+		req.GetIncludeOutput(),
+		req.GetInclude(),
+		GetFunctionRunIncludeOutput,
+		nil,
+	)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
 	run, err := s.runs.GetRun(ctx, runID, GetRunOpts{
 		IncludeOutput: includeOutput,
 	})
@@ -61,6 +87,114 @@ func (s *Service) GetFunctionRun(ctx context.Context, req *apiv2.GetFunctionRunR
 	return &apiv2.GetFunctionRunResponse{
 		Data:     data,
 		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
+	}, nil
+}
+
+func (s *Service) ListRuns(ctx context.Context, req *apiv2.ListRunsRequest) (*apiv2.ListRunsResponse, error) {
+	if len(req.GetQuery()) > maxRunsCELBytes {
+		return nil, s.base.NewError(http.StatusUnprocessableEntity, apiv2base.ErrorQueryTooLong, runsCELTooLongMessage)
+	}
+
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_ListRuns_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
+			"API rate limit exceeded. The request was rejected and no runs were fetched.")
+	}
+
+	if s.runs == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "List runs is not yet implemented")
+	}
+
+	opts, err := listRunsOpts(
+		req,
+		listRunsIncludeSelector,
+		ListRunsIncludeOutput,
+		listRunsProviderIncludes,
+	)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
+
+	return s.listRuns(ctx, opts)
+}
+
+func (s *Service) ListFunctionRuns(ctx context.Context, req *apiv2.ListFunctionRunsRequest) (*apiv2.ListFunctionRunsResponse, error) {
+	if len(req.GetQuery()) > maxRunsCELBytes {
+		return nil, s.base.NewError(http.StatusUnprocessableEntity, apiv2base.ErrorQueryTooLong, runsCELTooLongMessage)
+	}
+
+	if req.AppId == "" || req.FunctionId == "" {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "App ID and function ID are required")
+	}
+
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_ListFunctionRuns_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
+			"API rate limit exceeded. The request was rejected and no runs were fetched.")
+	}
+
+	if s.runs == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "List runs is not yet implemented")
+	}
+
+	opts, err := listRunsOpts(&apiv2.ListRunsRequest{
+		IncludeOutput: req.IncludeOutput,
+		Cursor:        req.Cursor,
+		Limit:         req.Limit,
+		From:          req.From,
+		Until:         req.Until,
+		TimeField:     req.TimeField,
+		Status:        req.Status,
+		AppId:         []string{decodePathParam(req.AppId)},
+		FunctionId:    []string{decodePathParam(req.FunctionId)},
+		IsDeferred:    req.IsDeferred,
+		Order:         req.Order,
+		Query:         req.Query,
+		Include:       req.Include,
+	}, listFunctionRunsIncludeSelector, ListFunctionRunsIncludeOutput, listFunctionRunsProviderIncludes)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
+
+	resp, err := s.listRuns(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &apiv2.ListFunctionRunsResponse{
+		Data:     resp.Data,
+		Metadata: resp.Metadata,
+		Page:     resp.Page,
+	}, nil
+}
+
+func (s *Service) listRuns(ctx context.Context, opts GetRunsOpts) (*apiv2.ListRunsResponse, error) {
+	result, err := s.runs.GetRuns(ctx, opts)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrExpressionInvalid):
+			return nil, s.base.NewError(http.StatusUnprocessableEntity, apiv2base.ErrorExpressionInvalid, "Query expression is invalid")
+		case errors.Is(err, ErrPausedRunStatusNotSupported):
+			return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Filtering runs by PAUSED status is not implemented")
+		}
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to fetch runs")
+	}
+	if result == nil {
+		result = &GetRunsResult{}
+	}
+
+	data := make([]*apiv2.FunctionRun, 0, len(result.Runs))
+	for _, run := range result.Runs {
+		data = append(data, toAPIRunListItem(run))
+	}
+	page := runsPage(result.Runs, opts.Limit, result.HasMore)
+	// Cloud's RunProvider.GetRuns may return a scan cursor that does not
+	// correspond to a returned run. Pass it through even when the page is empty.
+	if result.Cursor != "" {
+		page.Cursor = &result.Cursor
+	}
+
+	return &apiv2.ListRunsResponse{
+		Data:     data,
+		Metadata: runsResponseMetadata(opts.From, opts.Until),
+		Page:     page,
 	}, nil
 }
 
@@ -87,12 +221,21 @@ func (s *Service) GetEventRuns(ctx context.Context, req *apiv2.GetEventRunsReque
 	if err != nil {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
 	}
-
+	includeOutput, _, err := runIncludesFromAPI(
+		getEventRunsIncludeSelector,
+		req.GetIncludeOutput(),
+		req.GetInclude(),
+		GetEventRunsIncludeOutput,
+		nil,
+	)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
 	result, err := s.runs.GetRuns(ctx, GetRunsOpts{
 		EventID:       eventID,
 		Cursor:        cursor,
 		Limit:         limit,
-		IncludeOutput: req.GetIncludeOutput(),
+		IncludeOutput: includeOutput,
 	})
 	if err != nil {
 		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to fetch event runs")
@@ -132,18 +275,37 @@ func (s *Service) Rerun(ctx context.Context, req *apiv2.RerunRequest) (*apiv2.Re
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Run ID must be a valid ULID")
 	}
 
+	reqOpts := RerunOpts{}
 	if req.FromStep != nil {
-		// TODO: Re-enable once rerun from step reconstruction is fully implemented.
-		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Rerun from step is not yet implemented")
+		if req.FromStep.StepId == "" {
+			return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Step ID is required")
+		}
+
+		fromStep := &RerunFromStep{StepID: req.FromStep.StepId}
+		if req.FromStep.Input != nil {
+			input, err := json.Marshal(req.FromStep.Input.AsSlice())
+			if err != nil {
+				return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Step input must be a valid JSON array")
+			}
+			fromStep.Input = input
+		}
+
+		reqOpts.FromStep = fromStep
 	}
 
-	newRunID, err := s.runs.Rerun(ctx, runID, RerunOpts{})
+	newRunID, err := s.runs.Rerun(ctx, runID, reqOpts)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrRunNotFound):
 			return nil, s.base.NewError(http.StatusNotFound, apiv2base.ErrorNotFound, "Run not found")
 		case errors.Is(err, ErrCronRerunNotSupported):
 			return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Rerunning cron-triggered runs is not yet supported")
+		case errors.Is(err, ErrRerunStepNotFound):
+			return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidRequest, "Step not found in original run")
+		case errors.Is(err, ErrRerunStepAmbiguous):
+			return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidRequest, "Step name matches multiple steps in original run")
+		case errors.Is(err, ErrObjectRerunFromStep):
+			return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidRequest, "An object run cannot be rerun from a step. Rerun the whole run instead")
 		}
 		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to rerun run")
 	}
@@ -156,28 +318,174 @@ func (s *Service) Rerun(ctx context.Context, req *apiv2.RerunRequest) (*apiv2.Re
 	}, nil
 }
 
-func runsPageOpts(cursor string, requestedLimit int32) (ulid.ULID, int, error) {
+func listRunsOpts[T comparable](
+	req *apiv2.ListRunsRequest,
+	selector apiv2endpoint.IncludeSelector[T],
+	outputValue T,
+	providerIncludes map[T]RunListInclude,
+) (GetRunsOpts, error) {
+	if len(req.GetFunctionId()) > 0 && len(req.GetAppId()) == 0 {
+		return GetRunsOpts{}, fmt.Errorf("appId is required when filtering by functionId")
+	}
+
+	cursor, limit, err := listRunsPageOpts(req.GetCursor(), req.GetLimit())
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+
+	from, err := optionalTimestamp(req.GetFrom(), "from")
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+	until, err := optionalTimestamp(req.GetUntil(), "until")
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+	if from != nil && until != nil && !from.Before(*until) {
+		return GetRunsOpts{}, fmt.Errorf("from must be before until")
+	}
+
+	status, err := runStatusesFromAPI(req.GetStatus())
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+	timeField, err := runTimeFieldFromAPI(req.GetTimeField())
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+	order, err := orderDirectionFromAPI(req.GetOrder())
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+	includeOutput, include, err := runIncludesFromAPI(
+		selector,
+		req.GetIncludeOutput(),
+		req.GetInclude(),
+		outputValue,
+		providerIncludes,
+	)
+	if err != nil {
+		return GetRunsOpts{}, err
+	}
+
+	return GetRunsOpts{
+		Cursor:        cursor,
+		Limit:         limit,
+		IncludeOutput: includeOutput,
+		From:          from,
+		Until:         until,
+		TimeField:     timeField,
+		Status:        status,
+		AppIDs:        req.GetAppId(),
+		FunctionIDs:   req.GetFunctionId(),
+		IsDeferred:    req.IsDeferred,
+		Order:         order,
+		CEL:           req.GetQuery(),
+		Include:       include,
+	}, nil
+}
+
+func runIncludesFromAPI[T comparable](
+	selector apiv2endpoint.IncludeSelector[T],
+	legacyOutput bool,
+	values []string,
+	outputValue T,
+	providerIncludes map[T]RunListInclude,
+) (bool, []RunListInclude, error) {
+	includeOutput := legacyOutput
+	var include []RunListInclude
+	for _, value := range values {
+		parsed, err := selector.Parse(value)
+		if err != nil {
+			return false, nil, err
+		}
+		if parsed == outputValue {
+			includeOutput = true
+			continue
+		}
+		providerInclude, ok := providerIncludes[parsed]
+		if !ok {
+			return false, nil, fmt.Errorf("unsupported include value %q", value)
+		}
+		include = append(include, providerInclude)
+	}
+	return includeOutput, include, nil
+}
+
+func listRunsPageOpts(cursor string, requestedLimit int32) (string, int, error) {
+	return parseRunsPageOpts(cursor, requestedLimit, defaultRunsLimit, maxRunsLimit)
+}
+
+func (s *Service) CancelRun(ctx context.Context, req *apiv2.CancelRunRequest) (*apiv2.CancelRunResponse, error) {
+	if req.RunId == "" {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Run ID is required")
+	}
+
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_CancelRun_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
+			"API rate limit exceeded. The request was rejected and no run was cancelled.")
+	}
+
+	if s.runs == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Cancel run is not yet implemented")
+	}
+
+	runID, err := ulid.Parse(req.RunId)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Run ID must be a valid ULID")
+	}
+
+	if err := s.runs.Cancel(ctx, runID); err != nil {
+		switch {
+		case errors.Is(err, ErrRunNotFound):
+			return nil, s.base.NewError(http.StatusNotFound, apiv2base.ErrorNotFound, "Run not found")
+		case errors.Is(err, ErrRunAlreadyCancelled):
+			return nil, s.base.NewError(http.StatusConflict, apiv2base.ErrorRunAlreadyCancelled, "Run is already cancelled")
+		case errors.Is(err, ErrRunEnded):
+			return nil, s.base.NewError(http.StatusConflict, apiv2base.ErrorRunAlreadyEnded, "Cannot cancel an ended run")
+		}
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to cancel run")
+	}
+
+	return &apiv2.CancelRunResponse{
+		Data: &apiv2.CancelRunData{
+			RunId: runID.String(),
+		},
+		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
+	}, nil
+}
+
+func runsPageOpts(cursor string, requestedLimit int32) (string, int, error) {
+	return parseRunsPageOpts(cursor, requestedLimit, defaultEventRunsLimit, maxEventRunsLimit)
+}
+
+func parseRunsPageOpts(cursor string, requestedLimit int32, defaultLimit, maxLimit int) (string, int, error) {
 	limit := int(requestedLimit)
 	if limit == 0 {
-		limit = defaultEventRunsLimit
+		limit = defaultLimit
 	}
 	if limit < 1 {
-		return ulid.Zero, 0, fmt.Errorf("Limit must be at least 1")
+		return "", 0, fmt.Errorf("Limit must be at least 1")
 	}
-	if limit > maxEventRunsLimit {
-		return ulid.Zero, 0, fmt.Errorf("Limit cannot exceed %d", maxEventRunsLimit)
+	if limit > maxLimit {
+		return "", 0, fmt.Errorf("Limit cannot exceed %d", maxLimit)
 	}
+	if cursor != "" && !validRunsCursor(cursor) {
+		return "", 0, fmt.Errorf("Cursor is invalid")
+	}
+	return cursor, limit, nil
+}
 
-	parsedCursor := ulid.Zero
-	if cursor != "" {
-		decodedCursor, err := decodeEventRunsCursor(cursor)
-		if err != nil {
-			return ulid.Zero, 0, fmt.Errorf("Cursor is invalid")
-		}
-		parsedCursor = decodedCursor
+func validRunsCursor(cursor string) bool {
+	pageCursor := cqrs.TracePageCursor{}
+	if err := pageCursor.Decode(cursor); err != nil {
+		return false
 	}
-
-	return parsedCursor, limit, nil
+	if pageCursor.ID == "" || len(pageCursor.Cursors) == 0 {
+		return false
+	}
+	_, err := ulid.ParseStrict(pageCursor.ID)
+	return err == nil
 }
 
 func runsPage(runs []*RunListItem, limit int, hasMore bool) *apiv2.Page {
@@ -186,18 +494,86 @@ func runsPage(runs []*RunListItem, limit int, hasMore bool) *apiv2.Page {
 		Limit:   int32(limit),
 	}
 	if hasMore && len(runs) > 0 {
-		nextCursor := encodeEventRunsCursor(runs[len(runs)-1].RunID)
+		// OSS pagination continues from the last returned matching run.
+		nextCursor := runs[len(runs)-1].Cursor
 		page.Cursor = &nextCursor
 	}
 	return page
 }
 
-func encodeEventRunsCursor(runID ulid.ULID) string {
-	return runID.String()
+func optionalTimestamp(ts *timestamppb.Timestamp, field string) (*time.Time, error) {
+	if ts == nil {
+		return nil, nil
+	}
+	if err := ts.CheckValid(); err != nil {
+		return nil, fmt.Errorf("%s must be a valid timestamp", field)
+	}
+	value := ts.AsTime().UTC()
+	return &value, nil
 }
 
-func decodeEventRunsCursor(cursor string) (ulid.ULID, error) {
-	return ulid.Parse(cursor)
+func runStatusesFromAPI(statuses []string) ([]apiv2.FunctionRunStatus, error) {
+	result := make([]apiv2.FunctionRunStatus, 0, len(statuses))
+	for _, status := range statuses {
+		switch strings.ToUpper(strings.TrimSpace(status)) {
+		case "QUEUED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_QUEUED)
+		case "RUNNING":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_RUNNING)
+		case "PAUSED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED)
+		case "COMPLETED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED)
+		case "FAILED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_FAILED)
+		case "CANCELLED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_CANCELLED)
+		case "SKIPPED":
+			result = append(result, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_SKIPPED)
+		default:
+			return nil, fmt.Errorf("Status is invalid")
+		}
+	}
+	return result, nil
+}
+
+func runTimeFieldFromAPI(field string) (RunTimeField, error) {
+	switch normalizeRunFilterToken(field) {
+	case "", "QUEUEDAT", "QUEUED_AT":
+		return RunTimeFieldQueuedAt, nil
+	case "STARTEDAT", "STARTED_AT":
+		return RunTimeFieldStartedAt, nil
+	case "ENDEDAT", "ENDED_AT":
+		return RunTimeFieldEndedAt, nil
+	default:
+		return RunTimeFieldQueuedAt, fmt.Errorf("timeField is invalid")
+	}
+}
+
+func orderDirectionFromAPI(direction string) (OrderDirection, error) {
+	switch normalizeRunFilterToken(direction) {
+	case "", "DESC":
+		return OrderDirectionDesc, nil
+	case "ASC":
+		return OrderDirectionAsc, nil
+	default:
+		return OrderDirectionDesc, fmt.Errorf("order is invalid")
+	}
+}
+
+func normalizeRunFilterToken(value string) string {
+	return strings.ToUpper(strings.TrimSpace(value))
+}
+
+func runsResponseMetadata(from, until *time.Time) *apiv2.ResponseMetadata {
+	metadata := &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()}
+	if from != nil && until != nil {
+		metadata.TimeRange = &apiv2.TimeRange{
+			From:  timestamppb.New(*from),
+			Until: timestamppb.New(*until),
+		}
+	}
+	return metadata
 }
 
 func (s *Service) GetFunctionTrace(ctx context.Context, req *apiv2.GetFunctionTraceRequest) (*apiv2.GetFunctionTraceResponse, error) {
@@ -213,13 +589,23 @@ func (s *Service) GetFunctionTrace(ctx context.Context, req *apiv2.GetFunctionTr
 	if err != nil {
 		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Run ID must be a valid ULID")
 	}
+	includeOutput, _, err := runIncludesFromAPI(
+		getFunctionTraceIncludeSelector,
+		req.GetIncludeOutput(),
+		req.GetInclude(),
+		GetFunctionTraceIncludeOutput,
+		nil,
+	)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
 
 	rootSpan, err := s.traces.GetSpansByRunID(ctx, runID)
 	if err != nil {
 		return nil, s.base.NewError(http.StatusNotFound, apiv2base.ErrorNotFound, "Trace not found")
 	}
 
-	trace, err := toFunctionTrace(ctx, s.traces, rootSpan, req.GetIncludeOutput())
+	trace, err := toFunctionTrace(ctx, s.traces, rootSpan, includeOutput)
 	if err != nil {
 		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to build trace response")
 	}
@@ -243,7 +629,7 @@ func toFunctionRun(run *cqrs.FunctionRun, fn inngest.DeployedFunction) *apiv2.Fu
 		App: &apiv2.AppRef{
 			Id: appRefID(fn),
 		},
-		Status:    toFunctionRunStatus(run.Status),
+		Status:    toFunctionRunStatus(run.Status, !fn.PausedAt.IsZero() && fn.PausedAt.Before(time.Now())),
 		QueuedAt:  queuedAt,
 		StartedAt: startedAt,
 		Trigger: &apiv2.RunTrigger{
@@ -253,11 +639,11 @@ func toFunctionRun(run *cqrs.FunctionRun, fn inngest.DeployedFunction) *apiv2.Fu
 	}
 
 	if run.BatchID != nil {
-		result.Trigger.BatchId = optionalString(run.BatchID.String())
+		result.Trigger.BatchId = new(run.BatchID.String())
 	}
 
 	if run.Cron != nil {
-		result.Trigger.CronSchedule = optionalString(*run.Cron)
+		result.Trigger.CronSchedule = new(*run.Cron)
 	}
 
 	if run.EndedAt != nil {
@@ -270,8 +656,12 @@ func toFunctionRun(run *cqrs.FunctionRun, fn inngest.DeployedFunction) *apiv2.Fu
 }
 
 func toAPIRunListItem(run *RunListItem) *apiv2.FunctionRun {
-	queuedAt := timestamppb.New(ulid.Time(run.RunID.Time()))
-	startedAt := timestamppb.New(run.RunStartedAt)
+	queuedAt := run.QueuedAt
+	if queuedAt.IsZero() {
+		// queuedAt should match the timestamp encoded in the run ID. Cloud's
+		// run_list_rollup currently has a bug where it uses the earliest span instead.
+		queuedAt = ulid.Time(run.RunID.Time())
+	}
 
 	result := &apiv2.FunctionRun{
 		Id: run.RunID.String(),
@@ -282,27 +672,46 @@ func toAPIRunListItem(run *RunListItem) *apiv2.FunctionRun {
 		App: &apiv2.AppRef{
 			Id: run.AppID,
 		},
-		Status:    toFunctionRunStatus(run.Status),
-		QueuedAt:  queuedAt,
-		StartedAt: startedAt,
+		Status:   toFunctionRunStatus(run.Status, run.FunctionPaused),
+		QueuedAt: timestamppb.New(queuedAt),
 		Trigger: &apiv2.RunTrigger{
 			EventIds: []string{run.EventID.String()},
 			IsBatch:  run.BatchID != nil,
 		},
+		IsDeferred: run.IsDeferred,
+	}
+	if !run.RunStartedAt.IsZero() {
+		result.StartedAt = timestamppb.New(run.RunStartedAt)
+	}
+	if run.DeferredFrom != nil {
+		result.DeferredFrom = &apiv2.RunDeferredFrom{
+			FunctionSlug: run.DeferredFrom.FunctionSlug,
+		}
+		if run.DeferredFrom.FunctionName != "" {
+			result.DeferredFrom.FunctionName = new(run.DeferredFrom.FunctionName)
+		}
+	}
+	if run.FunctionSlug != "" {
+		result.Function.Slug = new(run.FunctionSlug)
+	}
+	if run.EventName != "" {
+		result.Trigger.EventName = new(run.EventName)
 	}
 
 	if run.BatchID != nil {
-		result.Trigger.BatchId = optionalString(run.BatchID.String())
+		result.Trigger.BatchId = new(run.BatchID.String())
 	}
 
 	if run.Cron != nil {
-		result.Trigger.CronSchedule = optionalString(*run.Cron)
+		result.Trigger.CronSchedule = new(*run.Cron)
 	}
 
 	if run.EndedAt != nil {
 		result.EndedAt = timestamppb.New(*run.EndedAt)
-		duration := uint64(run.EndedAt.Sub(run.RunStartedAt) / time.Millisecond)
-		result.DurationMs = &duration
+		if !run.RunStartedAt.IsZero() {
+			duration := uint64(run.EndedAt.Sub(run.RunStartedAt) / time.Millisecond)
+			result.DurationMs = &duration
+		}
 	}
 
 	if len(run.Output) > 0 {
@@ -313,17 +722,7 @@ func toAPIRunListItem(run *RunListItem) *apiv2.FunctionRun {
 }
 
 func functionRefID(fn inngest.DeployedFunction) string {
-	if fn.Function.Slug != "" && fn.Function.Slug != fn.Slug {
-		return fn.Function.Slug
-	}
-
-	if fn.AppName != "" {
-		return strings.TrimPrefix(fn.Slug, fn.AppName+"-")
-	}
-	if fn.Function.Slug != "" {
-		return fn.Function.Slug
-	}
-	return fn.Slug
+	return PublicFunctionID(fn.AppName, fn.Slug, fn.Function.Slug)
 }
 
 func appRefID(fn inngest.DeployedFunction) string {
@@ -333,7 +732,7 @@ func appRefID(fn inngest.DeployedFunction) string {
 	return fn.AppID.String()
 }
 
-func toFunctionRunStatus(status enums.RunStatus) apiv2.FunctionRunStatus {
+func toFunctionRunStatus(status enums.RunStatus, functionPaused bool) apiv2.FunctionRunStatus {
 	switch status {
 	case enums.RunStatusCompleted:
 		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED
@@ -342,7 +741,15 @@ func toFunctionRunStatus(status enums.RunStatus) apiv2.FunctionRunStatus {
 	case enums.RunStatusCancelled:
 		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_CANCELLED
 	case enums.RunStatusRunning:
+		// paused is currently not stored on the run directly, so we must infer it from the function state
+		if functionPaused {
+			return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED
+		}
 		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_RUNNING
+	case enums.RunStatusSkipped:
+		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_SKIPPED
+	case enums.RunStatusUnknown:
+		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_UNKNOWN
 	default:
 		return apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_QUEUED
 	}
@@ -379,12 +786,8 @@ func jsonToStruct(raw json.RawMessage) *structpb.Struct {
 	}
 }
 
-func optionalString(value string) *string {
-	return &value
-}
-
 func toFunctionTrace(ctx context.Context, reader FunctionTraceReader, root *cqrs.OtelSpan, includeOutput bool) (*apiv2.FunctionTrace, error) {
-	span, err := loader.ConvertRunSpan(ctx, root)
+	span, err := loader.ConvertRunSpanFor(ctx, reader, root)
 	if err != nil {
 		return nil, err
 	}
@@ -417,6 +820,13 @@ func toTraceSpan(ctx context.Context, reader FunctionTraceReader, span *models.R
 	if span.StepID != nil && *span.StepID != "" {
 		result.StepId = span.StepID
 	}
+
+	if span.StepType != "" {
+		result.StepType = &span.StepType
+	}
+
+	result.GroupKind = span.GroupKind
+	result.Origin = span.Origin
 
 	if span.StartedAt != nil {
 		result.StartedAt = timestamppb.New(*span.StartedAt)
@@ -503,6 +913,7 @@ func toTraceSpanMetadata(metadata []*models.SpanMetadata) []*apiv2.TraceSpanMeta
 		result = append(result, &apiv2.TraceSpanMetadata{
 			Scope:     item.Scope.String(),
 			Kind:      item.Kind.String(),
+			IsUser:    item.IsUser,
 			Values:    toTraceSpanMetadataValues(item.Values),
 			UpdatedAt: timestamppb.New(item.UpdatedAt),
 		})

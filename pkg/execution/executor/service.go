@@ -19,8 +19,10 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/batch"
+	"github.com/inngest/inngest/pkg/execution/cancellation"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/debounce"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
@@ -29,108 +31,116 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/pubsub"
 	"github.com/inngest/inngest/pkg/run"
-	"github.com/inngest/inngest/pkg/service"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/oklog/ulid/v2"
+	"github.com/redis/rueidis"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"golang.org/x/sync/errgroup"
 )
 
-type Opt func(s *svc)
+type Opt func(s *Service)
 
-func WithExecutionManager(l cqrs.Manager) func(s *svc) {
-	return func(s *svc) {
+func WithExecutionManager(l cqrs.Manager) func(s *Service) {
+	return func(s *Service) {
 		s.data = l
 	}
 }
 
-func WithState(sm state.Manager) func(s *svc) {
-	return func(s *svc) {
+func WithState(sm state.Manager) func(s *Service) {
+	return func(s *Service) {
 		s.state = sm
 	}
 }
 
-func WithServiceExecutor(exec execution.Executor) func(s *svc) {
-	return func(s *svc) {
+func WithServiceExecutor(exec execution.Executor) func(s *Service) {
+	return func(s *Service) {
 		s.exec = exec
 	}
 }
 
-func WithExecutorOpts(opts ...ExecutorOpt) func(s *svc) {
-	return func(s *svc) {
+func WithExecutorOpts(opts ...ExecutorOpt) func(s *Service) {
+	return func(s *Service) {
 		s.opts = opts
 	}
 }
 
-func WithServiceQueue(q queue.Queue) func(s *svc) {
-	return func(s *svc) {
-		s.queue = q
+func WithServiceQueueProcessor(qp queue.QueueProcessor) func(s *Service) {
+	return func(s *Service) {
+		s.queueProcessor = qp
+		s.queue = qp.Queue()
 	}
 }
 
-func WithServiceDebouncer(d debounce.Debouncer) func(s *svc) {
-	return func(s *svc) {
+func WithServiceDebouncer(d debounce.Debouncer) func(s *Service) {
+	return func(s *Service) {
 		s.debouncer = d
 	}
 }
 
-func WithServiceBatcher(b batch.BatchManager) func(s *svc) {
-	return func(s *svc) {
+func WithServiceBatcher(b batch.BatchManager) func(s *Service) {
+	return func(s *Service) {
 		s.batcher = b
 	}
 }
 
-func WithServiceCroner(c cron.CronManager) func(s *svc) {
-	return func(s *svc) {
+func WithServiceCroner(c cron.CronManager) func(s *Service) {
+	return func(s *Service) {
 		s.croner = c
 	}
 }
 
-func WithServiceLogger(l logger.Logger) func(s *svc) {
-	return func(s *svc) {
+func WithServiceLogger(l logger.Logger) func(s *Service) {
+	return func(s *Service) {
 		s.log = l
 	}
 }
 
-func WithServiceShardRegistry(shards queue.ShardRegistry) func(s *svc) {
-	return func(s *svc) {
+func WithServiceShardRegistry(shards queue.ShardRegistry) func(s *Service) {
+	return func(s *Service) {
 		s.shards = shards
 	}
 }
 
-func WithServiceEnableKeyQueues(kq func(ctx context.Context, acctID uuid.UUID) bool) func(*svc) {
-	return func(s *svc) {
-		s.allowKeyQueues = kq
-	}
-}
-
-func WithServicePublisher(p pubsub.Publisher) func(*svc) {
-	return func(s *svc) {
+func WithServicePublisher(p pubsub.Publisher) func(*Service) {
+	return func(s *Service) {
 		s.publisher = p
 	}
 }
 
-func NewService(c config.Config, opts ...Opt) service.Service {
-	svc := &svc{
+// NewService creates the service that runs the jobs on the queue.  it sets
+// the finalizer of the executor, which publishes the events of finished runs
+// with the publisher of WithServicePublisher.
+func NewService(c config.Config, opts ...Opt) (*Service, error) {
+	s := &Service{
 		config: c,
 		log:    logger.StdlibLogger(context.Background()),
-		allowKeyQueues: func(ctx context.Context, acctID uuid.UUID) bool {
-			return false
-		},
 	}
 	for _, o := range opts {
-		o(svc)
-	}
-	if svc.shards == nil {
-		panic("shard registry must be provided for executor service")
+		o(s)
 	}
 
-	return svc
+	switch {
+	case s.shards == nil:
+		return nil, errors.New("shard registry must be provided for executor service")
+	case s.queueProcessor == nil, s.queue == nil:
+		return nil, errors.New("queue processor must be provided for executor service")
+	case s.state == nil:
+		return nil, errors.New("state must be provided for executor service")
+	case s.exec == nil:
+		return nil, errors.New("executor must be provided for executor service")
+	case s.publisher == nil:
+		return nil, errors.New("publisher must be provided for executor service")
+	}
+
+	s.exec.SetFinalizer(s.finishHandler())
+	return s, nil
 }
 
-type svc struct {
+// Service runs the jobs that the queue holds, such as steps, pause timeouts,
+// debounces, batches, cancellations, and crons.
+type Service struct {
 	config config.Config
 	// data provides an interface for data access
 	data cqrs.Manager
@@ -138,6 +148,8 @@ type svc struct {
 	state state.Manager
 	// queue allows us to enqueue next steps.
 	queue queue.Queue
+	// queueProcessor owns queue worker lifecycle.
+	queueProcessor queue.QueueProcessor
 	// exec runs the specific actions.
 	exec      execution.Executor
 	debouncer debounce.Debouncer
@@ -151,44 +163,14 @@ type svc struct {
 	shards queue.ShardRegistry
 
 	publisher pubsub.Publisher
-
-	allowKeyQueues func(ctx context.Context, acctID uuid.UUID) bool
 }
 
-func (s *svc) Name() string {
-	return "executor"
-}
-
-func (s *svc) Pre(ctx context.Context) error {
-	var err error
-
-	if s.state == nil {
-		return fmt.Errorf("no state provided")
-	}
-
-	if s.queue == nil {
-		return fmt.Errorf("no queue provided")
-	}
-
-	finishHandler, err := s.getFinishHandler(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create finish handler: %w", err)
-	}
-	s.exec.SetFinalizer(finishHandler)
-
-	return nil
-}
-
-func (s *svc) Executor() execution.Executor {
+func (s *Service) Executor() execution.Executor {
 	return s.exec
 }
 
-func (s *svc) getFinishHandler(ctx context.Context) (func(context.Context, sv2.ID, []event.Event) error, error) {
-	pb, err := pubsub.NewPublisher(ctx, s.config.EventStream.Service)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create publisher: %w", err)
-	}
-
+// finishHandler publishes the events of a finished run.
+func (s *Service) finishHandler() func(context.Context, sv2.ID, []event.Event) error {
 	topicName := s.config.EventStream.Service.Concrete.TopicName()
 
 	return func(ctx context.Context, id sv2.ID, events []event.Event) error {
@@ -206,7 +188,7 @@ func (s *svc) getFinishHandler(ctx context.Context) (func(context.Context, sv2.I
 				carrier := itrace.NewTraceCarrier()
 				itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 
-				err = pb.Publish(
+				err = s.publisher.Publish(
 					ctx,
 					topicName,
 					pubsub.Message{
@@ -226,14 +208,14 @@ func (s *svc) getFinishHandler(ctx context.Context) (func(context.Context, sv2.I
 		}
 
 		return eg.Wait()
-	}, nil
+	}
 }
 
 // Decide if the given `err` is an unexpected run error or part of the usual
 // flow. The return value of handling queue items can sometimes return errors in
 // order to trigger retries, but it's not actually an error of the system that
 // should be logged or cause issue.
-func (s *svc) isUnexpectedRunError(err error) bool {
+func (s *Service) isUnexpectedRunError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -253,9 +235,10 @@ func (s *svc) isUnexpectedRunError(err error) bool {
 	return true
 }
 
-func (s *svc) Run(ctx context.Context) error {
+// Run runs the jobs on the queue until ctx is done.
+func (s *Service) Run(ctx context.Context) error {
 	s.log.Info("subscribing to function queue")
-	return s.queue.Run(logger.WithStdlib(ctx, s.log), func(ctx context.Context, info queue.RunInfo, item queue.Item) (queue.RunResult, error) {
+	return s.queueProcessor.Run(logger.WithStdlib(ctx, s.log), func(ctx context.Context, info queue.RunInfo, item queue.Item) (queue.RunResult, error) {
 		// Don't stop the service on errors.
 		s.wg.Add(1)
 		defer s.wg.Done()
@@ -284,14 +267,17 @@ func (s *svc) Run(ctx context.Context) error {
 			err = s.handleCron(ctx, item)
 		case queue.KindCronHealthCheck:
 			err = s.handleCronHealthCheck(ctx, item)
-		case queue.KindQueueMigrate:
-			// NOOP:
-			// this kind don't work in the Dev server
 		case queue.KindFunctionPause, queue.KindFunctionUnpause:
 			// NOOP:
 			// Function pausing and unpausing is not implemented in the dev server.
 		case queue.KindJobPromote:
 			err = s.handleJobPromote(ctx, item)
+		case queue.KindObjectTick, queue.KindObjectWake, queue.KindObjectInbox:
+			err = s.handleObjectInput(ctx, item)
+		case queue.KindObjectExpire:
+			err = s.handleObjectExpire(ctx, item)
+		case queue.KindObjectSubscriptionExpire:
+			err = s.handleObjectSubscriptionExpire(ctx, item)
 		default:
 			err = fmt.Errorf("unknown payload type: %T", item.Payload)
 		}
@@ -306,7 +292,9 @@ func (s *svc) Run(ctx context.Context) error {
 	})
 }
 
-func (s *svc) Stop(ctx context.Context) error {
+// Stop closes the lifecycle listeners of the executor and waits for the jobs
+// that are running.  call it after Run returns.
+func (s *Service) Stop(ctx context.Context) error {
 	s.exec.CloseLifecycleListeners(ctx)
 
 	// Wait for all in-flight queue runs to finish
@@ -314,7 +302,7 @@ func (s *svc) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (s *svc) handleQueueItem(ctx context.Context, item queue.Item) (bool, error) {
+func (s *Service) handleQueueItem(ctx context.Context, item queue.Item) (bool, error) {
 	payload, err := queue.GetEdge(item)
 	if err != nil {
 		return false, fmt.Errorf("unable to get edge from queue item: %w", err)
@@ -351,6 +339,14 @@ func (s *svc) handleQueueItem(ctx context.Context, item queue.Item) (bool, error
 		// If the error is not of type response error, we assume the step is
 		// always retryable.
 		if resp == nil || err != nil {
+			if !queue.ShouldRetry(err, item.Attempt, item.GetMaxAttempts()) {
+				// The queue is about to permanently fail this job.
+				if ferr := s.exec.FinalizePermanentlyFailedRun(ctx, item, resp, err); ferr != nil {
+					// Keep the job queued, otherwise nothing is left to drive
+					// the run.  This doesn't use up an attempt.
+					return false, queue.AlwaysRetryError(errors.Join(err, ferr))
+				}
+			}
 			return false, err
 		}
 
@@ -365,7 +361,7 @@ func (s *svc) handleQueueItem(ctx context.Context, item queue.Item) (bool, error
 	return false, nil
 }
 
-func (s *svc) handlePauseTimeout(ctx context.Context, item queue.Item) error {
+func (s *Service) handlePauseTimeout(ctx context.Context, item queue.Item) error {
 	l := s.log.With("run_id", item.Identifier.RunID.String())
 
 	pauseTimeout, ok := item.Payload.(queue.PayloadPauseTimeout)
@@ -390,7 +386,7 @@ func (s *svc) handlePauseTimeout(ctx context.Context, item queue.Item) error {
 }
 
 // handleScheduledBatch checks for
-func (s *svc) handleScheduledBatch(ctx context.Context, item queue.Item) error {
+func (s *Service) handleScheduledBatch(ctx context.Context, item queue.Item) error {
 	opts := batch.ScheduleBatchOpts{}
 	if err := json.Unmarshal(item.Payload.(json.RawMessage), &opts); err != nil {
 		return err
@@ -398,17 +394,13 @@ func (s *svc) handleScheduledBatch(ctx context.Context, item queue.Item) error {
 
 	batchID := opts.BatchID
 
-	status, err := s.batcher.StartExecution(ctx, opts.FunctionID, batchID, opts.BatchPointer)
+	status, err := s.batcher.StartExecution(ctx, opts.AccountID, opts.FunctionID, batchID, opts.BatchPointer)
 	if err != nil {
 		return err
 	}
-	if status == enums.BatchStatusStarted.String() {
-		// batch already started, abort
-		return nil
-	}
 	if status == enums.BatchStatusAbsent.String() {
 		// just attempt clean up, don't care about the result
-		_ = s.batcher.DeleteKeys(ctx, opts.FunctionID, batchID)
+		_, _ = s.batcher.DeleteKeys(ctx, opts.AccountID, opts.FunctionID, batchID)
 		return nil
 	}
 
@@ -432,7 +424,7 @@ func (s *svc) handleScheduledBatch(ctx context.Context, item queue.Item) error {
 	return nil
 }
 
-func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
+func (s *Service) handleDebounce(ctx context.Context, item queue.Item) error {
 	d := debounce.DebouncePayload{}
 	if err := json.Unmarshal(item.Payload.(json.RawMessage), &d); err != nil {
 		return fmt.Errorf("error unmarshalling debounce payload: %w", err)
@@ -524,6 +516,7 @@ func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
 
 					continue
 				}
+				s.deleteStateOnFinalRoutingError(ctx, item, err)
 				return err
 			}
 
@@ -543,7 +536,7 @@ func (s *svc) handleDebounce(ctx context.Context, item queue.Item) error {
 // handleCancel handles eager cancellation
 //
 // TODO: halt work if a user decides to cancel this cancellation
-func (s *svc) handleCancel(ctx context.Context, item queue.Item) error {
+func (s *Service) handleCancel(ctx context.Context, item queue.Item) error {
 	c := cqrs.Cancellation{}
 	if err := json.Unmarshal(item.Payload.(json.RawMessage), &c); err != nil {
 		return fmt.Errorf("error unmarshalling cancellation payload: %w", err)
@@ -555,20 +548,17 @@ func (s *svc) handleCancel(ctx context.Context, item queue.Item) error {
 	case enums.CancellationKindFinishTimeout:
 		return s.handleEagerCancelFinishTimeout(ctx, c, item)
 	case enums.CancellationKindRun:
-		// NOTE: CancellationReadWriter is responsible for writing system jobs to the system queue for this CancellationKind. Since we do not initialize a CancellationReadWriter in OSS, this never gets triggered in OSS.
 		return s.handleEagerCancelRun(ctx, c)
 	case enums.CancellationKindBulkRun:
-		// NOTE: CancellationReadWriter is responsible for writing system jobs to the system queue for this CancellationKind. Since we do not initialize a CancellationReadWriter in OSS, this never gets triggered in OSS.
 		return s.handleEagerCancelBulkRun(ctx, c)
 	case enums.CancellationKindBacklog:
-		// NOTE: CancellationReadWriter is responsible for writing system jobs to the system queue for this CancellationKind. Since we do not initialize a CancellationReadWriter in OSS, this never gets triggered in OSS.
 		return s.handleEagerCancelBacklog(ctx, c)
 	default:
 		return fmt.Errorf("unhandled cancellation kind: %s", c.Kind)
 	}
 }
 
-func (s *svc) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Cancellation, item queue.Item) error {
+func (s *Service) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Cancellation, item queue.Item) error {
 	l := s.log.With(
 		"kind", c.Kind.String(),
 		"cancellation", c,
@@ -629,11 +619,6 @@ func (s *svc) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Cancell
 	}
 
 	// timeout was extended, requeue eager cancellation.
-	qm, ok := s.queue.(queue.QueueManager)
-	if !ok {
-		l.Error("queue does not conform to queue manager")
-		return nil
-	}
 	requeueAt := jobStarteddAt.Add(*timeout)
 	// Enqueue a new job in the future for when the timeout expires to reprocess the eager cancellation.
 	jobID := ""
@@ -644,7 +629,7 @@ func (s *svc) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Cancell
 	}
 	jobID = fmt.Sprintf("%s:%s", "finish-timeout-extended", jobID)
 	item.JobID = &jobID
-	err = qm.Enqueue(ctx, item, requeueAt, queue.EnqueueOpts{})
+	err = s.queue.Enqueue(ctx, item, requeueAt, queue.EnqueueOpts{})
 	// Ignore if the system job was already requeued.
 	if err != nil && !errors.Is(err, queue.ErrQueueItemExists) {
 		return err
@@ -653,7 +638,7 @@ func (s *svc) handleEagerCancelFinishTimeout(ctx context.Context, c cqrs.Cancell
 	return nil
 }
 
-func (s *svc) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Cancellation, item queue.Item) error {
+func (s *Service) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Cancellation, item queue.Item) error {
 	l := s.log.With(
 		"kind", c.Kind.String(),
 		"cancellation", c,
@@ -715,11 +700,6 @@ func (s *svc) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Cancella
 		})
 	}
 	// timeout was extended, requeue eager cancellation.
-	qm, ok := s.queue.(queue.QueueManager)
-	if !ok {
-		l.Error("queue does not conform to queue manager")
-		return nil
-	}
 	requeueAt := jobEnqueuedAt.Add(*timeout)
 	// Enqueue a new job in the future for when the timeout expires to reprocess the eager cancellation.
 	jobID := ""
@@ -730,7 +710,7 @@ func (s *svc) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Cancella
 	}
 	jobID = fmt.Sprintf("%s:%s", "start-timeout-extended", jobID)
 	item.JobID = &jobID
-	err = qm.Enqueue(ctx, item, requeueAt, queue.EnqueueOpts{})
+	err = s.queue.Enqueue(ctx, item, requeueAt, queue.EnqueueOpts{})
 	// Ignore if the system job was already requeued.
 	if err != nil && !errors.Is(err, queue.ErrQueueItemExists) {
 		return err
@@ -739,7 +719,7 @@ func (s *svc) handleEagerCancelStartTimeout(ctx context.Context, c cqrs.Cancella
 	return nil
 }
 
-func (s *svc) handleEagerCancelBacklog(ctx context.Context, c cqrs.Cancellation) error {
+func (s *Service) handleEagerCancelBacklog(ctx context.Context, c cqrs.Cancellation) error {
 	l := s.log.With(
 		"kind", c.Kind.String(),
 		"cancellation", c,
@@ -750,12 +730,20 @@ func (s *svc) handleEagerCancelBacklog(ctx context.Context, c cqrs.Cancellation)
 		from = *c.StartedAfter
 	}
 
-	shard, err := s.shards.Resolve(ctx, c.AccountID, c.QueueName)
+	shard, err := s.shards.Resolve(ctx, queue.Scope{
+		AccountID:  c.AccountID,
+		EnvID:      c.WorkspaceID,
+		FunctionID: c.FunctionID,
+	}, c.QueueName)
 	if err != nil {
 		return fmt.Errorf("error selecting shard for cancellation: %w", err)
 	}
+	backlogOps, ok := shard.(queue.BacklogOperations)
+	if !ok {
+		return fmt.Errorf("queue shard %q does not support backlog reads", shard.Name())
+	}
 
-	items, err := shard.ItemsByBacklog(ctx, c.TargetID, from, c.StartedBefore)
+	items, err := backlogOps.ItemsByBacklog(ctx, c.TargetID, from, c.StartedBefore)
 	if err != nil {
 		return fmt.Errorf("error retrieving backlog iterator: %w", err)
 	}
@@ -801,14 +789,14 @@ func (s *svc) handleEagerCancelBacklog(ctx context.Context, c cqrs.Cancellation)
 		}
 
 		// dequeue the item
-		if err := shard.Dequeue(ctx, *qi); err != nil {
+		if err := s.queue.Dequeue(ctx, shard.Name(), *qi); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *svc) handleEagerCancelRun(ctx context.Context, c cqrs.Cancellation) error {
+func (s *Service) handleEagerCancelRun(ctx context.Context, c cqrs.Cancellation) error {
 	l := s.log.With(
 		"kind", c.Kind.String(),
 		"cancellation", c,
@@ -835,7 +823,7 @@ func (s *svc) handleEagerCancelRun(ctx context.Context, c cqrs.Cancellation) err
 	})
 }
 
-func (s *svc) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation) error {
+func (s *Service) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation) error {
 	l := s.log.With(
 		"kind", c.Kind.String(),
 		"cancellation", c,
@@ -843,24 +831,29 @@ func (s *svc) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation)
 
 	var from time.Time
 	if c.StartedAfter != nil {
-		from = *c.StartedAfter
+		from = c.StartedAfter.Add(-time.Duration(consts.PriorityFactorMax) * time.Second)
 	}
+	// Queue scores include priority; filter the original run times below.
+	until := c.StartedBefore.Add(-time.Duration(consts.PriorityFactorMin) * time.Second)
 
-	qm, ok := s.queue.(queue.QueueManager)
-	if !ok {
-		return fmt.Errorf("expected queue manager for cancellation")
+	scope := queue.Scope{
+		AccountID:  c.AccountID,
+		EnvID:      c.WorkspaceID,
+		FunctionID: c.FunctionID,
 	}
-
-	shard, err := s.shards.Resolve(ctx, c.AccountID, c.QueueName)
+	shard, err := s.shards.Resolve(ctx, scope, c.QueueName)
 	if err != nil {
 		return fmt.Errorf("error selecting shard for cancellation: %w", err)
 	}
 
-	items, err := qm.ItemsByPartition(ctx, shard, queue.Scope{
+	items, err := shard.ItemsByPartition(ctx, queue.Scope{
 		AccountID:  c.AccountID,
 		EnvID:      c.WorkspaceID,
 		FunctionID: c.FunctionID,
-	}, c.FunctionID.String(), from, c.StartedBefore)
+	}, c.FunctionID.String(), from, until)
+	if errors.Is(err, rueidis.Nil) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("error retrieving partition items: %w", err)
 	}
@@ -873,11 +866,15 @@ func (s *svc) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation)
 			continue
 		}
 
+		if !cancellation.ContainsTime(c, ulid.Time(qi.Data.Identifier.RunID.Time())) {
+			continue
+		}
+
 		if c.If != nil {
 			st, err := s.state.Load(ctx, c.AccountID, qi.Data.Identifier.RunID)
 			if err != nil {
-				l.Error("error loading state for cancellation", "error", err, "queue_item", qi)
-				return fmt.Errorf("error loading state for cancellation: %w", err)
+				l.Warn("error loading state for cancellation", "error", err, "queue_item", qi)
+				continue
 			}
 
 			event := st.Event()
@@ -897,13 +894,14 @@ func (s *svc) handleEagerCancelBulkRun(ctx context.Context, c cqrs.Cancellation)
 		if err := s.exec.Cancel(ctx, sv2.IDFromV1(qi.Data.Identifier), execution.CancelRequest{
 			CancellationID: &c.ID,
 		}); err != nil {
-			return err
+			l.Warn("error cancelling run", "error", err, "queue_item", qi)
+			continue
 		}
 	}
 	return nil
 }
 
-func (s *svc) handleCronHealthCheck(ctx context.Context, item queue.Item) error {
+func (s *Service) handleCronHealthCheck(ctx context.Context, item queue.Item) error {
 	l := s.log.With("handler", "cron-health-check")
 
 	var ci cron.CronItem
@@ -992,7 +990,7 @@ func (s *svc) handleCronHealthCheck(ctx context.Context, item queue.Item) error 
 	return s.croner.EnqueueNextHealthCheck(ctx)
 }
 
-func (s *svc) handleCronSync(ctx context.Context, item queue.Item) error {
+func (s *Service) handleCronSync(ctx context.Context, item queue.Item) error {
 	l := s.log.With("handler", "cron-sync")
 
 	var ci cron.CronItem
@@ -1017,7 +1015,7 @@ func (s *svc) handleCronSync(ctx context.Context, item queue.Item) error {
 // NOTE
 // operations need to be idempotent for this function so it doesn't end up breaking the
 // scheduling loop for random reasons
-func (s *svc) handleCron(ctx context.Context, item queue.Item) error {
+func (s *Service) handleCron(ctx context.Context, item queue.Item) error {
 	l := s.log.With("handler", "cron")
 
 	var ci cron.CronItem
@@ -1152,6 +1150,7 @@ func (s *svc) handleCron(ctx context.Context, item queue.Item) error {
 			!errors.Is(err, state.ErrIdentifierExists) &&
 			!errors.Is(err, ErrFunctionSkippedIdempotency) {
 			l.ReportError(err, "error scheduling cron function execution")
+			s.deleteStateOnFinalRoutingError(ctx, item, err)
 			return fmt.Errorf("error scheduling run for cron: %w", err)
 		}
 		l.Trace("cron function run already scheduled")
@@ -1164,7 +1163,169 @@ func (s *svc) handleCron(ctx context.Context, item queue.Item) error {
 	return err
 }
 
-func (s *svc) findFunctionByID(ctx context.Context, fnID uuid.UUID) (*inngest.Function, error) {
+// handleObjectInput starts one run for a tick, a wake, an inbox, or an expired
+// subscription item.  the run's first event is the tick, wake, inbox, or
+// expired event, which carries the key, the object id of the object record, and
+// the wake id or the inbox id, so the executor derives the input from it
+// like any other run.  the event is published to the event stream
+// the way a cron event is, so the dashboard shows it as the run's trigger.
+// an ended instance, a missing function, and a function that is no longer an
+// object all drop the item.  an item whose object id is not the object id of the
+// record in the store counts as one for an ended instance.  a skipped wake
+// or inbox item is dropped.  a tick that is skipped, or that fails on its last attempt,
+// runs again one tick interval later.
+//
+// the event id is random, so a second run of the same item starts a second
+// run of the object.  the queue runs an item twice when a worker stops after
+// the schedule and before the dequeue.  the handler then gets the same tick
+// or the same wake id twice.
+func (s *Service) handleObjectInput(ctx context.Context, item queue.Item) error {
+	l := s.log.With("handler", "object", "item_kind", item.Kind, "fn_id", item.Identifier.WorkflowID)
+
+	payload, ok := item.Payload.(queue.PayloadObject)
+	if !ok {
+		return queue.NeverRetryError(fmt.Errorf("unexpected object item payload: %T", item.Payload))
+	}
+
+	fn, err := s.data.GetFunctionByInternalUUID(ctx, item.Identifier.WorkflowID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			l.Warn("dropping object input, function does not exist")
+			return nil
+		}
+		return fmt.Errorf("error retrieving function for object input: %w", err)
+	}
+	if fn.IsArchived() {
+		l.Warn("dropping object input, function is archived")
+		return nil
+	}
+	conf, err := fn.InngestFunction()
+	if err != nil {
+		return fmt.Errorf("error converting function to config: %w", err)
+	}
+	if conf.Object == nil {
+		l.Warn("dropping object input, function is no longer an object")
+		return nil
+	}
+
+	var evt event.Event
+	switch payload.Kind {
+	case objects.InputTick:
+		evt = objects.NewTickEvent(payload.Key, payload.ObjectID)
+	case objects.InputWake:
+		evt = objects.NewWakeEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputSubscription:
+		evt = objects.NewInboxEvent(payload.Key, payload.ID, payload.ObjectID)
+	case objects.InputExpired:
+		evt = objects.NewExpiredEvent(payload.Key, payload.ID, payload.ObjectID)
+	default:
+		return queue.NeverRetryError(fmt.Errorf("unexpected object input kind %q", payload.Kind))
+	}
+	evt = objects.WithEventScope(evt, payload.Scope)
+	tracked := event.NewBaseTrackedEvent(evt, nil)
+
+	// the app id comes from the function, since an inbox item is enqueued from
+	// a pause, which has no app id.
+	_, _, err = s.Executor().Schedule(ctx, execution.ScheduleRequest{
+		AccountID:   item.Identifier.AccountID,
+		WorkspaceID: item.Identifier.WorkspaceID,
+		AppID:       fn.AppID,
+		Function:    *conf,
+		Events:      []event.TrackedEvent{tracked},
+	})
+
+	metrics.IncrExecutorScheduleCount(ctx, metrics.CounterOpt{
+		PkgName: pkgName,
+		Tags: map[string]any{
+			"type":   "object",
+			"status": ScheduleStatus(err),
+		},
+	})
+
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrObjectEnded):
+		l.Debug("dropping object input, instance ended", "key", payload.Key)
+		return nil
+	case errors.Is(err, ErrFunctionSkipped):
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 {
+			return requeueObjectTick(err, conf.Object.Tick)
+		}
+		return nil
+	default:
+		err = fmt.Errorf("error scheduling object run: %w", err)
+		if payload.Kind == objects.InputTick && conf.Object.Tick > 0 && !queue.ShouldRetry(err, item.Attempt, item.GetMaxAttempts()) {
+			return requeueObjectTick(err, conf.Object.Tick)
+		}
+		return err
+	}
+
+	// publish the event to pubsub, as the cron handler does.  the publish
+	// runs after the handler returns and uses a context the queue cannot
+	// cancel.  the event is published once the run exists.  a dropped input
+	// publishes nothing.
+	if s.publisher != nil {
+		go func(ctx context.Context) {
+			byt, err := json.Marshal(tracked)
+			if err != nil {
+				l.Error("error marshalling object event", "error", err)
+				return
+			}
+			if err = s.publisher.Publish(
+				ctx,
+				s.config.EventStream.Service.TopicName(),
+				pubsub.Message{
+					Name:      event.EventReceivedName,
+					Data:      string(byt),
+					Timestamp: time.Now(),
+				},
+			); err != nil {
+				l.Error("error publishing object event", "error", err)
+			}
+		}(context.WithoutCancel(ctx))
+	}
+	return nil
+}
+
+// handleObjectExpire hands an expiry item to the executor, which has the object
+// store, the inbox store, and the pause manager that the cleanup uses.
+func (s *Service) handleObjectExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle object expiry items", s.exec)
+	}
+	return e.handleObjectExpire(ctx, item)
+}
+
+// handleObjectSubscriptionExpire removes a subscription at its ttl and then
+// starts one run with the expired input kind.  the removal comes first, so a
+// subscribe in that run creates a new subscription with a new ttl.  an item
+// whose subscription is already gone starts no run.  if the run fails to
+// schedule after the removal, the retry of the item finds no subscription
+// and starts no run.
+func (s *Service) handleObjectSubscriptionExpire(ctx context.Context, item queue.Item) error {
+	e, ok := s.exec.(*executor)
+	if !ok {
+		return fmt.Errorf("executor %T cannot handle object subscription expiry items", s.exec)
+	}
+	removed, err := e.expireObjectSubscription(ctx, item)
+	if err != nil || !removed {
+		return err
+	}
+	return s.handleObjectInput(ctx, item)
+}
+
+// requeueObjectTick returns the error that makes the queue run the same tick
+// item again one tick interval from now.  the attempt count of the item does
+// not go up.  only a run that finishes enqueues the next tick, so without it
+// a tick that started no run is the last tick of the instance until another
+// input arrives.
+func requeueObjectTick(cause error, tick time.Duration) error {
+	at := time.Now().Add(tick)
+	return queue.RetryAtError(queue.AlwaysRetryError(cause), &at)
+}
+
+func (s *Service) findFunctionByID(ctx context.Context, fnID uuid.UUID) (*inngest.Function, error) {
 	fns, err := s.data.Functions(ctx)
 	if err != nil {
 		return nil, err
@@ -1177,7 +1338,7 @@ func (s *svc) findFunctionByID(ctx context.Context, fnID uuid.UUID) (*inngest.Fu
 	return nil, fmt.Errorf("no function found with ID: %s", fnID)
 }
 
-func (s *svc) handleJobPromote(ctx context.Context, item queue.Item) error {
+func (s *Service) handleJobPromote(ctx context.Context, item queue.Item) error {
 	l := s.log.With("run_id", item.Identifier.RunID.String())
 
 	data, ok := item.Payload.(queue.PayloadJobPromote)
@@ -1189,7 +1350,11 @@ func (s *svc) handleJobPromote(ctx context.Context, item queue.Item) error {
 
 	// Retrieve current queue shard for sleep item. The account might have been migrated
 	// to a different shard since the original sleep item was enqueued, so we must fetch the shard now.
-	shard, err := s.shards.Resolve(ctx, item.Identifier.AccountID, nil)
+	shard, err := s.shards.Resolve(ctx, queue.Scope{
+		AccountID:  item.Identifier.AccountID,
+		FunctionID: item.Identifier.WorkflowID,
+		EnvID:      item.Identifier.WorkspaceID,
+	}, nil)
 	if err != nil {
 		return fmt.Errorf("could not retrieve queue shard for job promotion:%w", err)
 	}
@@ -1212,7 +1377,7 @@ func (s *svc) handleJobPromote(ctx context.Context, item queue.Item) error {
 	// Grab the score, which already handles promotion by fudigng the time to
 	// be that of the actual run ID, prioritizing older runs.
 	nextTime := time.UnixMilli(qi.Score(time.Now()))
-	err = shard.Requeue(ctx, *qi, nextTime)
+	err = s.queue.Requeue(ctx, shard.Name(), *qi, nextTime)
 	if err != nil && !errors.Is(err, queue.ErrQueueItemNotFound) {
 		return fmt.Errorf("could not requeue job with promoted time: %w", err)
 	}

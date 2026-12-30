@@ -4,24 +4,99 @@ type error = string;
 
 // Span metadata kind types (derived from generated constants)
 export type SpanMetadataKindUserland = `userland.${string}`;
-// Score kinds embed the user-supplied score name in the suffix
-// (e.g. `inngest.score.accuracy`). The KindInngestScore constant is
-// the base prefix, not a complete kind.
-export type SpanMetadataKindInngestScore = `${typeof KindInngestScore}.${string}`;
+// Scores are either one kind per name (`inngest.score.<name>` w/
+// `{value}`) or the legacy `inngest.score` kind keyed by score name.
+export type SpanMetadataKindInngestScore =
+  | typeof KindInngestScore
+  | `${typeof KindPrefixInngestScore}${string}`;
+// Warnings are either one kind per code (`inngest.warning.<code>`) or
+// the legacy `inngest.warnings` kind keyed by code.
+export type SpanMetadataKindInngestWarnings =
+  | typeof KindInngestWarnings
+  | `${typeof KindPrefixInngestWarning}${string}`;
 export type SpanMetadataKind =
   | typeof KindInngestAI
+  | typeof KindInngestAISummary
   | typeof KindInngestHTTP
   | typeof KindInngestHTTPTiming
   | typeof KindInngestResponseHeaders
   | typeof KindInngestTiming
   | typeof KindInngestExperiment
-  | typeof KindInngestWarnings
+  | typeof KindInngestSandbox
+  | SpanMetadataKindInngestWarnings
   | SpanMetadataKindInngestScore
   | SpanMetadataKindUserland;
 
 //////////
 // source: types_gen.go
 
+/**
+ * From kind.go
+ * Scores & warnings get one kind per score name / warning code so each can be
+ * replaced on its own (IE `inngest.score.<name>`, `inngest.warning.<code>`).
+ */
+export const KindPrefixInngestScore = 'inngest.score.';
+/**
+ * From kind.go
+ */
+export const KindPrefixInngestWarning = 'inngest.warning.';
+/**
+ * From sandbox.go
+ */
+export const KindInngestSandbox = 'inngest.sandbox';
+/**
+ * From sandbox.go
+ * SandboxMetadata describes a step that acted on an Inngest sandbox. The SDK
+ * emits it, one entry per step attempt with the attempt's full value set, as
+ * merges never clear a key. Values stay flat (scalars and string arrays) so
+ * they round-trip through ClickHouse JSON and DuckDB VARIANT storage.
+ */
+export interface SandboxMetadata {
+  /**
+   * Version of this shape. Currently 1.
+   */
+  version: number /* int */;
+  /**
+   * Action is the sandbox API operation, like "exec" or "snapshot.create".
+   */
+  action: string;
+  /**
+   * Method is the SDK method the user called, like "commands.run".
+   */
+  method: string;
+  /**
+   * SandboxID identifies the machine and is shared by every step on it. A
+   * failed create has only the name.
+   */
+  sandbox_id?: string;
+  sandbox_name?: string;
+  /**
+   * SourceSnapshotID is the snapshot a created sandbox was cloned from.
+   */
+  source_snapshot_id?: string;
+  /**
+   * Command is the argv that ran; CommandDisplay is the shell string the user
+   * wrote, if any. CommandTruncated is true when either was cut short.
+   */
+  command?: string[];
+  command_display?: string;
+  command_truncated?: boolean;
+  cwd?: string;
+  process_id?: string;
+  process_state?: string;
+  exit_code?: number /* int */;
+  termination_signal?: number /* int */;
+  /**
+   * OutputTruncated is true when captured stdout/stderr was cut short.
+   */
+  output_truncated?: boolean;
+  snapshot_id?: string;
+  snapshot_status?: string;
+  /**
+   * ErrorCode is the sandbox API's error code when the step failed.
+   */
+  error_code?: string;
+}
 /**
  * From score.go
  */
@@ -44,12 +119,12 @@ export const KindInngestAI = 'inngest.ai';
 export interface AIMetadata {
   input_tokens: number /* int64 */;
   output_tokens: number /* int64 */;
-  model: string;
-  system: string;
+  request_model: string;
+  provider: string;
   operation_name: string;
   /**
    * Response identity. ResponseModel is the model that served the request (may
-   * differ from the requested Model, e.g. a dated snapshot). FinishReasons is
+   * differ from the RequestModel, e.g. a dated snapshot). FinishReasons is
    * stored raw per emitter — note OpenAI's native "tool_calls" is emitted as
    * the singular "tool_call" by some instrumentations.
    */
@@ -59,6 +134,52 @@ export interface AIMetadata {
   latency_ms?: number /* int64 */;
   total_tokens?: number /* int64 */;
   estimated_cost?: number /* float64 */;
+  /**
+   * Granular token usage. Cache semantics differ by provider: OpenAI reports
+   * cached tokens as a subset of InputTokens, whereas Anthropic reports them
+   * additively — values are stored raw and left unreconciled.
+   */
+  cache_read_tokens?: number /* int64 */;
+  cache_creation_tokens?: number /* int64 */;
+  reasoning_tokens?: number /* int64 */;
+  /**
+   * Request parameters. Pointers so an explicit zero (e.g. temperature 0 or
+   * seed 0) is distinguishable from an absent attribute.
+   */
+  temperature?: number /* float64 */;
+  top_p?: number /* float64 */;
+  max_tokens?: number /* int64 */;
+  frequency_penalty?: number /* float64 */;
+  presence_penalty?: number /* float64 */;
+  seed?: number /* int64 */;
+}
+/**
+ * From ai_summary.go
+ */
+/**
+ * KindInngestAISummary is the run-scoped rollup of all AI usage within a
+ * run. It is synthesized every time a run's span tree is read and is never
+ * persisted, so it can never double-count itself. It must never be added
+ * to the allowedInngestKinds allowlist.
+ */
+export const KindInngestAISummary = 'inngest.ai.summary';
+/**
+ * From ai_summary.go
+ */
+export interface AISummaryMetadata {
+  input_tokens: number /* int64 */;
+  output_tokens: number /* int64 */;
+  total_tokens: number /* int64 */;
+  /**
+   * Absent when no call reported them; cache tokens are summed raw and never
+   * reconciled against InputTokens.
+   */
+  cache_read_tokens?: number /* int64 */;
+  cache_creation_tokens?: number /* int64 */;
+  reasoning_tokens?: number /* int64 */;
+  estimated_cost?: number /* float64 */;
+  models?: string[];
+  providers?: string[];
 }
 /**
  * From experiment.go

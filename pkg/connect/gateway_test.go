@@ -9,13 +9,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	gosync "sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/aws/smithy-go/ptr"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	connectConfig "github.com/inngest/inngest/pkg/config/connect"
@@ -39,11 +39,44 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var testExecutorIP = net.ParseIP("127.0.0.1")
+
+func TestGatewayGRPCMessageSize(t *testing.T) {
+	svc := NewConnectGatewayService()
+	connect.RegisterConnectGatewayServer(svc.grpcServer, svc)
+	lis := bufconn.Listen(1024 * 1024)
+	go func() { _ = svc.grpcServer.Serve(lis) }()
+	t.Cleanup(svc.grpcServer.Stop)
+	t.Cleanup(func() { _ = lis.Close() })
+	clients := connectGRPC.NewGRPCClientManager(connect.NewConnectGatewayClient,
+		connectGRPC.WithDialer[connect.ConnectGatewayClient](func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+			return grpc.NewClient("passthrough:///gateway", append(opts, grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				return lis.Dial()
+			}))...)
+		}))
+	t.Cleanup(func() { clients.RemoveClient("gateway") })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := clients.GetOrCreateClient(ctx, "gateway", "gateway")
+	require.NoError(t, err)
+	for _, size := range []int{9 * 1024 * 1024, 16 * 1024 * 1024} {
+		req := &connect.ForwardRequest{ConnectionID: "missing", Data: &connect.GatewayExecutorRequestData{RequestPayload: make([]byte, size)}}
+		resp, err := client.Forward(ctx, req)
+		if size == 9*1024*1024 {
+			require.Greater(t, proto.Size(req), 4*1024*1024)
+			require.Less(t, proto.Size(req), 16*1024*1024)
+			require.NoError(t, err)
+			require.False(t, resp.Success, "decoded by handler; connection does not exist")
+		} else {
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		}
+	}
+}
 
 func TestConnectionEstablished(t *testing.T) {
 	res := createTestingGateway(t)
@@ -96,7 +129,7 @@ func TestLeaseRenewal(t *testing.T) {
 		AppName:        res.appName,
 		FunctionId:     res.fnID.String(),
 		FunctionSlug:   res.fnSlug,
-		StepId:         ptr.String("step"),
+		StepId:         new("step"),
 		RequestPayload: []byte("hello world"),
 		RunId:          res.runID.String(),
 		LeaseId:        leaseID.String(),
@@ -174,7 +207,7 @@ func TestLeaseRenewalWithInvalidLeaseShouldNotClose(t *testing.T) {
 		AppName:        res.appName,
 		FunctionId:     res.fnID.String(),
 		FunctionSlug:   res.fnSlug,
-		StepId:         ptr.String("step"),
+		StepId:         new("step"),
 		RequestPayload: []byte("hello world"),
 		RunId:          res.runID.String(),
 		LeaseId:        leaseID.String(),
@@ -229,6 +262,11 @@ func TestLeaseRenewalWithInvalidLeaseShouldNotClose(t *testing.T) {
 
 	require.WithinDuration(t, time.Now().Add(consts.ConnectWorkerRequestLeaseDuration), ulid.Time(parsed.Time()), 500*time.Millisecond)
 
+	// The immediately previous lease ID is accepted as an idempotent retry in
+	// case its renewal ACK was lost. Use an unrelated lease ID to exercise the
+	// genuinely invalid lease path.
+	invalidLeaseID := ulid.Make().String()
+
 	sendWorkerExtendLeaseMessage(t, res, &connect.WorkerRequestExtendLeaseData{
 		RequestId:      payload.RequestId,
 		AccountId:      payload.AccountId,
@@ -239,7 +277,7 @@ func TestLeaseRenewalWithInvalidLeaseShouldNotClose(t *testing.T) {
 		SystemTraceCtx: payload.SystemTraceCtx,
 		UserTraceCtx:   payload.UserTraceCtx,
 		RunId:          payload.RunId,
-		LeaseId:        payload.LeaseId,
+		LeaseId:        invalidLeaseID,
 	})
 
 	// Expect lease extension ack
@@ -279,7 +317,7 @@ func TestLeaseRenewalWithDeletedLeaseShouldNotClose(t *testing.T) {
 		AppName:        res.appName,
 		FunctionId:     res.fnID.String(),
 		FunctionSlug:   res.fnSlug,
-		StepId:         ptr.String("step"),
+		StepId:         new("step"),
 		RequestPayload: []byte("hello world"),
 		RunId:          res.runID.String(),
 		LeaseId:        leaseID.String(),
@@ -387,7 +425,7 @@ func TestExecutorMessageForwardingGRPC(t *testing.T) {
 		AppName:        res.appName,
 		FunctionId:     res.fnID.String(),
 		FunctionSlug:   res.fnSlug,
-		StepId:         ptr.String("step"),
+		StepId:         new("step"),
 		RequestPayload: []byte("hello world"),
 		RunId:          res.runID.String(),
 		LeaseId:        "lease-test",
@@ -976,26 +1014,8 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 
 	connManager := state.NewRedisConnectionStateManager(rc)
 
-	var fakeApiBaseUrl string
+	mux := http.NewServeMux()
 	{
-		fakeApiPort := freePort()
-
-		fakeApiBaseUrl = fmt.Sprintf("http://127.0.0.1:%d", fakeApiPort)
-
-		mux := http.NewServeMux()
-
-		srv := http.Server{
-			Handler: mux,
-			Addr:    fmt.Sprintf("127.0.0.1:%d", fakeApiPort),
-		}
-
-		go func() {
-			_ = srv.ListenAndServe()
-		}()
-		t.Cleanup(func() {
-			_ = srv.Shutdown(ctx)
-		})
-
 		okReply, err := json.Marshal(sync.Reply{
 			OK:     true,
 			SyncID: &syncID,
@@ -1022,18 +1042,21 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 			writer.WriteHeader(http.StatusOK)
 			_, _ = writer.Write(okReply)
 		})
-
-		mux.HandleFunc("GET /ready", func(writer http.ResponseWriter, request *http.Request) {
-			writer.WriteHeader(http.StatusOK)
-			_, _ = writer.Write([]byte("ok"))
-		})
 	}
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
 
-	gwPort := freePort()
-	grpcGwPort := freePort()
-	grpcExecPort := freePort()
+	// Keep the ephemeral ports bound until the gateway serves them.
+	httpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = httpListener.Close() })
+	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = grpcListener.Close() })
 
-	websocketUrl := fmt.Sprintf("ws://127.0.0.1:%d/v0/connect", gwPort)
+	gwPort := httpListener.Addr().(*net.TCPAddr).Port
+	grpcGwPort := grpcListener.Addr().(*net.TCPAddr).Port
+	websocketUrl := "ws://" + httpListener.Addr().String() + "/v0/connect"
 
 	lifecycles := newRecorderLifecycles(l)
 
@@ -1065,12 +1088,12 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 		WithConnectionStateManager(connManager),
 		WithGroupName("gw-1"),
 		WithLifeCycles(lifecycleListeners),
-		WithApiBaseUrl(fakeApiBaseUrl),
+		WithApiBaseUrl(api.URL),
 		WithGatewayPublicPort(gwPort),
 		WithGRPCConfig(connectConfig.NewGRPCConfig(
 			ctx,
 			connectGRPC.DefaultConnectGRPCIP, grpcGwPort,
-			connectGRPC.DefaultConnectGRPCIP, grpcExecPort,
+			connectGRPC.DefaultConnectGRPCIP, 0,
 		)),
 	}
 
@@ -1105,43 +1128,32 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 
 	svc.logger = l
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
 	go func() {
-		err := svc.Run(ctx)
-		if err != nil {
-			require.ErrorIs(t, err, context.Canceled)
-		}
+		runDone <- svc.serve(runCtx, httpListener, grpcListener)
 	}()
 	t.Cleanup(func() {
-		_ = svc.Stop(context.Background())
+		cancelRun()
+		select {
+		case err := <-runDone:
+			assert.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for gateway shutdown")
+		}
+		assert.NoError(t, svc.Stop(ctx))
 	})
 
-	// Wait until fake API is up
-	maxAttempts := 10
-	for i := 0; i <= maxAttempts; i++ {
-		if i == maxAttempts {
-			require.Fail(t, "failed to connect to fake api")
+	client := &http.Client{Timeout: time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	require.Eventually(t, func() bool {
+		resp, err := client.Get("http://" + httpListener.Addr().String() + "/ready")
+		if err != nil {
+			return false
 		}
-
-		resp, err := http.Get(fakeApiBaseUrl + "/ready")
-		if err == nil && resp.StatusCode == http.StatusOK {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Wait until gateway is up
-	maxAttempts = 10
-	for i := 0; i <= maxAttempts; i++ {
-		if i == maxAttempts {
-			require.Fail(t, "failed to connect to gateway")
-		}
-
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/ready", gwPort))
-		if err == nil && resp.StatusCode == http.StatusOK {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 10*time.Millisecond, "gateway did not become ready")
 
 	var ws *websocket.Conn
 	if len(params) == 0 || !params[0].noConnect {
@@ -1187,7 +1199,7 @@ func createTestingGateway(t *testing.T, params ...testingParameters) testingReso
 
 	testApp := &connect.AppConfiguration{
 		AppName:    appName,
-		AppVersion: ptr.String("v1"),
+		AppVersion: new("v1"),
 		Functions:  fns,
 	}
 
@@ -1383,13 +1395,13 @@ type replyFailingExecutor struct {
 	replyReceived chan *connect.ReplyRequest
 }
 
-func startReplyFailingExecutor(t *testing.T) *replyFailingExecutor {
+func startReplyFailingExecutor(t *testing.T, opts ...grpc.ServerOption) *replyFailingExecutor {
 	t.Helper()
 
 	executor := &replyFailingExecutor{
 		replyReceived: make(chan *connect.ReplyRequest, 1),
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(opts...)
 	connect.RegisterConnectExecutorServer(grpcServer, executor)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1422,15 +1434,6 @@ func sendWorkerExtendLeaseMessage(t *testing.T, res testingResources, payload *c
 		Payload: marshaled,
 	})
 	require.NoError(t, err)
-}
-
-func freePort() int {
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		panic(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
 }
 
 // TestHandleSdkReply tests the handleSdkReply function which currently has 0% coverage

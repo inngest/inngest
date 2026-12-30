@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 	dbsqlite "github.com/inngest/inngest/pkg/db/sqlite"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/tracing/meta"
+	"github.com/inngest/inngest/pkg/tracing/metadata"
 	"github.com/inngest/inngest/tests/testutil"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
@@ -99,6 +101,75 @@ func TestCQRSGetApps(t *testing.T) {
 		require.NoError(t, err)
 		// Note: Current implementation doesn't filter by envID, so we still get all apps
 		assert.GreaterOrEqual(t, len(result), 3)
+	})
+}
+
+func TestCQRSGetAppsPagination(t *testing.T) {
+	ctx := context.Background()
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	firstID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	secondID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	archivedID := uuid.MustParse("33333333-3333-3333-3333-333333333333")
+	for _, app := range []cqrs.UpsertAppParams{
+		{ID: firstID, Name: "first", Checksum: "first", Url: "http://first", Method: enums.AppMethodServe.String()},
+		{ID: secondID, Name: "second", Checksum: "second", Url: "http://second", Method: enums.AppMethodConnect.String()},
+		{ID: archivedID, Name: "archived", Checksum: "archived", Url: "http://archived", Method: enums.AppMethodAPI.String()},
+	} {
+		_, err := cm.UpsertApp(ctx, app)
+		require.NoError(t, err)
+	}
+	require.NoError(t, cm.DeleteApp(ctx, archivedID))
+
+	for i := 0; i < 2; i++ {
+		_, err := cm.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
+			ID:        uuid.New(),
+			AppID:     secondID,
+			Name:      fmt.Sprintf("function-%d", i),
+			Slug:      fmt.Sprintf("function-%d", i),
+			Config:    "{}",
+			CreatedAt: time.Now(),
+		})
+		require.NoError(t, err)
+	}
+
+	t.Run("returns an active page after the cursor with function counts", func(t *testing.T) {
+		result, err := cm.GetApps(ctx, uuid.New(), &cqrs.FilterAppParam{
+			Cursor: firstID,
+			Limit:  1,
+		})
+
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, secondID, result[0].ID)
+
+		counts, err := cm.GetAppFunctionCounts(ctx, []uuid.UUID{secondID})
+		require.NoError(t, err)
+		require.Equal(t, 2, counts[secondID])
+	})
+
+	t.Run("returns archived apps only", func(t *testing.T) {
+		result, err := cm.GetApps(ctx, uuid.New(), &cqrs.FilterAppParam{
+			Limit:    10,
+			Archived: true,
+		})
+
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, archivedID, result[0].ID)
+		require.False(t, result[0].DeletedAt.IsZero())
+	})
+
+	t.Run("preserves method filtering", func(t *testing.T) {
+		method := enums.AppMethodConnect
+		result, err := cm.GetApps(ctx, uuid.New(), &cqrs.FilterAppParam{
+			Method: &method,
+		})
+
+		require.NoError(t, err)
+		require.Len(t, result, 1)
+		require.Equal(t, secondID, result[0].ID)
 	})
 }
 
@@ -1047,6 +1118,22 @@ func TestCQRSGetFunctions(t *testing.T) {
 			assert.True(t, foundFnIDs[expectedID], "Expected function ID %s to be found", expectedID)
 		}
 	})
+
+	t.Run("get functions by slugs", func(t *testing.T) {
+		err := cm.DeleteFunctionsByIDs(ctx, []uuid.UUID{fnIDs[1]})
+		require.NoError(t, err)
+
+		functions, err := cm.GetFunctionsBySlugs(ctx, []string{"test-function-1", "test-function-2", "test-function-3", "missing-function"})
+		require.NoError(t, err)
+		require.Len(t, functions, 2)
+
+		functionsBySlug := make(map[string]*cqrs.Function, len(functions))
+		for _, fn := range functions {
+			functionsBySlug[fn.Slug] = fn
+		}
+		assert.Equal(t, fnIDs[0], functionsBySlug["test-function-1"].ID)
+		assert.Equal(t, fnIDs[2], functionsBySlug["test-function-3"].ID)
+	})
 }
 
 func TestCQRSGetFunctionsByAppExternalID(t *testing.T) {
@@ -1724,7 +1811,7 @@ func TestCQRSInsertTraceRun_TerminalMonotonicityUnderAllOrderings(t *testing.T) 
 }
 
 func TestCQRSGetTraceRunsPagination(t *testing.T) {
-	// This test verifies that cursor-based pagination works correctly for the GetSpanRuns
+	// This test verifies that cursor-based pagination works correctly for the span-backed runs list.
 	ctx := context.Background()
 	appID := uuid.New()
 
@@ -1734,8 +1821,28 @@ func TestCQRSGetTraceRunsPagination(t *testing.T) {
 	accountID := uuid.New()
 	workspaceID := uuid.New()
 	functionID := uuid.New()
+	otherAppID := uuid.New()
+	otherFunctionID := uuid.New()
+	appName := fmt.Sprintf("app:%s", appID)
+	otherAppName := "other-app"
+	functionConfig := `{"name":"Hello world","slug":"hello-world"}`
 
-	// Create 3 spans with "executor.run" name (required for GetSpanRuns) with distinct start_time
+	_, err := cm.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
+		ID: functionID, AccountID: accountID, EnvID: workspaceID, AppID: appID,
+		Name: "Hello world", Slug: appName + "-hello-world", Config: functionConfig,
+	})
+	require.NoError(t, err)
+	_, err = cm.UpsertApp(ctx, cqrs.UpsertAppParams{
+		ID: otherAppID, Name: otherAppName, Checksum: "other-app", Url: "http://other-app",
+	})
+	require.NoError(t, err)
+	_, err = cm.UpsertFunction(ctx, cqrs.UpsertFunctionParams{
+		ID: otherFunctionID, AccountID: accountID, EnvID: workspaceID, AppID: otherAppID,
+		Name: "Hello world", Slug: otherAppName + "-hello-world", Config: functionConfig,
+	})
+	require.NoError(t, err)
+
+	// Create 3 spans with "executor.run" name (required for GetRuns) with distinct start_time.
 	baseTime := time.Now().UTC().Truncate(time.Second)
 	runIDs := make([]string, 3)
 	for i := 0; i < 3; i++ {
@@ -1753,6 +1860,49 @@ func TestCQRSGetTraceRunsPagination(t *testing.T) {
 			EnvID:         workspaceID.String(),
 		})
 	}
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         ulid.MustNew(ulid.Now(), rand.Reader).String(),
+		DynamicSpanID: "dyn-other-app",
+		Name:          "executor.run",
+		StartTime:     baseTime.Add(4 * time.Second),
+		AccountID:     accountID.String(),
+		AppID:         otherAppID.String(),
+		FunctionID:    otherFunctionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+
+	t.Run("function-only public filter requires app", func(t *testing.T) {
+		_, err := cm.GetRuns(ctx, cqrs.GetTraceRunOpt{
+			Filter: cqrs.GetTraceRunFilter{
+				AccountID: accountID, WorkspaceID: workspaceID,
+				FunctionSlug: []string{"hello-world"},
+				TimeField:    enums.TraceRunTimeStartedAt,
+				From:         baseTime.Add(-time.Hour), Until: baseTime.Add(time.Hour),
+			},
+			Order: []cqrs.GetTraceRunOrder{{Field: enums.TraceRunTimeStartedAt, Direction: enums.TraceRunOrderDesc}},
+		})
+		require.EqualError(t, err, "app name is required when filtering by function slug")
+	})
+
+	t.Run("app and function public filters work with ended-at aggregation", func(t *testing.T) {
+		runs, err := cm.GetRuns(ctx, cqrs.GetTraceRunOpt{
+			Filter: cqrs.GetTraceRunFilter{
+				AccountID: accountID, WorkspaceID: workspaceID,
+				AppName:      []string{appName},
+				FunctionSlug: []string{"hello-world"},
+				TimeField:    enums.TraceRunTimeEndedAt,
+				From:         baseTime.Add(-time.Hour), Until: baseTime.Add(time.Hour),
+			},
+			Order: []cqrs.GetTraceRunOrder{{Field: enums.TraceRunTimeEndedAt, Direction: enums.TraceRunOrderDesc}},
+		})
+		require.NoError(t, err)
+		require.Len(t, runs, 3)
+		for _, run := range runs {
+			assert.Equal(t, "hello-world", run.FunctionSlug)
+			assert.Equal(t, "Hello world", run.FunctionName)
+			assert.Equal(t, appName, run.AppName)
+		}
+	})
 
 	t.Run("preview path paginate with cursor", func(t *testing.T) {
 		// Fetch a page of 1 item at a time. We'll use cursor to get 3 pages
@@ -1831,8 +1981,9 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 		EnvID:         workspaceID.String(),
 	})
 
+	skippedRunID := ulid.MustNew(ulid.Now(), rand.Reader).String()
 	insertTestSpan(t, cm, testSpanFields{
-		RunID:         ulid.MustNew(ulid.Now(), rand.Reader).String(),
+		RunID:         skippedRunID,
 		DynamicSpanID: "dyn-skipped",
 		Name:          "executor.run",
 		Status:        enums.RunStatusSkipped.String(),
@@ -1842,6 +1993,20 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 		FunctionID:    functionID.String(),
 		EnvID:         workspaceID.String(),
 	})
+	// Mirror the skipped run into trace_runs as well so the ENDED_AT fast path
+	// (newRunsQueryBuilder) is exercised alongside the spans path.
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skipped",
+		RunID:       skippedRunID,
+		QueuedAt:    baseTime.Add(time.Second),
+		StartedAt:   baseTime.Add(time.Second),
+		EndedAt:     baseTime.Add(time.Second),
+		Status:      enums.RunStatusSkipped,
+	}))
 
 	runs, err := cm.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
 		Filter: cqrs.GetTraceRunFilter{
@@ -1860,6 +2025,38 @@ func TestCQRSGetTraceRunsExcludesSkipped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1, "Skipped runs should be excluded from the runs list")
 	assert.Equal(t, completedRunID, runs[0].RunID)
+
+	// Explicitly requesting skipped runs (with IncludeSkipped, as GraphQL
+	// toRunsQueryOpt sets when status=[SKIPPED]) must return and count them on
+	// both the spans path (QUEUED_AT) and the ENDED_AT fast path.
+	for _, tf := range []enums.TraceRunTime{enums.TraceRunTimeQueuedAt, enums.TraceRunTimeEndedAt} {
+		t.Run("include_skipped_"+tf.String(), func(t *testing.T) {
+			opt := cqrs.GetTraceRunOpt{
+				Filter: cqrs.GetTraceRunFilter{
+					AccountID:   accountID,
+					WorkspaceID: workspaceID,
+					FunctionID:  []uuid.UUID{functionID},
+					TimeField:   tf,
+					From:        baseTime.Add(-time.Hour),
+					Until:       baseTime.Add(time.Hour),
+					Status:      []enums.RunStatus{enums.RunStatusSkipped},
+				},
+				Order: []cqrs.GetTraceRunOrder{
+					{Field: tf, Direction: enums.TraceRunOrderDesc},
+				},
+				Preview:        true,
+				IncludeSkipped: true,
+			}
+			skippedRuns, err := cm.GetTraceRuns(ctx, opt)
+			require.NoError(t, err)
+			require.Len(t, skippedRuns, 1)
+			require.Equal(t, enums.RunStatusSkipped, skippedRuns[0].Status)
+
+			skippedCount, err := cm.GetTraceRunsCount(ctx, opt)
+			require.NoError(t, err)
+			require.Equal(t, 1, skippedCount)
+		})
+	}
 }
 
 func TestCQRSGetTraceRunsPreviewScopesRootLookupAndCount(t *testing.T) {
@@ -2164,6 +2361,95 @@ func TestCQRSGetTraceRunsPreviewEndedAtUsesTraceRuns(t *testing.T) {
 	assert.Equal(t, runIDs[0], secondPage[0].RunID)
 }
 
+func TestCQRSGetTraceRunsPreviewEndedAtPreservesSortOrder(t *testing.T) {
+	ctx := context.Background()
+	appID := uuid.New()
+
+	cm, cleanup := initCQRS(t, withInitCQRSOptApp(appID))
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	functionID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Second)
+
+	runA := ulid.MustNew(ulid.Now(), rand.Reader).String()
+	runB := ulid.MustNew(ulid.Now(), rand.Reader).String()
+
+	// trace_runs.ended_at orders runA (100ms) < runB (101ms), while spans.end_time
+	// is slightly skewed in the opposite order (runA 105ms > runB 102ms).
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skew-a",
+		RunID:       runA,
+		QueuedAt:    baseTime,
+		StartedAt:   baseTime,
+		EndedAt:     baseTime.Add(100 * time.Millisecond),
+		Status:      enums.RunStatusFailed,
+	}))
+	require.NoError(t, cm.InsertTraceRun(ctx, &cqrs.TraceRun{
+		AccountID:   accountID,
+		WorkspaceID: workspaceID,
+		AppID:       appID,
+		FunctionID:  functionID,
+		TraceID:     "trace-skew-b",
+		RunID:       runB,
+		QueuedAt:    baseTime,
+		StartedAt:   baseTime,
+		EndedAt:     baseTime.Add(101 * time.Millisecond),
+		Status:      enums.RunStatusFailed,
+	}))
+
+	// insertTestSpan sets EndTime = StartTime + 100ms, so runA gets span end_time
+	// at baseTime+105ms and runB gets baseTime+102ms (inverted relative to trace_runs).
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runA,
+		DynamicSpanID: "skew-root-a",
+		Name:          meta.SpanNameRun,
+		Status:        enums.RunStatusFailed.String(),
+		StartTime:     baseTime.Add(5 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runB,
+		DynamicSpanID: "skew-root-b",
+		Name:          meta.SpanNameRun,
+		Status:        enums.RunStatusFailed.String(),
+		StartTime:     baseTime.Add(2 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+
+	runs, err := cm.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			FunctionID:  []uuid.UUID{functionID},
+			TimeField:   enums.TraceRunTimeEndedAt,
+			Status:      []enums.RunStatus{enums.RunStatusFailed},
+			From:        baseTime.Add(-time.Second),
+			Until:       baseTime.Add(time.Second),
+		},
+		Order: []cqrs.GetTraceRunOrder{
+			{Field: enums.TraceRunTimeEndedAt, Direction: enums.TraceRunOrderAsc},
+		},
+		Preview: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	assert.Equal(t, runA, runs[0].RunID)
+	assert.Equal(t, runB, runs[1].RunID)
+	assert.LessOrEqual(t, runs[0].EndedAt.UnixMilli(), runs[1].EndedAt.UnixMilli())
+}
+
 func TestCQRSGetSpanRunsCELJoinQualifiesTenantFilters(t *testing.T) {
 	ctx := context.Background()
 	appID := uuid.New()
@@ -2224,6 +2510,29 @@ func TestCQRSGetSpanRunsCELJoinQualifiesTenantFilters(t *testing.T) {
 	count, err := cm.GetTraceRunsCount(ctx, opt)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count)
+}
+
+func TestCQRSGetSpanRunsRejectsUnsupportedCELPredicates(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	for _, expression := range []string{
+		`foo.bar == 1`,
+		`event.data.tenant == "target" || foo.bar == 1`,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			_, err := cm.GetTraceRuns(t.Context(), cqrs.GetTraceRunOpt{
+				Filter: cqrs.GetTraceRunFilter{
+					TimeField: enums.TraceRunTimeStartedAt,
+					From:      time.Now().Add(-time.Hour),
+					Until:     time.Now().Add(time.Hour),
+					CEL:       expression,
+				},
+				Preview: true,
+			})
+			require.ErrorIs(t, err, cqrs.ErrInvalidRunExpression)
+		})
+	}
 }
 
 // Root-page results must derive end_time/status from EXTEND spans.
@@ -2515,6 +2824,380 @@ func TestCQRSGetSpanRunsFastPathPagination(t *testing.T) {
 	assert.Equal(t, wantOrder, got, "every run returned once, in descending start order")
 }
 
+func TestCQRSGetRunsUsesModernSpanData(t *testing.T) {
+	ctx := t.Context()
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	firstEventID := ulid.Make()
+	eventID := ulid.Make()
+	thirdEventID := ulid.Make()
+	runID := ulid.Make()
+	batchID := ulid.Make()
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	deferred := true
+
+	attrs, err := json.Marshal(map[string]any{
+		meta.Attrs.BatchID.Key():           batchID.String(),
+		meta.Attrs.CronSchedule.Key():      "*/5 * * * *",
+		meta.Attrs.DeferParentFnSlug.Key(): "parent-function",
+	})
+	require.NoError(t, err)
+	eventIDs, err := json.Marshal([]string{firstEventID.String(), eventID.String(), thirdEventID.String()})
+	require.NoError(t, err)
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runID.String(),
+		DynamicSpanID: "dyn-list-run",
+		Name:          meta.SpanNameRun,
+		Status:        enums.StepStatusQueued.String(),
+		StartTime:     baseTime,
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+		Attributes:    attrs,
+		Output:        []byte(`{"data":{"source":"root"}}`),
+		EventIDs:      eventIDs,
+		IsDeferred:    &deferred,
+	})
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runID.String(),
+		DynamicSpanID: "dyn-list-run",
+		Name:          meta.SpanNameDynamicExtension,
+		Status:        enums.StepStatusCompleted.String(),
+		StartTime:     baseTime.Add(time.Second),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+	outputAttrs, err := json.Marshal(map[string]any{meta.Attrs.IsFunctionOutput.Key(): true})
+	require.NoError(t, err)
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runID.String(),
+		DynamicSpanID: "dyn-list-output",
+		Name:          meta.SpanNameExecution,
+		StartTime:     baseTime.Add(500 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+		Attributes:    outputAttrs,
+		Output:        []byte(`{"data":{"source":"function"}}`),
+	})
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runID.String(),
+		DynamicSpanID: "dyn-list-step-output",
+		Name:          meta.SpanNameExecution,
+		StartTime:     baseTime.Add(750 * time.Millisecond),
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+		Attributes:    []byte(`{}`),
+		Output:        []byte(`{"data":{"source":"step"}}`),
+	})
+
+	runs, err := cm.GetRuns(ctx, cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			AppID:       []uuid.UUID{appID},
+			FunctionID:  []uuid.UUID{functionID},
+			EventID:     []ulid.ULID{eventID},
+			TimeField:   enums.TraceRunTimeStartedAt,
+			From:        baseTime.Add(-time.Hour),
+			Until:       baseTime.Add(time.Hour),
+			Status:      []enums.RunStatus{enums.RunStatusCompleted},
+			IsDeferred:  &deferred,
+		},
+		Order: []cqrs.GetTraceRunOrder{{
+			Field:     enums.TraceRunTimeStartedAt,
+			Direction: enums.TraceRunOrderDesc,
+		}},
+		Items:         10,
+		IncludeOutput: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, runID.String(), runs[0].RunID)
+	assert.Equal(t, enums.RunStatusCompleted, runs[0].Status)
+	assert.True(t, runs[0].IsDeferred)
+	assert.Equal(t, []string{firstEventID.String(), eventID.String(), thirdEventID.String()}, runs[0].TriggerIDs)
+	require.NotNil(t, runs[0].BatchID)
+	assert.Equal(t, batchID, *runs[0].BatchID)
+	require.NotNil(t, runs[0].CronSchedule)
+	assert.Equal(t, "*/5 * * * *", *runs[0].CronSchedule)
+	assert.Equal(t, "parent-function", runs[0].DeferParentFunctionSlug)
+	assert.JSONEq(t, `{"data":{"source":"function"}}`, string(runs[0].Output))
+	assert.NotEmpty(t, runs[0].Cursor)
+}
+
+func TestCQRSGetRunsIncludesSkippedOnlyWhenRequested(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	queuedAt := time.Now().UTC().Truncate(time.Second).Add(123 * time.Nanosecond)
+	wantReasons := map[string]enums.SkipReason{}
+	for _, reason := range []enums.SkipReason{enums.SkipReasonFunctionPaused, enums.SkipReasonSingleton} {
+		runID := ulid.Make().String()
+		wantReasons[runID] = reason
+		attrs, err := json.Marshal(map[string]any{meta.Attrs.SkipReason.Key(): reason.String()})
+		require.NoError(t, err)
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runID, DynamicSpanID: runID, Name: meta.SpanNameRun,
+			Status: enums.StepStatusSkipped.String(), StartTime: queuedAt,
+			AccountID: accountID.String(), EnvID: workspaceID.String(),
+			AppID: appID.String(), FunctionID: functionID.String(), Attributes: attrs,
+		})
+	}
+	completedID := ulid.Make().String()
+	insertTestSpan(t, cm, testSpanFields{
+		RunID: completedID, DynamicSpanID: completedID, Name: meta.SpanNameRun,
+		Status: enums.StepStatusCompleted.String(), StartTime: queuedAt,
+		AccountID: accountID.String(), EnvID: workspaceID.String(),
+		AppID: appID.String(), FunctionID: functionID.String(),
+	})
+
+	// Queued time exercises root pagination and enrichment; ended time exercises aggregation.
+	for _, test := range []struct {
+		timeField enums.TraceRunTime
+		direction enums.TraceRunOrder
+	}{
+		{enums.TraceRunTimeQueuedAt, enums.TraceRunOrderAsc},
+		{enums.TraceRunTimeQueuedAt, enums.TraceRunOrderDesc},
+		{enums.TraceRunTimeEndedAt, enums.TraceRunOrderAsc},
+		{enums.TraceRunTimeEndedAt, enums.TraceRunOrderDesc},
+	} {
+		t.Run(test.timeField.String()+"/"+test.direction.String(), func(t *testing.T) {
+			boundary := queuedAt
+			if test.timeField == enums.TraceRunTimeEndedAt {
+				boundary = queuedAt.Add(100 * time.Millisecond)
+			}
+			opts := cqrs.GetTraceRunOpt{
+				Filter: cqrs.GetTraceRunFilter{
+					AccountID: accountID, WorkspaceID: workspaceID,
+					FunctionID: []uuid.UUID{functionID}, TimeField: test.timeField,
+					From: boundary, Until: boundary,
+				},
+				Order: []cqrs.GetTraceRunOrder{{Field: test.timeField, Direction: test.direction}},
+				Items: 10,
+			}
+			runs, err := cm.GetRuns(t.Context(), opts)
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			require.Equal(t, completedID, runs[0].RunID)
+			require.Nil(t, runs[0].SkipReason)
+
+			opts.Filter.Status = []enums.RunStatus{enums.RunStatusSkipped}
+			runs, err = cm.GetRuns(t.Context(), opts)
+			require.NoError(t, err)
+			require.Empty(t, runs)
+
+			opts.IncludeSkipped = true
+			opts.Items = 1
+			gotReasons := map[string]enums.SkipReason{}
+			for range 3 {
+				runs, err = cm.GetRuns(t.Context(), opts)
+				require.NoError(t, err)
+				if len(runs) == 0 {
+					break
+				}
+				require.Len(t, runs, 1)
+				run := runs[0]
+				require.NotContains(t, gotReasons, run.RunID, "pagination must not repeat a run")
+				require.Equal(t, enums.RunStatusSkipped, run.Status)
+				require.NotNil(t, run.SkipReason)
+				gotReasons[run.RunID] = *run.SkipReason
+				require.NotEmpty(t, run.Cursor)
+				opts.Cursor = run.Cursor
+			}
+			require.Equal(t, wantReasons, gotReasons)
+			require.Empty(t, runs, "pagination must terminate")
+		})
+	}
+}
+
+func TestCQRSGetRunsAcceptsLegacyMicrosecondCursor(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+	accountID, workspaceID, appID, functionID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	queuedAt := time.Now().UTC().Truncate(time.Microsecond)
+	firstID, secondID := "01J00000000000000000000001", "01J00000000000000000000002"
+	for _, runID := range []string{firstID, secondID} {
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runID, DynamicSpanID: runID, Name: meta.SpanNameRun,
+			Status: enums.StepStatusCompleted.String(), StartTime: queuedAt,
+			AccountID: accountID.String(), EnvID: workspaceID.String(),
+			AppID: appID.String(), FunctionID: functionID.String(),
+		})
+	}
+	for _, timeField := range []enums.TraceRunTime{enums.TraceRunTimeQueuedAt, enums.TraceRunTimeEndedAt} {
+		for _, direction := range []enums.TraceRunOrder{enums.TraceRunOrderAsc, enums.TraceRunOrderDesc} {
+			t.Run(timeField.String()+"/"+direction.String(), func(t *testing.T) {
+				boundary, column := queuedAt, "start_time"
+				if timeField == enums.TraceRunTimeEndedAt {
+					boundary, column = queuedAt.Add(100*time.Millisecond), "end_time"
+				}
+				cursorJSON := fmt.Sprintf(`{"id":%q,"c":{%q:{"f":%q,"v":%d}}}`, firstID, column, column, boundary.UnixMicro())
+				runs, err := cm.GetRuns(t.Context(), cqrs.GetTraceRunOpt{
+					Filter: cqrs.GetTraceRunFilter{
+						AccountID: accountID, WorkspaceID: workspaceID,
+						FunctionID: []uuid.UUID{functionID}, TimeField: timeField,
+						From: boundary, Until: boundary,
+					},
+					Order: []cqrs.GetTraceRunOrder{{Field: timeField, Direction: direction}},
+					Items: 1, Cursor: base64.StdEncoding.EncodeToString([]byte(cursorJSON)),
+				})
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				require.Equal(t, secondID, runs[0].RunID)
+			})
+		}
+	}
+}
+
+func TestCQRSGetRunsMapsScheduledStatusFilter(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	runID := ulid.Make()
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runID.String(),
+		DynamicSpanID: "dyn-scheduled-run",
+		Name:          meta.SpanNameRun,
+		Status:        enums.StepStatusQueued.String(),
+		StartTime:     baseTime,
+		AccountID:     accountID.String(),
+		AppID:         appID.String(),
+		FunctionID:    functionID.String(),
+		EnvID:         workspaceID.String(),
+	})
+
+	runs, err := cm.GetRuns(t.Context(), cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID:   accountID,
+			WorkspaceID: workspaceID,
+			TimeField:   enums.TraceRunTimeStartedAt,
+			From:        baseTime.Add(-time.Hour),
+			Until:       baseTime.Add(time.Hour),
+			Status:      []enums.RunStatus{enums.RunStatusScheduled},
+		},
+		Order: []cqrs.GetTraceRunOrder{{Field: enums.TraceRunTimeStartedAt, Direction: enums.TraceRunOrderDesc}},
+		Items: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, runID.String(), runs[0].RunID)
+	assert.Equal(t, enums.RunStatusScheduled, runs[0].Status)
+}
+
+func TestCQRSGetRunsIncludesStartedAtRangeBoundaries(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	from := time.Now().UTC().Truncate(time.Second)
+	until := from.Add(time.Minute)
+
+	for i, startedAt := range []time.Time{from, until} {
+		insertTestSpan(t, cm, testSpanFields{
+			RunID:         ulid.Make().String(),
+			DynamicSpanID: fmt.Sprintf("dyn-boundary-%d", i),
+			Name:          meta.SpanNameRun,
+			Status:        enums.StepStatusQueued.String(),
+			StartTime:     startedAt,
+			AccountID:     accountID.String(),
+			AppID:         appID.String(),
+			FunctionID:    functionID.String(),
+			EnvID:         workspaceID.String(),
+		})
+	}
+
+	runs, err := cm.GetRuns(t.Context(), cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID: accountID, WorkspaceID: workspaceID,
+			TimeField: enums.TraceRunTimeStartedAt,
+			From:      from,
+			Until:     until,
+		},
+		Order: []cqrs.GetTraceRunOrder{{Field: enums.TraceRunTimeStartedAt, Direction: enums.TraceRunOrderAsc}},
+		Items: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+}
+
+func TestCQRSGetRunsIncludesFinalEndedAtUntilBoundary(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	accountID := uuid.New()
+	workspaceID := uuid.New()
+	appID := uuid.New()
+	functionID := uuid.New()
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	insideRunID := ulid.Make()
+	outsideRunID := ulid.Make()
+	attrs, err := json.Marshal(map[string]any{
+		meta.Attrs.DeferParentFnSlug.Key(): "parent-function",
+	})
+	require.NoError(t, err)
+
+	insertLifecycle := func(runID ulid.ULID, dynamicID string, finalAt time.Time) {
+		traceID := "trace-" + runID.String()
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runID.String(), TraceID: traceID, DynamicSpanID: dynamicID, Name: meta.SpanNameRun,
+			Status: enums.StepStatusQueued.String(), StartTime: baseTime.Add(-time.Second),
+			AccountID: accountID.String(), AppID: appID.String(), FunctionID: functionID.String(), EnvID: workspaceID.String(),
+			Attributes: attrs,
+		})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runID.String(), TraceID: traceID, DynamicSpanID: dynamicID, Name: meta.SpanNameDynamicExtension,
+			Status: enums.StepStatusRunning.String(), StartTime: baseTime.Add(4 * time.Second),
+			AccountID: accountID.String(), AppID: appID.String(), FunctionID: functionID.String(), EnvID: workspaceID.String(),
+		})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runID.String(), TraceID: traceID, DynamicSpanID: dynamicID, Name: meta.SpanNameDynamicExtension,
+			Status: enums.StepStatusCompleted.String(), StartTime: finalAt,
+			AccountID: accountID.String(), AppID: appID.String(), FunctionID: functionID.String(), EnvID: workspaceID.String(),
+		})
+	}
+	insertLifecycle(insideRunID, "dyn-ended-inside", baseTime.Add(10*time.Second-100*time.Millisecond))
+	insertLifecycle(outsideRunID, "dyn-ended-outside", baseTime.Add(15*time.Second))
+
+	runs, err := cm.GetRuns(t.Context(), cqrs.GetTraceRunOpt{
+		Filter: cqrs.GetTraceRunFilter{
+			AccountID: accountID, WorkspaceID: workspaceID,
+			TimeField: enums.TraceRunTimeEndedAt,
+			From:      baseTime,
+			Until:     baseTime.Add(10 * time.Second),
+		},
+		Order: []cqrs.GetTraceRunOrder{{Field: enums.TraceRunTimeEndedAt, Direction: enums.TraceRunOrderDesc}},
+		Items: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, insideRunID.String(), runs[0].RunID)
+	assert.Equal(t, "parent-function", runs[0].DeferParentFunctionSlug)
+}
+
 //
 // Span Tests
 //
@@ -2537,71 +3220,6 @@ func TestCQRSGetSpan(t *testing.T) {
 		require.NotNil(t, result)
 		assert.Equal(t, "dyn-root", result.SpanID)
 		assert.Len(t, result.Children, 1, "Root should have 1 child")
-	})
-
-	t.Run("by debug run ID", func(t *testing.T) {
-		cm, cleanup := initCQRS(t)
-		defer cleanup()
-
-		runID := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		debugRunID := ulid.MustNew(ulid.Now(), rand.Reader)
-
-		insertTestSpan(t, cm, testSpanFields{RunID: runID, DynamicSpanID: "dyn-root", DebugRunID: debugRunID.String()})
-		insertTestSpan(t, cm, testSpanFields{RunID: runID, DynamicSpanID: "dyn-child", ParentSpanID: "dyn-root", DebugRunID: debugRunID.String()})
-
-		result, err := cm.GetSpansByDebugRunID(t.Context(), debugRunID)
-		require.NoError(t, err)
-		require.Len(t, result, 1, "Should return 1 root span for the single run")
-		assert.Len(t, result[0].Children, 1, "Root should have 1 child")
-	})
-
-	t.Run("by debug session ID", func(t *testing.T) {
-		cm, cleanup := initCQRS(t)
-		defer cleanup()
-
-		runID := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		debugRunID := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		debugSessionID := ulid.MustNew(ulid.Now(), rand.Reader)
-
-		insertTestSpan(t, cm, testSpanFields{RunID: runID, DynamicSpanID: "dyn-root", DebugRunID: debugRunID, DebugSessionID: debugSessionID.String()})
-		insertTestSpan(t, cm, testSpanFields{RunID: runID, DynamicSpanID: "dyn-child", ParentSpanID: "dyn-root", DebugRunID: debugRunID, DebugSessionID: debugSessionID.String()})
-
-		result, err := cm.GetSpansByDebugSessionID(t.Context(), debugSessionID)
-		require.NoError(t, err)
-		require.Len(t, result, 1, "Should return 1 debug run group")
-		require.Len(t, result[0], 1, "Debug run group should have 1 root span")
-		assert.Len(t, result[0][0].Children, 1, "Root should have 1 child")
-	})
-
-	t.Run("by debug session ID keeps runs separate when dynamic span IDs collide", func(t *testing.T) {
-		cm, cleanup := initCQRS(t)
-		defer cleanup()
-
-		debugSessionID := ulid.MustNew(ulid.Now(), rand.Reader)
-
-		runIDOne := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		runIDTwo := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		debugRunIDOne := ulid.MustNew(ulid.Now(), rand.Reader).String()
-		debugRunIDTwo := ulid.MustNew(ulid.Now(), rand.Reader).String()
-
-		insertTestSpan(t, cm, testSpanFields{
-			RunID:          runIDOne,
-			DynamicSpanID:  "dyn-root",
-			DebugRunID:     debugRunIDOne,
-			DebugSessionID: debugSessionID.String(),
-		})
-		insertTestSpan(t, cm, testSpanFields{
-			RunID:          runIDTwo,
-			DynamicSpanID:  "dyn-root",
-			DebugRunID:     debugRunIDTwo,
-			DebugSessionID: debugSessionID.String(),
-		})
-
-		result, err := cm.GetSpansByDebugSessionID(t.Context(), debugSessionID)
-		require.NoError(t, err)
-		require.Len(t, result, 2, "separate runs in the same debug session must not collapse into one group")
-		require.Len(t, result[0], 1)
-		require.Len(t, result[1], 1)
 	})
 }
 
@@ -2687,8 +3305,268 @@ func TestSpanOutputReadBack(t *testing.T) {
 	out, err := cm.GetSpanOutput(t.Context(), cqrs.SpanIdentifier{RunID: runID, SpanID: spanID})
 	require.NoError(t, err)
 	require.NotNil(t, out)
-	// After the data/error unwrapping in GetSpanOutput, "data" key is extracted
-	assert.Contains(t, string(out.Data), `"num":42`, "output should contain raw JSON, not double-encoded")
+	// After the data/error unwrapping in GetSpanOutput, "data" key is extracted.
+	// Compared as JSON since postgres' jsonb re-serializes it (`{"num": 42}`).
+	assert.JSONEq(t, `{"num":42}`, string(out.Data), "output should contain raw JSON, not double-encoded")
+}
+
+// TestExtendedTraceReparenting verifies that orphaned userland spans (extended
+// trace spans whose parent OTEL span ID is no longer in the tree) are
+// reparented to their matching step or execution span by stepID + attempt.
+func TestExtendedTraceReparenting(t *testing.T) {
+	// stepAttrs returns JSON attributes for a step/exec span.
+	stepAttrs := func(stepID string, attempt int) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"_inngest.step.id":      stepID,
+			"_inngest.step.attempt": attempt,
+		})
+		return b
+	}
+
+	// userlandAttrs returns JSON attributes for an orphaned extended trace span.
+	userlandAttrs := func(stepID string, attempt int) []byte {
+		b, _ := json.Marshal(map[string]any{
+			"_inngest.userland":     true,
+			"_inngest.step.id":      stepID,
+			"_inngest.step.attempt": attempt,
+		})
+		return b
+	}
+
+	t.Run("reparents to executor.step by stepID and attempt", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-step", Name: meta.SpanNameStep,
+			ParentSpanID: "dyn-run", Attributes: stepAttrs("step-abc", 0),
+		})
+		// Orphaned: parent "stale-otel-id" is not in the span map.
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-userland", Name: "userland",
+			ParentSpanID: "stale-otel-id", Attributes: userlandAttrs("step-abc", 0),
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		require.Len(t, result.Children, 1)
+		step := result.Children[0]
+		assert.Equal(t, "dyn-step", step.SpanID)
+		require.Len(t, step.Children, 1, "extended trace span should be reparented under executor.step")
+		assert.Equal(t, "dyn-userland", step.Children[0].SpanID)
+	})
+
+	t.Run("falls back to executor.execution when no executor.step exists", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-exec", Name: meta.SpanNameExecution,
+			ParentSpanID: "dyn-run", Attributes: stepAttrs("step-xyz", 0),
+		})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-userland", Name: "userland",
+			ParentSpanID: "stale-otel-id", Attributes: userlandAttrs("step-xyz", 0),
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		require.Len(t, result.Children, 1)
+		exec := result.Children[0]
+		assert.Equal(t, "dyn-exec", exec.SpanID)
+		require.Len(t, exec.Children, 1, "extended trace span should fall back to executor.execution")
+		assert.Equal(t, "dyn-userland", exec.Children[0].SpanID)
+	})
+
+	t.Run("drops orphaned span when no matching step or execution span exists", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		// No step or exec span for "step-no-match".
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-userland", Name: "userland",
+			ParentSpanID: "stale-otel-id", Attributes: userlandAttrs("step-no-match", 0),
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Empty(t, result.Children, "orphaned extended trace span with no match should be dropped")
+	})
+
+	t.Run("each attempt's span is reparented to its own attempt", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+
+		for _, attempt := range []int{0, 1} {
+			insertTestSpan(t, cm, testSpanFields{
+				RunID:         runIDStr,
+				DynamicSpanID: fmt.Sprintf("dyn-step-%d", attempt),
+				Name:          meta.SpanNameStep,
+				ParentSpanID:  "dyn-run",
+				Attributes:    stepAttrs("step-retry", attempt),
+			})
+			insertTestSpan(t, cm, testSpanFields{
+				RunID:         runIDStr,
+				DynamicSpanID: fmt.Sprintf("dyn-userland-%d", attempt),
+				Name:          "userland",
+				ParentSpanID:  "stale-otel-id",
+				Attributes:    userlandAttrs("step-retry", attempt),
+			})
+		}
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Len(t, result.Children, 2)
+
+		bySpanID := make(map[string]*cqrs.OtelSpan, 2)
+		for _, child := range result.Children {
+			bySpanID[child.SpanID] = child
+		}
+
+		step0 := bySpanID["dyn-step-0"]
+		require.NotNil(t, step0)
+		require.Len(t, step0.Children, 1, "attempt 0 extended trace span should be under attempt 0 step")
+		assert.Equal(t, "dyn-userland-0", step0.Children[0].SpanID)
+
+		step1 := bySpanID["dyn-step-1"]
+		require.NotNil(t, step1)
+		require.Len(t, step1.Children, 1, "attempt 1 extended trace span should be under attempt 1 step")
+		assert.Equal(t, "dyn-userland-1", step1.Children[0].SpanID)
+	})
+
+	t.Run("does not reparent when attempt attribute is missing", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-step", Name: meta.SpanNameStep,
+			ParentSpanID: "dyn-run", Attributes: stepAttrs("step-abc", 0),
+		})
+		// Orphaned userland span with stepID but no attempt attribute.
+		noAttemptAttrs, _ := json.Marshal(map[string]any{
+			"_inngest.userland": true,
+			"_inngest.step.id":  "step-abc",
+		})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-userland", Name: "userland",
+			ParentSpanID: "stale-otel-id", Attributes: noAttemptAttrs,
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		require.Len(t, result.Children, 1)
+		assert.Empty(t, result.Children[0].Children, "userland span missing attempt should not be reparented")
+	})
+
+	t.Run("userland span with valid parent reference uses normal lineage", func(t *testing.T) {
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-step", Name: meta.SpanNameStep,
+			ParentSpanID: "dyn-run", Attributes: stepAttrs("step-linked", 0),
+		})
+		// Valid parent reference — should use normal lineage, not reparenting.
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-userland", Name: "userland",
+			ParentSpanID: "dyn-step", Attributes: userlandAttrs("step-linked", 0),
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		require.Len(t, result.Children, 1)
+		step := result.Children[0]
+		assert.Equal(t, "dyn-step", step.SpanID)
+		require.Len(t, step.Children, 1, "userland span with valid parent should attach via normal lineage")
+		assert.Equal(t, "dyn-userland", step.Children[0].SpanID)
+	})
+
+	t.Run("only subtree root is reparented, not interior nodes", func(t *testing.T) {
+		// A three-span userland subtree: root → child → grandchild.
+		// root's inngest parent ("stale-otel-id") is absent from the tree.
+		// child and grandchild have parents within the userland subtree.
+		// Only root should be reparented; child and grandchild attach normally.
+		cm, cleanup := initCQRS(t)
+		defer cleanup()
+
+		runID := ulid.MustNew(ulid.Now(), rand.Reader)
+		runIDStr := runID.String()
+
+		insertTestSpan(t, cm, testSpanFields{RunID: runIDStr, DynamicSpanID: "dyn-run", Name: meta.SpanNameRun})
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-step", Name: meta.SpanNameStep,
+			ParentSpanID: "dyn-run", Attributes: stepAttrs("step-sub", 0),
+		})
+		// Subtree root: orphaned from inngest tree, should be reparented to dyn-step.
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-ul-root", Name: "userland",
+			ParentSpanID: "stale-otel-id", Attributes: userlandAttrs("step-sub", 0),
+		})
+		// Interior node: parent is the userland root above; resolves via spanMap normally.
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-ul-child", Name: "userland",
+			ParentSpanID: "dyn-ul-root", Attributes: userlandAttrs("step-sub", 0),
+		})
+		// Leaf: parent is the interior node; resolves via spanMap normally.
+		insertTestSpan(t, cm, testSpanFields{
+			RunID: runIDStr, DynamicSpanID: "dyn-ul-grandchild", Name: "userland",
+			ParentSpanID: "dyn-ul-child", Attributes: userlandAttrs("step-sub", 0),
+		})
+
+		result, err := cm.GetSpansByRunID(t.Context(), runID)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		require.Len(t, result.Children, 1)
+		step := result.Children[0]
+		assert.Equal(t, "dyn-step", step.SpanID)
+
+		require.Len(t, step.Children, 1, "only the userland subtree root should be reparented under executor.step")
+		root := step.Children[0]
+		assert.Equal(t, "dyn-ul-root", root.SpanID)
+
+		require.Len(t, root.Children, 1, "interior node should be attached under the subtree root")
+		child := root.Children[0]
+		assert.Equal(t, "dyn-ul-child", child.SpanID)
+
+		require.Len(t, child.Children, 1, "grandchild should be attached under the interior node")
+		assert.Equal(t, "dyn-ul-grandchild", child.Children[0].SpanID)
+	})
 }
 
 //
@@ -2696,7 +3574,8 @@ func TestSpanOutputReadBack(t *testing.T) {
 //
 
 type testSpanFields struct {
-	RunID          string    // required
+	RunID          string // required
+	TraceID        string
 	DynamicSpanID  string    // required for GROUP BY tests
 	ParentSpanID   string    // for child spans (references parent's DynamicSpanID)
 	DebugRunID     string    // for debug run tests
@@ -2711,6 +3590,7 @@ type testSpanFields struct {
 	Attributes     []byte    // JSON attributes (optional)
 	Output         []byte    // JSON output (optional)
 	EventIDs       []byte    // JSON array of event IDs (optional)
+	IsDeferred     *bool
 }
 
 // There aren't any functions exposed on cqrs.Manager that write to the new spans table
@@ -2719,7 +3599,10 @@ func insertTestSpan(t *testing.T, cm cqrs.Manager, spanFields testSpanFields) {
 	t.Helper()
 
 	spanID := ulid.MustNew(ulid.Now(), rand.Reader).String()
-	traceID := ulid.MustNew(ulid.Now(), rand.Reader).String()
+	traceID := spanFields.TraceID
+	if traceID == "" {
+		traceID = ulid.MustNew(ulid.Now(), rand.Reader).String()
+	}
 
 	// Apply defaults
 	if spanFields.Name == "" {
@@ -2762,6 +3645,10 @@ func insertTestSpan(t *testing.T, cm cqrs.Manager, spanFields testSpanFields) {
 		Attributes:     spanFields.Attributes,
 		Output:         spanFields.Output,
 		EventIds:       spanFields.EventIDs,
+		IsDeferred: sql.NullBool{
+			Bool:  spanFields.IsDeferred != nil && *spanFields.IsDeferred,
+			Valid: spanFields.IsDeferred != nil,
+		},
 	})
 	require.NoError(t, err)
 }
@@ -2839,4 +3726,254 @@ func initCQRS(t *testing.T, opts ...withInitCQRSOpt) (cqrs.Manager, func()) {
 	}
 
 	return cm, cleanup
+}
+
+// TestCQRSGetSpanReparentsUserland covers userland (extended trace) span
+// reparenting in mapRootSpansFromRows.
+//
+// The SDK parents userland spans via OTel context, whose parent_span_id is
+// unreliable across step attempts — e.g. an attempt-0 LLM span can be
+// physically parented under the attempt-1 step span, which resolves fine and
+// would otherwise leave the span on the wrong attempt.
+//
+// The reader must reparent each userland subtree ROOT to the span matching its
+// (stepID, attempt) attributes, preferring executor.step and falling back to
+// executor.execution.
+func TestCQRSGetSpanReparentsUserland(t *testing.T) {
+	const stepID = "step1"
+	runAttr := []byte(`{"_inngest.dynamic.status":"Running"}`)
+	stepAttrs := func(id string, attempt int) []byte {
+		return fmt.Appendf(nil, `{"_inngest.step.id":%q,"_inngest.step.attempt":%d}`, id, attempt)
+	}
+	userlandAttrs := func(id string, attempt int) []byte {
+		return fmt.Appendf(nil, `{"_inngest.userland":true,"_inngest.step.id":%q,"_inngest.step.attempt":%d}`, id, attempt)
+	}
+	userlandNoAttempt := func(id string) []byte {
+		return fmt.Appendf(nil, `{"_inngest.userland":true,"_inngest.step.id":%q}`, id)
+	}
+
+	// span dynamic-id -> expected parent dynamic-id after the tree is built.
+	type expect struct{ span, parent string }
+
+	cases := []struct {
+		name    string
+		spans   []testSpanFields
+		expects []expect
+	}{
+		{
+			// Both LLM spans land under the attempt-1 step in
+			// the raw data; each must move to the step matching its own attempt.
+			name: "cross-attempt: each userland span moves to its own attempt's step",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "step0", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "step1", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs(stepID, 1)},
+				{DynamicSpanID: "chat0", ParentSpanID: "step1", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+				{DynamicSpanID: "chat1", ParentSpanID: "step1", Name: "chat", Attributes: userlandAttrs(stepID, 1)},
+			},
+			expects: []expect{{"chat0", "step0"}, {"chat1", "step1"}},
+		},
+		{
+			name: "prefers executor.step over executor.execution",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "step", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "exec", ParentSpanID: "root", Name: meta.SpanNameExecution, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "ul", ParentSpanID: "root", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+			},
+			expects: []expect{{"ul", "step"}},
+		},
+		{
+			name: "falls back to executor.execution when no step matches",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "exec", ParentSpanID: "root", Name: meta.SpanNameExecution, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "ul", ParentSpanID: "root", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+			},
+			expects: []expect{{"ul", "exec"}},
+		},
+		{
+			name: "no reparent when attempt attribute missing",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "step", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "ul", ParentSpanID: "root", Name: "chat", Attributes: userlandNoAttempt(stepID)},
+			},
+			expects: []expect{{"ul", "root"}},
+		},
+		{
+			name: "no reparent when no step or execution matches the key",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "step", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs("other", 0)},
+				{DynamicSpanID: "ul", ParentSpanID: "root", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+			},
+			expects: []expect{{"ul", "root"}},
+		},
+		{
+			// Only the root of a userland subtree is reparented; an interior node
+			// whose parent is itself userland must keep its original parent.
+			name: "only subtree root reparented; interior userland node kept",
+			spans: []testSpanFields{
+				{DynamicSpanID: "root", Name: meta.SpanNameRun, Attributes: runAttr},
+				{DynamicSpanID: "step", ParentSpanID: "root", Name: meta.SpanNameStep, Attributes: stepAttrs(stepID, 0)},
+				{DynamicSpanID: "ulroot", ParentSpanID: "root", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+				{DynamicSpanID: "ulchild", ParentSpanID: "ulroot", Name: "chat", Attributes: userlandAttrs(stepID, 0)},
+			},
+			expects: []expect{{"ulroot", "step"}, {"ulchild", "ulroot"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cm, cleanup := initCQRS(t)
+			defer cleanup()
+
+			runID := ulid.MustNew(ulid.Now(), rand.Reader).String()
+			for _, s := range tc.spans {
+				s.RunID = runID
+				insertTestSpan(t, cm, s)
+			}
+
+			root, err := cm.GetSpansByRunID(t.Context(), ulid.MustParse(runID))
+			require.NoError(t, err)
+			require.NotNil(t, root)
+
+			// Build a child -> parent map keyed by dynamic span ID.
+			parentOf := map[string]string{}
+			var walk func(s *cqrs.OtelSpan)
+			walk = func(s *cqrs.OtelSpan) {
+				for _, c := range s.Children {
+					parentOf[c.SpanID] = s.SpanID
+					walk(c)
+				}
+			}
+			walk(root)
+
+			for _, e := range tc.expects {
+				assert.Equal(t, e.parent, parentOf[e.span],
+					"span %q should be parented under %q", e.span, e.parent)
+			}
+		})
+	}
+}
+
+// dynamic_span_id is deterministic per step position, so it collides across
+// runs; a query scoped to one run must not surface another run's groups.
+func TestCQRSGetSpansByRunIDsAndNameNoCrossRunBleed(t *testing.T) {
+	cm, cleanup := initCQRS(t)
+	defer cleanup()
+
+	runA := ulid.MustNew(ulid.Now(), rand.Reader)
+	runB := ulid.MustNew(ulid.Now(), rand.Reader)
+	const dynamicSpanID = "step-x"
+	sharedTraceID := ulid.MustNew(ulid.Now(), rand.Reader).String()
+
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runA.String(),
+		TraceID:       sharedTraceID,
+		DynamicSpanID: dynamicSpanID,
+		Name:          meta.SpanNameRun,
+		Attributes:    []byte(`{"_inngest.dynamic.status":"Running"}`),
+	})
+	// UpdateSpan follow-up: shares run A's run_id and dynamic_span_id, not its name.
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runA.String(),
+		TraceID:       sharedTraceID,
+		DynamicSpanID: dynamicSpanID,
+		Name:          meta.SpanNameDynamicExtension,
+		Attributes:    []byte(`{"_inngest.dynamic.status":"Completed"}`),
+	})
+	// Colliding dynamic_span_id from an unrelated run.
+	insertTestSpan(t, cm, testSpanFields{
+		RunID:         runB.String(),
+		DynamicSpanID: dynamicSpanID,
+		Name:          meta.SpanNameRun,
+		Attributes:    []byte(`{"_inngest.dynamic.status":"Running"}`),
+	})
+
+	spansByRun, err := cm.(wrapper).GetSpansByRunIDsAndName(t.Context(), []ulid.ULID{runA}, meta.SpanNameRun)
+	require.NoError(t, err)
+
+	require.Len(t, spansByRun, 1, "only run A should be present in the result")
+	require.NotContains(t, spansByRun, runB, "run B must not bleed into a query scoped to run A")
+
+	groupA := spansByRun[runA]
+	require.Len(t, groupA, 1, "run A's single dynamic_span_id should collapse into one merged span")
+	assert.Equal(t, enums.StepStatusCompleted, groupA[0].Status, "the EXTEND follow-up's status must be merged onto the named row")
+}
+
+// TestRollupSpanMetadataFromFragmentsLegacyMergeThenSet covers a run that
+// straddles the deploy where every write became a set: older merge fragments
+// for a (span, kind) followed by a set fold to the set value.
+func TestRollupSpanMetadataFromFragmentsLegacyMergeThenSet(t *testing.T) {
+	fragment := func(op enums.MetadataOpcode, values string) map[string]any {
+		attrs, err := json.Marshal(map[string]any{
+			"_inngest.metadata.scope":  enums.MetadataScopeRun,
+			"_inngest.metadata.kind":   "userland.thing",
+			"_inngest.metadata.op":     op,
+			"_inngest.metadata.values": values,
+		})
+		require.NoError(t, err)
+		return map[string]any{"attributes": string(attrs)}
+	}
+
+	md, err := rollupSpanMetadataFromFragments(context.Background(), []map[string]any{
+		fragment(enums.MetadataOpcodeMerge, `{"a":1,"b":2}`),
+		fragment(enums.MetadataOpcodeMerge, `{"b":3}`),
+		fragment(enums.MetadataOpcodeSet, `{"c":4}`),
+	}, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, metadata.Kind("userland.thing"), md.Kind)
+	require.Equal(t, metadata.Values{"c": json.RawMessage(`4`)}, md.Values)
+
+	// The latest of several sets wins.
+	md, err = rollupSpanMetadataFromFragments(context.Background(), []map[string]any{
+		fragment(enums.MetadataOpcodeMerge, `{"a":1}`),
+		fragment(enums.MetadataOpcodeSet, `{"c":4}`),
+		fragment(enums.MetadataOpcodeSet, `{"d":5}`),
+	}, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, metadata.Values{"d": json.RawMessage(`5`)}, md.Values)
+}
+
+func TestSpanRunCursorTimeIgnoresOutOfRangeNanoseconds(t *testing.T) {
+	base := time.UnixMicro(1_700_000_000_000_000).UTC()
+	for _, tc := range []struct {
+		ns   int64
+		want time.Time
+	}{
+		{0, base},
+		{999, base.Add(999)},
+		{-1, base},
+		{1000, base},
+		{1 << 40, base},
+	} {
+		got := spanRunCursorTime(&cqrs.TraceCursor{Value: base.UnixMicro(), NanosecondRemainder: tc.ns})
+		require.Equal(t, tc.want, got, "ns=%d", tc.ns)
+	}
+}
+
+// TestRollupSpanMetadataFromFragmentsSetsIsUser checks IsUser follows the
+// fragments' kind prefix, so it agrees with DuckDB's stored is_user.
+func TestRollupSpanMetadataFromFragmentsSetsIsUser(t *testing.T) {
+	for kind, isUser := range map[string]bool{
+		"userland.score": true,
+		"inngest.score":  false,
+	} {
+		attrs, err := json.Marshal(map[string]any{
+			"_inngest.metadata.scope":  enums.MetadataScopeRun,
+			"_inngest.metadata.kind":   kind,
+			"_inngest.metadata.op":     enums.MetadataOpcodeSet,
+			"_inngest.metadata.values": `{"v":1}`,
+		})
+		require.NoError(t, err)
+
+		md, err := rollupSpanMetadataFromFragments(context.Background(), []map[string]any{
+			{"attributes": string(attrs)},
+		}, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, metadata.Kind(kind), md.Kind)
+		require.Equal(t, isUser, md.IsUser, kind)
+	}
 }

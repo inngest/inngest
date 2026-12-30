@@ -12,6 +12,7 @@ export type Function = {
     dailyVolumeSlots: {
       startCount: number;
       failureCount: number;
+      concurrencyLimitReached?: boolean;
     }[];
   };
   app?: {
@@ -20,6 +21,7 @@ export type Function = {
   };
   isArchived?: boolean;
   isPaused?: boolean;
+  isDraining?: boolean;
   failureRate?: number;
 };
 

@@ -35,7 +35,7 @@ end
 
 -- start execution
 local batchID = get_or_create_batch_key(batchPointerKey)
-local resp = { status = "append", batchID = batchID, batchPointerKey = batchPointerKey }
+local resp = { status = "append", batchID = batchID, batchPointerKey = batchPointerKey, committed = 0, duplicates = 0, committedBytes = 0 }
 
 -- NOTE: these need to be identical to the ones in the queue key generator
 --   * Batch
@@ -45,12 +45,6 @@ local idemKeyFmt = "%s:batch_idem:%s"
 local batchKey = string.format(keyfmt, prefix, batchID)
 local batchMetadataKey = string.format("%s:metadata", batchKey)
 
--- set the batch status if it doesn't exist but don't overwrite
--- this is necessary for functions that never enabled batch before
-if is_status_empty(batchMetadataKey) then
-  set_batch_status(batchMetadataKey, batchStatusAppending)
-end
-
 -- Dedup: per-event SET key (O(1))
 local idemKey = string.format(idemKeyFmt, prefix, eventID)
 local newEvent = redis.call("SET", idemKey, "1", "NX", "EX", idempotenceSetTTL)
@@ -58,22 +52,30 @@ if not newEvent then newEvent = false end
 if not newEvent then
   local size = redis.call("LLEN", batchKey)
   if size == 1 then
-    resp = { status = "new", batchID = batchID, batchPointerKey = batchPointerKey }
+    resp = { status = "new", batchID = batchID, batchPointerKey = batchPointerKey, committed = 0, duplicates = 1, committedBytes = 0 }
   else
-    resp = { status = "itemexists", batchID = batchID, batchPointerKey = batchPointerKey }
+    resp = { status = "itemexists", batchID = batchID, batchPointerKey = batchPointerKey, committed = 0, duplicates = 1, committedBytes = 0 }
   end
   return cjson.encode(resp)
 end
 
+-- set the batch status if it doesn't exist but don't overwrite
+-- this is necessary for functions that never enabled batch before
+if is_status_empty(batchMetadataKey) then
+  set_batch_status(batchMetadataKey, batchStatusAppending)
+end
+
 -- append event to batch
 local len = redis.call("RPUSH", batchKey, event)
+resp.committed = 1
+resp.committedBytes = string.len(event)
 
 if len == 1 then
     -- newly started batch
-    resp = { status = "new", batchID = batchID, batchPointerKey = batchPointerKey }
+    resp.status = "new"
 end
 
-local size = redis.call("MEMORY", "USAGE", batchKey)
+local size = update_batch_bytes(batchKey, batchMetadataKey, len - 1, len, resp.committedBytes)
 -- if batch is full
 if len >= batchLimit or size >= batchSizeLimit then
   if not is_status_empty(batchMetadataKey) then
@@ -90,7 +92,7 @@ if len >= batchLimit or size >= batchSizeLimit then
     status = "maxsize"
   end
 
-  resp = { status = status, batchID = batchID, batchPointerKey = batchPointerKey }
+  resp.status = status
 end
 
 return cjson.encode(resp)

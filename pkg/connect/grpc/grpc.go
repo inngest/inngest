@@ -8,18 +8,38 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/connect/state"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	connectpb "github.com/inngest/inngest/proto/gen/connect/v1"
 	"github.com/oklog/ulid/v2"
 	grpcLib "google.golang.org/grpc"
+	grpcCodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	DefaultConnectGatewayGRPCPort  = 50052
 	DefaultConnectExecutorGRPCPort = 50053
 	DefaultConnectGRPCIP           = "127.0.0.1"
+	// MaxMessageSize covers execution requests and SDK replies, including protobuf overhead.
+	MaxMessageSize = 16 * 1024 * 1024
+	// ForwardTimeout bounds a single Forward call to a gateway. The gateway
+	// answers within 5s plus the lease, grace and write timeouts while it waits
+	// for the worker ack, so this only trips when the call is stuck in transport,
+	// e.g. on a dead TCP connection that would otherwise hang until the kernel
+	// gives up (~15m).
+	ForwardTimeout = consts.ConnectWorkerRequestLeaseDuration + consts.ConnectWorkerRequestGracePeriod + 30*time.Second
 )
+
+// ServerKeepaliveEnforcement lets peers ping every few seconds, even with no
+// active calls, so clients can detect dead connections quickly. The gRPC default
+// rejects pings more often than every 5 minutes with a GOAWAY.
+var ServerKeepaliveEnforcement = keepalive.EnforcementPolicy{
+	MinTime:             5 * time.Second,
+	PermitWithoutStream: true,
+}
 
 type GatewayGRPCForwarder interface {
 	ConnectToGateways(ctx context.Context) error
@@ -28,10 +48,7 @@ type GatewayGRPCForwarder interface {
 
 type GatewayGRPCReceiver interface {
 	Subscribe(ctx context.Context, requestID string) chan *connectpb.SDKResponse
-	SubscribeWorkerAck(ctx context.Context, requestID string) chan *connectpb.AckMessage
-
 	Unsubscribe(ctx context.Context, requestID string)
-	UnsubscribeWorkerAck(ctx context.Context, requestID string)
 }
 
 type GatewayGRPCManager interface {
@@ -51,10 +68,10 @@ type gatewayGRPCManager struct {
 	connectpb.ConnectExecutorServer
 	grpcServer       *grpcLib.Server
 	inFlightRequests sync.Map
-	inFlightAcks     sync.Map
 
 	gatewayGRPCPort  int
 	executorGRPCPort int
+	forwardTimeout   time.Duration
 }
 
 type GRPCDialer func(target string, opts ...grpcLib.DialOption) (*grpcLib.ClientConn, error)
@@ -91,6 +108,14 @@ func WithExecutorGRPCPort(p int) GatewayGRPCManagerOption {
 	}
 }
 
+func WithGatewayForwardTimeout(d time.Duration) GatewayGRPCManagerOption {
+	return func(m *gatewayGRPCManager) {
+		if d > 0 {
+			m.forwardTimeout = d
+		}
+	}
+}
+
 // gatewayURL creates a URL for connecting to a gateway's gRPC port
 func (i *gatewayGRPCManager) gatewayURL(ctx context.Context, gateway *state.Gateway) string {
 	return net.JoinHostPort(gateway.IPAddress.String(), fmt.Sprintf("%d", i.gatewayGRPCPort))
@@ -100,10 +125,11 @@ func newGatewayGRPCManager(ctx context.Context, stateManager state.GatewayManage
 	mgr := &gatewayGRPCManager{
 		gatewayManager:   stateManager,
 		dialer:           grpcLib.NewClient,
-		grpcServer:       grpcLib.NewServer(),
+		grpcServer:       grpcLib.NewServer(grpcLib.MaxRecvMsgSize(MaxMessageSize), grpcLib.KeepaliveEnforcementPolicy(ServerKeepaliveEnforcement)),
 		logger:           logger.StdlibLogger(ctx),
 		gatewayGRPCPort:  DefaultConnectGatewayGRPCPort,
 		executorGRPCPort: DefaultConnectExecutorGRPCPort,
+		forwardTimeout:   ForwardTimeout,
 	}
 
 	for _, opt := range opts {
@@ -163,25 +189,6 @@ func (i *gatewayGRPCManager) Reply(ctx context.Context, req *connectpb.ReplyRequ
 	return &connectpb.ReplyResponse{Success: false}, nil
 }
 
-func (i *gatewayGRPCManager) Ack(ctx context.Context, req *connectpb.AckMessage) (*connectpb.AckResponse, error) {
-	if ch, ok := i.inFlightAcks.Load(req.RequestId); ok {
-		ackChan := ch.(chan *connectpb.AckMessage)
-
-		select {
-		case ackChan <- req:
-			return &connectpb.AckResponse{Success: true}, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			i.logger.Error("ack channel was closed")
-			return &connectpb.AckResponse{Success: false}, nil
-		}
-	}
-
-	i.logger.Error("ack channel has likely unsubscribed before getting an ack")
-	return &connectpb.AckResponse{Success: false}, nil
-}
-
 func (i *gatewayGRPCManager) Ping(ctx context.Context, req *connectpb.PingRequest) (*connectpb.PingResponse, error) {
 	return &connectpb.PingResponse{Message: "ok"}, nil
 }
@@ -192,21 +199,8 @@ func (i *gatewayGRPCManager) Subscribe(ctx context.Context, requestID string) ch
 	return channel
 }
 
-func (i *gatewayGRPCManager) SubscribeWorkerAck(ctx context.Context, requestID string) chan *connectpb.AckMessage {
-	channel := make(chan *connectpb.AckMessage)
-	i.inFlightAcks.Store(requestID, channel)
-	return channel
-}
-
 func (i *gatewayGRPCManager) Unsubscribe(ctx context.Context, requestID string) {
 	i.inFlightRequests.Delete(requestID)
-
-	// NOTE: To avoid panics due to sending on a closed channel, we do not close the message channel
-	// and instead let the gc reclaim it once no more goroutine is sending to it
-}
-
-func (i *gatewayGRPCManager) UnsubscribeWorkerAck(ctx context.Context, requestID string) {
-	i.inFlightAcks.Delete(requestID)
 
 	// NOTE: To avoid panics due to sending on a closed channel, we do not close the message channel
 	// and instead let the gc reclaim it once no more goroutine is sending to it
@@ -244,6 +238,11 @@ func (i *gatewayGRPCManager) ConnectToGateways(ctx context.Context) error {
 }
 
 func (i *gatewayGRPCManager) Forward(ctx context.Context, gatewayID ulid.ULID, connectionID ulid.ULID, data *connectpb.GatewayExecutorRequestData) error {
+	// Bound the whole call, including dialing and pinging a new client, which
+	// can hang just like Forward on a connection that blackholes.
+	forwardCtx, cancel := context.WithTimeout(ctx, i.forwardTimeout)
+	defer cancel()
+
 	grpcClient, err := i.grpcClientManager.GetClient(ctx, gatewayID.String())
 	if err != nil && err != ErrGatewayNotFound {
 		logger.StdlibLogger(ctx).Error("could not get grpc client", "gatewayID", gatewayID.String(), "err", err)
@@ -257,7 +256,7 @@ func (i *gatewayGRPCManager) Forward(ctx context.Context, gatewayID ulid.ULID, c
 
 		url := i.gatewayURL(ctx, gateway)
 
-		grpcClient, err = i.grpcClientManager.GetOrCreateClient(ctx, gatewayID.String(), url)
+		grpcClient, err = i.grpcClientManager.GetOrCreateClient(forwardCtx, gatewayID.String(), url)
 		if err != nil {
 			logger.StdlibLogger(ctx).Error("could not create grpc client", "gatewayID", gatewayID.String(), "err", err)
 
@@ -266,16 +265,31 @@ func (i *gatewayGRPCManager) Forward(ctx context.Context, gatewayID ulid.ULID, c
 		}
 	}
 
-	reply, err := grpcClient.Forward(ctx, &connectpb.ForwardRequest{
+	reply, err := grpcClient.Forward(forwardCtx, &connectpb.ForwardRequest{
 		ConnectionID: connectionID.String(),
 		Data:         data,
 	})
 
 	logger.StdlibLogger(ctx).Trace("grpc message forwarded to connect gateway", "reply", reply, "err", err)
 
+	// A broken connection fails every call on it, so drop the cached client and
+	// let the next Forward dial a fresh one. Skip this when the caller gave up.
+	// Calls on a dead connection time out at staggered times, so only remove the
+	// client this call used, never a fresh one dialed in the meantime.
+	if err != nil && ctx.Err() == nil {
+		switch status.Code(err) {
+		case grpcCodes.Unavailable, grpcCodes.DeadlineExceeded:
+			logger.StdlibLogger(ctx).Warn("removing grpc client after transport failure", "gatewayID", gatewayID.String(), "err", err)
+			i.grpcClientManager.RemoveClientIfCurrent(gatewayID.String(), grpcClient)
+			metrics.IncrConnectGatewayGRPCClientEvictedCounter(ctx, 1, metrics.CounterOpt{
+				Tags: map[string]any{"code": status.Code(err).String()},
+			})
+		}
+	}
+
 	success := err == nil && reply != nil && reply.Success
 	metrics.IncrConnectGatewayGRPCForwardCounter(ctx, 1, metrics.CounterOpt{
-		Tags: map[string]any{"success": success},
+		Tags: map[string]any{"success": success, "code": status.Code(err).String()},
 	})
 
 	if err == nil && reply != nil && !reply.Success {

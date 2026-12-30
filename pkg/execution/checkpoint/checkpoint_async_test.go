@@ -12,11 +12,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/execution/executor"
 	"github.com/inngest/inngest/pkg/execution/executor/queueref"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	sv1 "github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/execution/state/v2"
+	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/tracing"
 	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
@@ -94,6 +94,16 @@ func TestCheckpointAsyncSteps(t *testing.T) {
 
 		mocks.queue.AssertCalled(t, "ResetAttemptsByJobID", ctx, "shard-1", testData.scope, "job-123")
 
+		// Each checkpointed step must be reported for usage, since the executor
+		// only sees the final response of the request wrapping these checkpoints.
+		mocks.metrics.AssertNumberOfCalls(t, "OnStepFinished", 3)
+		mocks.metrics.AssertCalled(t, "OnStepFinished", ctx, MetricCardinality{
+			AccountID: testData.metadata.ID.Tenant.AccountID,
+			EnvID:     testData.metadata.ID.Tenant.EnvID,
+			AppID:     testData.metadata.ID.Tenant.AppID,
+			FnID:      testData.metadata.ID.FunctionID,
+		}, enums.StepStatusCompleted)
+
 		mocks.state.AssertExpectations(t)
 		mocks.tracer.AssertExpectations(t)
 		mocks.queue.AssertExpectations(t)
@@ -129,7 +139,7 @@ func TestCheckpointAsyncSteps(t *testing.T) {
 
 	t.Run("step with metadata creates spans", func(t *testing.T) {
 		// Async checkpoint with metadata-bearing opcodes creates both
-		// step and metadata spans when AllowStepMetadata returns true.
+		// step and metadata spans.
 		ctx := context.Background()
 		require := require.New(t)
 
@@ -158,15 +168,12 @@ func TestCheckpointAsyncSteps(t *testing.T) {
 
 		mocks, testData := setupAsyncCheckpointTest(t, ops...)
 
-		// Replace checkpointer with AllowStepMetadata enabled
 		testData.checkpointer = New(Opts{
 			State:           mocks.state,
 			TracerProvider:  mocks.tracer,
 			Queue:           mocks.queue,
 			MetricsProvider: mocks.metrics,
-			AllowStepMetadata: executor.AllowStepMetadata(func(ctx context.Context, acctID uuid.UUID) bool {
-				return true
-			}),
+			Executor:        mocks.executor,
 		})
 
 		expectedData := map[string]any{"data": json.RawMessage(`{"result": "step 1 output"}`)}
@@ -428,6 +435,7 @@ func TestCheckpointAsyncSteps(t *testing.T) {
 			TracerProvider:  &mockTracerProvider{},
 			Queue:           &mockQueue{},
 			MetricsProvider: &mockMetricsProvider{},
+			Executor:        &mockExecutor{},
 		})
 
 		err := checkpointer.CheckpointAsyncSteps(ctx, asyncCheckpoint)
@@ -614,109 +622,116 @@ func TestCheckpointAsyncSteps_BackCompatNoGenerationID(t *testing.T) {
 	mocks.queue.AssertExpectations(t)
 }
 
-// noLoaderQueue is a queue.Queue that does NOT implement queueItemLoader.
-// It exists to exercise the validator's fail-open branch when the configured
-// queue can't load items (e.g. an alternate backend).
-type noLoaderQueue struct {
-	queue.Queue
-	mock.Mock
-}
+// TestCheckpointAsyncSteps_NotifiesRunStepRunFinishedLifecycle proves the
+// async step path actually dispatches executor.RunStepRunFinishedLifecycle
+// -- with the documented placeholder zero-value queue.Item (see
+// checkpoint.go's comment on that call: reconstructing the real
+// queue.Item behind input.QueueItemRef isn't needed for a sync listener to
+// record this step) -- and that a duplicate save suppresses it, mirroring
+// the sync path's equivalent test. mockExecutor's RunStepRunFinishedLifecycle
+// only records a call when a test registers an expectation for it, so this
+// closes the gap where deleting the production dispatch would otherwise
+// still pass every existing async test.
+func TestCheckpointAsyncSteps_NotifiesRunStepRunFinishedLifecycle(t *testing.T) {
+	t.Run("dispatches with the documented zero-value queue.Item on success", func(t *testing.T) {
+		ctx := context.Background()
+		require := require.New(t)
 
-func (m *noLoaderQueue) ResetAttemptsByJobID(ctx context.Context, shardID string, scope queue.Scope, jobID string) error {
-	args := m.Called(ctx, shardID, scope, jobID)
-	return args.Error(0)
-}
+		op := state.GeneratorOpcode{
+			ID:   "step-1",
+			Op:   enums.OpcodeStepRun,
+			Data: json.RawMessage(`{"result": "step 1 output"}`),
+		}
 
-// TestCheckpointAsyncSteps_LoaderMissingFailsOpen ensures that when the
-// configured queue doesn't satisfy queueItemLoader, the validator returns nil
-// (no panic, no error) and the checkpoint still saves state.
-func TestCheckpointAsyncSteps_LoaderMissingFailsOpen(t *testing.T) {
-	ctx := context.Background()
-	require := require.New(t)
+		mocks, testData := setupAsyncCheckpointTest(t, op)
 
-	op := state.GeneratorOpcode{
-		ID:   "step-1",
-		Op:   enums.OpcodeStepRun,
-		Data: json.RawMessage(`{"result":"ok"}`),
-	}
+		expectedData, err := json.Marshal(map[string]any{
+			"data": json.RawMessage(`{"result": "step 1 output"}`),
+		})
+		require.NoError(err)
+		mocks.state.On("SaveStep", ctx, testData.metadata.ID, op.ID, expectedData).Return(false, nil)
+		mocks.tracer.
+			On("CreateSpan", mock.Anything, meta.SpanNameStep, mock.AnythingOfType("*tracing.CreateSpanOptions")).
+			Return(&meta.SpanReference{}, nil)
+		mocks.queue.On("ResetAttemptsByJobID", ctx, "shard-1", testData.scope, "job-123").Return(nil)
 
-	// Set up the standard mocks but replace the queue with one that doesn't
-	// implement queueItemLoader.
-	stateMock := &mockRunService{}
-	tracerMock := &mockTracerProvider{}
-	queueMock := &noLoaderQueue{}
-	metricsMock := &mockMetricsProvider{}
+		mocks.executor.On("RunStepRunFinishedLifecycle", ctx, testData.metadata, queue.Item{}, inngest.SourceEdge, mock.MatchedBy(func(o state.GeneratorOpcode) bool {
+			return o.ID == "step-1"
+		}), mock.AnythingOfType("time.Time")).Return()
 
-	runID := ulid.MustNew(ulid.Now(), nil)
-	fnID := uuid.New()
-	accountID := uuid.New()
-	envID := uuid.New()
-	appID := uuid.New()
+		err = testData.checkpointer.CheckpointAsyncSteps(ctx, testData.asyncCheckpoint)
+		require.NoError(err)
 
-	scope := queue.Scope{
-		AccountID:  accountID,
-		EnvID:      envID,
-		FunctionID: fnID,
-	}
-	testMetadata := state.Metadata{
-		ID: state.ID{
-			RunID:      runID,
-			FunctionID: fnID,
-			Tenant: state.Tenant{
-				AccountID: accountID,
-				EnvID:     envID,
-				AppID:     appID,
-			},
-		},
-	}
-
-	qRef := queueref.QueueRef{"job-123", "shard-1"}
-	asyncCheckpoint := AsyncCheckpoint{
-		RunID:            runID,
-		FnID:             fnID,
-		Steps:            []state.GeneratorOpcode{op},
-		QueueItemRef:     qRef.String(),
-		AccountID:        accountID,
-		EnvID:            envID,
-		GenerationID:     1,
-		RequestStartedAt: time.Now().Add(-time.Hour).UnixMilli(),
-	}
-
-	stateMock.On("LoadMetadata", ctx, asyncCheckpoint.ID()).Return(testMetadata, nil)
-
-	expectedData, err := json.Marshal(map[string]any{
-		"data": json.RawMessage(`{"result":"ok"}`),
-	})
-	require.NoError(err)
-	stateMock.On("SaveStep", ctx, testMetadata.ID, op.ID, expectedData).Return(false, nil)
-	tracerMock.
-		On("CreateSpan", mock.Anything, meta.SpanNameStep, mock.AnythingOfType("*tracing.CreateSpanOptions")).
-		Return(&meta.SpanReference{}, nil)
-	queueMock.On("ResetAttemptsByJobID", ctx, "shard-1", scope, "job-123").Return(nil)
-
-	checkpointer := New(Opts{
-		State:           stateMock,
-		TracerProvider:  tracerMock,
-		Queue:           queueMock,
-		MetricsProvider: metricsMock,
-		AllowAsyncDispatchValidation: func(ctx context.Context, acctID uuid.UUID) bool {
-			return true
-		},
+		mocks.executor.AssertExpectations(t)
 	})
 
-	// Sanity check the precondition: the test queue must not implement the
-	// loader interface, otherwise this test isn't exercising the branch.
-	if _, ok := any(queueMock).(queueItemLoader); ok {
-		t.Fatalf("test precondition violated: noLoaderQueue unexpectedly satisfies queueItemLoader")
-	}
+	t.Run("does not dispatch on a duplicate save", func(t *testing.T) {
+		ctx := context.Background()
+		require := require.New(t)
 
-	err = checkpointer.CheckpointAsyncSteps(ctx, asyncCheckpoint)
-	require.NoError(err)
+		op := state.GeneratorOpcode{
+			ID:   "step-1",
+			Op:   enums.OpcodeStepRun,
+			Data: json.RawMessage(`{"result": "step 1 output"}`),
+		}
 
-	stateMock.AssertCalled(t, "SaveStep", ctx, testMetadata.ID, op.ID, expectedData)
-	stateMock.AssertExpectations(t)
-	tracerMock.AssertExpectations(t)
-	queueMock.AssertExpectations(t)
+		mocks, testData := setupAsyncCheckpointTest(t, op)
+
+		expectedData, err := json.Marshal(map[string]any{
+			"data": json.RawMessage(`{"result": "step 1 output"}`),
+		})
+		require.NoError(err)
+		mocks.state.On("SaveStep", ctx, testData.metadata.ID, op.ID, expectedData).
+			Return(false, state.ErrDuplicateResponse)
+
+		// Registering the expectation (rather than omitting it) means the
+		// mock would fail this test with "unexpected call" if production
+		// code called it anyway -- proving the negative, not just failing
+		// to prove the positive.
+		mocks.executor.On("RunStepRunFinishedLifecycle", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+
+		// A duplicate save `continue`s past the dispatch for this opcode,
+		// but the loop still ends normally and ResetAttemptsByJobID always
+		// runs afterward for a valid QueueItemRef.
+		mocks.queue.On("ResetAttemptsByJobID", ctx, "shard-1", testData.scope, "job-123").Return(nil)
+
+		err = testData.checkpointer.CheckpointAsyncSteps(ctx, testData.asyncCheckpoint)
+		require.NoError(err)
+
+		mocks.executor.AssertNotCalled(t, "RunStepRunFinishedLifecycle")
+		// Retried checkpoints must not double count usage.
+		mocks.metrics.AssertNotCalled(t, "OnStepFinished")
+	})
+
+	t.Run("does not dispatch when SaveStep fails", func(t *testing.T) {
+		ctx := context.Background()
+		require := require.New(t)
+
+		op := state.GeneratorOpcode{
+			ID:   "step-1",
+			Op:   enums.OpcodeStepRun,
+			Data: json.RawMessage(`{"result": "step 1 output"}`),
+		}
+
+		mocks, testData := setupAsyncCheckpointTest(t, op)
+
+		expectedData, err := json.Marshal(map[string]any{
+			"data": json.RawMessage(`{"result": "step 1 output"}`),
+		})
+		require.NoError(err)
+		mocks.state.On("SaveStep", ctx, testData.metadata.ID, op.ID, expectedData).
+			Return(false, errors.New("redis dead"))
+		mocks.executor.On("RunStepRunFinishedLifecycle", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+
+		// A save failure returns immediately, before the loop reaches
+		// ResetAttemptsByJobID -- no expectation registered for it here.
+		err = testData.checkpointer.CheckpointAsyncSteps(ctx, testData.asyncCheckpoint)
+		require.Error(err)
+
+		mocks.executor.AssertNotCalled(t, "RunStepRunFinishedLifecycle")
+		mocks.metrics.AssertNotCalled(t, "OnStepFinished")
+		mocks.queue.AssertNotCalled(t, "ResetAttemptsByJobID")
+	})
 }
 
 //
@@ -737,10 +752,11 @@ func setupAsyncCheckpointTestWithValidation(t *testing.T, validationEnabled bool
 
 	// Create mock dependencies
 	mocks := &testMocks{
-		state:   &mockRunService{},
-		tracer:  &mockTracerProvider{},
-		queue:   &mockQueue{},
-		metrics: &mockMetricsProvider{},
+		state:    &mockRunService{},
+		tracer:   &mockTracerProvider{},
+		queue:    &mockQueue{},
+		metrics:  &mockMetricsProvider{},
+		executor: &mockExecutor{},
 	}
 
 	// Create test IDs
@@ -781,6 +797,8 @@ func setupAsyncCheckpointTestWithValidation(t *testing.T, validationEnabled bool
 
 	// Setup mock expectations
 	mocks.state.On("LoadMetadata", ctx, asyncCheckpoint.ID()).Return(testMetadata, nil)
+	// Every saved StepRun/Step reports usage; most tests don't care to assert on it.
+	mocks.metrics.On("OnStepFinished", ctx, mock.AnythingOfType("checkpoint.MetricCardinality"), enums.StepStatusCompleted).Maybe()
 
 	// Create checkpointer
 	checkpointer := New(Opts{
@@ -788,6 +806,7 @@ func setupAsyncCheckpointTestWithValidation(t *testing.T, validationEnabled bool
 		TracerProvider:  mocks.tracer,
 		Queue:           mocks.queue,
 		MetricsProvider: mocks.metrics,
+		Executor:        mocks.executor,
 		AllowAsyncDispatchValidation: func(ctx context.Context, acctID uuid.UUID) bool {
 			return validationEnabled
 		},
@@ -951,10 +970,11 @@ func (m *mockMetricsProvider) OnFnFinished(ctx context.Context, mc MetricCardina
 // Test helper types and functions
 
 type testMocks struct {
-	state   *mockRunService
-	tracer  *mockTracerProvider
-	queue   *mockQueue
-	metrics *mockMetricsProvider
+	state    *mockRunService
+	tracer   *mockTracerProvider
+	queue    *mockQueue
+	metrics  *mockMetricsProvider
+	executor *mockExecutor
 }
 
 type testData struct {

@@ -122,14 +122,21 @@ func collectFromGitHub(commitRange, repo string) ([]PullRequest, error) {
 		return nil, errors.New("--range is required when --input is not used")
 	}
 
-	log, err := commandOutput("git", "log", "--first-parent", "--reverse", "--format=%s", commitRange)
+	log, err := commandOutput("git", "log", "--first-parent", "--reverse", "--format=%H %s", commitRange)
 	if err != nil {
 		return nil, err
 	}
 
-	numbers := ExtractPRNumbers(log)
-	prs := make([]PullRequest, 0, len(numbers))
-	for _, number := range numbers {
+	seen := map[int]bool{}
+	prs := []PullRequest{}
+	for _, line := range strings.Split(log, "\n") {
+		sha, subject, _ := strings.Cut(line, " ")
+		number, ok := prNumber(subject)
+		if !ok || seen[number] {
+			continue
+		}
+		seen[number] = true
+
 		args := []string{"pr", "view", strconv.Itoa(number), "--json", "number,title,url,body,files,labels,mergeCommit"}
 		if repo != "" {
 			args = append(args, "--repo", repo)
@@ -137,7 +144,16 @@ func collectFromGitHub(commitRange, repo string) ([]PullRequest, error) {
 
 		out, err := commandOutput("gh", args...)
 		if err != nil {
-			return nil, err
+			if !strings.Contains(err.Error(), fmt.Sprintf("Could not resolve to a PullRequest with the number of %d.", number)) {
+				return nil, err
+			}
+			fmt.Fprintf(os.Stderr, "warning: PR #%d unavailable on GitHub, using commit %s for release notes\n", number, sha)
+			pr, err := prFromCommit(number, sha, subject)
+			if err != nil {
+				return nil, err
+			}
+			prs = append(prs, pr)
+			continue
 		}
 
 		pr, err := DecodeGHPR([]byte(out))
@@ -211,22 +227,37 @@ var prNumberPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`Merge pull request #([0-9]+)`),
 }
 
-func ExtractPRNumbers(log string) []int {
-	seen := map[int]bool{}
-	var numbers []int
-	for _, line := range strings.Split(log, "\n") {
-		for _, pattern := range prNumberPatterns {
-			match := pattern.FindStringSubmatch(line)
-			if len(match) != 2 {
-				continue
-			}
+func prNumber(subject string) (int, bool) {
+	for _, pattern := range prNumberPatterns {
+		if match := pattern.FindStringSubmatch(subject); match != nil {
 			number, err := strconv.Atoi(match[1])
-			if err == nil && !seen[number] {
-				seen[number] = true
-				numbers = append(numbers, number)
-			}
-			break
+			return number, err == nil
 		}
 	}
-	return numbers
+	return 0, false
+}
+
+func prFromCommit(number int, sha, subject string) (PullRequest, error) {
+	body, err := commandOutput("git", "show", "-s", "--format=%b", sha)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	files, err := commandOutput("git", "diff-tree", "--root", "--diff-merges=first-parent", "--no-commit-id", "-r", "--name-only", "-z", sha, "--")
+	if err != nil {
+		return PullRequest{}, err
+	}
+
+	title := strings.TrimSuffix(subject, fmt.Sprintf(" (#%d)", number))
+	if strings.HasPrefix(subject, "Merge pull request #") {
+		if first, rest, _ := strings.Cut(body, "\n"); first != "" && !strings.HasPrefix(first, "#") {
+			title, body = first, rest
+		}
+	}
+	return PullRequest{
+		Number:      number,
+		Title:       title,
+		Body:        strings.TrimSpace(body),
+		MergeCommit: sha,
+		Files:       strings.FieldsFunc(files, func(r rune) bool { return r == 0 }),
+	}, nil
 }

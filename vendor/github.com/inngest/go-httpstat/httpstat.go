@@ -55,6 +55,9 @@ type Result struct {
 	// isTLS is true when connection seems to use TLS
 	isTLS bool
 
+	progress      *Snapshot
+	progressStart time.Time
+
 	// isReused is true when connection is reused (keep-alive)
 	isReused bool
 }
@@ -83,6 +86,9 @@ func (r *Result) durations() map[string]time.Duration {
 
 // Format formats stats result.
 func (r *Result) Format(s fmt.State, verb rune) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
 	switch verb {
 	case 'v':
 		if s.Flag('+') {
@@ -141,5 +147,12 @@ func (r *Result) Format(s fmt.State, verb rune) {
 // WithHTTPStat is a wrapper of httptrace.WithClientTrace. It records the
 // time of each httptrace hooks.
 func WithHTTPStat(ctx context.Context, r *Result) context.Context {
+	return withClientTrace(ctx, r)
+}
+
+// WithHTTPStatProgress enables snapshots of the current HTTP request, including
+// when the transport follows redirects or retries a connection.
+func WithHTTPStatProgress(ctx context.Context, r *Result) context.Context {
+	r.progress = new(Snapshot)
 	return withClientTrace(ctx, r)
 }

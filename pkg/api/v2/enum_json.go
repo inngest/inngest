@@ -3,12 +3,19 @@ package apiv2
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
+	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+var unknownProtoJSONFieldRegexp = regexp.MustCompile(`unknown field "([^"]+)"`)
 
 var responseEnumPrefixes = []string{
 	"APP_METHOD_",
@@ -18,6 +25,10 @@ var responseEnumPrefixes = []string{
 	"FUNCTION_SINGLETON_MODE_",
 	"TRACE_SPAN_STATUS_",
 	"TRACE_STEP_OP_",
+	"SANDBOX_STATUS_",
+	"SANDBOX_PROCESS_STATE_",
+	"SANDBOX_LOG_STREAM_",
+	"SANDBOX_SNAPSHOT_STATUS_",
 }
 
 type responseEnumMarshaler struct {
@@ -29,20 +40,60 @@ func newResponseEnumMarshaler() runtime.Marshaler {
 }
 
 func NewResponseEnumMarshaler() runtime.Marshaler {
-	return responseEnumMarshaler{JSONPb: &runtime.JSONPb{}}
+	return responseEnumMarshaler{JSONPb: &runtime.JSONPb{
+		UnmarshalOptions: protojson.UnmarshalOptions{DiscardUnknown: false},
+	}}
+}
+
+func (responseEnumMarshaler) StreamContentType(any) string {
+	return "application/x-ndjson"
 }
 
 func (m responseEnumMarshaler) Marshal(v any) ([]byte, error) {
+	switch v.(type) {
+	case *apiv2.ArchiveFunctionResponse, *apiv2.UnarchiveFunctionResponse:
+		marshaler := *m.JSONPb
+		marshaler.EmitDefaultValues = true
+		m.JSONPb = &marshaler
+	case *apiv2.ListEventsResponse, *apiv2.GetEventResponse, *apiv2.ListAppSyncsResponse, *apiv2.GetAppSyncResponse, *apiv2.GetAccountUsageResponse:
+		// preserve user strings, empty lists, and zero counts
+		marshaler := *m.JSONPb
+		marshaler.EmitDefaultValues = true
+		return marshaler.Marshal(v)
+	case *apiv2.ListComputeLogsResponse:
+		// shorten only kind and stream: a line's body is user text
+		marshaler := *m.JSONPb
+		marshaler.EmitDefaultValues = true
+		data, err := marshaler.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return shortenComputeLogEnums(data)
+	case *apiv2.GetObjectStateResponse:
+		// object state is user data, so its strings are left as written
+		return m.JSONPb.Marshal(v)
+	}
 	data, err := m.JSONPb.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
 
-	if _, ok := v.(proto.Message); !ok {
+	if !containsProtoResponse(v) {
 		return data, nil
 	}
 
 	return shortenResponseEnumNames(data)
+}
+
+func containsProtoResponse(v any) bool {
+	if _, ok := v.(proto.Message); ok {
+		return true
+	}
+	if values, ok := v.(map[string]any); ok {
+		_, ok := values["result"].(proto.Message)
+		return ok
+	}
+	return false
 }
 
 func (m responseEnumMarshaler) NewEncoder(w io.Writer) runtime.Encoder {
@@ -57,6 +108,40 @@ func (m responseEnumMarshaler) NewEncoder(w io.Writer) runtime.Encoder {
 		_, err = w.Write(m.Delimiter())
 		return err
 	})
+}
+
+// NewDecoder preserves grpc-gateway's default protobuf JSON decoding while
+// translating unknown-field errors into REST v2's structured error format.
+func (m responseEnumMarshaler) NewDecoder(r io.Reader) runtime.Decoder {
+	return requestBodyDecoder{Decoder: m.JSONPb.NewDecoder(r)}
+}
+
+type requestBodyDecoder struct {
+	runtime.Decoder
+}
+
+func (d requestBodyDecoder) Decode(v any) error {
+	err := d.Decoder.Decode(v)
+	if err == nil {
+		return nil
+	}
+	if match := unknownProtoJSONFieldRegexp.FindStringSubmatch(err.Error()); len(match) == 2 {
+		return unexpectedRequestBodyFieldError{field: match[1]}
+	}
+	return err
+}
+
+type unexpectedRequestBodyFieldError struct {
+	field string
+}
+
+func (e unexpectedRequestBodyFieldError) Error() string {
+	response := apiv2base.ErrorResponse{Errors: []apiv2base.ErrorItem{{
+		Code:    apiv2base.ErrorInvalidRequest,
+		Message: fmt.Sprintf("Unexpected request body field %q", e.field),
+	}}}
+	data, _ := json.Marshal(response)
+	return string(data)
 }
 
 func shortenResponseEnumNames(data []byte) ([]byte, error) {
@@ -86,6 +171,10 @@ func shortenResponseEnumValue(value any) {
 			if key == "input" || key == "output" {
 				continue
 			}
+			if _, ok := child.(map[string]any); ok && key == "metadata" {
+				// function metadata is user data, and response metadata holds no enums
+				continue
+			}
 			if str, ok := child.(string); ok {
 				typed[key] = shortenResponseEnumString(str)
 				continue
@@ -110,4 +199,32 @@ func shortenResponseEnumString(value string) string {
 		}
 	}
 	return value
+}
+
+func shortenComputeLogEnums(data []byte) ([]byte, error) {
+	var body map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
+		return nil, err
+	}
+	lines, _ := body["data"].([]any)
+	for _, line := range lines {
+		if line, ok := line.(map[string]any); ok {
+			if kind, ok := line["kind"].(string); ok {
+				line["kind"] = strings.TrimPrefix(kind, "COMPUTE_LOG_KIND_")
+			}
+			if stream, ok := line["stream"].(string); ok {
+				line["stream"] = strings.TrimPrefix(stream, "COMPUTE_LOG_STREAM_")
+			}
+		}
+	}
+
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(body); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }

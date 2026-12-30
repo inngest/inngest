@@ -101,52 +101,9 @@ type CreateAppInput struct {
 	URL string `json:"url"`
 }
 
-type CreateDebugSessionInput struct {
-	WorkspaceID  string  `json:"workspaceId"`
-	FunctionSlug string  `json:"functionSlug"`
-	RunID        *string `json:"runID,omitempty"`
-}
-
-type CreateDebugSessionResponse struct {
-	DebugSessionID ulid.ULID `json:"debugSessionID"`
-	DebugRunID     ulid.ULID `json:"debugRunID"`
-}
-
 type DebounceConfiguration struct {
 	Period string  `json:"period"`
 	Key    *string `json:"key,omitempty"`
-}
-
-type DebugRun struct {
-	DebugTraces []*RunTraceSpan `json:"debugTraces,omitempty"`
-}
-
-type DebugRunQuery struct {
-	WorkspaceID  string  `json:"workspaceId"`
-	FunctionSlug string  `json:"functionSlug"`
-	DebugRunID   *string `json:"debugRunID,omitempty"`
-	RunID        *string `json:"runID,omitempty"`
-}
-
-type DebugSession struct {
-	DebugRuns []*DebugSessionRun `json:"debugRuns,omitempty"`
-}
-
-type DebugSessionQuery struct {
-	WorkspaceID    string  `json:"workspaceId"`
-	FunctionSlug   string  `json:"functionSlug"`
-	DebugSessionID *string `json:"debugSessionID,omitempty"`
-	RunID          *string `json:"runID,omitempty"`
-}
-
-type DebugSessionRun struct {
-	Status     RunTraceSpanStatus `json:"status"`
-	QueuedAt   time.Time          `json:"queuedAt"`
-	StartedAt  *time.Time         `json:"startedAt,omitempty"`
-	EndedAt    *time.Time         `json:"endedAt,omitempty"`
-	DebugRunID *ulid.ULID         `json:"debugRunID,omitempty"`
-	Tags       []string           `json:"tags,omitempty"`
-	Versions   []string           `json:"versions,omitempty"`
 }
 
 type Event struct {
@@ -328,6 +285,48 @@ type FunctionTrigger struct {
 	Condition *string              `json:"condition,omitempty"`
 }
 
+type InsightsDiagnostic struct {
+	Start    *InsightsDiagnosticPosition `json:"start"`
+	End      *InsightsDiagnosticPosition `json:"end"`
+	Severity InsightsDiagnosticSeverity  `json:"severity"`
+	Code     string                      `json:"code"`
+	Message  string                      `json:"message"`
+}
+
+type InsightsDiagnosticPosition struct {
+	Line   int `json:"line"`
+	Column int `json:"column"`
+}
+
+type InsightsPathHint struct {
+	Path []*InsightsPathSegment `json:"path"`
+	Hint InsightsColumnHint     `json:"hint"`
+}
+
+type InsightsPathSegment struct {
+	Key      *string `json:"key,omitempty"`
+	Wildcard bool    `json:"wildcard"`
+}
+
+type InsightsQueryColumn struct {
+	Name      string              `json:"name"`
+	Type      InsightsColumnType  `json:"type"`
+	PathHints []*InsightsPathHint `json:"pathHints"`
+}
+
+type InsightsQueryInfo struct {
+	PrimaryTable *string  `json:"primaryTable,omitempty"`
+	Tables       []string `json:"tables"`
+	Limited      bool     `json:"limited"`
+}
+
+type InsightsQueryResult struct {
+	Columns     []*InsightsQueryColumn `json:"columns"`
+	Rows        [][]interface{}        `json:"rows"`
+	Info        *InsightsQueryInfo     `json:"info"`
+	Diagnostics []*InsightsDiagnostic  `json:"diagnostics"`
+}
+
 type InvokeStepInfo struct {
 	TriggeringEventID ulid.ULID  `json:"triggeringEventID"`
 	FunctionID        string     `json:"functionID"`
@@ -416,6 +415,84 @@ type RunsV2OrderBy struct {
 	Direction RunsOrderByDirection `json:"direction"`
 }
 
+type SDKFeatureReadiness struct {
+	AiMetadataExtraction *SDKFeatureStatus `json:"aiMetadataExtraction,omitempty"`
+	ExtendedTraces       *SDKFeatureStatus `json:"extendedTraces,omitempty"`
+}
+
+type SDKFeatureStatus struct {
+	Ready  bool `json:"ready"`
+	Reason *int `json:"reason,omitempty"`
+}
+
+type Score struct {
+	Name string    `json:"name"`
+	Kind ScoreKind `json:"kind"`
+}
+
+type ScoreBucket struct {
+	BucketStart time.Time `json:"bucketStart"`
+	RunCount    int       `json:"runCount"`
+	Avg         *float64  `json:"avg,omitempty"`
+	Max         *float64  `json:"max,omitempty"`
+	P50         *float64  `json:"p50,omitempty"`
+	P90         *float64  `json:"p90,omitempty"`
+	P99         *float64  `json:"p99,omitempty"`
+	TrueCount   *int      `json:"trueCount,omitempty"`
+	FalseCount  *int      `json:"falseCount,omitempty"`
+}
+
+type ScoreFilter struct {
+	TimeRange *TimeRangeInput `json:"timeRange"`
+}
+
+type ScoreSeries struct {
+	ScoreName     string         `json:"scoreName"`
+	Kind          ScoreKind      `json:"kind"`
+	BucketSeconds int            `json:"bucketSeconds"`
+	Buckets       []*ScoreBucket `json:"buckets"`
+}
+
+type SessionFunction struct {
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+type SessionGroup struct {
+	SessionKey     string             `json:"sessionKey"`
+	SessionID      string             `json:"sessionId"`
+	RunCount       int                `json:"runCount"`
+	FailedRunCount int                `json:"failedRunCount"`
+	FailureRate    float64            `json:"failureRate"`
+	LastActiveAt   time.Time          `json:"lastActiveAt"`
+	Functions      []*SessionFunction `json:"functions"`
+}
+
+type SessionGroupsConnection struct {
+	Nodes    []*SessionGroup `json:"nodes"`
+	PageInfo *PageInfo       `json:"pageInfo"`
+}
+
+type SessionKey struct {
+	SessionKey string    `json:"sessionKey"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+type SessionKeysConnection struct {
+	Nodes    []*SessionKey `json:"nodes"`
+	PageInfo *PageInfo     `json:"pageInfo"`
+}
+
+type SessionRun struct {
+	ID           string     `json:"id"`
+	FunctionSlug string     `json:"functionSlug"`
+	EventName    *string    `json:"eventName,omitempty"`
+	Status       string     `json:"status"`
+	QueuedAt     time.Time  `json:"queuedAt"`
+	StartedAt    *time.Time `json:"startedAt,omitempty"`
+	EndedAt      *time.Time `json:"endedAt,omitempty"`
+}
+
 type SingletonConfiguration struct {
 	Mode SingletonMode `json:"mode"`
 	Key  *string       `json:"key,omitempty"`
@@ -428,10 +505,19 @@ type SleepStepInfo struct {
 func (SleepStepInfo) IsStepInfo() {}
 
 type SpanMetadata struct {
-	Scope     enums.MetadataScope `json:"scope"`
-	Kind      metadata.Kind       `json:"kind"`
-	Values    metadata.Values     `json:"values"`
-	UpdatedAt time.Time           `json:"updatedAt"`
+	Scope enums.MetadataScope `json:"scope"`
+	// The kind, with or without its userland/inngest prefix depending on the trace store; isUser disambiguates.
+	Kind      metadata.Kind   `json:"kind"`
+	IsUser    bool            `json:"isUser"`
+	Values    metadata.Values `json:"values"`
+	UpdatedAt time.Time       `json:"updatedAt"`
+}
+
+type SpanTick struct {
+	ID      string     `json:"id"`
+	Sources []string   `json:"sources"`
+	At      time.Time  `json:"at"`
+	ReadAt  *time.Time `json:"readAt,omitempty"`
 }
 
 type StepError struct {
@@ -483,6 +569,11 @@ type ThrottleConfiguration struct {
 	Period string  `json:"period"`
 }
 
+type TimeRangeInput struct {
+	From  time.Time  `json:"from"`
+	Until *time.Time `json:"until,omitempty"`
+}
+
 type UpdateAppInput struct {
 	ID  string `json:"id"`
 	URL string `json:"url"`
@@ -523,20 +614,22 @@ type Workspace struct {
 type AppMethod string
 
 const (
-	AppMethodServe   AppMethod = "SERVE"
-	AppMethodConnect AppMethod = "CONNECT"
-	AppMethodAPI     AppMethod = "API"
+	AppMethodServe        AppMethod = "SERVE"
+	AppMethodConnect      AppMethod = "CONNECT"
+	AppMethodAPI          AppMethod = "API"
+	AppMethodInngestServe AppMethod = "INNGEST_SERVE"
 )
 
 var AllAppMethod = []AppMethod{
 	AppMethodServe,
 	AppMethodConnect,
 	AppMethodAPI,
+	AppMethodInngestServe,
 }
 
 func (e AppMethod) IsValid() bool {
 	switch e {
-	case AppMethodServe, AppMethodConnect, AppMethodAPI:
+	case AppMethodServe, AppMethodConnect, AppMethodAPI, AppMethodInngestServe:
 		return true
 	}
 	return false
@@ -966,6 +1059,145 @@ func (e FunctionTriggerTypes) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
+type InsightsColumnHint string
+
+const (
+	InsightsColumnHintAppID      InsightsColumnHint = "APP_ID"
+	InsightsColumnHintFunctionID InsightsColumnHint = "FUNCTION_ID"
+	InsightsColumnHintRunID      InsightsColumnHint = "RUN_ID"
+	InsightsColumnHintEventID    InsightsColumnHint = "EVENT_ID"
+	InsightsColumnHintSession    InsightsColumnHint = "SESSION"
+)
+
+var AllInsightsColumnHint = []InsightsColumnHint{
+	InsightsColumnHintAppID,
+	InsightsColumnHintFunctionID,
+	InsightsColumnHintRunID,
+	InsightsColumnHintEventID,
+	InsightsColumnHintSession,
+}
+
+func (e InsightsColumnHint) IsValid() bool {
+	switch e {
+	case InsightsColumnHintAppID, InsightsColumnHintFunctionID, InsightsColumnHintRunID, InsightsColumnHintEventID, InsightsColumnHintSession:
+		return true
+	}
+	return false
+}
+
+func (e InsightsColumnHint) String() string {
+	return string(e)
+}
+
+func (e *InsightsColumnHint) UnmarshalGQL(v interface{}) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = InsightsColumnHint(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid InsightsColumnHint", str)
+	}
+	return nil
+}
+
+func (e InsightsColumnHint) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+type InsightsColumnType string
+
+const (
+	InsightsColumnTypeString   InsightsColumnType = "STRING"
+	InsightsColumnTypeNumber   InsightsColumnType = "NUMBER"
+	InsightsColumnTypeBoolean  InsightsColumnType = "BOOLEAN"
+	InsightsColumnTypeDatetime InsightsColumnType = "DATETIME"
+	InsightsColumnTypeJSON     InsightsColumnType = "JSON"
+	InsightsColumnTypeUnknown  InsightsColumnType = "UNKNOWN"
+)
+
+var AllInsightsColumnType = []InsightsColumnType{
+	InsightsColumnTypeString,
+	InsightsColumnTypeNumber,
+	InsightsColumnTypeBoolean,
+	InsightsColumnTypeDatetime,
+	InsightsColumnTypeJSON,
+	InsightsColumnTypeUnknown,
+}
+
+func (e InsightsColumnType) IsValid() bool {
+	switch e {
+	case InsightsColumnTypeString, InsightsColumnTypeNumber, InsightsColumnTypeBoolean, InsightsColumnTypeDatetime, InsightsColumnTypeJSON, InsightsColumnTypeUnknown:
+		return true
+	}
+	return false
+}
+
+func (e InsightsColumnType) String() string {
+	return string(e)
+}
+
+func (e *InsightsColumnType) UnmarshalGQL(v interface{}) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = InsightsColumnType(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid InsightsColumnType", str)
+	}
+	return nil
+}
+
+func (e InsightsColumnType) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+type InsightsDiagnosticSeverity string
+
+const (
+	InsightsDiagnosticSeverityInfo    InsightsDiagnosticSeverity = "INFO"
+	InsightsDiagnosticSeverityWarning InsightsDiagnosticSeverity = "WARNING"
+	InsightsDiagnosticSeverityError   InsightsDiagnosticSeverity = "ERROR"
+)
+
+var AllInsightsDiagnosticSeverity = []InsightsDiagnosticSeverity{
+	InsightsDiagnosticSeverityInfo,
+	InsightsDiagnosticSeverityWarning,
+	InsightsDiagnosticSeverityError,
+}
+
+func (e InsightsDiagnosticSeverity) IsValid() bool {
+	switch e {
+	case InsightsDiagnosticSeverityInfo, InsightsDiagnosticSeverityWarning, InsightsDiagnosticSeverityError:
+		return true
+	}
+	return false
+}
+
+func (e InsightsDiagnosticSeverity) String() string {
+	return string(e)
+}
+
+func (e *InsightsDiagnosticSeverity) UnmarshalGQL(v interface{}) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = InsightsDiagnosticSeverity(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid InsightsDiagnosticSeverity", str)
+	}
+	return nil
+}
+
+func (e InsightsDiagnosticSeverity) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
 type RunDeferStatus string
 
 const (
@@ -1144,6 +1376,47 @@ func (e RunsV2OrderByField) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
+type ScoreKind string
+
+const (
+	ScoreKindNumeric ScoreKind = "NUMERIC"
+	ScoreKindBoolean ScoreKind = "BOOLEAN"
+)
+
+var AllScoreKind = []ScoreKind{
+	ScoreKindNumeric,
+	ScoreKindBoolean,
+}
+
+func (e ScoreKind) IsValid() bool {
+	switch e {
+	case ScoreKindNumeric, ScoreKindBoolean:
+		return true
+	}
+	return false
+}
+
+func (e ScoreKind) String() string {
+	return string(e)
+}
+
+func (e *ScoreKind) UnmarshalGQL(v interface{}) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = ScoreKind(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid ScoreKind", str)
+	}
+	return nil
+}
+
+func (e ScoreKind) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
 type SingletonMode string
 
 const (
@@ -1243,6 +1516,8 @@ const (
 	StepOpWaitForEvent  StepOp = "WAIT_FOR_EVENT"
 	StepOpAiGateway     StepOp = "AI_GATEWAY"
 	StepOpWaitForSignal StepOp = "WAIT_FOR_SIGNAL"
+	StepOpSubscribe     StepOp = "SUBSCRIBE"
+	StepOpInboxRead     StepOp = "INBOX_READ"
 )
 
 var AllStepOp = []StepOp{
@@ -1252,11 +1527,13 @@ var AllStepOp = []StepOp{
 	StepOpWaitForEvent,
 	StepOpAiGateway,
 	StepOpWaitForSignal,
+	StepOpSubscribe,
+	StepOpInboxRead,
 }
 
 func (e StepOp) IsValid() bool {
 	switch e {
-	case StepOpInvoke, StepOpRun, StepOpSleep, StepOpWaitForEvent, StepOpAiGateway, StepOpWaitForSignal:
+	case StepOpInvoke, StepOpRun, StepOpSleep, StepOpWaitForEvent, StepOpAiGateway, StepOpWaitForSignal, StepOpSubscribe, StepOpInboxRead:
 		return true
 	}
 	return false

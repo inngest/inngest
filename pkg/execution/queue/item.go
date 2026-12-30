@@ -145,6 +145,21 @@ type CapacityLease struct {
 	// release is a handle to invoke the Constraint API.
 	// This is passed during item processing.
 	release func() error
+
+	// keepManualSemaphores is the handle behind KeepManualSemaphores.
+	// This is passed during item processing.
+	keepManualSemaphores func()
+}
+
+// KeepManualSemaphores tells the queue to leave the manual-release semaphores
+// of this item taken, because the run now has StartedAt in run metadata and
+// Finalize releases them.  the queue gives them back with the capacity lease
+// on every exit without this call.  after this call a retry of the item no
+// longer carries them.
+func (c *CapacityLease) KeepManualSemaphores() {
+	if c.keepManualSemaphores != nil {
+		c.keepManualSemaphores()
+	}
 }
 
 // Release frees up all acquired capacity that is not time-bound (i.e. concurrency capacity).
@@ -260,6 +275,24 @@ func (q QueueItem) SojournLatency(now time.Time) time.Duration {
 	return q.RefillDelay() + q.ExpectedDelay()
 }
 
+// StartLatency is the time from the item being due to now, including any wait
+// for user-defined capacity. Unlike Latency it ignores refill and peek stamps,
+// so it is computed identically for every queue backend.
+func (q QueueItem) StartLatency(now time.Time) time.Duration {
+	dueMS := q.WallTimeMS
+	if dueMS == 0 {
+		dueMS = q.AtMS
+	}
+	// An item enqueued after its due time (e.g. a requeue) is due when enqueued.
+	if q.EnqueuedAt > dueMS {
+		dueMS = q.EnqueuedAt
+	}
+	if dueMS == 0 || now.UnixMilli() < dueMS {
+		return 0
+	}
+	return now.Sub(time.UnixMilli(dueMS))
+}
+
 // Latency represents the processing delay excluding sojourn latency.
 func (q QueueItem) Latency(now time.Time) time.Duration {
 	if q.RefilledAt == 0 {
@@ -372,6 +405,11 @@ type Item struct {
 	// ParallelMode controls discovery step scheduling after a parallel step
 	// ends
 	ParallelMode enums.ParallelMode `json:"pm,omitempty"`
+
+	// ParallelCoalesceKey is a stable key shared by all queue items in the same
+	// parallel batch.  When set, all fan-in completions derive the same
+	// discovery job ID so that only one succeeds via queue-level idempotency.
+	ParallelCoalesceKey *string `json:"pck,omitempty"`
 
 	// Semaphores stores evaluated semaphore constraints for this queue item.
 	// Only present on start jobs for function concurrency, or on all items
@@ -497,6 +535,7 @@ func (i *Item) UnmarshalJSON(b []byte) error {
 		CustomConcurrencyKeys []state.CustomConcurrency `json:"cck,omitempty"`
 		PriorityFactor        *int64                    `json:"pf,omitempty"`
 		ParallelMode          enums.ParallelMode        `json:"pm,omitempty"`
+		ParallelCoalesceKey   *string                   `json:"pck,omitempty"`
 		Semaphores            []constraintapi.Semaphore `json:"sem,omitempty"`
 	}
 	temp := &kind{}
@@ -519,76 +558,74 @@ func (i *Item) UnmarshalJSON(b []byte) error {
 	i.PriorityFactor = temp.PriorityFactor
 	i.QueueName = temp.QueueName
 	i.ParallelMode = temp.ParallelMode
+	i.ParallelCoalesceKey = temp.ParallelCoalesceKey
 	i.Semaphores = temp.Semaphores
 
-	// Save this for custom unmarshalling of other jobs.  This is overwritten
-	// for known queue kinds.
-	if len(temp.Payload) > 0 {
-		i.Payload = temp.Payload
+	payload, err := decodePayloadForKind(temp.Kind, temp.Payload)
+	if err != nil {
+		return err
+	}
+	i.Payload = payload
+	return nil
+}
+
+func decodePayloadForKind(kind string, payload json.RawMessage) (any, error) {
+	if len(payload) == 0 {
+		return nil, nil
 	}
 
-	switch temp.Kind {
+	switch kind {
 	case KindStart, KindEdge, KindSleep, KindEdgeError:
 		// Edge and Sleep are the same;  the only difference is that the executor
 		// runner should always save nil to the state store using the outgoing edge's
 		// ID when processing a sleep so that the state + stack are updated properly.
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadEdge{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
 	case KindPause:
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadPauseTimeout{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
 	case KindPauseBlockFlush:
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadPauseBlockFlush{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
 	case KindJobPromote:
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadJobPromote{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
 	case KindFunctionPause:
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadPauseFunction{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
 	case KindFunctionUnpause:
-		if len(temp.Payload) == 0 {
-			return nil
-		}
 		p := &PayloadUnpauseFunction{}
-		if err := json.Unmarshal(temp.Payload, p); err != nil {
-			return err
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
 		}
-		i.Payload = *p
+		return *p, nil
+	case KindObjectWake, KindObjectTick, KindObjectExpire, KindObjectInbox, KindObjectSubscriptionExpire:
+		p := &PayloadObject{}
+		if err := json.Unmarshal(payload, p); err != nil {
+			return nil, err
+		}
+		return *p, nil
 	case KindLatencyTrack:
 		// No payload for latency tracking items.
+		return nil, nil
+	default:
+		return payload, nil
 	}
-	return nil
 }
 
 // GetEdge returns the edge from the enqueued item, if the payload is of type PayloadEdge.
@@ -629,6 +666,30 @@ type PayloadPauseTimeout struct {
 	// Pause is the full pause struct for the timeout job.  Note that the identifier
 	// should not exist in the pause, as it already exists in the queue item.
 	Pause state.Pause `json:"pause"`
+}
+
+// PayloadObject names the object instance and the input a timer item delivers.
+// the item has no run id.  the run is created when the item is handled.
+type PayloadObject struct {
+	// Scope is the optional sub-tenant scope the instance was opened with.
+	Scope string `json:"scope,omitempty"`
+	// Key is the object key the instance was opened with.
+	Key string `json:"key"`
+	// Kind is one of the objects package input kinds.  it is empty for a
+	// KindObjectExpire item, which starts no run.
+	Kind string `json:"kind"`
+	// ID is the wake id or the inbox id.  it is empty for a tick.
+	ID string `json:"id,omitempty"`
+	// ObjectID is the ObjectID of the object record the item was enqueued for.
+	// the item is dropped when the record in the store has another object id,
+	// so a timer of an ended instance does not start a run on a new instance
+	// of the same key.  an item without it is dropped.
+	ObjectID ulid.ULID `json:"object_id"`
+	// PauseID is the pause id of the subscription a
+	// KindObjectSubscriptionExpire item was enqueued for.  the item does
+	// nothing when the subscription in the index has another pause id, so
+	// the item of a replaced subscription does not remove the new one.
+	PauseID uuid.UUID `json:"pause_id,omitempty"`
 }
 
 // PayloadPauseFunction represents the queue item payload for the internal system queue for

@@ -10,8 +10,11 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/tracing"
+	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -22,9 +25,9 @@ import (
 type racingShard struct {
 	queue.ShardOperations // embed to satisfy the large interface
 
-	mu       sync.Mutex
+	mu sync.Mutex
 	// items currently in the queue, keyed by ID
-	items    map[string]*queue.QueueItem
+	items map[string]*queue.QueueItem
 	// sweepCount tracks how many times RunJobs has been called
 	sweepCount int
 	// injectAfterSweep maps sweep number -> items to inject after that sweep completes
@@ -81,7 +84,7 @@ func (r *racingShardRegistry) ByName(name string) (queue.QueueShard, error) {
 	return r.shard, nil
 }
 func (r *racingShardRegistry) ByGroup(string) []queue.QueueShard { return nil }
-func (r *racingShardRegistry) Resolve(_ context.Context, _ uuid.UUID, _ *string) (queue.QueueShard, error) {
+func (r *racingShardRegistry) Resolve(_ context.Context, _ queue.Scope, _ *string) (queue.QueueShard, error) {
 	return r.shard, nil
 }
 func (r *racingShardRegistry) ForEach(ctx context.Context, fn func(context.Context, queue.QueueShard) error) error {
@@ -93,10 +96,23 @@ type racingQueueShard struct {
 	*racingShard
 }
 
-func (s *racingQueueShard) Name() string                 { return "test" }
-func (s *racingQueueShard) Kind() enums.QueueShardKind   { return enums.QueueShardKindRedis }
+func (s *racingQueueShard) Name() string               { return "test" }
+func (s *racingQueueShard) Kind() enums.QueueShardKind { return enums.QueueShardKindRedis }
 func (s *racingQueueShard) ShardAssignmentConfig() queue.ShardAssignmentConfig {
 	return queue.ShardAssignmentConfig{}
+}
+
+type racingQueue struct {
+	queue.Queue
+	shard *racingQueueShard
+}
+
+func (q *racingQueue) Dequeue(ctx context.Context, shardName string, i queue.QueueItem, opts ...queue.DequeueOptionFn) error {
+	return q.shard.Dequeue(ctx, i, opts...)
+}
+
+func (q *racingQueue) RunJobs(ctx context.Context, shardName string, scope queue.Scope, runID ulid.ULID, limit, offset int64) ([]queue.JobResponse, error) {
+	return q.shard.RunJobs(ctx, scope, runID, limit, offset)
 }
 
 func TestFinalizeRemoveJobs_CatchesPostSweepEnqueue(t *testing.T) {
@@ -108,7 +124,7 @@ func TestFinalizeRemoveJobs_CatchesPostSweepEnqueue(t *testing.T) {
 	racedItem := &queue.QueueItem{ID: "item-raced"}
 
 	shard := &racingShard{
-		items:            map[string]*queue.QueueItem{"item-1": initialItem},
+		items: map[string]*queue.QueueItem{"item-1": initialItem},
 		injectAfterSweep: map[int][]*queue.QueueItem{
 			1: {racedItem}, // inject after first sweep
 		},
@@ -118,6 +134,7 @@ func TestFinalizeRemoveJobs_CatchesPostSweepEnqueue(t *testing.T) {
 	e := &executor{
 		log:    logger.VoidLogger(),
 		shards: &racingShardRegistry{shard: queueShard},
+		queue:  &racingQueue{shard: queueShard},
 	}
 
 	runID := ulid.Make()
@@ -144,6 +161,55 @@ func TestFinalizeRemoveJobs_CatchesPostSweepEnqueue(t *testing.T) {
 	require.Equal(t, int32(2), shard.dequeueCount.Load(), "should have dequeued 2 items total (initial + raced)")
 }
 
+func TestFinalizeMetricTagsIncludesAccountPlan(t *testing.T) {
+	accountID := uuid.New()
+	opts := execution.FinalizeOpts{
+		Metadata: sv2.Metadata{
+			ID: sv2.ID{
+				Tenant: sv2.Tenant{
+					AccountID: accountID,
+				},
+			},
+		},
+		Optional: execution.FinalizeOptional{
+			Reason: "test_reason",
+		},
+	}
+
+	e := &executor{
+		accountPlanMetricTagResolver: func(ctx context.Context, id uuid.UUID) string {
+			require.Equal(t, accountID, id)
+			return "self_serve"
+		},
+	}
+
+	tags := e.finalizeMetricTags(context.Background(), enums.StepStatusCompleted, opts)
+	require.Equal(t, map[string]any{
+		"account_plan": "self_serve",
+		"reason":       "test_reason",
+		"status":       "Completed",
+	}, tags)
+}
+
+func TestFinalizeMetricTagsDefaultsUnknownAccountPlan(t *testing.T) {
+	opts := execution.FinalizeOpts{}
+
+	t.Run("missing resolver", func(t *testing.T) {
+		tags := (&executor{}).finalizeMetricTags(context.Background(), enums.StepStatusCompleted, opts)
+		require.Equal(t, runStateAccountPlanUnknown, tags["account_plan"])
+	})
+
+	t.Run("unknown resolver value", func(t *testing.T) {
+		e := &executor{
+			accountPlanMetricTagResolver: func(context.Context, uuid.UUID) string {
+				return "pro"
+			},
+		}
+		tags := e.finalizeMetricTags(context.Background(), enums.StepStatusCompleted, opts)
+		require.Equal(t, runStateAccountPlanUnknown, tags["account_plan"])
+	})
+}
+
 func TestFinalizeRemoveJobs_CatchesMultipleRaceWindows(t *testing.T) {
 	// Verifies the bounded loop handles items injected across multiple sweeps.
 	// Sweep 1: removes item-1, item-2 injected during sweep
@@ -162,6 +228,7 @@ func TestFinalizeRemoveJobs_CatchesMultipleRaceWindows(t *testing.T) {
 	e := &executor{
 		log:    logger.VoidLogger(),
 		shards: &racingShardRegistry{shard: queueShard},
+		queue:  &racingQueue{shard: queueShard},
 	}
 
 	opts := execution.FinalizeOpts{
@@ -207,6 +274,7 @@ func TestFinalizeRemoveJobs_BoundsAtMaxSweeps(t *testing.T) {
 	e := &executor{
 		log:    logger.VoidLogger(),
 		shards: &racingShardRegistry{shard: queueShard},
+		queue:  &racingQueue{shard: queueShard},
 	}
 
 	opts := execution.FinalizeOpts{
@@ -248,6 +316,7 @@ func TestFinalizeRemoveJobs_NoItemsNoSweep(t *testing.T) {
 	e := &executor{
 		log:    logger.VoidLogger(),
 		shards: &racingShardRegistry{shard: queueShard},
+		queue:  &racingQueue{shard: queueShard},
 	}
 
 	opts := execution.FinalizeOpts{
@@ -271,4 +340,47 @@ func TestFinalizeRemoveJobs_NoItemsNoSweep(t *testing.T) {
 
 	require.Equal(t, 1, shard.sweepCount, "should only scan once when queue is empty")
 	require.Equal(t, int32(0), shard.dequeueCount.Load())
+}
+
+func TestDriverResponseSpanOutput(t *testing.T) {
+	t.Run("step output stays on the step span", func(t *testing.T) {
+		op := &state.GeneratorOpcode{Op: enums.OpcodeStepRun, ID: "id", Name: "step", Data: []byte("42")}
+		resp := &state.DriverResponse{StatusCode: 206, Generator: []*state.GeneratorOpcode{op}}
+		request := tracing.ExecutionDriverResponseAttrs(resp)
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		require.Equal(t, &meta.ResponseOps{{Op: op.Op, ID: op.ID, Name: op.Name}}, request.Get(meta.Attrs.ResponseSteps.Key()))
+		require.Equal(t, new(206), request.Get(meta.Attrs.ResponseStatusCode.Key()))
+
+		step := tracing.GeneratorAttrs(op)
+		require.Equal(t, new(`{"data":42}`), step.Get(meta.Attrs.StepOutput.Key()))
+	})
+
+	t.Run("function output stays on the run and non-step spans", func(t *testing.T) {
+		resp := state.DriverResponse{StatusCode: 200, Output: "42"}
+		request := tracing.ExecutionDriverResponseAttrs(&resp)
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		require.Nil(t, request.Get(meta.Attrs.IsFunctionOutput.Key()))
+
+		run := finalizeSpanAttributes(execution.FinalizeOpts{
+			Response: execution.FinalizeResponse{Type: execution.FinalizeResponseDriver, DriverResponse: resp},
+		})
+		require.Equal(t, new(200), run.Get(meta.Attrs.ResponseStatusCode.Key()))
+		for _, attrs := range []*meta.SerializableAttrs{run, tracing.DriverResponseOutputAttrs(&resp)} {
+			output, ok := meta.GetAttr(attrs, meta.Attrs.StepOutput)
+			require.True(t, ok)
+			require.JSONEq(t, `{"data":42}`, *output)
+			require.Equal(t, new(true), attrs.Get(meta.Attrs.IsFunctionOutput.Key()))
+			require.Equal(t, new(len(*output)), attrs.Get(meta.Attrs.ResponseOutputSize.Key()))
+		}
+	})
+
+	t.Run("retryable errors retain request metadata and non-step output", func(t *testing.T) {
+		resp := &state.DriverResponse{StatusCode: 500, Err: new("failed")}
+		request := tracing.ExecutionDriverResponseAttrs(resp)
+		require.Equal(t, new(true), request.Get(meta.Attrs.Retryable.Key()))
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		output, ok := meta.GetAttr(tracing.DriverResponseOutputAttrs(resp), meta.Attrs.StepOutput)
+		require.True(t, ok)
+		require.JSONEq(t, `{"error":"failed"}`, *output)
+	})
 }

@@ -3,8 +3,10 @@ package config
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/inngest/inngest/pkg/logger"
@@ -29,12 +31,16 @@ type Config struct {
 	Port        string   `koanf:"port"`
 
 	// Advanced dev command configuration
-	PollInterval       int   `koanf:"poll-interval"`
-	RetryInterval      int   `koanf:"retry-interval"`
-	QueueWorkers       int   `koanf:"queue-workers"`
-	Tick               int   `koanf:"tick"`
-	ConnectGatewayPort int   `koanf:"connect-gateway-port"`
-	Persist            *bool `koanf:"persist"`
+	PollInterval            int    `koanf:"poll-interval"`
+	RetryInterval           int    `koanf:"retry-interval"`
+	QueueWorkers            int    `koanf:"queue-workers"`
+	Tick                    int    `koanf:"tick"`
+	ConnectGatewayPort      int    `koanf:"connect-gateway-port"`
+	ConnectGatewayGRPCIP    string `koanf:"connect-gateway-grpc-ip"`
+	ConnectGatewayGRPCPort  int    `koanf:"connect-gateway-grpc-port"`
+	ConnectExecutorGRPCIP   string `koanf:"connect-executor-grpc-ip"`
+	ConnectExecutorGRPCPort int    `koanf:"connect-executor-grpc-port"`
+	Persist                 *bool  `koanf:"persist"`
 
 	// Start command configuration
 	SigningKey string   `koanf:"signing-key"`
@@ -259,6 +265,19 @@ func GetIntValue(cmd *cli.Command, key string, defaultValue int) int {
 	return defaultValue
 }
 
+// ValidateConnectGRPCIPs ensures the advertised Connect addresses are valid IP
+// addresses instead of allowing NewGRPCConfig to fall back to localhost.
+func ValidateConnectGRPCIPs(gatewayIP, executorIP string) error {
+	if net.ParseIP(gatewayIP) == nil {
+		return fmt.Errorf("invalid connect gateway gRPC IP %q: must be an IP address", gatewayIP)
+	}
+	if net.ParseIP(executorIP) == nil {
+		return fmt.Errorf("invalid connect executor gRPC IP %q: must be an IP address", executorIP)
+	}
+
+	return nil
+}
+
 // GetStringSlice gets a string slice configuration value with proper priority
 func GetStringSlice(cmd *cli.Command, key string) []string {
 	// First check if CLI flag is explicitly set (highest priority)
@@ -284,4 +303,32 @@ func GetBoolValue(cmd *cli.Command, key string, defaultValue bool) bool {
 
 	// Finally return default
 	return defaultValue
+}
+
+// NonDefaultFlags returns the names of cmd's flags whose resolved value (CLI
+// flag, env var, or config file, using the same priority as the getters above)
+// differs from the flag's default, as a set (every value is true). Only flag
+// names are reported, never values, so this is safe to send as telemetry.
+func NonDefaultFlags(cmd *cli.Command) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range cmd.Flags {
+		name := f.Names()[0]
+		var nonDefault bool
+		switch flag := f.(type) {
+		case *cli.BoolFlag:
+			nonDefault = GetBoolValue(cmd, name, flag.Value) != flag.Value
+		case *cli.IntFlag:
+			nonDefault = GetIntValue(cmd, name, flag.Value) != flag.Value
+		case *cli.StringFlag:
+			nonDefault = GetValue(cmd, name, flag.Value) != flag.Value
+		case *cli.StringSliceFlag:
+			nonDefault = !slices.Equal(GetStringSlice(cmd, name), flag.Value)
+		default:
+			nonDefault = cmd.IsSet(name)
+		}
+		if nonDefault {
+			out[name] = true
+		}
+	}
+	return out
 }

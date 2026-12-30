@@ -77,6 +77,13 @@ archives:
 checksum:
   name_template: 'checksums.txt'
 
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      sign:
+        certificate: "{{ .Env.MACOS_SIGN_P12 }}"
+        password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
+
 snapshot:
   version_template: "{{ incpatch .Tag }}-next"
 
@@ -86,6 +93,18 @@ changelog:
     exclude:
       - '^docs:'
       - '^test:'
+
+homebrew_casks:
+  - name: inngest
+
+    repository:
+      owner: inngest
+      name: homebrew-tap
+    # The Homebrew job pushes the cask to the tap after Apple accepts both binaries.
+    skip_upload: true
+
+    homepage: "https://www.inngest.com/"
+    description: "Inngest CLI and development server"
 
 release:
   # Repo in which the release will be created.

@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
 )
+
+const capacityLeaseRenewalGracePeriod = 2 * time.Second
 
 type PartitionConstraintConfig struct {
 	FunctionVersion int `json:"fv,omitempty,omitzero"`
@@ -166,11 +169,18 @@ type ItemLeaseConstraintCheckResult struct {
 	// while processing the item.
 	CapacityLease *CapacityLease
 
+	// ArchivedWorkspaceAppSemaphoreBypassed marks this lease as cleanup-only.
+	ArchivedWorkspaceAppSemaphoreBypassed bool
+
 	// limitingConstraint returns the most limiting constraint in case
 	// no capacity was available.
 	LimitingConstraint enums.QueueConstraint
 
 	RetryAfter time.Time
+
+	// ExhaustedSemaphores lists the semaphores that had no capacity when no
+	// lease was granted.  empty when a lease was granted.
+	ExhaustedSemaphores []constraintapi.SemaphoreConstraint
 }
 
 func ConstraintConfigFromConstraints(
@@ -219,12 +229,17 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 	items []*QueueItem,
 	operationIdempotencyKey string,
 	now time.Time,
+	keyQueuesEnabled bool,
 ) (*BacklogRefillConstraintCheckResult, error) {
 	itemIDs := make([]string, len(items))
-	itemRunIDs := make(map[string]ulid.ULID)
 	for i, item := range items {
 		itemIDs[i] = item.ID
-		itemRunIDs[item.ID] = item.Data.Identifier.RunID
+	}
+
+	if !keyQueuesEnabled {
+		return &BacklogRefillConstraintCheckResult{
+			ItemsToRefill: itemIDs,
+		}, nil
 	}
 
 	if q.CapacityManager == nil {
@@ -264,6 +279,16 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		}, nil
 	}
 
+	itemRunIDs := make(map[string]ulid.ULID, len(items))
+	leaseIdempotencyKeys := make([]string, len(items))
+	itemIDsByLeaseKey := make(map[string]string, len(items))
+	for i, item := range items {
+		leaseKey := itemConstraintIdempotencyKey(item)
+		leaseIdempotencyKeys[i] = leaseKey
+		itemIDsByLeaseKey[leaseKey] = item.ID
+		itemRunIDs[leaseKey] = item.Data.Identifier.RunID
+	}
+
 	var appID uuid.UUID
 	if len(items) > 0 {
 		appID = items[0].Data.Identifier.AppID
@@ -283,7 +308,7 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		Constraints:          constraintsToCheck,
 		Configuration:        ConstraintConfigFromConstraints(constraints),
 		Amount:               len(items),
-		LeaseIdempotencyKeys: itemIDs,
+		LeaseIdempotencyKeys: leaseIdempotencyKeys,
 		LeaseRunIDs:          itemRunIDs,
 		MaximumLifetime:      consts.MaxFunctionTimeout + 30*time.Minute,
 		Source: constraintapi.LeaseSource{
@@ -293,6 +318,15 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		},
 	})
 	if err != nil {
+		if errors.Is(err, constraintapi.ErrAccountNotFound) {
+			metrics.IncrBacklogRefillConstraintCheckCounter(ctx, enums.BacklogRefillConstraintCheckReasonAccountMissing.String(), metrics.CounterOpt{
+				PkgName: pkgName,
+			})
+			return &BacklogRefillConstraintCheckResult{
+				ItemsToRefill: nil,
+			}, nil
+		}
+
 		logger.StdlibLogger(ctx).Error("acquiring capacity lease failed", "err", err, "method", "backlogRefillConstraintCheck", "functionID", *shadowPart.FunctionID)
 		metrics.IncrBacklogRefillConstraintCheckCounter(ctx, enums.BacklogRefillConstraintCheckReasonConstraintAPIError.String(), metrics.CounterOpt{
 			PkgName: pkgName,
@@ -313,15 +347,36 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		}, nil
 	}
 
-	itemsToRefill := make([]string, len(res.Leases))
-	itemCapacityLeases := make([]CapacityLease, len(res.Leases))
-	for i, l := range res.Leases {
-		// NOTE: This works because idempotency key == queue item ID
-		itemsToRefill[i] = l.IdempotencyKey
-		itemCapacityLeases[i] = CapacityLease{
+	itemsToRefill := make([]string, 0, len(res.Leases))
+	itemCapacityLeases := make([]CapacityLease, 0, len(res.Leases))
+	for _, l := range res.Leases {
+		// The capacity key includes the attempt, but the queue still uses the original item ID.
+		itemID, ok := itemIDsByLeaseKey[l.IdempotencyKey]
+		if !ok {
+			// Keep usable grants and release any lease we cannot attach to an item.
+			log := logger.StdlibLogger(ctx)
+			log.Error("unknown item key in backlog capacity lease", "lease_id", l.LeaseID, "function_id", *shadowPart.FunctionID)
+			_, err := q.CapacityManager.Release(ctx, &constraintapi.CapacityReleaseRequest{
+				AccountID:      *shadowPart.AccountID,
+				IdempotencyKey: l.LeaseID.String(),
+				LeaseID:        l.LeaseID,
+				LeaseIssuedAt:  now,
+				Source: constraintapi.LeaseSource{
+					Service:           constraintapi.ServiceExecutor,
+					Location:          constraintapi.CallerLocationBacklogRefill,
+					RunProcessingMode: constraintapi.RunProcessingModeBackground,
+				},
+			})
+			if err != nil {
+				log.ReportError(err, "failed to release unmapped backlog capacity lease")
+			}
+			continue
+		}
+		itemsToRefill = append(itemsToRefill, itemID)
+		itemCapacityLeases = append(itemCapacityLeases, CapacityLease{
 			LeaseID:    l.LeaseID,
 			IssuedAtMS: now.UnixMilli(),
-		}
+		})
 	}
 
 	return &BacklogRefillConstraintCheckResult{
@@ -329,6 +384,29 @@ func (q *queueProcessor) BacklogRefillConstraintCheck(
 		ItemCapacityLeases: itemCapacityLeases,
 		LimitingConstraint: constraint,
 	}, nil
+}
+
+func semaphoreConstraintItem(sem constraintapi.Semaphore) constraintapi.ConstraintItem {
+	return constraintapi.ConstraintItem{
+		Kind: constraintapi.ConstraintKindSemaphore,
+		Semaphore: &constraintapi.SemaphoreConstraint{
+			ID:               sem.ID,
+			EvaluatedKeyHash: sem.EvaluatedKeyHash,
+			Weight:           sem.Weight,
+			Release:          sem.Release,
+		},
+	}
+}
+
+// itemConstraintIdempotencyKey keeps repeated acquisitions within one execution
+// attempt idempotent, while a new attempt must consume throttle capacity again.
+// Refill and item leasing must share this key to avoid charging twice at dispatch.
+func itemConstraintIdempotencyKey(item *QueueItem) string {
+	if item.Data.Attempt == 0 {
+		// Preserve markers already issued for first attempts during a rolling upgrade.
+		return item.ID
+	}
+	return fmt.Sprintf("%s:attempt:%d", item.ID, item.Data.Attempt)
 }
 
 // itemLeaseConstraintCheck determines whether the given queue item
@@ -373,10 +451,10 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		return ItemLeaseConstraintCheckResult{}, nil
 	}
 
-	ctx, span := q.Options().ConditionalTracer.NewSpan(ctx, "queue.ItemLeaseConstraintCheck", *shadowPart.AccountID, *shadowPart.EnvID, *shadowPart.FunctionID)
+	ctx, span := q.Options().ConditionalTracer.NewUserSpan(ctx, "queue.ItemLeaseConstraintCheck", *shadowPart.AccountID, *shadowPart.EnvID, *shadowPart.FunctionID)
 	defer span.End()
 
-	idempotencyKey := item.ID
+	idempotencyKey := itemConstraintIdempotencyKey(item)
 
 	var (
 		// a container for constraints that we'll check
@@ -386,7 +464,46 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		}
 	)
 
-	switch hasValidCapacityLease(item, now) {
+	// Archived Connect apps have no worker capacity, so their app semaphore can
+	// otherwise prevent queue items from ever reaching the executor's archived
+	// workspace check and being dequeued. This bypass is deliberately limited to
+	// the app semaphore; every other constraint remains enforced.
+	bypassAppSemaphore := q.bypassArchivedWorkspaceAppSemaphore(
+		ctx,
+		*shadowPart.AccountID,
+		*shadowPart.EnvID,
+		item.Data.Semaphores,
+	)
+	if bypassAppSemaphore {
+		span.SetAttributes(attribute.Bool("archived_workspace_app_semaphore_bypass", true))
+		metrics.IncrQueueArchivedWorkspaceAppSemaphoreBypassCounter(ctx, metrics.CounterOpt{
+			PkgName: pkgName,
+			Tags: map[string]any{
+				"queue_shard": q.Shard().Name(),
+			},
+		})
+	}
+	result := ItemLeaseConstraintCheckResult{
+		ArchivedWorkspaceAppSemaphoreBypassed: bypassAppSemaphore,
+	}
+
+	needsSemaphores := len(item.Data.Semaphores) > 0 &&
+		!q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) &&
+		(!bypassAppSemaphore || hasNonAppSemaphore(item.Data.Semaphores))
+	activeRefillLease := item.CapacityLease != nil && item.CapacityLease.LeaseID.Timestamp().After(now)
+
+	// A refilled item can wait in the ready queue long enough that its capacity
+	// lease no longer covers the first renewal interval. Refresh a still-active
+	// lease before dispatch so it cannot expire while the step is running but
+	// before ProcessItem's first renewal tick.
+	if activeRefillLease && !needsSemaphores && !q.hasReusableCapacityLease(item, now) {
+		if err := q.renewRefillLease(ctx, *shadowPart.AccountID, item); err != nil {
+			return ItemLeaseConstraintCheckResult{}, err
+		}
+	}
+
+	// An expired refill ID can still replay a successful dispatch update.
+	switch q.hasReusableCapacityLease(item, now) || (needsSemaphores && item.CapacityLease != nil) {
 	case true:
 		// in this case, key queues claimed a bunch of constraints up front and we already have some
 		// capacity claimed.
@@ -400,12 +517,53 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			},
 		})
 
-		if len(item.Data.Semaphores) == 0 || q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) {
-			// backlog lease covers everything, no semaphores — skip Acquire entirely.
+		if !needsSemaphores {
+			// The refill lease already covers all required capacity.
 			span.SetAttributes(attribute.Bool("valid_lease", true))
-			return ItemLeaseConstraintCheckResult{
-				CapacityLease: item.CapacityLease,
-			}, nil
+			result.CapacityLease = item.CapacityLease
+			return result, nil
+		}
+
+		var additions []constraintapi.ConstraintItem
+		for _, sem := range item.Data.Semaphores {
+			if bypassAppSemaphore && sem.Kind() == constraintapi.SemaphoreKindApp {
+				continue
+			}
+			additions = append(additions, semaphoreConstraintItem(sem))
+		}
+		current := item.CapacityLease
+		res, exhausted, err := q.CapacityManager.AddLeaseConstraints(ctx, &constraintapi.CapacityExtendLeaseRequest{
+			AccountID:      *shadowPart.AccountID,
+			LeaseID:        current.LeaseID,
+			IdempotencyKey: current.LeaseID.String(),
+			Duration:       QueueLeaseDuration,
+			LeaseIssuedAt:  time.UnixMilli(current.IssuedAtMS),
+			Source: constraintapi.LeaseSource{
+				Location:          constraintapi.CallerLocationItemLease,
+				Service:           constraintapi.ServiceExecutor,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		}, additions)
+		switch {
+		case err != nil:
+			return ItemLeaseConstraintCheckResult{}, fmt.Errorf("could not add semaphores to capacity lease: %w", err)
+		case len(exhausted) > 0:
+			result.LimitingConstraint = enums.QueueConstraintSemaphore
+			result.ExhaustedSemaphores = exhaustedSemaphores(exhausted)
+			return result, nil
+		case res.LeaseID != nil && res.LeaseID.Timestamp().After(q.Clock().Now()):
+			lease, err := q.prepareUpdatedCapacityLease(ctx, *shadowPart.AccountID, *res.LeaseID, current.IssuedAtMS)
+			if err != nil {
+				return ItemLeaseConstraintCheckResult{}, err
+			}
+			result.CapacityLease = lease
+			return result, nil
+		default:
+			// The lease disappeared before dispatch. Claim all applicable
+			// constraints with a single fresh acquire.
+			item.CapacityLease = nil
+			constraintItems = constraintItemsFromBacklog(backlog, constraints)
+			config = ConstraintConfigFromConstraints(constraints)
 		}
 	case false:
 		// release expired/near-expiring lease in the background so that capacity
@@ -418,7 +576,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			service.Go(func() {
 				_, err := q.CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
 					AccountID:      *shadowPart.AccountID,
-					IdempotencyKey: idempotencyKey,
+					IdempotencyKey: expiredLease.LeaseID.String(),
 					LeaseID:        expiredLease.LeaseID,
 					Source: constraintapi.LeaseSource{
 						Location:          constraintapi.CallerLocationItemLease,
@@ -444,29 +602,21 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 
 	// always add semaphores to each check, as this must be done per queue item.
 	for _, sem := range item.Data.Semaphores {
-		constraintItems = append(constraintItems, constraintapi.ConstraintItem{
-			Kind: constraintapi.ConstraintKindSemaphore,
-			Semaphore: &constraintapi.SemaphoreConstraint{
-				ID:         sem.ID,
-				UsageValue: sem.UsageValue,
-				Weight:     sem.Weight,
-				Release:    sem.Release,
-			},
-		})
+		if bypassAppSemaphore && sem.Kind() == constraintapi.SemaphoreKindApp {
+			continue
+		}
+		constraintItems = append(constraintItems, semaphoreConstraintItem(sem))
 		config.Semaphores = append(config.Semaphores, sem)
 	}
 
 	if len(constraintItems) == 0 {
-		return ItemLeaseConstraintCheckResult{}, nil
+		return result, nil
 	}
 
 	res, err := q.CapacityManager.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
-		AccountID: *shadowPart.AccountID,
-		EnvID:     *shadowPart.EnvID,
-		AppID:     item.Data.Identifier.AppID,
-		// TODO: Double check if the item ID works for idempotency:
-		// - Consistent across the same attempt
-		// - Do we need to re-evaluate per retry?
+		AccountID:            *shadowPart.AccountID,
+		EnvID:                *shadowPart.EnvID,
+		AppID:                item.Data.Identifier.AppID,
 		IdempotencyKey:       idempotencyKey,
 		LeaseIdempotencyKeys: []string{idempotencyKey},
 		LeaseRunIDs: map[string]ulid.ULID{
@@ -488,6 +638,13 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		},
 	})
 	if err != nil {
+		if errors.Is(err, constraintapi.ErrAccountNotFound) {
+			metrics.IncrQueueItemConstraintCheckCounter(ctx, enums.QueueItemConstraintReasonAccountMissing.String(), metrics.CounterOpt{
+				PkgName: pkgName,
+			})
+			return result, nil
+		}
+
 		span.RecordError(err)
 		l.Error("acquiring capacity lease failed", "err", err, "method", "itemLeaseConstraintCheck", "constraints", constraints, "item", item, "function_id", *shadowPart.FunctionID)
 		metrics.IncrQueueItemConstraintCheckCounter(ctx, enums.QueueItemConstraintReasonConstraintAPIError.String(), metrics.CounterOpt{
@@ -512,26 +669,90 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 	if len(res.Leases) == 0 {
 		span.SetAttributes(attribute.Bool("constrained", true))
 
-		return ItemLeaseConstraintCheckResult{
-			LimitingConstraint: constraint,
-			RetryAfter:         res.RetryAfter,
-		}, nil
+		result.LimitingConstraint = constraint
+		result.RetryAfter = res.RetryAfter
+		result.ExhaustedSemaphores = exhaustedSemaphores(res.ExhaustedConstraints)
+		return result, nil
 	}
 
 	capacityLeaseID := res.Leases[0].LeaseID
 
 	span.SetAttributes(attribute.String("capacity_lease_id", capacityLeaseID.String()))
 
-	return ItemLeaseConstraintCheckResult{
-		CapacityLease: &CapacityLease{
-			LeaseID:    capacityLeaseID,
-			IssuedAtMS: now.UnixMilli(),
-		},
-	}, nil
+	result.CapacityLease = &CapacityLease{
+		LeaseID:    capacityLeaseID,
+		IssuedAtMS: now.UnixMilli(),
+	}
+	return result, nil
 }
 
-func hasValidCapacityLease(item *QueueItem, now time.Time) bool {
-	return item.CapacityLease != nil && item.CapacityLease.LeaseID.Timestamp().After(now.Add(2*time.Second))
+func (q *queueProcessor) prepareUpdatedCapacityLease(ctx context.Context, accountID uuid.UUID, leaseID ulid.ULID, issuedAtMS int64) (*CapacityLease, error) {
+	item := &QueueItem{CapacityLease: &CapacityLease{LeaseID: leaseID, IssuedAtMS: issuedAtMS}}
+	if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+		if err := q.renewRefillLease(ctx, accountID, item); err != nil {
+			return nil, err
+		}
+		if !q.hasReusableCapacityLease(item, q.Clock().Now()) {
+			return nil, fmt.Errorf("refreshed capacity lease expires before first renewal")
+		}
+	}
+	return item.CapacityLease, nil
+}
+
+func (q *queueProcessor) renewRefillLease(ctx context.Context, accountID uuid.UUID, item *QueueItem) error {
+	currentLease := item.CapacityLease
+	res, err := q.CapacityManager.ExtendLease(ctx, &constraintapi.CapacityExtendLeaseRequest{
+		AccountID: accountID, IdempotencyKey: currentLease.LeaseID.String(), LeaseID: currentLease.LeaseID,
+		Duration: QueueLeaseDuration, LeaseIssuedAt: time.UnixMilli(currentLease.IssuedAtMS),
+		Source: constraintapi.LeaseSource{
+			Location: constraintapi.CallerLocationItemLease, Service: constraintapi.ServiceExecutor,
+			RunProcessingMode: constraintapi.RunProcessingModeBackground,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("could not refresh capacity lease before processing: %w", err)
+	}
+	if res.LeaseID == nil {
+		return fmt.Errorf("could not refresh capacity lease before processing: lease expired")
+	}
+	item.CapacityLease = &CapacityLease{LeaseID: *res.LeaseID, IssuedAtMS: currentLease.IssuedAtMS}
+	return nil
+}
+
+// exhaustedSemaphores returns the semaphore constraints in the given exhausted
+// constraint list.
+func exhaustedSemaphores(exhausted []constraintapi.ConstraintItem) []constraintapi.SemaphoreConstraint {
+	var sems []constraintapi.SemaphoreConstraint
+	for _, ci := range exhausted {
+		if ci.Kind != constraintapi.ConstraintKindSemaphore || ci.Semaphore == nil {
+			continue
+		}
+		sems = append(sems, *ci.Semaphore)
+	}
+	return sems
+}
+
+// hasAppSemaphore reports whether any of the given semaphores is an app worker
+// concurrency semaphore.  every item of a connect app carries the app semaphore,
+// so one exhausted app semaphore blocks the whole partition.
+func hasAppSemaphore(sems []constraintapi.SemaphoreConstraint) bool {
+	for _, s := range sems {
+		if s.Kind() == constraintapi.SemaphoreKindApp {
+			return true
+		}
+	}
+	return false
+}
+
+func (q *queueProcessor) hasReusableCapacityLease(item *QueueItem, now time.Time) bool {
+	if item.CapacityLease == nil {
+		return false
+	}
+
+	// Allow enough time for ProcessItem to reach its first renewal tick, plus
+	// the existing safety margin for scheduling and request latency.
+	minimumTTL := q.CapacityLeaseExtendInterval + capacityLeaseRenewalGracePeriod
+	return item.CapacityLease.LeaseID.Timestamp().After(now.Add(minimumTTL))
 }
 
 func (q *queueProcessor) semaphoreConstraintChecksDisabled(ctx context.Context, accountID uuid.UUID) bool {
@@ -540,6 +761,48 @@ func (q *queueProcessor) semaphoreConstraintChecksDisabled(ctx context.Context, 
 	}
 
 	return q.DisableSemaphoreConstraintChecks(ctx, accountID)
+}
+
+func (q *queueProcessor) bypassArchivedWorkspaceAppSemaphore(
+	ctx context.Context,
+	accountID,
+	workspaceID uuid.UUID,
+	semaphores []constraintapi.Semaphore,
+) bool {
+	if q.BypassArchivedWorkspaceAppSemaphore == nil || !hasAppSemaphoreConfig(semaphores) {
+		return false
+	}
+
+	return q.BypassArchivedWorkspaceAppSemaphore(ctx, accountID, workspaceID)
+}
+
+func hasAppSemaphoreConfig(semaphores []constraintapi.Semaphore) bool {
+	for _, semaphore := range semaphores {
+		if semaphore.Kind() == constraintapi.SemaphoreKindApp {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonAppSemaphore(semaphores []constraintapi.Semaphore) bool {
+	for _, semaphore := range semaphores {
+		if semaphore.Kind() != constraintapi.SemaphoreKindApp {
+			return true
+		}
+	}
+	return false
+}
+
+// hasManualSemaphore reports whether the item holds a function concurrency
+// slot.  only the start item of a run carries one.
+func hasManualSemaphore(semaphores []constraintapi.Semaphore) bool {
+	for _, semaphore := range semaphores {
+		if semaphore.Release == constraintapi.SemaphoreReleaseManual {
+			return true
+		}
+	}
+	return false
 }
 
 func constraintItemsFromBacklog(backlog *QueueBacklog, latestConstraints PartitionConstraintConfig) []constraintapi.ConstraintItem {

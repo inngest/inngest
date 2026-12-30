@@ -19,6 +19,7 @@ local newLeaseID = ARGV[3]
 local currentTime = tonumber(ARGV[4]) -- in ms
 local setEarliestPeekTime = tonumber(ARGV[5])
 local itemEarliestPeekTime = tonumber(ARGV[6])
+local generation = tonumber(ARGV[7])
 
 -- Use our custom Go preprocessor to inject the file from ./includes/
 -- $include(decode_ulid_time.lua)
@@ -43,15 +44,23 @@ if item.leaseID ~= nil and item.leaseID ~= cjson.null and decode_ulid_time(item.
 	return -2
 end
 
+-- A buffered/peeked snapshot superseded by requeue must not dispatch old data.
+-- Explicit zero is a real snapshot generation on pre-rollout items and must
+-- also be fenced when repair/requeue advances it. Omitted generations retain
+-- the legacy caller behavior.
+if generation ~= nil and (item.genID or 0) ~= generation then
+	return -1
+end
+
 if setEarliestPeekTime == 1 and itemEarliestPeekTime ~= nil and itemEarliestPeekTime > 0 then
 	-- The processor may have stamped earliest peek time through the side-key
 	-- path before leasing. Persist that value on the item once leased so later
 	-- calls can compute latency from the queue item alone.
-	item = set_item_peek_time(keyQueueMap, queueID, item, itemEarliestPeekTime)
+	item = set_item_peek_time(item, itemEarliestPeekTime)
 else
 	-- Track the earliest time this job was attempted in the queue. This is the
 	-- legacy path used before earliest peek time moved to a side key.
-	item = set_item_peek_time(keyQueueMap, queueID, item, currentTime)
+	item = set_item_peek_time(item, currentTime)
 end
 
 -- Update the item's lease key.

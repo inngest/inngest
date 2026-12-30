@@ -21,6 +21,8 @@ type Opts struct {
 	// QueueItemRef represents the queue item ref that's currently leased while
 	// executing the SDK.
 	QueueItemRef string
+	// Environment is the name of the environment containing the run.
+	Environment string
 	// SigningKey is the signing key used to checkpoint.
 	SigningKey string
 	// SigningKeyFallback is the fallback signing key.
@@ -31,13 +33,22 @@ type Opts struct {
 	// Defaults to os.Getenv("INNGEST_DEV") if set as a URL (for development), and
 	// "https://api.inngest.com" in production.
 	APIBaseURL string
+	// InstanceID is the connect worker's instance ID.  when it is empty,
+	// checkpoint requests send the INNGEST_CONNECT_INSTANCE_ID env var.
+	InstanceID string
 }
 
 // New returns a new checkpointer for a specific run.
 func New(o Opts) Checkpointer {
+	client := NewClient(o.APIBaseURL, o.SigningKey, o.SigningKeyFallback)
+	client.environment = o.Environment
+	if o.InstanceID != "" {
+		client.instanceID = o.InstanceID
+	}
+
 	return &checkpointer{
 		opts:       o,
-		client:     NewClient(o.APIBaseURL, o.SigningKey, o.SigningKeyFallback),
+		client:     client,
 		buffer:     []opcode.Step{},
 		lock:       sync.Mutex{},
 		totalSteps: atomic.Int32{},

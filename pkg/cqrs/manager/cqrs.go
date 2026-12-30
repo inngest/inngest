@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -15,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/smithy-go/ptr"
 	sq "github.com/doug-martin/goqu/v9"
 	_ "github.com/doug-martin/goqu/v9/dialect/postgres"
 	_ "github.com/doug-martin/goqu/v9/dialect/sqlite3"
@@ -34,6 +32,7 @@ import (
 	"github.com/inngest/inngest/pkg/run"
 	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
+	"github.com/inngest/inngest/pkg/tracing/metadata/extractors"
 	"github.com/inngest/inngest/pkg/util"
 	connpb "github.com/inngest/inngest/proto/gen/connect/v1"
 	"github.com/oklog/ulid/v2"
@@ -146,51 +145,6 @@ func (w wrapper) GetSpansByRunIDsAndName(
 	return out, nil
 }
 
-func (w wrapper) GetSpansByDebugRunID(ctx context.Context, debugRunID ulid.ULID) ([]*cqrs.OtelSpan, error) {
-	spans, err := w.q.GetSpansByDebugRunID(ctx, sql.NullString{String: debugRunID.String(), Valid: true})
-	if err != nil {
-		logger.StdlibLogger(ctx).Error("error getting spans by debug run ID", "error", err)
-		return nil, err
-	}
-
-	if len(spans) == 0 {
-		return nil, nil
-	}
-
-	return buildDebugRunSpan(ctx, spans)
-}
-
-func (w wrapper) GetSpansByDebugSessionID(ctx context.Context, debugSessionID ulid.ULID) ([][]*cqrs.OtelSpan, error) {
-	spans, err := w.q.GetSpansByDebugSessionID(ctx, sql.NullString{String: debugSessionID.String(), Valid: true})
-	if err != nil {
-		logger.StdlibLogger(ctx).Error("error getting spans by debug session ID", "error", err)
-		return nil, err
-	}
-
-	if len(spans) == 0 {
-		return nil, nil
-	}
-
-	spansByDebugSession := make(map[string][]*dbpkg.SpanRow)
-	for _, span := range spans {
-		if span.DebugRunID.Valid {
-			spansByDebugSession[span.DebugRunID.String] = append(spansByDebugSession[span.DebugRunID.String], span)
-		}
-	}
-
-	var allDebugRuns [][]*cqrs.OtelSpan
-
-	for _, runSpans := range spansByDebugSession {
-		debugRunSpans, err := buildDebugRunSpan(ctx, runSpans)
-		if err != nil {
-			return nil, err
-		}
-		allDebugRuns = append(allDebugRuns, debugRunSpans)
-	}
-
-	return allDebugRuns, nil
-}
-
 var _ normalizedSpan = (*dbpkg.SpanRow)(nil)
 
 func (w wrapper) GetRunSpanByRunID(ctx context.Context, runID ulid.ULID, accountID, workspaceID uuid.UUID) (*cqrs.OtelSpan, error) {
@@ -280,6 +234,11 @@ type spanRollupInfo struct {
 	// This is needed because parent_span_id in the DB is an OTEL span ID,
 	// but the span tree is keyed by dynamic_span_id.
 	otelToDynamic map[string]string
+	// aiEntries collects each rolled-up inngest.ai metadata entry, including
+	// entries whose parent span is missing from the tree. Rolled-up values are
+	// summed — never raw fragments — because the AI merge opcode makes a later
+	// emission a per-key update of the same entry, not a new call.
+	aiEntries []*cqrs.SpanMetadata
 }
 
 // fragmentAttributesJSON returns the attributes field of a span fragment as
@@ -470,6 +429,16 @@ fragmentLoop:
 				return nil, err
 			}
 
+			// A tick drawn again is the same span. The first time it was drawn
+			// is when it happened, so a later fragment does not move it.
+			if name, _ := fragment["name"].(string); name == meta.SpanNameTick {
+				for _, key := range []string{meta.Attrs.TickAt.Key(), meta.Attrs.TickReadAt.Key()} {
+					if _, seen := newSpan.RawOtelSpan.Attributes[key]; seen {
+						delete(fragmentAttr, key)
+					}
+				}
+			}
+
 			maps.Copy(newSpan.RawOtelSpan.Attributes, fragmentAttr)
 
 			if outputRef, ok := fragment["output_span_id"].(string); ok && info != nil {
@@ -492,54 +461,22 @@ fragmentLoop:
 		}
 	}
 
-	if info != nil && isMetadata && parentSpanIDPtr != nil {
-		metadata, err := rollupSpanMetadataFromFragments(ctx, fragments, parsedEndTime)
+	if info != nil && isMetadata {
+		rolled, err := rollupSpanMetadataFromFragments(ctx, fragments, parsedEndTime)
 		if err != nil {
 			logger.StdlibLogger(ctx).Error("error rolling up metadata span", "error", err)
 		} else {
-			info.metadataByParent[*parentSpanIDPtr] = append(info.metadataByParent[*parentSpanIDPtr], metadata)
+			if rolled.Kind == extractors.KindInngestAI {
+				info.aiEntries = append(info.aiEntries, rolled)
+			}
+			if parentSpanIDPtr != nil {
+				info.metadataByParent[*parentSpanIDPtr] = append(info.metadataByParent[*parentSpanIDPtr], rolled)
+			}
 		}
 	}
 
-	newSpan.Attributes, err = meta.ExtractTypedValues(ctx, newSpan.RawOtelSpan.Attributes)
-	if err != nil {
-		return nil, fmt.Errorf("error extracting typed values from span attributes: %w", err)
-	}
-
-	if newSpan.Attributes.DynamicStatus != nil {
-		newSpan.Status = *newSpan.Attributes.DynamicStatus
-	}
-
-	if newSpan.Attributes.AppID != nil {
-		newSpan.AppID = *newSpan.Attributes.AppID
-	}
-
-	if newSpan.Attributes.FunctionID != nil {
-		newSpan.FunctionID = *newSpan.Attributes.FunctionID
-	}
-
-	if newSpan.Attributes.RunID != nil {
-		newSpan.RunID = *newSpan.Attributes.RunID
-	}
-
-	if newSpan.Attributes.DebugRunID != nil {
-		newSpan.DebugRunID = *newSpan.Attributes.DebugRunID
-	}
-
-	if newSpan.Attributes.DebugSessionID != nil {
-		newSpan.DebugSessionID = *newSpan.Attributes.DebugSessionID
-	}
-
-	if newSpan.Attributes.StartedAt != nil {
-		newSpan.StartTime = *newSpan.Attributes.StartedAt
-	}
-
-	if newSpan.Attributes.EndedAt != nil {
-		newSpan.EndTime = *newSpan.Attributes.EndedAt
-	}
-
-	if newSpan.Attributes.DropSpan != nil && *newSpan.Attributes.DropSpan {
-		newSpan.MarkedAsDropped = true
+	if err := cqrs.ApplyExtractedSpanAttributes(ctx, newSpan); err != nil {
+		return nil, err
 	}
 
 	// If this span has finished, set a preliminary output ID.
@@ -568,16 +505,27 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 	// in the DB use OTEL span IDs, but the span tree is keyed by dynamic IDs.
 	otelToDynamic := make(map[string]string)
 
+	// Lookup maps for reparenting orphaned extended trace (userland) spans.
+	// Keyed by stepID+attempt → dynamic span ID, populated during the first pass.
+	// executor.step is the preferred parent; executor.execution is the fallback.
+	stepSpanByKey := make(map[extendedTraceKey]string)
+	execSpanByKey := make(map[extendedTraceKey]string)
+	// Dynamic span IDs of all userland spans, used to detect interior nodes of
+	// extended trace subtrees during the parent-child pass.
+	userlandDynIDs := make(map[string]struct{})
+
 	var root *cqrs.OtelSpan
 	var runID ulid.ULID
 	var err error
+	var ticks []*cqrs.OtelSpan
+
+	info := spanRollupInfo{
+		dynamicRefs:      dynamicRefs,
+		metadataByParent: metadataByParent,
+		otelToDynamic:    otelToDynamic,
+	}
 
 	for _, span := range spans {
-		info := spanRollupInfo{
-			dynamicRefs:      dynamicRefs,
-			metadataByParent: metadataByParent,
-			otelToDynamic:    otelToDynamic,
-		}
 		newSpan, err := mapSpanFromRow(ctx, span, &info)
 		if err != nil {
 			return nil, err
@@ -589,9 +537,35 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		switch newSpan.Name {
 		case meta.SpanNameMetadata, meta.SpanNameDefer:
 			continue
+		case meta.SpanNameTick:
+			// Ticks ride on their parent's row.
+			ticks = append(ticks, newSpan)
+			continue
 		}
 
 		spanMap.Set(newSpan.SpanID, newSpan)
+
+		if newSpan.Attributes != nil {
+			// Track all userland spans so we can detect interior subtree nodes later.
+			if newSpan.Attributes.IsUserland != nil && *newSpan.Attributes.IsUserland {
+				userlandDynIDs[newSpan.SpanID] = struct{}{}
+			}
+
+			// Index step and execution spans so orphaned extended trace spans can be
+			// reparented to their matching attempt during the parent-child pass below.
+			// Both stepID and attempt must be present; without attempt there is no
+			// unambiguous target to attach to.
+			if newSpan.Attributes.StepID != nil && *newSpan.Attributes.StepID != "" &&
+				newSpan.Attributes.StepAttempt != nil {
+				key := newExtendedTraceKey(*newSpan.Attributes.StepID, *newSpan.Attributes.StepAttempt)
+				switch newSpan.Name {
+				case meta.SpanNameStep:
+					stepSpanByKey[key] = newSpan.SpanID
+				case meta.SpanNameExecution:
+					execSpanByKey[key] = newSpan.SpanID
+				}
+			}
+		}
 	}
 
 	// resolveDynamic looks up a dynamic span ID for the given ID, which may
@@ -624,6 +598,59 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		dynamicToOtelIDs[dynID] = append(dynamicToOtelIDs[dynID], otelID)
 	}
 
+	// Reparent userland (extended trace) spans by (stepID, attempt).
+	//
+	// The SDK parents userland spans via OTel context, whose parent_span_id
+	// linkage is unreliable across step attempts — e.g. an attempt-0 LLM span
+	// can point at the attempt-1 step span, which resolves fine and would
+	// otherwise leave the span on the wrong attempt. The trustworthy signal is
+	// the (stepID, attempt) attribute pair, so override the parent of each
+	// userland subtree ROOT to its matching step span (preferred) or execution
+	// span (fallback).
+	//
+	// Interior nodes of a userland subtree (whose parent is itself a userland
+	// span) are left untouched. The resolve-then-reparent loop below then
+	// attaches each span to the corrected parent.
+	parentIsUserland := func(parentID string) bool {
+		if parentID == "" {
+			return false
+		}
+		if _, ok := userlandDynIDs[parentID]; ok {
+			return true
+		}
+		if dynID, ok := otelToDynamic[parentID]; ok {
+			_, ok := userlandDynIDs[dynID]
+			return ok
+		}
+		return false
+	}
+	for _, span := range spanMap.AllFromFront() {
+		if span.Attributes == nil ||
+			(span.Attributes.IsUserland == nil || !*span.Attributes.IsUserland) ||
+			(span.Attributes.StepID == nil || *span.Attributes.StepID == "") ||
+			span.Attributes.StepAttempt == nil {
+			continue
+		}
+		// Only reparent roots of userland subtrees; interior nodes keep their parent.
+		if span.ParentSpanID != nil && parentIsUserland(*span.ParentSpanID) {
+			continue
+		}
+		key := newExtendedTraceKey(*span.Attributes.StepID, *span.Attributes.StepAttempt)
+		target, found := stepSpanByKey[key]
+		if !found {
+			target, found = execSpanByKey[key]
+		}
+		if found {
+			tid := target
+			span.ParentSpanID = &tid
+		}
+	}
+
+	isRoot := func(span *cqrs.OtelSpan) bool {
+		return (span.Attributes.IsUserland == nil || !*span.Attributes.IsUserland) &&
+			(span.ParentSpanID == nil || *span.ParentSpanID == "" || *span.ParentSpanID == "0000000000000000")
+	}
+
 	for _, span := range spanMap.AllFromFront() {
 		// If we have an output reference for this span, set the appropriate
 		// target span ID here
@@ -653,7 +680,7 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 			}
 		}
 
-		if (span.Attributes.IsUserland == nil || !*span.Attributes.IsUserland) && (span.ParentSpanID == nil || *span.ParentSpanID == "" || *span.ParentSpanID == "0000000000000000") {
+		if isRoot(span) {
 			root, _ = spanMap.Get(span.SpanID)
 			continue
 		}
@@ -663,15 +690,59 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		if parentDynID, ok := resolveDynamic(*span.ParentSpanID); ok {
 			parent, _ := spanMap.Get(parentDynID)
 
-			// This is wrong. Either do it properly in DB or infer it
-			// correctly here. e.g. if child failed but more attempts coming,
-			// still running
-			if span.Status != enums.StepStatusUnknown && span.Status != enums.StepStatusRunning && (parent.Status == enums.StepStatusUnknown || parent.Status == enums.StepStatusRunning) {
+			if !isRoot(parent) && span.Status != enums.StepStatusUnknown && span.Status != enums.StepStatusRunning && (parent.Status == enums.StepStatusUnknown || parent.Status == enums.StepStatusRunning) {
 				parent.Status = span.Status
 			}
 
 			item, _ := spanMap.Get(span.SpanID)
 			parent.Children = append(parent.Children, item)
+		} else if span.Attributes != nil &&
+			span.Attributes.IsUserland != nil && *span.Attributes.IsUserland &&
+			span.Attributes.StepID != nil && *span.Attributes.StepID != "" &&
+			span.Attributes.StepAttempt != nil {
+			// Orphaned extended trace (userland) span. Only reparent if this is
+			// the root of its subtree: if the unresolvable parent is itself a
+			// userland span, this is an interior node and must not be lifted to a
+			// step/execution parent.
+			parentID := ""
+			if span.ParentSpanID != nil {
+				parentID = *span.ParentSpanID
+			}
+			parentIsUserland := false
+			if parentID != "" {
+				if _, ok := userlandDynIDs[parentID]; ok {
+					parentIsUserland = true
+				} else if dynID, ok := otelToDynamic[parentID]; ok {
+					_, parentIsUserland = userlandDynIDs[dynID]
+				}
+			}
+			if parentIsUserland {
+				logger.StdlibLogger(ctx).Warn(
+					"lost lineage detected",
+					"spanID", span.SpanID,
+					"parentSpanID", parentID,
+				)
+			} else {
+				// Subtree root: reparent to the matching step or execution span.
+				// Attempt must be present; without it there is no unambiguous target.
+				key := newExtendedTraceKey(*span.Attributes.StepID, *span.Attributes.StepAttempt)
+				parentDynID, found := stepSpanByKey[key]
+				if !found {
+					parentDynID, found = execSpanByKey[key]
+				}
+				if found {
+					parent, _ := spanMap.Get(parentDynID)
+					item, _ := spanMap.Get(span.SpanID)
+					parent.Children = append(parent.Children, item)
+				} else {
+					logger.StdlibLogger(ctx).Warn(
+						"lost lineage detected for extended trace span",
+						"spanID", span.SpanID,
+						"stepID", *span.Attributes.StepID,
+						"stepAttempt", *span.Attributes.StepAttempt,
+					)
+				}
+			}
 		} else {
 			logger.StdlibLogger(ctx).Warn(
 				"lost lineage detected",
@@ -685,12 +756,188 @@ func mapRootSpansFromRows[T normalizedSpan](ctx context.Context, spans []T) (*cq
 		return nil, fmt.Errorf("no root span found for run %s", runID.String())
 	}
 
+	rollupTicks(ticks, resolveDynamic, spanMap)
+	endWaitingReads(root)
+
+	// Fold order doesn't matter: the builder rounds the summed cost to
+	// extractors.RoundCost's granularity, absorbing float addition's order
+	// sensitivity, and every other field is order-independent.
+	aiUsage := extractors.NewAISummaryBuilder()
+	hasStepAI := slices.ContainsFunc(info.aiEntries, func(md *cqrs.SpanMetadata) bool {
+		return extractors.AIUsageStepScoped(md.Scope)
+	})
+	for _, md := range info.aiEntries {
+		if !extractors.AIUsageEntryCounted(md.Scope, hasStepAI) {
+			continue
+		}
+		if err := aiUsage.AddCall(md.Values); err != nil {
+			logger.StdlibLogger(ctx).Warn(
+				"skipping malformed inngest.ai metadata entry",
+				"run_id", root.RunID.String(),
+				"error", err,
+			)
+		}
+	}
+
 	sorter(root)
 	computeAndAttachUsageMetadata(root)
+	computeAndAttachAISummaryMetadata(ctx, root, aiUsage)
 
 	return root, nil
 }
 
+// rollupTicks turns each tick into a child span of the row it belongs to. A
+// message is drawn like an op of its parent: in the parent's group and with its
+// origin, so it shows dimmed inside the group. An arrival has no duration. A
+// read's message runs from the time it arrived, which it takes from the arrival
+// tick of the same message, to the time it was read. A read's row lists the
+// ids it took in its metadata.
+func rollupTicks(ticks []*cqrs.OtelSpan, resolve func(string) (string, bool), spans *orderedmap.OrderedMap[string, *cqrs.OtelSpan]) {
+	arrivals := map[string]time.Time{}
+	for _, tick := range ticks {
+		if tick.Attributes != nil && tick.Attributes.TickID != nil && tick.Attributes.TickAt != nil {
+			arrivals[*tick.Attributes.TickID] = *tick.Attributes.TickAt
+		}
+	}
+
+	reads := map[string]time.Time{}
+	for _, tick := range ticks {
+		if tick.Attributes != nil && tick.Attributes.TickID != nil && tick.Attributes.TickReadAt != nil {
+			reads[*tick.Attributes.TickID] = *tick.Attributes.TickReadAt
+		}
+	}
+
+	took := map[string][]string{}
+	for _, tick := range ticks {
+		attrs := tick.Attributes
+		if attrs == nil || attrs.TickID == nil || tick.ParentSpanID == nil {
+			continue
+		}
+
+		parentID, ok := resolve(*tick.ParentSpanID)
+		if !ok {
+			continue
+		}
+		parent, _ := spans.Get(parentID)
+
+		start, end := time.Time{}, time.Time{}
+		if attrs.TickAt != nil {
+			start, end = *attrs.TickAt, *attrs.TickAt
+		}
+		if attrs.TickReadAt != nil {
+			end = *attrs.TickReadAt
+			start = end
+			if at, ok := arrivals[*attrs.TickID]; ok {
+				start = at
+			}
+
+			took[parentID] = append(took[parentID], *attrs.TickID)
+		}
+
+		// The tick also stays on its row, for a UI that draws it as a marker.
+		rolled := &cqrs.SpanTick{ID: *attrs.TickID, Sources: []string{}, ReadAt: attrs.TickReadAt}
+		if attrs.TickSources != nil {
+			rolled.Sources = *attrs.TickSources
+		}
+		if at, ok := arrivals[rolled.ID]; ok {
+			rolled.At = at
+		}
+		if readAt, ok := reads[rolled.ID]; ok && rolled.ReadAt == nil {
+			rolled.ReadAt = &readAt
+		}
+		parent.Ticks = append(parent.Ticks, rolled)
+
+		completed := enums.StepStatusCompleted
+		name := *attrs.TickID
+		tick.Name = meta.SpanNameStep
+		tick.Status = completed
+		attrs.StepName = &name
+		attrs.StepID = &name
+		attrs.DynamicStatus = &completed
+		attrs.StartedAt = &start
+		attrs.EndedAt = &end
+		attrs.QueuedAt = &start
+		tick.StartTime = start
+		tick.EndTime = end
+		if parent.Attributes != nil {
+			attrs.StepSpanPath = parent.Attributes.StepSpanPath
+			attrs.StepOrigin = parent.Attributes.StepOrigin
+		}
+
+		// A message is a sibling of its parent row, so the trace API puts it in
+		// the same group. Under the row it would be taken for an attempt.
+		holder := parent
+		if parent.ParentSpanID != nil {
+			if grandparentID, ok := resolve(*parent.ParentSpanID); ok {
+				holder, _ = spans.Get(grandparentID)
+			}
+		}
+		tick.ParentSpanID = &holder.SpanID
+		holder.Children = append(holder.Children, tick)
+	}
+
+	for parentID, ids := range took {
+		parent, _ := spans.Get(parentID)
+		values, err := json.Marshal(ids)
+		if err != nil {
+			continue
+		}
+
+		parent.Metadata = append(parent.Metadata, &cqrs.SpanMetadata{
+			Scope:     enums.MetadataScopeStep,
+			Kind:      metadata.KindInngestInbox,
+			Values:    metadata.Values{"messages": values},
+			UpdatedAt: parent.EndTime,
+		})
+	}
+}
+
+// endWaitingReads draws what a run leaves open as ended once the run has ended:
+// a read that is still waiting (it lost a race, so nothing woke it), and an
+// inbox or listen row that was never closed. The first ends cancelled, since
+// it never got an answer; the second ends with the run.
+func endWaitingReads(root *cqrs.OtelSpan) {
+	if !root.Status.IsEnded() {
+		return
+	}
+
+	endedAt := root.EndTime
+	if root.Attributes != nil && root.Attributes.EndedAt != nil {
+		endedAt = *root.Attributes.EndedAt
+	}
+
+	var walk func(span *cqrs.OtelSpan)
+	walk = func(span *cqrs.OtelSpan) {
+		if span.Attributes != nil && span.Attributes.StepOp != nil {
+			switch {
+			case span.Status == enums.StepStatusWaiting && *span.Attributes.StepOp == enums.OpcodeSubscribeWait:
+				span.Status = enums.StepStatusCancelled
+				span.Attributes.DynamicStatus = &span.Status
+
+				if span.Attributes.EndedAt == nil {
+					span.Attributes.EndedAt = &endedAt
+				}
+			case span.Status == enums.StepStatusRunning && *span.Attributes.StepOp == enums.OpcodeSubscribe:
+				span.Status = enums.StepStatusCompleted
+				span.Attributes.DynamicStatus = &span.Status
+
+				if span.Attributes.EndedAt == nil {
+					span.Attributes.EndedAt = &endedAt
+				}
+			}
+		}
+
+		for _, child := range span.Children {
+			walk(child)
+		}
+	}
+	walk(root)
+}
+
+// rollupSpanMetadataFromFragments folds a (span, kind)'s metadata fragments in
+// order. New writes are always set (see tracing.CreateMetadataSpanFromValues),
+// so the latest fragment wins. The other ops are legacy, but stored fragments
+// still carry them so Combine keeps folding them.
 func rollupSpanMetadataFromFragments(ctx context.Context, fragments []map[string]any, updatedAt time.Time) (*cqrs.SpanMetadata, error) {
 	ret := &cqrs.SpanMetadata{
 		Values:    metadata.Values{},
@@ -764,6 +1011,7 @@ func rollupSpanMetadataFromFragments(ctx context.Context, fragments []map[string
 		}
 	}
 
+	ret.IsUser = ret.Kind.IsUser()
 	return ret, nil
 }
 
@@ -811,6 +1059,53 @@ func walkMetadataSize(span *cqrs.OtelSpan, total *int) {
 	}
 }
 
+// computeAndAttachAISummaryMetadata attaches a synthetic run-scoped
+// "inngest.ai.summary" entry to the root span from a builder already seeded
+// with every counted inngest.ai entry in the run. Like inngest.usage, the
+// summary is recomputed on every read and never persisted. Unlike
+// inngest.usage there is no strip-before-attach pass: the kind allowlist
+// rejects writes of this kind, so no stored entry can exist to conflict.
+//
+// The builder is seeded flat rather than by walking the tree so that usage
+// whose parent span is missing, dropped, or excluded from the tree still
+// counts.
+//
+// The summary covers only this run. Usage from invoked child runs is never
+// folded in, and a run with no in-run usage gets no summary at all.
+func computeAndAttachAISummaryMetadata(ctx context.Context, root *cqrs.OtelSpan, builder *extractors.AISummaryBuilder) {
+	if builder.Empty() {
+		return
+	}
+	values, err := builder.Summary().Serialize()
+	if err != nil {
+		logger.StdlibLogger(ctx).Error("error serializing AI summary metadata", "error", err)
+		return
+	}
+
+	ts := root.EndTime
+	if ts.IsZero() {
+		ts = root.StartTime
+	}
+
+	root.Metadata = append(root.Metadata, &cqrs.SpanMetadata{
+		Scope:     enums.MetadataScopeRun,
+		Kind:      extractors.KindInngestAISummary,
+		Values:    values,
+		UpdatedAt: ts,
+	})
+}
+
+// extendedTraceKey is the map key used when indexing and reparenting orphaned
+// extended trace spans. A zero Attempt means no attempt was recorded.
+type extendedTraceKey struct {
+	StepID  string
+	Attempt int
+}
+
+func newExtendedTraceKey(stepID string, attempt int) extendedTraceKey {
+	return extendedTraceKey{StepID: stepID, Attempt: attempt}
+}
+
 func encodeSpanOutputID(runID string, outputSpanID *string, inputSpanID *string) (*string, error) {
 	p := true
 	osid := ""
@@ -831,36 +1126,6 @@ func encodeSpanOutputID(runID string, outputSpanID *string, inputSpanID *string)
 	}
 
 	return &encoded, nil
-}
-
-// group by run id, sort by started at, let the frontend handle overlay.
-func buildDebugRunSpan[T normalizedSpan](ctx context.Context, spans []T) ([]*cqrs.OtelSpan, error) {
-	if len(spans) == 0 {
-		return nil, nil
-	}
-
-	spansByRunID := make(map[string][]T)
-	for _, span := range spans {
-		runID := span.GetRunID()
-		spansByRunID[runID] = append(spansByRunID[runID], span)
-	}
-
-	runSpans := make([]*cqrs.OtelSpan, 0, len(spansByRunID))
-	for _, runSpansGroup := range spansByRunID {
-		runSpan, err := mapRootSpansFromRows(ctx, runSpansGroup)
-		if err != nil {
-			return nil, err
-		}
-		if runSpan != nil {
-			runSpans = append(runSpans, runSpan)
-		}
-	}
-
-	if len(runSpans) == 0 {
-		return nil, nil
-	}
-
-	return runSpans, nil
 }
 
 func sorter(span *cqrs.OtelSpan) {
@@ -1056,25 +1321,38 @@ func (w wrapper) InsertQueueSnapshotChunk(ctx context.Context, params cqrs.Inser
 // Apps
 //
 
-// GetApps returns apps that have not been deleted.
+// GetApps returns active apps unless the filter requests archived apps.
 func (w wrapper) GetApps(ctx context.Context, envID uuid.UUID, filter *cqrs.FilterAppParam) ([]*cqrs.App, error) {
-	data, err := w.q.GetApps(ctx)
+	params := dbpkg.GetAppsParams{}
+	if filter != nil {
+		params.Cursor = filter.Cursor
+		params.Limit = filter.Limit
+		params.Archived = filter.Archived
+		if filter.Method != nil {
+			params.Method = filter.Method.String()
+		}
+	}
+
+	data, err := w.q.GetApps(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("could not get apps: %w", err)
 	}
-	if filter == nil {
-		return domainToCQRSList(data, domainApp), nil
-	}
+	return domainToCQRSList(data, domainApp), nil
+}
 
-	filtered := []*cqrs.App{}
-	for _, app := range data {
-		if filter.Method != nil && filter.Method.String() != app.Method {
-			continue
-		}
-		filtered = append(filtered, domainToCQRS(app, domainApp))
+func (w wrapper) GetAppFunctionCounts(ctx context.Context, appIDs []uuid.UUID) (map[uuid.UUID]int, error) {
+	result := make(map[uuid.UUID]int, len(appIDs))
+	if len(appIDs) == 0 {
+		return result, nil
 	}
-
-	return filtered, nil
+	counts, err := w.q.GetAppFunctionCounts(ctx, appIDs)
+	if err != nil {
+		return nil, fmt.Errorf("could not get function counts: %w", err)
+	}
+	for _, count := range counts {
+		result[count.AppID] = count.FunctionCount
+	}
+	return result, nil
 }
 
 func (w wrapper) GetAppByChecksum(ctx context.Context, envID uuid.UUID, checksum string) (*cqrs.App, error) {
@@ -1264,6 +1542,15 @@ func (w wrapper) GetFunctions(ctx context.Context) ([]*cqrs.Function, error) {
 	return domainToCQRSList(fns, domainFunction), nil
 }
 
+func (w wrapper) GetFunctionsBySlugs(ctx context.Context, slugs []string) ([]*cqrs.Function, error) {
+	fns, err := w.q.GetFunctionsBySlugs(ctx, slugs)
+	if err != nil {
+		return nil, err
+	}
+
+	return domainToCQRSList(fns, domainFunction), nil
+}
+
 func (w wrapper) GetFunctionsByAppInternalID(ctx context.Context, appID uuid.UUID) ([]*cqrs.Function, error) {
 	fns, err := w.q.GetAppFunctions(ctx, appID)
 	if err != nil {
@@ -1287,6 +1574,7 @@ func (w wrapper) GetFunctionsByApp(ctx context.Context, opts cqrs.GetFunctionsBy
 		AppName:   opts.AppName,
 		Cursor:    opts.Cursor,
 		LimitRows: int64(opts.Limit),
+		Archived:  opts.Archived,
 	})
 	if err != nil {
 		return nil, err
@@ -1456,6 +1744,7 @@ func (w wrapper) GetEventsByExpressions(ctx context.Context, cel []string) ([]*c
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	res := []*cqrs.Event{}
 	for rows.Next() {
@@ -1499,12 +1788,23 @@ func (w wrapper) GetEvents(ctx context.Context, accountID uuid.UUID, workspaceID
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	var exactEventID string
+	var hasExactEventID bool
+	if opts.CEL != "" {
+		exactEventID, hasExactEventID = parseExactEventIDCEL(opts.CEL)
+		if !hasExactEventID {
+			return nil, fmt.Errorf("CEL event search requires --clickhouse-reads or --duckdb-reads")
+		}
+	}
 	if opts.Cursor == nil {
 		opts.Cursor = &endULID
 	}
 
 	builder := newEventsQueryBuilder(ctx, *opts)
 	filter := builder.filter
+	if hasExactEventID {
+		filter = append(filter, sq.C("event_id").Eq(exactEventID))
+	}
 	order := builder.order
 
 	sql, args, err := sq.Dialect(w.dialect()).
@@ -1566,12 +1866,23 @@ func (w wrapper) GetEventsCount(ctx context.Context, accountID uuid.UUID, worksp
 	if err := opts.Validate(); err != nil {
 		return 0, err
 	}
+	var exactEventID string
+	var hasExactEventID bool
+	if opts.CEL != "" {
+		exactEventID, hasExactEventID = parseExactEventIDCEL(opts.CEL)
+		if !hasExactEventID {
+			return 0, fmt.Errorf("CEL event search requires --clickhouse-reads or --duckdb-reads")
+		}
+	}
 
 	// We don't want to consider cursor pagination for total count, so overwrite input param
 	opts.Cursor = &endULID
 
 	builder := newEventsQueryBuilder(ctx, opts)
 	filter := builder.filter
+	if hasExactEventID {
+		filter = append(filter, sq.C("event_id").Eq(exactEventID))
+	}
 	// ignore builder.order for count queries, it will error on Postgres
 
 	sql, args, err := sq.Dialect(w.dialect()).
@@ -1619,6 +1930,32 @@ func newEventsQueryBuilder(ctx context.Context, opt cqrs.WorkspaceEventsOpts) *e
 		filter: filter,
 		order:  order,
 	}
+}
+
+// parseExactEventIDCEL recognizes a single exact equality filter of the form
+// `event.id == "<value>"` (issued when resolving external event ID deep links
+// to an internal ULID) so SQLite/Postgres managers can resolve external event
+// IDs even without --clickhouse-reads or --duckdb-reads.
+func parseExactEventIDCEL(cel string) (string, bool) {
+	s := strings.TrimSpace(cel)
+	rest, ok := strings.CutPrefix(s, "event.id")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	rest, ok = strings.CutPrefix(rest, "==")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) < 2 || rest[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal([]byte(rest), &value); err != nil {
+		return "", false
+	}
+	return value, true
 }
 
 func (w wrapper) GetEventsIDbound(
@@ -1914,74 +2251,6 @@ type traceRunCursorFilter struct {
 	Value int64
 }
 
-func (w wrapper) GetTraceSpansByRun(ctx context.Context, id cqrs.TraceRunIdentifier) ([]*cqrs.Span, error) {
-	spans, err := w.q.GetTraceSpans(ctx, dbpkg.GetTraceSpansParams{
-		TraceID: id.TraceID,
-		RunID:   id.RunID,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	res := []*cqrs.Span{}
-	seen := map[string]bool{}
-	for _, s := range spans {
-		// identifier to used for checking if this span is seen already
-		m := map[string]any{
-			"ts":  s.Timestamp.UnixMilli(),
-			"tid": s.TraceID,
-			"sid": s.SpanID,
-		}
-		byt, err := json.Marshal(m)
-		if err != nil {
-			return nil, err
-		}
-		ident := base64.StdEncoding.EncodeToString(byt)
-		if _, ok := seen[ident]; ok {
-			// already seen, so continue
-			continue
-		}
-
-		span := &cqrs.Span{
-			Timestamp:    s.Timestamp,
-			TraceID:      string(s.TraceID),
-			SpanID:       string(s.SpanID),
-			SpanName:     s.SpanName,
-			SpanKind:     s.SpanKind,
-			ServiceName:  s.ServiceName,
-			ScopeName:    s.ScopeName,
-			ScopeVersion: s.ScopeVersion,
-			Duration:     time.Duration(s.Duration * int64(time.Millisecond)),
-			StatusCode:   s.StatusCode,
-			RunID:        &s.RunID,
-		}
-
-		if s.StatusMessage.Valid {
-			span.StatusMessage = &s.StatusMessage.String
-		}
-
-		if s.ParentSpanID.Valid {
-			span.ParentSpanID = &s.ParentSpanID.String
-		}
-		if s.TraceState.Valid {
-			span.TraceState = &s.TraceState.String
-		}
-
-		var resourceAttr, spanAttr map[string]string
-		if err := json.Unmarshal(s.ResourceAttributes, &resourceAttr); err == nil {
-			span.ResourceAttributes = resourceAttr
-		}
-		if err := json.Unmarshal(s.SpanAttributes, &spanAttr); err == nil {
-			span.SpanAttributes = spanAttr
-		}
-
-		res = append(res, span)
-		seen[ident] = true
-	}
-
-	return res, nil
-}
-
 func (w wrapper) FindOrBuildTraceRun(ctx context.Context, opts cqrs.FindOrCreateTraceRunOpt) (*cqrs.TraceRun, error) {
 	run, err := w.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: opts.RunID})
 	if err == nil {
@@ -2023,7 +2292,7 @@ func (w wrapper) GetTraceRun(ctx context.Context, id cqrs.TraceRunIdentifier) (*
 	}
 
 	trun := traceRunToCQRS(run)
-	if err := w.applySpanDetailsToTraceRuns(ctx, []*cqrs.TraceRun{trun}); err != nil {
+	if err := w.applySpanDetailsToTraceRuns(ctx, []*cqrs.TraceRun{trun}, false); err != nil {
 		return nil, err
 	}
 
@@ -2076,7 +2345,12 @@ type traceRunSpanDetail struct {
 	status  *enums.RunStatus
 }
 
-func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.TraceRun) error {
+// applySpanDetailsToTraceRuns enriches trace_runs rows with final span status
+// (and span end_time when preserveEndedAt is false or EndedAt is missing).
+// When preserveEndedAt is true, non-zero trace_runs.ended_at values are kept
+// intact so results remain ordered consistently with SQL ORDER BY ended_at and
+// pagination cursors.
+func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.TraceRun, preserveEndedAt bool) error {
 	runIDs := make([]string, 0, len(runs))
 	for _, run := range runs {
 		if run != nil && run.RunID != "" {
@@ -2099,7 +2373,7 @@ func (w wrapper) applySpanDetailsToTraceRuns(ctx context.Context, runs []*cqrs.T
 		if detail.status != nil {
 			run.Status = *detail.status
 		}
-		if detail.endedAt != nil {
+		if detail.endedAt != nil && (!preserveEndedAt || run.EndedAt.UnixMilli() <= 0) {
 			run.EndedAt = *detail.endedAt
 			run.Duration = run.EndedAt.Sub(run.StartedAt)
 		}
@@ -2202,39 +2476,11 @@ func (w wrapper) GetSpanOutput(ctx context.Context, opts cqrs.SpanIdentifier) (*
 	}
 
 	so := &cqrs.SpanOutput{}
-
 	for _, row := range rows {
-		if len(row.Input) > 0 {
-			so.Input = row.Input
-		}
-
-		if len(row.Output) > 0 {
-			var m map[string]any
-
-			so.Data = row.Output
-			if err := json.Unmarshal(so.Data, &m); err == nil && m != nil {
-				// NOTE: By default, we wrap errors and data.  However, unforutnately
-				// step.waitForEvent is _not_ wrapped, so we check to see if there's
-				// both "data" and "name";  if so, we return the data wholesale.
-				if isWaitForEventOutput(m) {
-					return so, nil
-				}
-
-				if errData, ok := m["error"]; ok {
-					so.IsError = true
-					so.Data, _ = json.Marshal(errData)
-				} else if successData, ok := m["data"]; ok {
-					so.Data, _ = json.Marshal(successData)
-				} else {
-					sanitizedSpanID := strings.ReplaceAll(opts.SpanID, "\n", "")
-					sanitizedSpanID = strings.ReplaceAll(sanitizedSpanID, "\r", "")
-
-					logger.StdlibLogger(ctx).Error("span output is not keyed, assuming success", "spanID", sanitizedSpanID)
-				}
-			}
+		if cqrs.UnwrapSpanOutputEnvelope(so, row.Output, row.Input) {
+			break
 		}
 	}
-
 	return so, nil
 }
 
@@ -2307,41 +2553,6 @@ func (w wrapper) LegacyGetSpanOutput(ctx context.Context, opts cqrs.SpanIdentifi
 	return nil, fmt.Errorf("no output found")
 }
 
-func (w wrapper) GetSpanStack(ctx context.Context, opts cqrs.SpanIdentifier) ([]string, error) {
-	if opts.TraceID == "" {
-		return nil, fmt.Errorf("traceID is required to retrieve stack")
-	}
-	if opts.SpanID == "" {
-		return nil, fmt.Errorf("spanID is required to retrieve stack")
-	}
-
-	// query spans in descending order
-	spans, err := w.q.GetTraceSpanOutput(ctx, dbpkg.GetTraceSpanOutputParams{
-		TraceID: opts.TraceID,
-		SpanID:  opts.SpanID,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("error retrieving spans for stack: %w", err)
-	}
-
-	for _, s := range spans {
-		var evts []cqrs.SpanEvent
-		err := json.Unmarshal(s.Events, &evts)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing span outputs: %w", err)
-		}
-
-		for _, evt := range evts {
-			if _, isStackEvt := evt.Attributes[consts.OtelSysStepStack]; isStackEvt {
-				// Data is kept in the `Name` field
-				return strings.Split(evt.Name, ","), nil
-			}
-		}
-	}
-
-	return nil, fmt.Errorf("no stack found")
-}
-
 type runsQueryBuilder struct {
 	filter       []sq.Expression
 	order        []sqexp.OrderedExpression
@@ -2379,9 +2590,12 @@ func newRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runsQuer
 		}
 		filter = append(filter, sq.C("status").In(status))
 	}
-	// Skipped runs should only be visible in event-scoped queries, not the runs list
-	for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
-		filter = append(filter, sq.C("status").Neq(skipped))
+	// Skipped runs should only be visible when explicitly requested (e.g.
+	// status=[SKIPPED] or replay selection), not in ordinary run lists.
+	if !opt.IncludeSkipped {
+		for _, skipped := range traceRunStatusDBValues(enums.RunStatusSkipped) {
+			filter = append(filter, sq.C("status").Neq(skipped))
+		}
 	}
 	tsfield := strings.ToLower(opt.Filter.TimeField.String())
 	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From.UnixMilli()))
@@ -2400,7 +2614,7 @@ func newRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runsQuer
 	reqcursor := &cqrs.TracePageCursor{}
 	if opt.Cursor != "" {
 		if err := reqcursor.Decode(opt.Cursor); err != nil {
-			l.Error("error decoding function run cursor", "error", err, "cursor", opt.Cursor)
+			l.Error("error decoding function run cursor", "error", err, "cursor", util.SanitizeLogField(opt.Cursor))
 		}
 	}
 
@@ -2507,7 +2721,7 @@ func (w wrapper) GetTraceRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt)
 
 func (w wrapper) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
 	if opt.Preview && !canReadEndedAtFromTraceRuns(opt) {
-		return w.GetSpanRuns(ctx, opt)
+		return w.GetRuns(ctx, opt)
 	}
 
 	return w.getTraceRunsFromTable(ctx, opt)
@@ -2727,7 +2941,7 @@ func (w wrapper) getTraceRunsFromTable(ctx context.Context, opt cqrs.GetTraceRun
 	}
 
 	if opt.Preview && canReadEndedAtFromTraceRuns(opt) {
-		if err := w.applySpanDetailsToTraceRuns(ctx, res); err != nil {
+		if err := w.applySpanDetailsToTraceRuns(ctx, res, true); err != nil {
 			return nil, err
 		}
 	}
@@ -2866,11 +3080,11 @@ func (w wrapper) GetWorkerConnection(ctx context.Context, id cqrs.WorkerConnecti
 
 	var disconnectedAt, lastHeartbeatAt *time.Time
 	if conn.DisconnectedAt.Valid {
-		disconnectedAt = ptr.Time(time.UnixMilli(conn.DisconnectedAt.Int64))
+		disconnectedAt = new(time.UnixMilli(conn.DisconnectedAt.Int64))
 	}
 
 	if conn.LastHeartbeatAt.Valid {
-		lastHeartbeatAt = ptr.Time(time.UnixMilli(conn.LastHeartbeatAt.Int64))
+		lastHeartbeatAt = new(time.UnixMilli(conn.LastHeartbeatAt.Int64))
 	}
 
 	var appVersion *string
@@ -2958,7 +3172,7 @@ func newWorkerConnectionsQueryBuilder(ctx context.Context, opt cqrs.GetWorkerCon
 	reqcursor := &cqrs.WorkerConnectionPageCursor{}
 	if opt.Cursor != "" {
 		if err := reqcursor.Decode(opt.Cursor); err != nil {
-			l.Error("error decoding worker connection history cursor", "error", err, "cursor", opt.Cursor)
+			l.Error("error decoding worker connection history cursor", "error", err, "cursor", util.SanitizeLogField(opt.Cursor))
 		}
 	}
 
@@ -3115,6 +3329,7 @@ func (w wrapper) GetWorkerConnections(ctx context.Context, opt cqrs.GetWorkerCon
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	res := []*cqrs.WorkerConnection{}
 	var count uint
@@ -3189,10 +3404,10 @@ func (w wrapper) GetWorkerConnections(ctx context.Context, opt cqrs.GetWorkerCon
 
 		var disconnectedAt, lastHeartbeatAt *time.Time
 		if data.DisconnectedAt.Valid {
-			disconnectedAt = ptr.Time(time.UnixMilli(data.DisconnectedAt.Int64))
+			disconnectedAt = new(time.UnixMilli(data.DisconnectedAt.Int64))
 		}
 		if data.LastHeartbeatAt.Valid {
-			lastHeartbeatAt = ptr.Time(time.UnixMilli(data.LastHeartbeatAt.Int64))
+			lastHeartbeatAt = new(time.UnixMilli(data.LastHeartbeatAt.Int64))
 		}
 
 		var appVersion *string
@@ -3250,13 +3465,23 @@ func (w wrapper) GetWorkerConnections(ctx context.Context, opt cqrs.GetWorkerCon
 	return res, nil
 }
 
-// GetSpanRuns loads runs from spans.  querying by start time can use executor.run
+// GetRuns loads runs from spans.  querying by start time can use executor.run
 // spans (which have start embedded).  everything else needs an aggregation...
-func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
+func (w wrapper) GetRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
+	if err := validateSpanRunFilters(opt); err != nil {
+		return nil, err
+	}
 	if canPushDownRootPage(opt) {
 		return w.getSpanRunsPushdown(ctx, opt)
 	}
 	return w.getSpanRunsFullAggregate(ctx, opt)
+}
+
+func validateSpanRunFilters(opt cqrs.GetTraceRunOpt) error {
+	if len(opt.Filter.FunctionSlug) > 0 && len(opt.Filter.AppName) == 0 {
+		return fmt.Errorf("app name is required when filtering by function slug")
+	}
+	return nil
 }
 
 // Required for ended_at ordering and CEL filters, which depend on data outside
@@ -3292,7 +3517,13 @@ func (w wrapper) getSpanRunsFullAggregate(ctx context.Context, opt cqrs.GetTrace
 		sq.L(`(SELECT s3.is_deferred FROM spans s3
 			WHERE s3.run_id = spans.run_id AND s3.name = ?
 			ORDER BY s3.start_time ASC LIMIT 1)`, meta.SpanNameRun).As("is_deferred"),
+		sq.L(`(SELECT CAST(s4.attributes AS TEXT) FROM spans s4
+			WHERE s4.run_id = spans.run_id AND s4.name = ?
+			ORDER BY s4.start_time ASC LIMIT 1)`, meta.SpanNameRun).As("attributes"),
 		h.EventIDsExpr(), // DB-specific due to storage differences
+		"run_apps.name",
+		h.RunFunctionSlugExpr().As("function_slug"),
+		h.RunFunctionNameExpr().As("function_name"),
 	}
 
 	groupByCols := []interface{}{
@@ -3303,6 +3534,10 @@ func (w wrapper) getSpanRunsFullAggregate(ctx context.Context, opt cqrs.GetTrace
 		"spans.app_id",
 		"spans.function_id",
 		"spans.trace_id",
+		"run_apps.name",
+		"run_functions.slug",
+		"run_functions.name",
+		"run_functions.config",
 	}
 
 	// Build ORDER BY for aggregated columns
@@ -3329,7 +3564,7 @@ func (w wrapper) getSpanRunsFullAggregate(ctx context.Context, opt cqrs.GetTrace
 	// always add run_id at the end for stable sorting
 	orderExprs = append(orderExprs, sq.C("run_id").Asc())
 
-	q := sq.Dialect(h.GoquDialect()).From("spans")
+	q := spanRunsWithMetadata(sq.Dialect(h.GoquDialect()).From("spans"))
 	if useJoin {
 		// database specific join syntax needed because event_ids is an array of ids to the events table,
 		// so we need to unpack that and perform the join before the spans are grouped back together by run_id
@@ -3339,11 +3574,10 @@ func (w wrapper) getSpanRunsFullAggregate(ctx context.Context, opt cqrs.GetTrace
 	allFilters := append(builder.filter, celFilters...)
 	allFilters = append(allFilters, spanRunFinalStatusPredicates(opt)...)
 	q = q.Select(selectCols...).
-		Where(sq.L("spans.dynamic_span_id").In(
-			sq.Dialect(h.GoquDialect()).Select("dynamic_span_id").From("spans").Where(spanRunRootPredicates(opt)...),
-		)).
+		Where(sq.L("spans.dynamic_span_id").In(spanRunRootQuery(opt, h).Select("spans.dynamic_span_id").Where(spanRunRootPredicates(opt, h)...))).
 		Where(allFilters...).
 		GroupBy(groupByCols...).
+		Having(spanRunAggregatePredicates(opt, builder.cursor)...).
 		Order(orderExprs...)
 
 	if opt.Items > 0 {
@@ -3355,22 +3589,32 @@ func (w wrapper) getSpanRunsFullAggregate(ctx context.Context, opt cqrs.GetTrace
 		return nil, err
 	}
 
-	l.Debug("GetSpanRuns query", "sql", sqlQuery, "args", args)
+	l.Debug("GetRuns query", "sql", sqlQuery, "args", args)
 
 	rows, err := w.adapter.Conn().QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		l.Debug("GetSpanRuns query error", "error", err)
+		l.Debug("GetRuns query error", "error", err)
 		return nil, err
 	}
 	defer rows.Close()
 
-	return w.convertSpanRunRows(ctx, rows, builder.cursorLayout, h, opt.Items)
+	runs, err := w.convertSpanRunRows(ctx, rows, builder.cursorLayout, h, opt.Items)
+	if err != nil {
+		return nil, err
+	}
+	if err := w.loadSpanRunPageOutput(ctx, runs, opt.IncludeOutput); err != nil {
+		return nil, err
+	}
+	return runs, nil
 }
 
 func (w wrapper) getSpanRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt) (int, error) {
 	// Total counts should ignore pagination state.
 	opt.Cursor = ""
 	opt.Items = 0
+	if err := validateSpanRunFilters(opt); err != nil {
+		return 0, err
+	}
 
 	if canPushDownRootPage(opt) {
 		return w.countSpanRunRoots(ctx, opt)
@@ -3383,23 +3627,22 @@ func (w wrapper) countSpanRunRoots(ctx context.Context, opt cqrs.GetTraceRunOpt)
 	l := logger.StdlibLogger(ctx)
 	h := w.helpers()
 
-	preds := spanRunRootPredicates(opt)
+	preds := spanRunRootPredicates(opt, h)
 	preds = append(preds, spanRunFinalStatusPredicates(opt)...)
 
-	sqlQuery, args, err := sq.Dialect(h.GoquDialect()).
-		From("spans").
+	q := spanRunRootQuery(opt, h).
 		Select(sq.COUNT("*")).
-		Where(preds...).
-		ToSQL()
+		Where(preds...)
+	sqlQuery, args, err := q.ToSQL()
 	if err != nil {
 		return 0, err
 	}
 
-	l.Debug("GetSpanRunsCount root query", "sql", sqlQuery, "args", args)
+	l.Debug("GetRuns count root query", "sql", sqlQuery, "args", args)
 
 	var count int
 	if err := w.adapter.Conn().QueryRowContext(ctx, sqlQuery, args...).Scan(&count); err != nil {
-		l.Debug("GetSpanRunsCount root query error", "error", err)
+		l.Debug("GetRuns count root query error", "error", err)
 		return 0, err
 	}
 
@@ -3428,10 +3671,11 @@ func (w wrapper) getSpanRunsCountFullAggregate(ctx context.Context, opt cqrs.Get
 
 	grouped := q.Select(sq.L("1")).
 		Where(sq.L("spans.dynamic_span_id").In(
-			sq.Dialect(h.GoquDialect()).Select("dynamic_span_id").From("spans").Where(spanRunRootPredicates(opt)...),
+			spanRunRootQuery(opt, h).Select("spans.dynamic_span_id").Where(spanRunRootPredicates(opt, h)...),
 		)).
 		Where(groupedFilters...).
-		GroupBy(spanRunGroupByCols()...)
+		GroupBy(spanRunGroupByCols()...).
+		Having(spanRunAggregatePredicates(opt, nil)...)
 
 	sqlQuery, args, err := sq.Dialect(h.GoquDialect()).
 		From(grouped.As("span_runs")).
@@ -3441,11 +3685,11 @@ func (w wrapper) getSpanRunsCountFullAggregate(ctx context.Context, opt cqrs.Get
 		return 0, err
 	}
 
-	l.Debug("GetSpanRunsCount query", "sql", sqlQuery, "args", args)
+	l.Debug("GetRuns count query", "sql", sqlQuery, "args", args)
 
 	var count int
 	if err := w.adapter.Conn().QueryRowContext(ctx, sqlQuery, args...).Scan(&count); err != nil {
-		l.Debug("GetSpanRunsCount query error", "error", err)
+		l.Debug("GetRuns count query error", "error", err)
 		return 0, err
 	}
 
@@ -3459,25 +3703,30 @@ func (w wrapper) getSpanRunsPushdown(ctx context.Context, opt cqrs.GetTraceRunOp
 
 	builder := newSpanRunsQueryBuilder(ctx, opt)
 
-	rootPreds := spanRunRootPredicates(opt)
+	rootPreds := spanRunRootPredicates(opt, h)
 	rootPreds = append(rootPreds, spanRunFinalStatusPredicates(opt)...)
 
 	rootQuery := sq.Dialect(h.GoquDialect()).
 		From("spans").
 		Select(
-			"run_id",
-			"dynamic_span_id",
-			"account_id",
-			"env_id",
-			"app_id",
-			"function_id",
-			"trace_id",
-			"start_time",
-			"end_time",
-			"status",
-			"is_deferred",
+			"spans.run_id",
+			"spans.dynamic_span_id",
+			"spans.account_id",
+			"spans.env_id",
+			"spans.app_id",
+			"spans.function_id",
+			"spans.trace_id",
+			"spans.start_time",
+			"spans.end_time",
+			"spans.status",
+			"spans.is_deferred",
+			sq.L("CAST(attributes AS TEXT)").As("attributes"),
 			h.RootEventIDsExpr(),
-		).
+			"run_apps.name",
+			h.RunFunctionSlugExpr().As("function_slug"),
+			h.RunFunctionNameExpr().As("function_name"),
+		)
+	rootQuery = spanRunsWithMetadata(rootQuery).
 		Where(rootPreds...).
 		Where(builder.cursorPred...).
 		Order(spanRunRootOrder(opt)...)
@@ -3490,11 +3739,11 @@ func (w wrapper) getSpanRunsPushdown(ctx context.Context, opt cqrs.GetTraceRunOp
 		return nil, err
 	}
 
-	l.Debug("GetSpanRuns root-page query", "sql", sqlQuery, "args", args)
+	l.Debug("GetRuns root-page query", "sql", sqlQuery, "args", args)
 
 	rows, err := w.adapter.Conn().QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		l.Debug("GetSpanRuns root-page query error", "error", err)
+		l.Debug("GetRuns root-page query error", "error", err)
 		return nil, err
 	}
 
@@ -3517,7 +3766,7 @@ func (w wrapper) getSpanRunsPushdown(ctx context.Context, opt cqrs.GetTraceRunOp
 		return []*cqrs.TraceRun{}, nil
 	}
 
-	if err := w.loadSpanRunPageDetails(ctx, h, pageRows); err != nil {
+	if err := w.loadSpanRunPageDetails(ctx, h, pageRows, opt.IncludeSkipped); err != nil {
 		return nil, err
 	}
 
@@ -3534,8 +3783,89 @@ func (w wrapper) getSpanRunsPushdown(ctx context.Context, opt cqrs.GetTraceRunOp
 			break
 		}
 	}
+	if err := w.loadSpanRunPageOutput(ctx, res, opt.IncludeOutput); err != nil {
+		return nil, err
+	}
 
 	return res, nil
+}
+
+func (w wrapper) loadSpanRunPageOutput(
+	ctx context.Context,
+	runs []*cqrs.TraceRun,
+	includeOutput bool,
+) error {
+	if len(runs) == 0 || !includeOutput {
+		return nil
+	}
+
+	runIDs := make([]string, len(runs))
+	byID := make(map[string]*cqrs.TraceRun, len(runs))
+	for i, run := range runs {
+		runIDs[i] = run.RunID
+		byID[run.RunID] = run
+	}
+
+	q := sq.Dialect(w.dialect()).
+		From("spans").
+		Select("spans.run_id", w.helpers().RunOutputExpr()).
+		Where(
+			sq.C("name").Eq(meta.SpanNameRun),
+			sq.C("debug_run_id").IsNull(),
+			sq.C("run_id").In(runIDs),
+		).
+		Order(sq.C("start_time").Asc())
+
+	sqlQuery, args, err := q.ToSQL()
+	if err != nil {
+		return err
+	}
+	rows, err := w.adapter.Conn().QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var runID string
+		var output *string
+		err = rows.Scan(&runID, &output)
+		if err != nil {
+			return err
+		}
+
+		run := byID[runID]
+		if run == nil {
+			continue
+		}
+		if output != nil && *output != "" {
+			run.Output = []byte(*output)
+		}
+	}
+	return rows.Err()
+}
+
+func decodeSpanAttributes(raw *string) map[string]any {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+
+	var decoded any
+	if err := json.Unmarshal([]byte(*raw), &decoded); err != nil {
+		return nil
+	}
+	if encoded, ok := decoded.(string); ok {
+		if err := json.Unmarshal([]byte(encoded), &decoded); err != nil {
+			return nil
+		}
+	}
+	attrs, _ := decoded.(map[string]any)
+	return attrs
+}
+
+func stringAttribute(attrs map[string]any, key string) (string, bool) {
+	value, ok := attrs[key].(string)
+	return value, ok && value != ""
 }
 
 // loadSpanRunPageDetails fills in end_time and status for the selected roots.
@@ -3543,6 +3873,7 @@ func (w wrapper) loadSpanRunPageDetails(
 	ctx context.Context,
 	h driverhelp.DialectHelpers,
 	pageRows []spanRunRow,
+	includeSkipped bool,
 ) error {
 	l := logger.StdlibLogger(ctx)
 
@@ -3569,25 +3900,25 @@ func (w wrapper) loadSpanRunPageDetails(
 			sq.C("run_id").In(runIDs),
 			sq.C("dynamic_span_id").In(dynamicSpanIDs),
 		).
-		Where(
-			sq.C("debug_run_id").IsNull(),
-			sq.Or(
-				sq.C("status").IsNull(),
-				sq.C("status").Neq(enums.RunStatusSkipped.String()),
-			),
-		).
+		Where(sq.C("debug_run_id").IsNull()).
 		GroupBy("spans.run_id", "spans.dynamic_span_id")
+	if !includeSkipped {
+		q = q.Where(sq.Or(
+			sq.C("status").IsNull(),
+			sq.C("status").Neq(enums.RunStatusSkipped.String()),
+		))
+	}
 
 	sqlQuery, args, err := q.ToSQL()
 	if err != nil {
 		return err
 	}
 
-	l.Debug("GetSpanRuns enrich query", "sql", sqlQuery, "args", args)
+	l.Debug("GetRuns enrich query", "sql", sqlQuery, "args", args)
 
 	rows, err := w.adapter.Conn().QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		l.Debug("GetSpanRuns enrich query error", "error", err)
+		l.Debug("GetRuns enrich query error", "error", err)
 		return err
 	}
 	defer rows.Close()
@@ -3636,22 +3967,24 @@ func spanRunCELFilters(
 		run.WithExpressionSQLConverter(h.CELConverter()),
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: %v", cqrs.ErrInvalidRunExpression, err)
 	}
+	// CEL parsing can succeed for identifiers this SQL backend cannot filter on.
+	// Reject those expressions instead of silently returning unfiltered runs.
 	if !expHandler.HasFilters() {
-		return celFilters, useJoin, nil
+		return nil, false, fmt.Errorf("%w: expression has no supported predicates", cqrs.ErrInvalidRunExpression)
 	}
 
 	celFilters, err = expHandler.ToSQLFilters(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("%w: %v", cqrs.ErrInvalidRunExpression, err)
 	}
 	useJoin = needsEventJoin(opt.Filter.CEL)
 
 	return celFilters, useJoin, nil
 }
 
-func spanRunRootPredicates(opt cqrs.GetTraceRunOpt) []sq.Expression {
+func spanRunRootPredicates(opt cqrs.GetTraceRunOpt, h driverhelp.DialectHelpers) []sq.Expression {
 	// the root subquery is bounded by Until (an executor.run always exists,
 	// before any EXTEND that adds finalization, etc.)
 	//
@@ -3659,36 +3992,58 @@ func spanRunRootPredicates(opt cqrs.GetTraceRunOpt) []sq.Expression {
 	// inner scan stops growing O(total executor.run history) as runs grow...
 	// at the cost of excluding runs whose root started before From but
 	// was EXTENDed inside the window.  that's fine, given start time shit.
+	//
+	// Convert times to UTC to match spans storage format in SQLite
+	// We currently store SQLite timestamps as Go's time.Time string: "2025-07-13 19:32:24.939517 +0000 UTC m=+..."
+	// SQLite compares these as strings, so filter times must also serialize with "+0000 UTC" suffix to correctly use
+	// lexicographic comparisons.
+	// The UTC conversion was not strictly necessary for Postgres because the timestamp columns are timestamptz, so
+	// type and timezone conversion were handled for us
 	preds := []sq.Expression{
-		sq.C("name").Eq(meta.SpanNameRun),
-		sq.C("debug_run_id").IsNull(),
-		sq.Or(
-			sq.C("status").IsNull(),
-			sq.C("status").Neq(enums.RunStatusSkipped.String()),
-		),
-		sq.C("start_time").Lt(opt.Filter.Until.UTC()),
+		sq.I("spans.name").Eq(meta.SpanNameRun),
+		sq.I("spans.debug_run_id").IsNull(),
+		sq.I("spans.start_time").Lte(opt.Filter.Until.UTC()),
+	}
+	if !opt.IncludeSkipped {
+		preds = append(preds, sq.Or(
+			sq.I("spans.status").IsNull(),
+			sq.I("spans.status").Neq(enums.RunStatusSkipped.String()),
+		))
 	}
 	if opt.Filter.AccountID != uuid.Nil {
-		preds = append(preds, sq.C("account_id").Eq(opt.Filter.AccountID))
+		preds = append(preds, sq.I("spans.account_id").Eq(opt.Filter.AccountID))
 	}
 	if opt.Filter.WorkspaceID != uuid.Nil {
-		preds = append(preds, sq.C("env_id").Eq(opt.Filter.WorkspaceID))
+		preds = append(preds, sq.I("spans.env_id").Eq(opt.Filter.WorkspaceID))
 	}
 	if len(opt.Filter.AppID) > 0 {
-		preds = append(preds, sq.C("app_id").In(opt.Filter.AppID))
+		preds = append(preds, sq.I("spans.app_id").In(opt.Filter.AppID))
 	}
 	if len(opt.Filter.FunctionID) > 0 {
-		preds = append(preds, sq.C("function_id").In(opt.Filter.FunctionID))
+		preds = append(preds, sq.I("spans.function_id").In(opt.Filter.FunctionID))
+	}
+	if len(opt.Filter.AppName) > 0 {
+		preds = append(preds, sq.I("run_apps.name").In(opt.Filter.AppName))
+	}
+	if len(opt.Filter.FunctionSlug) > 0 {
+		preds = append(preds, h.RunFunctionSlugExpr().In(opt.Filter.FunctionSlug))
+	}
+	if len(opt.Filter.EventID) > 0 {
+		eventIDs := make([]string, len(opt.Filter.EventID))
+		for i, id := range opt.Filter.EventID {
+			eventIDs[i] = id.String()
+		}
+		preds = append(preds, h.EventIDsContain(eventIDs))
 	}
 	if opt.Filter.IsDeferred != nil {
 		if *opt.Filter.IsDeferred {
-			preds = append(preds, sq.C("is_deferred").IsTrue())
+			preds = append(preds, sq.I("spans.is_deferred").IsTrue())
 		} else {
-			preds = append(preds, sq.C("is_deferred").IsNull())
+			preds = append(preds, sq.I("spans.is_deferred").IsNull())
 		}
 	}
 	if opt.Filter.TimeField != enums.TraceRunTimeEndedAt {
-		preds = append(preds, sq.C("start_time").Gte(opt.Filter.From.UTC()))
+		preds = append(preds, sq.I("spans.start_time").Gte(opt.Filter.From.UTC()))
 	}
 
 	return preds
@@ -3704,6 +4059,72 @@ func spanRunGroupByCols() []interface{} {
 		"spans.function_id",
 		"spans.trace_id",
 	}
+}
+
+func spanRunsWithMetadata(q *sq.SelectDataset) *sq.SelectDataset {
+	return q.
+		LeftJoin(
+			sq.T("apps").As("run_apps"),
+			sq.On(sq.I("run_apps.id").Eq(sq.I("spans.app_id"))),
+		).
+		LeftJoin(
+			sq.T("functions").As("run_functions"),
+			sq.On(sq.I("run_functions.id").Eq(sq.I("spans.function_id"))),
+		)
+}
+
+func spanRunRootQuery(opt cqrs.GetTraceRunOpt, h driverhelp.DialectHelpers) *sq.SelectDataset {
+	q := sq.Dialect(h.GoquDialect()).From("spans")
+	if len(opt.Filter.AppName) > 0 {
+		return spanRunsWithMetadata(q)
+	}
+	return q
+}
+
+func spanRunAggregatePredicates(opt cqrs.GetTraceRunOpt, cursor *cqrs.TracePageCursor) []sq.Expression {
+	fieldName := "start_time"
+	aggregate := sq.L("MIN(spans.start_time)")
+	preds := []sq.Expression{}
+	if opt.Filter.TimeField == enums.TraceRunTimeEndedAt {
+		fieldName = "end_time"
+		aggregate = sq.L("MAX(spans.end_time)")
+		//
+		// UTC preserves the SQLite timestamp ordering described in spanRunRootPredicates.
+		preds = append(preds,
+			aggregate.Gte(opt.Filter.From.UTC()),
+			aggregate.Lte(opt.Filter.Until.UTC()),
+		)
+	}
+	if cursor == nil {
+		return preds
+	}
+	fieldCursor := cursor.Find(fieldName)
+	if fieldCursor == nil {
+		return preds
+	}
+
+	cursorTime := spanRunCursorTime(fieldCursor)
+	direction := enums.TraceRunOrderDesc
+	for _, order := range opt.Order {
+		if (fieldName == "end_time" && order.Field == enums.TraceRunTimeEndedAt) ||
+			(fieldName == "start_time" && order.Field != enums.TraceRunTimeEndedAt) {
+			direction = order.Direction
+			break
+		}
+	}
+	var after sq.Expression
+	if direction == enums.TraceRunOrderAsc {
+		after = aggregate.Gt(cursorTime)
+	} else {
+		after = aggregate.Lt(cursorTime)
+	}
+	if cursor.ID != "" {
+		after = sq.Or(
+			after,
+			sq.And(aggregate.Eq(cursorTime), sq.C("run_id").Gt(cursor.ID)),
+		)
+	}
+	return append(preds, after)
 }
 
 // ended_at and CEL depend on data outside the root span.
@@ -3730,15 +4151,39 @@ func spanRunFinalStatusPredicates(opt cqrs.GetTraceRunOpt) []sq.Expression {
 	if len(opt.Filter.Status) == 0 {
 		return nil
 	}
-	statusStrings := make([]string, 0, len(opt.Filter.Status))
+	statusStrings := make([]string, 0, len(opt.Filter.Status)*2)
+	includeMissing := false
 	for _, s := range opt.Filter.Status {
-		statusStrings = append(statusStrings, s.String())
+		switch s {
+		case enums.RunStatusScheduled:
+			statusStrings = append(statusStrings, enums.StepStatusScheduled.String(), enums.StepStatusQueued.String())
+		case enums.RunStatusRunning:
+			statusStrings = append(statusStrings,
+				enums.StepStatusUnknown.String(),
+				enums.StepStatusRunning.String(),
+				enums.StepStatusWaiting.String(),
+				enums.StepStatusSleeping.String(),
+				enums.StepStatusInvoking.String(),
+			)
+			includeMissing = true
+		case enums.RunStatusCompleted:
+			statusStrings = append(statusStrings, enums.StepStatusCompleted.String())
+		case enums.RunStatusFailed, enums.RunStatusOverflowed:
+			statusStrings = append(statusStrings, enums.StepStatusFailed.String(), enums.StepStatusErrored.String())
+		case enums.RunStatusCancelled:
+			statusStrings = append(statusStrings, enums.StepStatusCancelled.String(), enums.StepStatusTimedOut.String())
+		case enums.RunStatusSkipped:
+			statusStrings = append(statusStrings, enums.StepStatusSkipped.String())
+		}
 	}
-	return []sq.Expression{
-		sq.L(`(SELECT s2.status FROM spans s2
+	statusExpr := sq.L(`(SELECT s2.status FROM spans s2
 			WHERE s2.run_id = spans.run_id AND s2.dynamic_span_id = spans.dynamic_span_id
-			ORDER BY s2.end_time DESC NULLS LAST, s2.span_id DESC LIMIT 1)`).In(statusStrings),
+			ORDER BY s2.end_time DESC NULLS LAST, s2.span_id DESC LIMIT 1)`)
+	predicate := sq.Expression(statusExpr.In(statusStrings))
+	if includeMissing {
+		predicate = sq.Or(statusExpr.IsNull(), predicate)
 	}
+	return []sq.Expression{predicate}
 }
 
 // queued_at and started_at both map to root start_time.
@@ -3770,7 +4215,11 @@ type spanRunRow struct {
 	EndTime       *string
 	Status        *string
 	IsDeferred    sql.NullBool
+	Attributes    *string
 	EventIDs      *string
+	AppName       *string
+	FunctionSlug  *string
+	FunctionName  *string
 }
 
 func scanSpanRunRow(rows *sql.Rows) (spanRunRow, error) {
@@ -3787,9 +4236,31 @@ func scanSpanRunRow(rows *sql.Rows) (spanRunRow, error) {
 		&row.EndTime,
 		&row.Status,
 		&row.IsDeferred,
+		&row.Attributes,
 		&row.EventIDs,
+		&row.AppName,
+		&row.FunctionSlug,
+		&row.FunctionName,
 	)
 	return row, err
+}
+
+func spanRunTimeCursor(field string, timestamp time.Time) cqrs.TraceCursor {
+	return cqrs.TraceCursor{
+		Field: field, Value: timestamp.UnixMicro(),
+		NanosecondRemainder: int64(timestamp.Nanosecond()) % int64(time.Microsecond),
+	}
+}
+
+// spanRunCursorTime decodes a client-supplied cursor. The nanosecond remainder
+// is only meaningful in [0, 1000); anything else is ignored so a crafted cursor
+// cannot move the page boundary by more than the sub-microsecond remainder.
+func spanRunCursorTime(cursor *cqrs.TraceCursor) time.Time {
+	ns := cursor.NanosecondRemainder
+	if ns < 0 || ns >= int64(time.Microsecond) {
+		ns = 0
+	}
+	return time.UnixMicro(cursor.Value).Add(time.Duration(ns)).UTC()
 }
 
 func convertSpanRunRow(
@@ -3856,10 +4327,10 @@ func convertSpanRunRow(
 		for field := range cursorLayout.Cursors {
 			switch field {
 			case "start_time":
-				c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: startTime.UnixMicro()}
+				c.Cursors[field] = spanRunTimeCursor(field, startTime)
 			case "end_time":
 				if endTime != nil {
-					c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: endTime.UnixMicro()}
+					c.Cursors[field] = spanRunTimeCursor(field, *endTime)
 				}
 			}
 		}
@@ -3882,6 +4353,33 @@ func convertSpanRunRow(
 		IsDeferred:  row.IsDeferred.Valid && row.IsDeferred.Bool,
 		Cursor:      cursor,
 		TriggerIDs:  triggerIDs,
+	}
+	if row.AppName != nil {
+		traceRun.AppName = *row.AppName
+	}
+	if row.FunctionSlug != nil {
+		traceRun.FunctionSlug = *row.FunctionSlug
+	}
+	if row.FunctionName != nil {
+		traceRun.FunctionName = *row.FunctionName
+	}
+	attrs := decodeSpanAttributes(row.Attributes)
+	if reason, ok := stringAttribute(attrs, meta.Attrs.SkipReason.Key()); ok {
+		if parsed, err := enums.SkipReasonString(reason); err == nil {
+			traceRun.SkipReason = &parsed
+		}
+	}
+	if batchID, ok := stringAttribute(attrs, meta.Attrs.BatchID.Key()); ok {
+		if parsed, err := ulid.Parse(batchID); err == nil {
+			traceRun.BatchID = &parsed
+			traceRun.IsBatch = true
+		}
+	}
+	if cron, ok := stringAttribute(attrs, meta.Attrs.CronSchedule.Key()); ok {
+		traceRun.CronSchedule = &cron
+	}
+	if slug, ok := stringAttribute(attrs, meta.Attrs.DeferParentFnSlug.Key()); ok {
+		traceRun.DeferParentFunctionSlug = slug
 	}
 
 	if endTime != nil {
@@ -3934,7 +4432,7 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 	filter := []sq.Expression{}
 	//
 	// debug runs are a special kind of run that should not be included in the main runs list
-	filter = append(filter, sq.C("debug_run_id").IsNull())
+	filter = append(filter, sq.I("spans.debug_run_id").IsNull())
 	if opt.Filter.AccountID != uuid.Nil {
 		filter = append(filter, sq.I("spans.account_id").Eq(opt.Filter.AccountID))
 	}
@@ -3942,39 +4440,20 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 		filter = append(filter, sq.I("spans.env_id").Eq(opt.Filter.WorkspaceID))
 	}
 	if len(opt.Filter.AppID) > 0 {
-		filter = append(filter, sq.C("app_id").In(opt.Filter.AppID))
+		filter = append(filter, sq.I("spans.app_id").In(opt.Filter.AppID))
 	}
 	if len(opt.Filter.FunctionID) > 0 {
-		filter = append(filter, sq.C("function_id").In(opt.Filter.FunctionID))
+		filter = append(filter, sq.I("spans.function_id").In(opt.Filter.FunctionID))
 	}
 	// Status filters use final run status; this only excludes skipped span rows.
-	// Skipped runs should only be visible in event-scoped queries, not the runs list.
+	// Replay selection may opt into skipped runs; ordinary run lists omit them.
 	// status is nullable in spans, so we must also accept NULL.
-	filter = append(filter, sq.Or(
-		sq.C("status").IsNull(),
-		sq.C("status").Neq(enums.RunStatusSkipped.String()),
-	))
-
-	// Map time fields - spans use start_time/end_time instead of
-	// queued_at/started_at/ended_at
-	var tsfield string
-	switch opt.Filter.TimeField {
-	case enums.TraceRunTimeQueuedAt, enums.TraceRunTimeStartedAt:
-		tsfield = "start_time"
-	case enums.TraceRunTimeEndedAt:
-		tsfield = "end_time"
-	default:
-		tsfield = "start_time"
+	if !opt.IncludeSkipped {
+		filter = append(filter, sq.Or(
+			sq.I("spans.status").IsNull(),
+			sq.I("spans.status").Neq(enums.RunStatusSkipped.String()),
+		))
 	}
-
-	// Convert times to UTC to match spans storage format in SQLite
-	// We currently store SQLite timestamps as Go's time.Time string: "2025-07-13 19:32:24.939517 +0000 UTC m=+..."
-	// SQLite compares these as strings, so filter times must also serialize with "+0000 UTC" suffix to correctly use
-	// lexicographic comparisons.
-	// The UTC conversion was not strictly necessary for Postgres because the timestamp columns are timestamptz, so
-	// type and timezone conversion were handled for us
-	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From.UTC()))
-	filter = append(filter, sq.C(tsfield).Lt(opt.Filter.Until.UTC()))
 
 	// cursor
 	resCursorLayout := &cqrs.TracePageCursor{
@@ -4037,8 +4516,7 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 
 			if cursor := reqCursor.Find(field); cursor != nil {
 				// Build cursor condition for this field
-				// Convert int64 microseconds to time.Time in UTC for spans table comparison
-				cursorTime := time.UnixMicro(cursor.Value).UTC()
+				cursorTime := spanRunCursorTime(cursor)
 				var baseCondition sq.Expression
 				if o.Direction == enums.TraceRunOrderAsc {
 					baseCondition = sq.C(field).Gt(cursorTime)
@@ -4062,7 +4540,7 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 					}
 
 					if nextCursor := reqCursor.Find(nextField); nextCursor != nil {
-						nextCursorTime := time.UnixMicro(nextCursor.Value).UTC()
+						nextCursorTime := spanRunCursorTime(nextCursor)
 						if opt.Order[j].Direction == enums.TraceRunOrderAsc {
 							equalityConditions = append(equalityConditions, sq.C(nextField).Gt(nextCursorTime))
 						} else {
@@ -4084,7 +4562,6 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 
 		if len(cursorFilters) > 0 {
 			cursorPred = []sq.Expression{sq.Or(cursorFilters...)}
-			filter = append(filter, cursorPred...)
 		}
 	}
 
@@ -4100,11 +4577,4 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 // needsEventJoin checks if CEL expression references event.* fields
 func needsEventJoin(cel string) bool {
 	return strings.Contains(cel, "event.")
-}
-
-func isWaitForEventOutput(o map[string]any) bool {
-	_, name := o["name"]
-	_, data := o["data"]
-	_, ts := o["ts"]
-	return name && data && ts
 }

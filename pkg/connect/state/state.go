@@ -3,6 +3,8 @@ package state
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +49,9 @@ type ConnectionManager interface {
 	GetConnectionsByGroupID(ctx context.Context, envID uuid.UUID, groupID string) ([]*connpb.ConnMetadata, error)
 	UpsertConnection(ctx context.Context, conn *Connection, status connpb.ConnectionStatus, lastHeartbeatAt time.Time) error
 	DeleteConnection(ctx context.Context, envID uuid.UUID, connId ulid.ULID) error
+	// DeleteConnectionIfUnchanged atomically deletes only the observed connection record.
+	// It returns false if the record changed or was already removed.
+	DeleteConnectionIfUnchanged(ctx context.Context, envID uuid.UUID, connID ulid.ULID, expected *connpb.ConnMetadata) (bool, error)
 	GarbageCollectConnections(ctx context.Context) (int, error)
 	GarbageCollectGateways(ctx context.Context) (int, error)
 }
@@ -68,8 +73,9 @@ type RequestStateManager interface {
 	// LeaseRequest attempts to lease the given requestID for <duration>. If the request is already leased, this will fail with ErrRequestLeased.
 	LeaseRequest(ctx context.Context, envID uuid.UUID, requestID string, duration time.Duration, executorIP net.IP) (leaseID *ulid.ULID, err error)
 
-	// ExtendRequestLease attempts to extend a lease for the given request. This will fail if the lease expired (ErrRequestLeaseExpired) or
-	// the current lease does not match the passed leaseID (ErrRequestLeased).
+	// ExtendRequestLease attempts to extend a lease for the given request. A retry
+	// of the immediately previous lease by the same worker returns the current
+	// lease ID. Other mismatches fail with ErrRequestLeased.
 	// It also refreshes the worker instance's lease by updating the worker instance's last heartbeat.
 	ExtendRequestLease(ctx context.Context, envID uuid.UUID, instanceID string, requestID string, leaseID ulid.ULID, duration time.Duration, isWorkerCapacityUnlimited bool) (newLeaseID *ulid.ULID, err error)
 
@@ -78,6 +84,10 @@ type RequestStateManager interface {
 
 	// DeleteLease allows the executor to clean up the lease once the request is done processing.
 	DeleteLease(ctx context.Context, envID uuid.UUID, requestID string) error
+
+	// ReleaseRequestLease removes an unsent request's lease only if leaseID still matches.
+	// A missing or replaced lease is left untouched.
+	ReleaseRequestLease(ctx context.Context, envID uuid.UUID, requestID string, leaseID ulid.ULID) error
 
 	// GetExecutorIP retrieves the IP of the executor that owns the request's lease.
 	GetExecutorIP(ctx context.Context, envID uuid.UUID, requestID string) (net.IP, error)
@@ -133,9 +143,10 @@ type AuthContext struct {
 }
 
 type SyncData struct {
-	SyncToken string
-	AppConfig *connpb.AppConfiguration
-	Functions []sdk.SDKFunction
+	SyncToken           string
+	AppConfig           *connpb.AppConfiguration
+	Functions           []sdk.SDKFunction
+	FeatureObservations *sdk.FeatureObservations
 }
 
 // WorkerGroup groups a list of connected workers to simplify operations, which
@@ -177,6 +188,12 @@ type WorkerGroup struct {
 	// - Function Configurations
 	// - User provided identifier (e.g. git sha, release tag, etc)
 	Hash string `json:"hash"`
+
+	// FeatureObservationsHash is persisted separately from SyncData, which is
+	// request-scoped and intentionally not serialized. This lets reconnects
+	// detect changed SDK feature observations without forcing a sync every time
+	// observations are present.
+	FeatureObservationsHash string `json:"feature_observations_hash,omitempty"`
 
 	// CreatedAt records the time this worker group was first created
 	CreatedAt time.Time `json:"created_at"`
@@ -237,8 +254,23 @@ func (g *WorkerGroup) Sync(ctx context.Context, groupManager WorkerGroupManager,
 		return fmt.Errorf("error attempting to retrieve worker group: %w", err)
 	}
 
-	// Don't attempt to sync if it's already sync'd
-	if existingGroup != nil && existingGroup.SyncID != nil && existingGroup.AppID != nil {
+	// Don't attempt to sync if it's already sync'd. Feature observations are not
+	// part of the worker group hash, so compare them explicitly; changed
+	// observations still need to reach the API even when function config is the
+	// same.
+	hasExistingSync := existingGroup != nil &&
+		existingGroup.SyncID != nil &&
+		existingGroup.AppID != nil
+
+	featureObservationsHash, err := sdkFeatureObservationsHash(g.SyncData.FeatureObservations)
+	if err != nil {
+		return fmt.Errorf("error hashing feature observations: %w", err)
+	}
+	g.FeatureObservationsHash = featureObservationsHash
+
+	sdkFeatureObsUnchanged := hasExistingSync &&
+		g.FeatureObservationsHash == existingGroup.FeatureObservationsHash
+	if hasExistingSync && sdkFeatureObsUnchanged {
 		g.AppID = existingGroup.AppID
 		g.SyncID = existingGroup.SyncID
 		g.CreatedAt = existingGroup.CreatedAt
@@ -289,6 +321,8 @@ func (g *WorkerGroup) Sync(ctx context.Context, groupManager WorkerGroupManager,
 		Capabilities: cap,
 		Functions:    g.SyncData.Functions,
 		AppVersion:   appVersion,
+
+		FeatureObservations: g.SyncData.FeatureObservations,
 
 		// Deduplicate syncs in case multiple workers are coming up at the same time
 		IdempotencyKey: g.Hash,
@@ -344,6 +378,12 @@ func (g *WorkerGroup) Sync(ctx context.Context, groupManager WorkerGroupManager,
 		// Provide environment name for branch environments
 		if initialReq.GetEnvironment() != "" {
 			req.Header.Set("X-Inngest-Env", initialReq.GetEnvironment())
+		}
+
+		// sdk.FromReadCloser replaces the body's headers with the request
+		// headers, so the platform is only read from this header
+		if initialReq.GetPlatform() != "" {
+			req.Header.Set("X-Inngest-Platform", initialReq.GetPlatform())
 		}
 
 		client := &http.Client{
@@ -410,6 +450,20 @@ func (g *WorkerGroup) Sync(ctx context.Context, groupManager WorkerGroupManager,
 	}
 
 	return nil
+}
+
+func sdkFeatureObservationsHash(observations *sdk.FeatureObservations) (string, error) {
+	if observations == nil || !observations.HasAny() {
+		return "", nil
+	}
+
+	byt, err := json.Marshal(observations)
+	if err != nil {
+		return "", err
+	}
+
+	sum := sha256.Sum256(byt)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 type WorkerCapacity struct {

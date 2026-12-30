@@ -1,0 +1,1113 @@
+{
+  "tables": [
+    {
+      "name": "events",
+      "description": "Events sent to Inngest.",
+      "columns": [
+        {
+          "name": "id",
+          "type": "STRING",
+          "hint": "EVENT_ID",
+          "description": "The unique ID of the event."
+        },
+        {
+          "name": "name",
+          "type": "STRING",
+          "description": "The event's name."
+        },
+        {
+          "name": "data",
+          "type": "JSON",
+          "description": "The event's JSON data payload."
+        },
+        {
+          "name": "v",
+          "type": "STRING",
+          "description": "The event's schema version, if set."
+        },
+        {
+          "name": "ts",
+          "type": "NUMBER",
+          "description": "Event timestamp in milliseconds since Unix epoch."
+        },
+        {
+          "name": "ts_dt",
+          "type": "DATETIME",
+          "description": "Event timestamp as DateTime64."
+        },
+        {
+          "name": "received_at",
+          "type": "NUMBER",
+          "description": "When Inngest received the event in milliseconds since Unix epoch."
+        },
+        {
+          "name": "received_at_dt",
+          "type": "DATETIME",
+          "description": "When Inngest received the event as DateTime64."
+        }
+      ]
+    },
+    {
+      "name": "extended_trace_spans",
+      "description": "Custom OpenTelemetry trace spans recorded by your code during a run.",
+      "columns": [
+        {
+          "name": "run_id",
+          "type": "STRING",
+          "hint": "RUN_ID",
+          "description": "The run this span belongs to."
+        },
+        {
+          "name": "run_queued_at",
+          "type": "DATETIME",
+          "description": "When the run was queued."
+        },
+        {
+          "name": "app_id",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The UUID of the app this run belongs to."
+        },
+        {
+          "name": "function_id",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The UUID of the function this run belongs to."
+        },
+        {
+          "name": "step_id",
+          "type": "STRING",
+          "description": "The userland step ID this span was emitted within, if any."
+        },
+        {
+          "name": "step_index",
+          "type": "NUMBER",
+          "description": "The loop index of the step this span was emitted within."
+        },
+        {
+          "name": "step_attempt",
+          "type": "NUMBER",
+          "description": "The attempt number of the step this span was emitted within."
+        },
+        {
+          "name": "trace_id",
+          "type": "STRING",
+          "description": "The OpenTelemetry trace ID."
+        },
+        {
+          "name": "span_id",
+          "type": "STRING",
+          "description": "The unique OpenTelemetry span ID."
+        },
+        {
+          "name": "parent_span_id",
+          "type": "STRING",
+          "description": "The parent span ID this span is nested under, if any."
+        },
+        {
+          "name": "start_time",
+          "type": "DATETIME",
+          "description": "When this span started."
+        },
+        {
+          "name": "end_time",
+          "type": "DATETIME",
+          "description": "When this span ended."
+        },
+        {
+          "name": "name",
+          "type": "STRING",
+          "description": "The name of this span."
+        },
+        {
+          "name": "kind",
+          "type": "STRING",
+          "description": "The OpenTelemetry span kind."
+        },
+        {
+          "name": "scope_name",
+          "type": "STRING",
+          "description": "The OpenTelemetry instrumentation scope name."
+        },
+        {
+          "name": "scope_version",
+          "type": "STRING",
+          "description": "The OpenTelemetry instrumentation scope version."
+        },
+        {
+          "name": "service_name",
+          "type": "STRING",
+          "description": "The service name that emitted this span."
+        },
+        {
+          "name": "attributes",
+          "type": "JSON",
+          "description": "Span attributes as a Map(String, String)."
+        }
+      ]
+    },
+    {
+      "name": "metadata",
+      "description": "Custom and automatic metadata recorded during runs, steps, and extended trace spans.",
+      "columns": [
+        {
+          "name": "run_id",
+          "type": "STRING",
+          "hint": "RUN_ID",
+          "description": "The run this metadata belongs to."
+        },
+        {
+          "name": "run_queued_at",
+          "type": "DATETIME",
+          "description": "When the run was queued."
+        },
+        {
+          "name": "updated_at",
+          "type": "DATETIME",
+          "description": "When this metadata row was last updated."
+        },
+        {
+          "name": "app_id",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The UUID of the app this run belongs to."
+        },
+        {
+          "name": "function_id",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The UUID of the function this run belongs to."
+        },
+        {
+          "name": "app_name",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The name of the app this run belongs to."
+        },
+        {
+          "name": "function_slug",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The slug of the function this run belongs to."
+        },
+        {
+          "name": "step_id",
+          "type": "STRING",
+          "description": "The step ID this metadata belongs to, if any."
+        },
+        {
+          "name": "step_index",
+          "type": "NUMBER",
+          "description": "The loop index of the step this metadata belongs to."
+        },
+        {
+          "name": "step_attempt",
+          "type": "NUMBER",
+          "description": "The step attempt number this metadata belongs to."
+        },
+        {
+          "name": "span_id",
+          "type": "STRING",
+          "description": "The extended trace span ID this metadata belongs to, if any."
+        },
+        {
+          "name": "level",
+          "type": "STRING",
+          "description": "The scope level of this metadata: run, step, or extended_trace."
+        },
+        {
+          "name": "step_type",
+          "type": "STRING",
+          "description": "The step type (e.g. run, sleep, wait, invoke), if step-scoped."
+        },
+        {
+          "name": "inngest_keys",
+          "type": "JSON",
+          "description": "Array of automatic Inngest metadata kind keys present on this row."
+        },
+        {
+          "name": "inngest",
+          "type": "JSON",
+          "description": "Automatic metadata recorded by Inngest, keyed by kind."
+        },
+        {
+          "name": "metadata",
+          "type": "JSON",
+          "description": "Custom metadata recorded by your code, keyed by kind."
+        }
+      ]
+    },
+    {
+      "name": "runs",
+      "description": "Your function runs, one row per run.",
+      "columns": [
+        {
+          "name": "id",
+          "type": "STRING",
+          "hint": "RUN_ID",
+          "description": "The unique ID of the run (ULID)."
+        },
+        {
+          "name": "app_id",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The UUID of the app that owns this run's function."
+        },
+        {
+          "name": "function_id",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The UUID of the function that was run."
+        },
+        {
+          "name": "queued_at",
+          "type": "DATETIME",
+          "description": "When the run was queued."
+        },
+        {
+          "name": "scheduled_at",
+          "type": "DATETIME",
+          "description": "When the run was scheduled to start."
+        },
+        {
+          "name": "started_at",
+          "type": "DATETIME",
+          "description": "When the run started executing."
+        },
+        {
+          "name": "ended_at",
+          "type": "DATETIME",
+          "description": "When the run finished (completed, failed, or cancelled)."
+        },
+        {
+          "name": "triggering_event_name",
+          "type": "STRING",
+          "description": "The name of the event that triggered this run."
+        },
+        {
+          "name": "app_name",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The name of the app that owns this run's function."
+        },
+        {
+          "name": "function_slug",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The slug of the function that was run."
+        },
+        {
+          "name": "status",
+          "type": "STRING",
+          "description": "The run's current status: Queued, Running, Completed, Failed, or Cancelled."
+        },
+        {
+          "name": "inputs",
+          "type": "JSON",
+          "description": "The triggering event payload(s) passed to the function."
+        },
+        {
+          "name": "output",
+          "type": "JSON",
+          "description": "The run's final output (JSON), once it completes successfully."
+        },
+        {
+          "name": "error",
+          "type": "JSON",
+          "description": "The error details (JSON) if the run failed."
+        },
+        {
+          "name": "attributes",
+          "type": "JSON",
+          "description": "Additional span attributes recorded about the run."
+        },
+        {
+          "name": "event_ids",
+          "type": "JSON",
+          "description": "The IDs of the event(s) that triggered this run."
+        },
+        {
+          "name": "is_deferred",
+          "type": "BOOLEAN",
+          "description": "Whether this run was deferred from another parent run."
+        },
+        {
+          "name": "defer_parent_fn_slug",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The parent function slug that deferred to this run, if any."
+        },
+        {
+          "name": "defer_parent_run_ids",
+          "type": "JSON",
+          "description": "The parent run ID(s) that deferred to this run, if any."
+        },
+        {
+          "name": "trace_id",
+          "type": "STRING",
+          "description": "The OpenTelemetry trace ID for this run."
+        },
+        {
+          "name": "sessions.key",
+          "type": "JSON",
+          "description": "Session keys associated with this run's triggering event(s)."
+        },
+        {
+          "name": "sessions.id",
+          "type": "JSON",
+          "description": "Session IDs associated with this run's triggering event(s)."
+        }
+      ]
+    },
+    {
+      "name": "step_attempts",
+      "description": "Every execution attempt of every step run during your functions, including retries.",
+      "columns": [
+        {
+          "name": "run_id",
+          "type": "STRING",
+          "hint": "RUN_ID",
+          "description": "The run this step belongs to."
+        },
+        {
+          "name": "run_queued_at",
+          "type": "DATETIME",
+          "description": "When the parent run was queued."
+        },
+        {
+          "name": "app_id",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The UUID of the app this run belongs to."
+        },
+        {
+          "name": "function_id",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The UUID of the function this run belongs to."
+        },
+        {
+          "name": "queued_at",
+          "type": "DATETIME",
+          "description": "When this step attempt was queued."
+        },
+        {
+          "name": "started_at",
+          "type": "DATETIME",
+          "description": "When this step attempt started executing."
+        },
+        {
+          "name": "ended_at",
+          "type": "DATETIME",
+          "description": "When this step attempt finished."
+        },
+        {
+          "name": "name",
+          "type": "STRING",
+          "description": "The display name of this step."
+        },
+        {
+          "name": "type",
+          "type": "STRING",
+          "description": "The kind of step (e.g. run, sleep, wait, invoke)."
+        },
+        {
+          "name": "id",
+          "type": "STRING",
+          "description": "The userland step ID, shared across attempts."
+        },
+        {
+          "name": "loop_index",
+          "type": "NUMBER",
+          "description": "Zero-based repetition index for steps executed in a loop."
+        },
+        {
+          "name": "attempt",
+          "type": "NUMBER",
+          "description": "Zero-based attempt number for this step attempt."
+        },
+        {
+          "name": "status",
+          "type": "STRING",
+          "description": "The status of this step attempt."
+        },
+        {
+          "name": "output",
+          "type": "JSON",
+          "description": "The output (JSON) of this step attempt, once completed."
+        },
+        {
+          "name": "error",
+          "type": "JSON",
+          "description": "The error details (JSON) of this step attempt, if failed."
+        },
+        {
+          "name": "attributes",
+          "type": "JSON",
+          "description": "Additional span attributes recorded for this step attempt."
+        }
+      ]
+    },
+    {
+      "name": "steps",
+      "description": "The steps run during your functions, showing each step's latest attempt.",
+      "columns": [
+        {
+          "name": "run_id",
+          "type": "STRING",
+          "hint": "RUN_ID",
+          "description": "The run this step belongs to."
+        },
+        {
+          "name": "run_queued_at",
+          "type": "DATETIME",
+          "description": "When the parent run was queued."
+        },
+        {
+          "name": "app_id",
+          "type": "STRING",
+          "hint": "APP_ID",
+          "description": "The UUID of the app this run belongs to."
+        },
+        {
+          "name": "function_id",
+          "type": "STRING",
+          "hint": "FUNCTION_ID",
+          "description": "The UUID of the function this run belongs to."
+        },
+        {
+          "name": "queued_at",
+          "type": "DATETIME",
+          "description": "When this step's latest attempt was queued."
+        },
+        {
+          "name": "started_at",
+          "type": "DATETIME",
+          "description": "When this step's latest attempt started executing."
+        },
+        {
+          "name": "ended_at",
+          "type": "DATETIME",
+          "description": "When this step's latest attempt finished."
+        },
+        {
+          "name": "name",
+          "type": "STRING",
+          "description": "The display name of this step."
+        },
+        {
+          "name": "type",
+          "type": "STRING",
+          "description": "The kind of step (e.g. run, sleep, wait, invoke)."
+        },
+        {
+          "name": "id",
+          "type": "STRING",
+          "description": "The userland step ID, shared across attempts."
+        },
+        {
+          "name": "loop_index",
+          "type": "NUMBER",
+          "description": "Zero-based repetition index for steps executed in a loop."
+        },
+        {
+          "name": "attempt",
+          "type": "NUMBER",
+          "description": "Zero-based attempt number for this step's latest attempt."
+        },
+        {
+          "name": "status",
+          "type": "STRING",
+          "description": "The status of this step's latest attempt."
+        },
+        {
+          "name": "output",
+          "type": "JSON",
+          "description": "The output (JSON) of this step's latest attempt, once completed."
+        },
+        {
+          "name": "error",
+          "type": "JSON",
+          "description": "The error details (JSON) of this step's latest attempt, if failed."
+        },
+        {
+          "name": "attributes",
+          "type": "JSON",
+          "description": "Additional span attributes recorded for this step's latest attempt."
+        }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "abs",
+      "description": "Returns the absolute value of a number.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/math-functions#abs",
+      "signature": "abs(x)"
+    },
+    {
+      "name": "any",
+      "description": "Selects the first encountered value in a group.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/any",
+      "signature": "any(x)"
+    },
+    {
+      "name": "anyLast",
+      "description": "Selects the last encountered value in a group.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/anylast",
+      "signature": "anyLast(x)"
+    },
+    {
+      "name": "argMax",
+      "description": "Returns arg for the row with the maximal val.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/argmax",
+      "signature": "argMax(arg, val)"
+    },
+    {
+      "name": "argMin",
+      "description": "Returns arg for the row with the minimal val.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/argmin",
+      "signature": "argMin(arg, val)"
+    },
+    {
+      "name": "arrayAll",
+      "description": "Returns 1 if all array elements satisfy a lambda predicate.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#arrayall",
+      "signature": "arrayAll([x -\u003e cond,] arr)"
+    },
+    {
+      "name": "arrayExists",
+      "description": "Returns 1 if any array element satisfies a lambda predicate.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#arrayexists",
+      "signature": "arrayExists([x -\u003e cond,] arr)"
+    },
+    {
+      "name": "arrayFilter",
+      "description": "Filters array elements matching a lambda predicate.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#arrayfilter",
+      "signature": "arrayFilter(x -\u003e cond, arr)"
+    },
+    {
+      "name": "arrayJoin",
+      "description": "Expands an array column into multiple rows.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-join",
+      "signature": "arrayJoin(arr)"
+    },
+    {
+      "name": "arrayMap",
+      "description": "Applies a lambda expression to each element of an array.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#arraymap",
+      "signature": "arrayMap(x -\u003e expr, arr)"
+    },
+    {
+      "name": "arrayStringConcat",
+      "description": "Joins an array of strings with an optional separator.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#arraystringconcat",
+      "signature": "arrayStringConcat(arr[, separator])"
+    },
+    {
+      "name": "avg",
+      "description": "Calculates the arithmetic mean of numeric values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/avg",
+      "signature": "avg(x)"
+    },
+    {
+      "name": "CAST",
+      "description": "Converts a value to the specified ClickHouse data type.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#cast",
+      "signature": "CAST(x AS Type)"
+    },
+    {
+      "name": "coalesce",
+      "description": "Returns the first non-NULL argument.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/functions-for-nulls#coalesce",
+      "signature": "coalesce(x, y, ...)"
+    },
+    {
+      "name": "concat",
+      "description": "Concatenates strings.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#concat",
+      "signature": "concat(s1, s2, ...)"
+    },
+    {
+      "name": "count",
+      "description": "Counts the number of rows or non-NULL values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/count",
+      "signature": "count([expr])"
+    },
+    {
+      "name": "countIf",
+      "description": "Counts rows matching a boolean condition.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/count",
+      "signature": "countIf(cond)"
+    },
+    {
+      "name": "dateAdd",
+      "description": "Adds a time interval to a date or timestamp.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#dateadd",
+      "signature": "dateAdd(unit, value, datetime)"
+    },
+    {
+      "name": "dateDiff",
+      "description": "Returns the difference between two timestamps in the specified unit.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#datediff",
+      "signature": "dateDiff(unit, startdate, enddate[, timezone])"
+    },
+    {
+      "name": "dateSub",
+      "description": "Subtracts a time interval from a date or timestamp.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#datesub",
+      "signature": "dateSub(unit, value, datetime)"
+    },
+    {
+      "name": "dense_rank",
+      "description": "Assigns a rank without gaps to rows in a window partition.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/window-functions",
+      "signature": "dense_rank() OVER (...)"
+    },
+    {
+      "name": "endsWith",
+      "description": "Returns 1 if a string ends with the specified suffix.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#endswith",
+      "signature": "endsWith(s, suffix)"
+    },
+    {
+      "name": "extract",
+      "description": "Extracts a date/time component (YEAR, MONTH, DAY, HOUR, ...).",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#extract",
+      "signature": "extract(part FROM datetime)"
+    },
+    {
+      "name": "extractAll",
+      "description": "Extracts all matches of a regular expression as an array.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#extractall",
+      "signature": "extractAll(haystack, pattern)"
+    },
+    {
+      "name": "formatDateTime",
+      "description": "Formats a date or timestamp according to a format string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#formatdatetime",
+      "signature": "formatDateTime(datetime, format[, timezone])"
+    },
+    {
+      "name": "fromUnixTimestamp64Milli",
+      "description": "Converts Unix epoch milliseconds to DateTime64(3).",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#fromunixtimestamp64milli",
+      "signature": "fromUnixTimestamp64Milli(ms[, timezone])"
+    },
+    {
+      "name": "groupArray",
+      "description": "Collects values from a group into an array.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/grouparray",
+      "signature": "groupArray(x)"
+    },
+    {
+      "name": "groupUniqArray",
+      "description": "Collects distinct values from a group into an array.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/groupuniqarray",
+      "signature": "groupUniqArray(x)"
+    },
+    {
+      "name": "has",
+      "description": "Returns 1 if an array contains the specified element.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#has",
+      "signature": "has(arr, elem)"
+    },
+    {
+      "name": "hasAny",
+      "description": "Returns 1 if two arrays share at least one element.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/array-functions#hasany",
+      "signature": "hasAny(arr1, arr2)"
+    },
+    {
+      "name": "if",
+      "description": "Returns then_expr if cond is true, otherwise else_expr.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/conditional-functions#if",
+      "signature": "if(cond, then_expr, else_expr)"
+    },
+    {
+      "name": "ifNull",
+      "description": "Returns the second argument if the first is NULL.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/functions-for-nulls#ifnull",
+      "signature": "ifNull(x, alt)"
+    },
+    {
+      "name": "isNotNull",
+      "description": "Returns 1 if the argument is not NULL.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/functions-for-nulls#isnotnull",
+      "signature": "isNotNull(x)"
+    },
+    {
+      "name": "isNull",
+      "description": "Returns 1 if the argument is NULL.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/functions-for-nulls#isnull",
+      "signature": "isNull(x)"
+    },
+    {
+      "name": "JSONExtract",
+      "description": "Extracts a value from JSON into a specified ClickHouse type.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextract",
+      "signature": "JSONExtract(json[, key_or_index, ...], return_type)"
+    },
+    {
+      "name": "JSONExtractArrayRaw",
+      "description": "Splits a JSON array into an array of raw JSON strings.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractarrayraw",
+      "signature": "JSONExtractArrayRaw(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONExtractBool",
+      "description": "Extracts a boolean value from a JSON string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractbool",
+      "signature": "JSONExtractBool(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONExtractFloat",
+      "description": "Extracts a floating-point number from a JSON string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractfloat",
+      "signature": "JSONExtractFloat(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONExtractInt",
+      "description": "Extracts a signed integer from a JSON string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractint",
+      "signature": "JSONExtractInt(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONExtractRaw",
+      "description": "Extracts the raw JSON representation at the given path.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractraw",
+      "signature": "JSONExtractRaw(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONExtractString",
+      "description": "Extracts a string value from a JSON string at the given path.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonextractstring",
+      "signature": "JSONExtractString(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONHas",
+      "description": "Returns 1 if the given key or index exists in the JSON string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonhas",
+      "signature": "JSONHas(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONLength",
+      "description": "Returns the length of a JSON array or object.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsonlength",
+      "signature": "JSONLength(json[, key_or_index, ...])"
+    },
+    {
+      "name": "JSONType",
+      "description": "Returns the JSON type name at the given path.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#jsontype",
+      "signature": "JSONType(json[, key_or_index, ...])"
+    },
+    {
+      "name": "lag",
+      "description": "Accesses a value from a previous row in the window.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/window-functions",
+      "signature": "lag(expr[, offset[, default]]) OVER (...)"
+    },
+    {
+      "name": "lead",
+      "description": "Accesses a value from a following row in the window.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/window-functions",
+      "signature": "lead(expr[, offset[, default]]) OVER (...)"
+    },
+    {
+      "name": "length",
+      "description": "Returns the length of a string (bytes) or array (elements).",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#length",
+      "signature": "length(x)"
+    },
+    {
+      "name": "lower",
+      "description": "Converts ASCII characters in a string to lowercase.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#lower",
+      "signature": "lower(s)"
+    },
+    {
+      "name": "mapContains",
+      "description": "Returns 1 if a Map contains the specified key.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/tuple-map-functions#mapcontains",
+      "signature": "mapContains(map, key)"
+    },
+    {
+      "name": "mapKeys",
+      "description": "Returns an array of keys from a Map.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/tuple-map-functions#mapkeys",
+      "signature": "mapKeys(map)"
+    },
+    {
+      "name": "mapValues",
+      "description": "Returns an array of values from a Map.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/tuple-map-functions#mapvalues",
+      "signature": "mapValues(map)"
+    },
+    {
+      "name": "match",
+      "description": "Checks whether a string matches an RE2 regular expression.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#match",
+      "signature": "match(haystack, pattern)"
+    },
+    {
+      "name": "max",
+      "description": "Returns the maximum value.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/max",
+      "signature": "max(x)"
+    },
+    {
+      "name": "median",
+      "description": "Computes the approximate median (50th percentile).",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/quantile",
+      "signature": "median(x)"
+    },
+    {
+      "name": "min",
+      "description": "Returns the minimum value.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/min",
+      "signature": "min(x)"
+    },
+    {
+      "name": "multiIf",
+      "description": "Evaluates multiple condition/result pairs in order.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/conditional-functions#multiif",
+      "signature": "multiIf(cond1, res1, [cond2, res2, ...], else_res)"
+    },
+    {
+      "name": "now",
+      "description": "Returns the current date and time.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#now",
+      "signature": "now([timezone])"
+    },
+    {
+      "name": "nullIf",
+      "description": "Returns NULL if both arguments are equal.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/functions-for-nulls#nullif",
+      "signature": "nullIf(x, y)"
+    },
+    {
+      "name": "parseDateTime64BestEffort",
+      "description": "Parses a timestamp string into DateTime64.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#parsedatetime64besteffort",
+      "signature": "parseDateTime64BestEffort(str[, precision[, timezone]])"
+    },
+    {
+      "name": "position",
+      "description": "Finds the 1-based position of a substring.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#position",
+      "signature": "position(haystack, needle)"
+    },
+    {
+      "name": "quantile",
+      "description": "Computes an approximate quantile (e.g. quantile(0.95)(x)).",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/quantile",
+      "signature": "quantile(level)(x)"
+    },
+    {
+      "name": "quantileExact",
+      "description": "Computes an exact quantile.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/quantileexact",
+      "signature": "quantileExact(level)(x)"
+    },
+    {
+      "name": "quantiles",
+      "description": "Computes multiple approximate quantiles at once.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/quantiles",
+      "signature": "quantiles(level1, level2, ...)(x)"
+    },
+    {
+      "name": "rank",
+      "description": "Assigns a rank with gaps to rows in a window partition.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/window-functions",
+      "signature": "rank() OVER (...)"
+    },
+    {
+      "name": "replaceAll",
+      "description": "Replaces all occurrences of a substring.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#replaceall",
+      "signature": "replaceAll(haystack, pattern, replacement)"
+    },
+    {
+      "name": "round",
+      "description": "Rounds a number to the specified decimal places.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/math-functions#round",
+      "signature": "round(x[, N])"
+    },
+    {
+      "name": "row_number",
+      "description": "Assigns a sequential integer to each row in a window partition.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/window-functions",
+      "signature": "row_number() OVER (...)"
+    },
+    {
+      "name": "splitByChar",
+      "description": "Splits a string into an array by a single-character delimiter.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#splitbychar",
+      "signature": "splitByChar(separator, s)"
+    },
+    {
+      "name": "startsWith",
+      "description": "Returns 1 if a string starts with the specified prefix.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#startswith",
+      "signature": "startsWith(s, prefix)"
+    },
+    {
+      "name": "stddevPop",
+      "description": "Calculates the population standard deviation.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/stddevpop",
+      "signature": "stddevPop(x)"
+    },
+    {
+      "name": "substring",
+      "description": "Extracts a substring starting at 1-based offset.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#substring",
+      "signature": "substring(s, offset[, length])"
+    },
+    {
+      "name": "sum",
+      "description": "Calculates the sum of numeric values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/sum",
+      "signature": "sum(x)"
+    },
+    {
+      "name": "sumIf",
+      "description": "Calculates the sum of values matching a condition.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/sum",
+      "signature": "sumIf(x, cond)"
+    },
+    {
+      "name": "today",
+      "description": "Returns the current date.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#today",
+      "signature": "today()"
+    },
+    {
+      "name": "toFloat64",
+      "description": "Converts a value to Float64.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#tofloat64",
+      "signature": "toFloat64(x)"
+    },
+    {
+      "name": "toFloat64OrZero",
+      "description": "Converts a value to Float64, returning 0 on failure.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#tofloat64orzero",
+      "signature": "toFloat64OrZero(x)"
+    },
+    {
+      "name": "toInt64",
+      "description": "Converts a value to Int64.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#toint64",
+      "signature": "toInt64(x)"
+    },
+    {
+      "name": "toInt64OrZero",
+      "description": "Converts a value to Int64, returning 0 on failure.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#toint64orzero",
+      "signature": "toInt64OrZero(x)"
+    },
+    {
+      "name": "toJSONString",
+      "description": "Serializes any ClickHouse value as a JSON string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/json-functions#tojsonstring",
+      "signature": "toJSONString(value)"
+    },
+    {
+      "name": "topK",
+      "description": "Returns an array of the approximately most frequent values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/topk",
+      "signature": "topK(N)(x)"
+    },
+    {
+      "name": "toStartOfDay",
+      "description": "Rounds a timestamp down to the start of the day.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofday",
+      "signature": "toStartOfDay(datetime)"
+    },
+    {
+      "name": "toStartOfFifteenMinutes",
+      "description": "Rounds a timestamp down to the start of a 15-minute interval.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartoffifteenminutes",
+      "signature": "toStartOfFifteenMinutes(datetime)"
+    },
+    {
+      "name": "toStartOfFiveMinutes",
+      "description": "Rounds a timestamp down to the start of a 5-minute interval.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartoffiveminutes",
+      "signature": "toStartOfFiveMinutes(datetime)"
+    },
+    {
+      "name": "toStartOfHour",
+      "description": "Rounds a timestamp down to the start of the hour.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofhour",
+      "signature": "toStartOfHour(datetime)"
+    },
+    {
+      "name": "toStartOfInterval",
+      "description": "Rounds a timestamp down to an arbitrary INTERVAL bucket.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofinterval",
+      "signature": "toStartOfInterval(datetime, INTERVAL n unit)"
+    },
+    {
+      "name": "toStartOfMinute",
+      "description": "Rounds a timestamp down to the start of the minute.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofminute",
+      "signature": "toStartOfMinute(datetime)"
+    },
+    {
+      "name": "toStartOfMonth",
+      "description": "Rounds a timestamp down to the start of the month.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofmonth",
+      "signature": "toStartOfMonth(datetime)"
+    },
+    {
+      "name": "toStartOfWeek",
+      "description": "Rounds a timestamp down to the start of the week.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tostartofweek",
+      "signature": "toStartOfWeek(datetime[, mode])"
+    },
+    {
+      "name": "toString",
+      "description": "Converts a value to String.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions#tostring",
+      "signature": "toString(x)"
+    },
+    {
+      "name": "toUnixTimestamp64Milli",
+      "description": "Converts DateTime64 to Unix epoch milliseconds.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#tounixtimestamp64milli",
+      "signature": "toUnixTimestamp64Milli(datetime)"
+    },
+    {
+      "name": "trim",
+      "description": "Removes leading and trailing whitespace from a string.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#trim",
+      "signature": "trim(s)"
+    },
+    {
+      "name": "uniq",
+      "description": "Calculates the approximate number of distinct values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/uniq",
+      "signature": "uniq(x, ...)"
+    },
+    {
+      "name": "uniqExact",
+      "description": "Calculates the exact number of distinct values.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/uniqexact",
+      "signature": "uniqExact(x, ...)"
+    },
+    {
+      "name": "upper",
+      "description": "Converts ASCII characters in a string to uppercase.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/string-functions#upper",
+      "signature": "upper(s)"
+    },
+    {
+      "name": "yesterday",
+      "description": "Returns yesterday's date.",
+      "docsUrl": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions#yesterday",
+      "signature": "yesterday()"
+    }
+  ]
+}

@@ -4,13 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/db"
 	sqlc "github.com/inngest/inngest/pkg/db/sqlite/sqlc"
-	"github.com/inngest/inngest/pkg/enums"
-	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -83,12 +80,32 @@ func (sq *sqliteQuerier) GetAppByURL(ctx context.Context, url string) (*db.App, 
 	return appFromSQLite(r), nil
 }
 
-func (sq *sqliteQuerier) GetApps(ctx context.Context) ([]*db.App, error) {
-	rows, err := sq.q.GetApps(ctx)
+func (sq *sqliteQuerier) GetApps(ctx context.Context, arg db.GetAppsParams) ([]*db.App, error) {
+	rows, err := sq.q.GetApps(ctx, sqlc.GetAppsParams{
+		Cursor:    arg.Cursor,
+		LimitRows: int64(arg.Limit),
+		Archived:  arg.Archived,
+		Method:    arg.Method,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return convertSlice(rows, appFromSQLite), nil
+}
+
+func (sq *sqliteQuerier) GetAppFunctionCounts(ctx context.Context, appIDs []uuid.UUID) ([]db.AppFunctionCount, error) {
+	rows, err := sq.q.GetAppFunctionCounts(ctx, appIDs)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]db.AppFunctionCount, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, db.AppFunctionCount{
+			AppID:         row.AppID,
+			FunctionCount: int(row.FunctionCount),
+		})
+	}
+	return result, nil
 }
 
 func (sq *sqliteQuerier) UpsertApp(ctx context.Context, arg db.UpsertAppParams) (*db.App, error) {
@@ -173,6 +190,7 @@ func (sq *sqliteQuerier) GetFunctionsByApp(ctx context.Context, arg db.GetFuncti
 		AppName:   arg.AppName,
 		Cursor:    arg.Cursor,
 		LimitRows: arg.LimitRows,
+		Archived:  arg.Archived,
 	})
 	if err != nil {
 		return nil, err
@@ -209,6 +227,14 @@ func (sq *sqliteQuerier) GetFunctionByAppNameAndSlug(ctx context.Context, appNam
 
 func (sq *sqliteQuerier) GetFunctions(ctx context.Context) ([]*db.Function, error) {
 	rows, err := sq.q.GetFunctions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return convertSlice(rows, functionFromSQLite), nil
+}
+
+func (sq *sqliteQuerier) GetFunctionsBySlugs(ctx context.Context, slugs []string) ([]*db.Function, error) {
+	rows, err := sq.q.GetFunctionsBySlugs(ctx, slugs)
 	if err != nil {
 		return nil, err
 	}
@@ -347,99 +373,6 @@ func (sq *sqliteQuerier) GetFunctionRunsFromEvents(ctx context.Context, eventIds
 		out[i] = functionRunRowFromSQLite(&r.FunctionRun, &r.FunctionFinish)
 	}
 	return out, nil
-}
-
-func (sq *sqliteQuerier) GetRuns(ctx context.Context, arg db.GetRunsParams) ([]*db.RunListItemRow, error) {
-	rows, err := sq.q.GetRuns(ctx, sqlc.GetRunsParams{
-		Name:        meta.SpanNameRun,
-		CursorRunID: arg.Cursor.String(),
-		EventID:     arg.EventID.String(),
-		LimitRows:   arg.Limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return scanSpanRunListRows(rows, arg)
-}
-
-func scanSpanRunListRows(rows []*sqlc.GetRunsRow, arg db.GetRunsParams) ([]*db.RunListItemRow, error) {
-	out := make([]*db.RunListItemRow, 0, len(rows))
-	for _, r := range rows {
-		parsedRunID, err := ulid.Parse(r.RunID)
-		if err != nil {
-			return nil, err
-		}
-		parsedFunctionID, err := uuid.Parse(r.FunctionID)
-		if err != nil {
-			return nil, err
-		}
-		parsedAppID, err := uuid.Parse(r.AppID)
-		if err != nil {
-			return nil, err
-		}
-
-		statusText := r.Status
-		status := db.RunStatusFromSpanStatus(statusText)
-
-		batchIDText := valueString(r.BatchID)
-		var batchID ulid.ULID
-		if batchIDText != "" {
-			batchID, _ = ulid.Parse(batchIDText)
-		}
-
-		cronSchedule := valueString(r.CronSchedule)
-		triggerType := "event"
-		if cronSchedule != "" {
-			triggerType = "cron"
-		}
-		var output []byte
-		outputText := valueString(r.Output)
-		if arg.IncludeOutput && outputText != "" {
-			output = []byte(outputText)
-		}
-		startTime := toTime(r.StartTime)
-		endTime := toTime(r.EndTime)
-
-		out = append(out, &db.RunListItemRow{
-			FunctionRun: db.FunctionRun{
-				RunID:        parsedRunID,
-				RunStartedAt: startTime,
-				FunctionID:   parsedFunctionID,
-				TriggerType:  triggerType,
-				EventID:      arg.EventID,
-				BatchID:      batchID,
-				Cron:         sql.NullString{String: cronSchedule, Valid: cronSchedule != ""},
-			},
-			FunctionFinish: db.FunctionFinish{
-				RunID:              parsedRunID,
-				Status:             sql.NullString{String: status.String(), Valid: statusText != ""},
-				CompletedStepCount: sql.NullInt64{Int64: 1, Valid: true},
-				CreatedAt:          sql.NullTime{Time: endTime, Valid: enums.RunStatusEnded(status)},
-			},
-			Output:         output,
-			FunctionSlug:   valueString(r.FunctionSlug),
-			FunctionName:   valueString(r.FunctionName),
-			FunctionConfig: "{}",
-			FunctionAppID:  parsedAppID,
-			AppName:        r.AppName,
-		})
-	}
-
-	return out, nil
-}
-
-func valueString(v any) string {
-	switch val := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return val
-	case []byte:
-		return string(val)
-	default:
-		return fmt.Sprint(val)
-	}
 }
 
 func (sq *sqliteQuerier) GetFunctionRunsTimebound(ctx context.Context, arg db.GetFunctionRunsTimeboundParams) ([]*db.FunctionRunRow, error) {
@@ -590,40 +523,6 @@ func (sq *sqliteQuerier) GetSpansByRunIDsAndName(ctx context.Context, runIDs []s
 			RunID: r.RunID, TraceID: r.TraceID, DynamicSpanID: r.DynamicSpanID,
 			StartTime: toTime(r.SpanStartTime), EndTime: toTime(r.SpanEndTime), ParentSpanID: r.ParentSpanID,
 			SpanFragments: toBytes(r.SpanFragments),
-		}
-	}
-	return out, nil
-}
-
-func (sq *sqliteQuerier) GetSpansByDebugRunID(ctx context.Context, debugRunID sql.NullString) ([]*db.SpanRow, error) {
-	rows, err := sq.q.GetSpansByDebugRunID(ctx, debugRunID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*db.SpanRow, len(rows))
-	for i, r := range rows {
-		out[i] = &db.SpanRow{
-			RunID: r.RunID, TraceID: r.TraceID, DynamicSpanID: r.DynamicSpanID,
-			StartTime: toTime(r.StartTime), EndTime: toTime(r.EndTime), ParentSpanID: r.ParentSpanID,
-			SpanFragments: toBytes(r.SpanFragments), DebugSessionID: r.DebugSessionID,
-			DebugRunID: debugRunID,
-		}
-	}
-	return out, nil
-}
-
-func (sq *sqliteQuerier) GetSpansByDebugSessionID(ctx context.Context, debugSessionID sql.NullString) ([]*db.SpanRow, error) {
-	rows, err := sq.q.GetSpansByDebugSessionID(ctx, debugSessionID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*db.SpanRow, len(rows))
-	for i, r := range rows {
-		out[i] = &db.SpanRow{
-			RunID: r.RunID, TraceID: r.TraceID, DynamicSpanID: r.DynamicSpanID,
-			StartTime: toTime(r.StartTime), EndTime: toTime(r.EndTime), ParentSpanID: r.ParentSpanID,
-			SpanFragments: toBytes(r.SpanFragments), DebugRunID: r.DebugRunID,
-			DebugSessionID: debugSessionID,
 		}
 	}
 	return out, nil

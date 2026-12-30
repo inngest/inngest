@@ -1,13 +1,17 @@
 package helper
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/tests/testutil"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/redis/rueidis"
@@ -18,7 +22,16 @@ import (
 
 // NewValkeyClient initializes a new valkey client (using redis protocol)
 func NewValkeyClient(addr, username, password string, cluster bool) (rueidis.Client, error) {
+	var dialFn func(context.Context, string, *net.Dialer, *tls.Config) (net.Conn, error)
+	if cluster {
+		// Single-node cluster announces its container port; always dial the mapped one.
+		dialFn = func(ctx context.Context, _ string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
+			return d.DialContext(ctx, "tcp", addr)
+		}
+	}
+
 	return rueidis.NewClient(rueidis.ClientOption{
+		DialCtxFn:         dialFn,
 		InitAddress:       []string{addr},
 		Username:          username,
 		Password:          password,
@@ -293,7 +306,7 @@ type valkeyConfig struct {
 	// maxMemory in bytes
 	maxMemory int64
 
-	// Custom Docker image (defaults to valkey/valkey:8.0.1)
+	// Custom Docker image (defaults to testutil.ValkeyDefaultImage)
 	image string
 
 	// cluster mode (defaults to false for standalone mode)
@@ -367,7 +380,7 @@ func formatValkeyConfig(config *ValkeyConfiguration) string {
 func StartValkey(t *testing.T, opts ...ValkeyOption) (*ValkeyContainer, error) {
 	// Apply options
 	config := &valkeyConfig{
-		image: "valkey/valkey:8.0.3", // Default image
+		image: testutil.ValkeyDefaultImage,
 	}
 	for _, opt := range opts {
 		opt(config)
@@ -454,6 +467,7 @@ func StartValkey(t *testing.T, opts ...ValkeyOption) (*ValkeyContainer, error) {
 		ContainerRequest: req,
 		Started:          true,
 	})
+	testcontainers.CleanupContainer(t, container)
 	require.NoError(t, err)
 
 	// Get the mapped port for external access
@@ -499,6 +513,20 @@ func StartValkey(t *testing.T, opts ...ValkeyOption) (*ValkeyContainer, error) {
 						rc.Close()
 						return nil, fmt.Errorf("failed to initialize cluster slots: %w", err)
 					}
+				}
+
+				// Commands return CLUSTERDOWN until the slot assignment settles.
+				deadline := time.Now().Add(10 * time.Second)
+				for {
+					info, err := rc.Do(ctx, rc.B().ClusterInfo().Build()).ToString()
+					if err == nil && strings.Contains(info, "cluster_state:ok") {
+						break
+					}
+					if time.Now().After(deadline) {
+						rc.Close()
+						return nil, fmt.Errorf("valkey cluster not ready: %v", err)
+					}
+					<-time.After(100 * time.Millisecond)
 				}
 			}
 

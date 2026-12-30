@@ -1,3 +1,4 @@
+import { trackingReadyEvent } from '@/utils/tracking';
 import { useOrganization, useUser } from '@clerk/tanstack-react-start';
 import { useLocation, useMatches, useSearch } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
@@ -93,6 +94,7 @@ export default function PageViewTracker() {
       }
       window.inngest.init(eventKey, options);
       setInitialized(true);
+      window.dispatchEvent(new Event(trackingReadyEvent));
       return;
     }
 
@@ -116,6 +118,7 @@ export default function PageViewTracker() {
       }
       window.inngest.init(eventKey, options);
       setInitialized(true);
+      window.dispatchEvent(new Event(trackingReadyEvent));
     };
 
     document.head.appendChild(script);

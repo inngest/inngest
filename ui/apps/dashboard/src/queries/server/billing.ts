@@ -1,12 +1,15 @@
 import { getBooleanFlag } from '@/components/FeatureFlags/ServerFeatureFlag';
 import { graphql } from '@/gql';
 import {
+  BillingModel,
+  type GetBillingModelQuery,
   type EntitlementUsageQuery,
   type EntitlementUsageWithMetricsQuery,
   EntitlementUsageWithMetricsDocument,
   type GetBillingDetailsQuery,
   type GetCurrentPlanQuery,
   type GetPlansQuery,
+  type GetUpcomingInvoiceQuery,
 } from '@/gql/graphql';
 import graphqlAPI from '@/queries/graphqlAPI';
 import { createServerFn } from '@tanstack/react-start';
@@ -85,7 +88,7 @@ export const entitlementUsageDocument = graphql(`
           quantityPer
         }
       }
-      entitlements {
+      entitlements: ents {
         # Disable entitlements here as it queries the usage table as well - see monorepo for now
         #executions {
         # DISABLE USAGE FOR NOW - SEE EXE-1011
@@ -114,8 +117,10 @@ export const entitlementUsageDocument = graphql(`
           limit
         }
         userCount {
-          usage
           limit
+        }
+        usage {
+          userCount
         }
         hipaa {
           enabled
@@ -202,24 +207,20 @@ export const entitlementUsageWithMetricsDocument = graphql(`
           quantityPer
         }
       }
-      entitlements {
+      entitlements: ents {
         executions {
-          usage
           limit
           overageAllowed
         }
         runCount {
-          usage
           limit
           overageAllowed
         }
         stepCount {
-          usage
           limit
           overageAllowed
         }
         concurrency {
-          usage
           limit
         }
         eventSize {
@@ -229,8 +230,14 @@ export const entitlementUsageWithMetricsDocument = graphql(`
           limit
         }
         userCount {
-          usage
           limit
+        }
+        usage {
+          concurrency
+          executions
+          runCount
+          stepCount
+          userCount
         }
         hipaa {
           enabled
@@ -310,7 +317,8 @@ export const currentPlanDocument = graphql(`
         name
         amount
         billingPeriod
-        entitlements {
+        billingModel
+        entitlements: ents {
           concurrency {
             limit
           }
@@ -366,7 +374,7 @@ export const currentPlanDocument = graphql(`
           }
         }
       }
-      entitlements {
+      entitlements: ents {
         concurrency {
           limit
         }
@@ -393,6 +401,15 @@ export const currentPlanDocument = graphql(`
       }
       subscription {
         nextInvoiceDate
+        currentPeriodStart
+        currentPeriodEnd
+        upcomingPlanChange {
+          effectiveAt
+          plan {
+            amount
+            billingModel
+          }
+        }
       }
     }
   }
@@ -416,6 +433,63 @@ export const currentPlan = createServerFn({
     } as TransformBillingPeriod<GetCurrentPlanQuery['account']>;
   },
 );
+
+const billingModelDocument = graphql(`
+  query GetBillingModel {
+    account {
+      plan {
+        billingModel
+      }
+    }
+  }
+`);
+
+// billingModel picks the billing pages to show: CREDITS gets the credits
+// billing pages; everything else, including accounts without a plan, gets the
+// existing ones.
+export const billingModel = createServerFn({
+  method: 'GET',
+}).handler(async (): Promise<BillingModel> => {
+  const res = await graphqlAPI.request<GetBillingModelQuery>(
+    billingModelDocument,
+  );
+  return res.account.plan?.billingModel ?? BillingModel.Allowance;
+});
+
+const upcomingInvoiceDocument = graphql(`
+  query GetUpcomingInvoice {
+    account {
+      upcomingInvoice {
+        chargeAt
+        taxCents
+        balanceAppliedCents
+        amountDueCents
+        credits {
+          kind
+          amountCents
+        }
+        lines {
+          kind
+          name
+          quantity
+          unitAmountDecimal
+          amountCents
+        }
+      }
+    }
+  }
+`);
+
+// upcomingInvoice is Stripe's preview of the next subscription invoice, or
+// null for accounts without a Stripe subscription.
+export const upcomingInvoice = createServerFn({
+  method: 'GET',
+}).handler(async () => {
+  const res = await graphqlAPI.request<GetUpcomingInvoiceQuery>(
+    upcomingInvoiceDocument,
+  );
+  return res.account.upcomingInvoice ?? null;
+});
 
 export const billingDetailsDocument = graphql(`
   query GetBillingDetails {
@@ -447,12 +521,24 @@ export const plansDocument = graphql(`
   query GetPlans {
     plans {
       id
+      slug
       isLegacy
       isFree
       name
       amount
       billingPeriod
-      entitlements {
+      addons {
+        concurrency {
+          available
+          baseValue
+          maxValue
+          name
+          price
+          purchaseCount
+          quantityPer
+        }
+      }
+      entitlements: ents {
         concurrency {
           limit
         }
@@ -460,6 +546,9 @@ export const plansDocument = graphql(`
           limit
         }
         history {
+          limit
+        }
+        executions {
           limit
         }
         runCount {
@@ -477,24 +566,14 @@ export const plans = createServerFn({
   method: 'GET',
 }).handler(
   async (): Promise<
-    Array<
-      TransformPlanBillingPeriod<NonNullable<GetPlansQuery['plans'][0]> | null>
-    >
+    Array<TransformPlanBillingPeriod<GetPlansQuery['plans'][number]>>
   > => {
     try {
       const res = await graphqlAPI.request<GetPlansQuery>(plansDocument);
-      return res.plans.map((plan) =>
-        plan
-          ? {
-              ...plan,
-              billingPeriod: plan.billingPeriod as string,
-            }
-          : null,
-      ) as Array<
-        TransformPlanBillingPeriod<NonNullable<
-          GetPlansQuery['plans'][0]
-        > | null>
-      >;
+      return res.plans.map((plan) => ({
+        ...plan,
+        billingPeriod: plan.billingPeriod as string,
+      }));
     } catch (error) {
       console.error('Error fetching plans:', error);
       throw new Error('Failed to fetch plans');

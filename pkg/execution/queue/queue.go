@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -14,8 +14,12 @@ type Queue interface {
 	Producer
 	Consumer
 
-	JobQueueReader
-	Migrator
+	RunQueueReader
+	QueueStatusReader
+	QueuePartitionReader
+	QueueBacklogReader
+	QueueItemReader
+	MigrationLocker
 	Unpauser
 	AttemptResetter
 	RoleStatusReader
@@ -46,39 +50,114 @@ type RunInfo struct {
 // Item's retry policy.
 type RunFunc func(context.Context, RunInfo, Item) (RunResult, error)
 
+type DispatchFunc func(ctx context.Context, item ProcessItem) (DispatchedItem, error)
+
+type QueueItemLeaser interface {
+	LeaseItem(ctx context.Context, req LeaseItemRequest, dispatch DispatchFunc) (LeaseItemResult, error)
+}
+
+type LeaseItemRequest struct {
+	Item                       *QueueItem
+	Priority                   uint
+	ContinueCount              uint
+	EarliestPeekTimeFallbackMS int64
+	StaticTime                 time.Time
+	// SkipRequeueOnLimit leaves a constraint-limited item where it is instead of
+	// requeueing the caller's copy. Direct hints set it: their copy may be stale.
+	SkipRequeueOnLimit bool
+}
+
+type LeaseItemStatus int
+
+const (
+	LeaseItemStatusNone LeaseItemStatus = iota
+	LeaseItemStatusDispatched
+	LeaseItemStatusAlreadyLeased
+	LeaseItemStatusNoWorkerCapacity
+	LeaseItemStatusThrottled
+	LeaseItemStatusConcurrencyLimited
+	LeaseItemStatusCustomConcurrencyLimited
+	LeaseItemStatusSemaphoreLimited
+	LeaseItemStatusNotFound
+	LeaseItemStatusLeaseContention
+	LeaseItemStatusLeaseError
+	LeaseItemStatusDropped
+)
+
+type LeaseItemResult struct {
+	Status     LeaseItemStatus
+	Err        error
+	RetryAfter time.Time
+	// ExhaustedSemaphores lists the semaphores that had no capacity for this item.
+	// the iterator uses it to skip later items that carry the same semaphore.
+	ExhaustedSemaphores []constraintapi.SemaphoreConstraint
+}
+
 type RunResult struct {
 	// ScheduledImmediateJob indicates whether this run function scheduled another job
 	// in the same partition for immediate consumption.
 	ScheduledImmediateJob bool
 }
 
+type ProcessItemResult struct {
+	RunResult RunResult
+}
+
 type EnqueueOpts struct {
+	// OnEnqueued optionally observes the finalized item and selected shard after
+	// durable enqueue succeeds. It runs synchronously; observers must not block.
+	// Queue proxies carry the result back to the caller, not the callback itself.
+	OnEnqueued             func(QueueItem, string) `json:"-"`
 	PassthroughJobId       bool
 	ForceQueueShardName    string
 	NormalizeFromBacklogID string
+	// SingletonMigrationKey acquires this run's lock atomically with a migrated
+	// item, without adding start-item singleton metadata to continuation payloads.
+	SingletonMigrationKey string
 	// IdempotencyPeriod allows customizing the idempotency period for this queue
 	// item.  For example, after a debounce queue has been consumed we want to remove
 	// the idempotency key immediately;  the same debounce key should become available
 	// for another debounced function run.
 	IdempotencyPeriod *time.Duration `json:"ip,omitempty"`
+	// CallerLease optionally asks the queue to write the item already leased
+	// for the caller, in the enqueue commit, when it lands on one of the
+	// caller's shards. The finalized item passed to OnEnqueued then carries
+	// the lease, and the caller runs it without leasing it again. Queues that
+	// do not support it ignore it and enqueue normally.
+	CallerLease *CallerLease `json:"-"`
+}
+
+// CallerLease is an enqueue's request to be leased for its caller.
+type CallerLease struct {
+	// Shards are the queue shards whose items the caller can run.
+	Shards []string
+	// LeaseID is the lease to write: chosen by the caller, unique per enqueue
+	// call (retries of the call reuse it), with its time set to the lease
+	// expiry.
+	LeaseID ulid.ULID
+	// AtLimit: the caller hands the item its run's concurrency slot (it holds
+	// the previous item's capacity lease), so a queue that supports it may
+	// lease the item while its function or key is at a limit, oldest run
+	// first, instead of queueing it behind the limit.
+	AtLimit bool
 }
 
 type Producer interface {
 	// Enqueue allows an item to be enqueued ton run at the given time.
 	Enqueue(context.Context, Item, time.Time, EnqueueOpts) error
+
+	Requeue(ctx context.Context, shardName string, i QueueItem, at time.Time, opts ...RequeueOptionFn) error
+
+	// RequeueByJobID reschedules an outstanding, unleased job by ID on the
+	// named shard. scope must identify the job's tenant/function namespace and
+	// must include account, environment, and function IDs.
+	RequeueByJobID(ctx context.Context, scope Scope, shardName string, jobID string, at time.Time) error
 }
 
 type Consumer interface {
-	// Run is a blocking function which listens to the queue and executes the
-	// given function each time a new Item becomes available.
-	//
-	// If the error from RunFunc is of type QuitError, the Run function will
-	// always requeue the job as a retry and terminate.
-	//
-	// If the error from RunFunc is of type RetryableError, the job will be
-	// re-enqueued if Retryable() returns true.  For all other errors, the
-	// job will automatically be retried.
-	Run(context.Context, RunFunc) error
+	// Dequeue removes an item from the named shard. An empty shard name resolves
+	// the current shard for a lease-less user queue item using its account and function scope.
+	Dequeue(ctx context.Context, shardName string, i QueueItem, opts ...DequeueOptionFn) error
 }
 
 type RoleStatusReader interface {
@@ -86,23 +165,19 @@ type RoleStatusReader interface {
 	ActiveRoles() []QueueRoleStatus
 }
 
-type QueueMigrationHandler func(ctx context.Context, qi *QueueItem) error
-
-type Migrator interface {
+type MigrationLocker interface {
 	// SetFunctionMigrate updates the function metadata to signal it's being migrated to
 	// another queue shard
 	SetFunctionMigrate(ctx context.Context, sourceShard string, scope Scope, migrateLockUntil *time.Time) error
-	// Migration does a peek operation like the normal peek, but ignores leases and other conditions a normal peek cares about.
-	// The sore goal is to grab things and migrate them to somewhere else
-	Migrate(ctx context.Context, shard string, scope Scope, limit int64, concurrency int, handler QueueMigrationHandler) (int64, error)
 }
 
 type Unpauser interface {
 	UnpauseFunction(ctx context.Context, shard string, scope Scope) error
 }
 
-// AttemptResetter resets queue item attempts after a successful checkpoint.
 type AttemptResetter interface {
+	// ResetAttemptsByJobID sets retries to zero given a single job ID. This is
+	// important for checkpointing; a single job becomes shared amongst many steps.
 	ResetAttemptsByJobID(ctx context.Context, shard string, scope Scope, jobID string) error
 }
 
@@ -209,6 +284,12 @@ type alwaysRetry struct {
 
 func (a alwaysRetry) AlwaysRetryable() {}
 
+// Unwrap returns the wrapped error, so errors.Is and errors.As find the
+// cause of an error that always retries.
+func (a alwaysRetry) Unwrap() error {
+	return a.error
+}
+
 func IsAlwaysRetryable(err error) bool {
 	var ar alwaysRetry
 	return errors.As(err, &ar)
@@ -229,46 +310,56 @@ type JobResponse struct {
 	Raw any
 }
 
-// JobQueueReader
-type JobQueueReader interface {
+// RunQueueReader reads queue state associated with function runs.
+type RunQueueReader interface {
 	// OutstandingJobCount returns the number of jobs in progress
 	// or scheduled for a given run.
 	OutstandingJobCount(ctx context.Context, scope Scope, runID ulid.ULID) (int, error)
 
+	// RunJobs reads items in the queue for a specific run.
+	RunJobs(ctx context.Context, queueShardName string, scope Scope, runID ulid.ULID, limit, offset int64) ([]JobResponse, error)
+
+	// ItemsByRunID retrieves all queue items via runID.
+	ItemsByRunID(ctx context.Context, queueShard QueueShard, scope Scope, runID ulid.ULID) ([]*QueueItem, error)
+}
+
+// QueueStatusReader reads function-level queue status counters.
+type QueueStatusReader interface {
 	// RunningCount returns the number of running (in-progress) jobs for a given function
 	RunningCount(ctx context.Context, scope Scope) (int64, error)
 
 	// StatusCount returns the total number of items in the function
 	// status queue.
 	StatusCount(ctx context.Context, scope Scope, status string) (int64, error)
-
-	// RunJobs reads items in the queue for a specific run.
-	RunJobs(ctx context.Context, queueShardName string, scope Scope, runID ulid.ULID, limit, offset int64) ([]JobResponse, error)
 }
 
-// MigratePayload stores the information to be used when migrating a queue shard to another one
-type MigratePayload struct {
-	AccountID  uuid.UUID
-	EnvID      uuid.UUID
-	FunctionID uuid.UUID
+// QueuePartitionReader reads partition state and items.
+type QueuePartitionReader interface {
+	// PartitionSize returns the point-in-time ready queue size of a partition.
+	PartitionSize(ctx context.Context, scope Scope, partitionID string, until time.Time) (int64, error)
 
-	// Source is the source queue where the migration will occur on
-	Source string
-	// Dest is the target destination the queue will be moved to
-	Dest string
-
-	// DisableFnPause is a flag to disable the function pausing during migration
-	// if it's considered okay to do so
-	DisableFnPause bool
-
-	// Concurrency optionally specifies the concurrency for running the migrate handler over each batch of queue items.
-	Concurrency int
+	// PartitionByID retrieves the partition by the partition ID
+	PartitionByID(ctx context.Context, queueShard QueueShard, scope Scope, partitionID string) (*PartitionInspectionResult, error)
 }
 
-func (p MigratePayload) Scope() Scope {
-	return Scope{
-		AccountID:  p.AccountID,
-		EnvID:      p.EnvID,
-		FunctionID: p.FunctionID,
-	}
+// QueueBacklogReader reads key-queue backlog state. Shards that do not support
+// key queues are not required to implement the corresponding BacklogOperations.
+type QueueBacklogReader interface {
+	// PartitionBacklogSize returns the point-in-time backlog size of a partition
+	// by summing the size of all backlogs in that partition.
+	PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error)
+
+	// BacklogSize retrieves the number of items in the specified backlog
+	BacklogSize(ctx context.Context, queueShard QueueShard, backlogID string) (int64, error)
+	// BacklogByID retrieves a single backlog by its ID
+	BacklogByID(ctx context.Context, queueShard QueueShard, backlogID string) (*QueueBacklog, error)
+}
+
+// QueueItemReader reads individual queue items.
+type QueueItemReader interface {
+	// LoadQueueItem retrieves the queue item by the item ID.
+	LoadQueueItem(ctx context.Context, shardName string, itemID string) (*QueueItem, error)
+
+	// ItemExists checks if an item with jobID exists in the queue
+	ItemExists(ctx context.Context, queueShard QueueShard, scope Scope, jobID string) (bool, error)
 }

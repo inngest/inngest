@@ -8,6 +8,10 @@ import (
 
 func GetFnSyncConfig(fn ServableFunction) *SyncConfig {
 	config := fn.Config()
+	checkpointConfig := config.Checkpoint
+	if checkpointConfig != nil && checkpointConfig.Disable {
+		checkpointConfig = nil
+	}
 
 	return &SyncConfig{
 		Name:        fn.Name(),
@@ -20,11 +24,12 @@ func GetFnSyncConfig(fn ServableFunction) *SyncConfig {
 		RateLimit:   config.RateLimit,
 		Throttle:    config.Throttle,
 		Debounce:    config.Debounce,
-		Checkpoint:  config.Checkpoint,
+		Checkpoint:  checkpointConfig,
 		Timeouts:    config.Timeouts,
 		Cancel:      config.Cancel,
 		Retries:     config.Retries,
 		Singleton:   config.Singleton,
+		Object:      config.Object,
 	}
 }
 
@@ -84,6 +89,10 @@ type SyncConfig struct {
 	// be ignored or cause the current instance to be canceled and replaced, depending on
 	// the specified mode.
 	Singleton *Singleton
+
+	// Object is set for objects, fsms, and agents.  the server rejects it when
+	// the sync did not send capabilities.object.
+	Object *Object `json:"object,omitempty"`
 
 	Steps map[string]SDKStep `json:"steps"`
 }

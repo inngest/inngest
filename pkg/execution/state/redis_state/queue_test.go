@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,7 +86,7 @@ func TestQueueItemScore(t *testing.T) {
 					Kind: kind,
 					Identifier: state.Identifier{
 						RunID:          runID,
-						PriorityFactor: int64ptr(-60),
+						PriorityFactor: new(int64(-60)),
 					},
 				},
 			}
@@ -113,7 +113,7 @@ func TestQueueItemScore(t *testing.T) {
 				Kind: osqueue.KindSleep,
 				Identifier: state.Identifier{
 					RunID:          runID,
-					PriorityFactor: int64ptr(-60),
+					PriorityFactor: new(int64(-60)),
 				},
 			},
 		}
@@ -126,7 +126,7 @@ func TestQueueItemScore(t *testing.T) {
 	kinds = []string{
 		osqueue.KindDebounce,
 		osqueue.KindScheduleBatch,
-		osqueue.KindQueueMigrate,
+		osqueue.KindCancel,
 		osqueue.KindPauseBlockFlush,
 		osqueue.KindJobPromote,
 	}
@@ -162,6 +162,51 @@ func TestQueueItemScore(t *testing.T) {
 			}
 			actual := item.Score(time.Now())
 			require.Equal(t, atMS, actual, kind)
+		})
+	}
+}
+
+func TestPartitionPeekLimit(t *testing.T) {
+	ctx := context.Background()
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
+	require.NoError(t, err)
+	t.Cleanup(rc.Close)
+	getterCalls := 0
+	_, shard := newQueue(t, rc, osqueue.WithPartitionPeekMaxGetter(func(context.Context, string) int64 {
+		getterCalls++
+		return 1
+	}))
+	accountID := uuid.New()
+	for range osqueue.AbsolutePartitionPeekMax + 1 {
+		functionID := uuid.New()
+		_, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
+			FunctionID: functionID,
+			Data:       osqueue.Item{Identifier: state.Identifier{WorkflowID: functionID, AccountID: accountID}},
+		}, time.Now(), osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+	}
+	until := time.Now().Add(time.Hour)
+	for _, tt := range []struct {
+		name      string
+		requested int64
+		want      int
+	}{
+		{name: "uses supplied limit above default", requested: 750, want: 750},
+		{name: "preserves per-account budget", requested: 5, want: 5},
+		{name: "zero uses default", requested: 0, want: int(osqueue.PartitionPeekMax)},
+		{name: "negative uses default", requested: -1, want: int(osqueue.PartitionPeekMax)},
+		{name: "absolute cap", requested: osqueue.AbsolutePartitionPeekMax + 1, want: int(osqueue.AbsolutePartitionPeekMax)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			items, err := shard.PartitionPeek(ctx, false, until, tt.requested)
+			require.NoError(t, err)
+			require.Len(t, items, tt.want)
+			require.Zero(t, getterCalls, "PartitionPeek must not re-evaluate the scanner's limit")
+			items, err = shard.PeekAccountPartitions(ctx, accountID, tt.requested, until, false)
+			require.NoError(t, err)
+			require.Len(t, items, tt.want)
+			require.Zero(t, getterCalls, "PeekAccountPartitions must not re-evaluate the scanner's limit")
 		})
 	}
 }
@@ -548,49 +593,6 @@ func TestQueueEnqueueItem(t *testing.T) {
 		})
 	})
 
-	t.Run("Migrates old partitions to add accountId", func(t *testing.T) {
-		r.FlushAll()
-
-		id := uuid.MustParse("baac957a-3aa5-4e42-8c1d-f86dee5d58da")
-		envId := uuid.MustParse("e8c0aacd-fcb4-4d5a-b78a-7f0528841543")
-
-		oldPartitionSnapshot := "{\"at\":1723814830,\"p\":6,\"wsID\":\"e8c0aacd-fcb4-4d5a-b78a-7f0528841543\",\"wid\":\"baac957a-3aa5-4e42-8c1d-f86dee5d58da\",\"last\":1723814800026,\"forceAtMS\":0,\"off\":false}"
-
-		r.HSet(shard.Client().kg.PartitionItem(), id.String(), oldPartitionSnapshot)
-		assert.Equal(t, osqueue.QueuePartition{
-			FunctionID: &id,
-			EnvID:      &envId,
-			// No accountId is present,
-			AccountID: uuid.UUID{},
-			LeaseID:   nil,
-			Last:      1723814800026,
-		}, getPartition(t, r, enums.PartitionTypeDefault, id))
-
-		item, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
-			FunctionID: id,
-			Data: osqueue.Item{
-				Identifier: state.Identifier{
-					AccountID: accountId,
-				},
-			},
-		}, start, osqueue.EnqueueOpts{})
-		require.NoError(t, err)
-		require.NotEqual(t, item.ID, ulid.Zero)
-		require.WithinDuration(t,
-			time.UnixMilli(item.WallTimeMS),
-			start,
-			1500*time.Millisecond,
-		)
-
-		assert.Equal(t, osqueue.QueuePartition{
-			FunctionID: &id,
-			EnvID:      &envId,
-			// No accountId is present,
-			AccountID: accountId,
-			LeaseID:   nil,
-			Last:      1723814800026,
-		}, getPartition(t, r, enums.PartitionTypeDefault, id), r.Dump())
-	})
 }
 
 func TestQueueEnqueueItemIdempotency(t *testing.T) {
@@ -1915,7 +1917,7 @@ func TestQueueRequeueByJobID(t *testing.T) {
 			require.NoError(t, err)
 
 			err = shard.RequeueByJobID(ctx, "no bruv", time.Now().Add(5*time.Second))
-			require.NotNil(t, err)
+			require.ErrorIs(t, err, osqueue.ErrQueueItemNotFound)
 		})
 
 		t.Run("It fails if the job is leased", func(t *testing.T) {
@@ -2158,149 +2160,6 @@ func TestQueueRoleLeaseSequential(t *testing.T) {
 	})
 }
 
-func TestMigrate(t *testing.T) {
-	ctx := context.Background()
-
-	testcases := []struct {
-		name     string
-		keyQueue bool
-	}{
-		{
-			name: "without key queues",
-		},
-		{
-			name:     "with key queues",
-			keyQueue: true,
-		},
-	}
-
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
-			clock := clockwork.NewFakeClock()
-
-			// default redis
-			r1 := miniredis.RunT(t)
-			rc1, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r1.Addr()}, DisableCache: true})
-			require.NoError(t, err)
-			defer rc1.Close()
-
-			// other redis
-			r2 := miniredis.RunT(t)
-			rc2, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r2.Addr()}, DisableCache: true})
-			require.NoError(t, err)
-			defer rc2.Close()
-
-			idempotencyTTL := 5 * time.Second
-			opts := []osqueue.QueueOpt{
-				osqueue.WithAllowKeyQueues(func(ctx context.Context, acctID uuid.UUID, envID, fnID uuid.UUID) bool {
-					return tc.keyQueue
-				}),
-				osqueue.WithIdempotencyTTL(idempotencyTTL),
-			}
-
-			shard1 := shardFromClient("default", rc1, opts...)
-			shard2 := shardFromClient("yolo", rc2, opts...)
-
-			shards := mapFromShards(shard1, shard2)
-
-			registry1, err := osqueue.NewShardRegistry(shards, osqueue.WithShardSelector(alwaysSelectShard(shard1)), osqueue.WithPrimary(shard1))
-			require.NoError(t, err)
-			q1, err := osqueue.New(
-				context.Background(),
-				"q1",
-				registry1,
-				opts...,
-			)
-			require.NoError(t, err)
-
-			require.Equal(t, idempotencyTTL, q1.QueueOptions.IdempotencyTTL)
-
-			registry2, err := osqueue.NewShardRegistry(shards, osqueue.WithShardSelector(alwaysSelectShard(shard2)), osqueue.WithPrimary(shard2))
-			require.NoError(t, err)
-			q2, err := osqueue.New(
-				context.Background(),
-				"q2",
-				registry2,
-				opts...,
-			)
-			require.NoError(t, err)
-
-			acctID := uuid.New()
-			envID := uuid.New()
-			fnID := uuid.New()
-			scope := osqueue.Scope{
-				AccountID:  acctID,
-				EnvID:      envID,
-				FunctionID: fnID,
-			}
-
-			expectItemCountForPartition := func(ctx context.Context, shard RedisQueueShard, partitionID uuid.UUID, expected int) {
-				var count int
-
-				from := time.Time{}
-				until := clock.Now().Add(24 * time.Hour * 365)
-				items, err := shard.ItemsByPartition(ctx, scope, partitionID.String(), from, until)
-				require.NoError(t, err)
-
-				for range items {
-					count++
-				}
-				require.Equal(t, expected, count)
-			}
-
-			// Enqueue to shard 1
-			for range 5 {
-				id := state.Identifier{AccountID: acctID, WorkspaceID: envID, WorkflowID: fnID, EventID: ulid.MustNew(ulid.Now(), rand.Reader), RunID: ulid.MustNew(ulid.Now(), rand.Reader)}
-				err := q1.Enqueue(ctx, osqueue.Item{Identifier: id}, clock.Now(), osqueue.EnqueueOpts{})
-				require.NoError(t, err)
-			}
-
-			items, err := r1.HKeys(shard1.Client().kg.QueueItem())
-			require.NoError(t, err)
-
-			// Don't really need it since there are no executors to process the enqueued items
-			lockUntil := clock.Now().Add(10 * time.Minute)
-			err = q1.SetFunctionMigrate(ctx, shard1.Name(), scope, &lockUntil)
-			require.NoError(t, err)
-
-			// Verify that there are expected number of items in it
-			expectItemCountForPartition(ctx, shard1, fnID, 5)
-
-			// Attempt to migrate from shard1 to shard2
-			processed, err := q1.Migrate(ctx, shard1.Name(), scope, 10, 0, func(ctx context.Context, qi *osqueue.QueueItem) error {
-				return q2.Enqueue(ctx, qi.Data, time.UnixMilli(qi.AtMS), osqueue.EnqueueOpts{PassthroughJobId: true})
-			})
-			require.NoError(t, err)
-			require.Equal(t, int64(5), processed)
-
-			// Verify that shard2 now have all the items
-			expectItemCountForPartition(ctx, shard2, fnID, 5)
-
-			// shard1 should no longer have anything
-			expectItemCountForPartition(ctx, shard1, fnID, 0)
-
-			clock.Advance(idempotencyTTL + 5*time.Second)
-			r1.FastForward(idempotencyTTL + 5*time.Second)
-
-			remainingTTL := r1.TTL(shard1.Client().kg.Idempotency(items[0]))
-			require.Equal(t, time.Duration(0), remainingTTL, remainingTTL.String())
-
-			// Now, move everything back to queue 1
-			returned, err := q2.Migrate(ctx, shard2.Name(), scope, 10, 0, func(ctx context.Context, qi *osqueue.QueueItem) error {
-				return q1.Enqueue(ctx, qi.Data, time.UnixMilli(qi.AtMS), osqueue.EnqueueOpts{PassthroughJobId: true})
-			})
-			require.NoError(t, err, "r1", r1.Dump())
-			require.Equal(t, int64(5), returned)
-
-			// shard1 should have the queue items again
-			expectItemCountForPartition(ctx, shard1, fnID, 5)
-
-			// Verify that shard2 now have nothing
-			expectItemCountForPartition(ctx, shard2, fnID, 0)
-		})
-	}
-}
-
 func getQueueItem(t *testing.T, r *miniredis.Miniredis, id string) osqueue.QueueItem {
 	t.Helper()
 	kg := &queueKeyGenerator{
@@ -2406,30 +2265,6 @@ func partitionIsMissingInHash(t *testing.T, r *miniredis.Miniredis, pType enums.
 	val, err := r.HKeys(kg.PartitionItem())
 	require.NoError(t, err)
 	require.NotContains(t, val, key, "expected partition to be missing")
-}
-
-func getPartition(t *testing.T, r *miniredis.Miniredis, pType enums.PartitionType, id uuid.UUID, optionalHash ...string) osqueue.QueuePartition {
-	t.Helper()
-	hash := ""
-	if len(optionalHash) > 0 {
-		hash = optionalHash[0]
-	}
-	kg := &queueKeyGenerator{queueDefaultKey: QueueDefaultKey}
-
-	key := kg.PartitionQueueSet(pType, id.String(), hash)
-	if pType == enums.PartitionTypeDefault {
-		key = id.String()
-	}
-
-	val := r.HGet(kg.PartitionItem(), key)
-
-	items, _ := r.HKeys(kg.PartitionItem())
-
-	require.NotEmpty(t, val, "couldn't find partition in map with key:\n--> %s\nhave:\n%v", key, strings.Join(items, "\n"))
-	qp := osqueue.QueuePartition{}
-	err := json.Unmarshal([]byte(val), &qp)
-	require.NoError(t, err)
-	return qp
 }
 
 func requireItemScoreEquals(t *testing.T, r *miniredis.Miniredis, item osqueue.QueueItem, expected time.Time) {
@@ -2555,8 +2390,6 @@ func createConcurrencyKey(scope enums.ConcurrencyScope, scopeID uuid.UUID, value
 		UnhashedEvaluatedKeyValue: value,
 	}
 }
-
-func int64ptr(i int64) *int64 { return &i }
 
 func TestQueueEnqueueToBacklog(t *testing.T) {
 	t.Run("simple item", func(t *testing.T) {
@@ -3012,7 +2845,7 @@ func TestQueueEnqueueToBacklog(t *testing.T) {
 		// use future timestamp because scores will be bounded to the present
 		at := now.Add(10 * time.Minute)
 
-		sysQueueName := osqueue.KindQueueMigrate
+		sysQueueName := osqueue.KindCancel
 
 		t.Run("should enqueue item to backlog", func(t *testing.T) {
 			require.Len(t, r.Keys(), 0)
@@ -3020,7 +2853,7 @@ func TestQueueEnqueueToBacklog(t *testing.T) {
 			item := osqueue.QueueItem{
 				ID: "test",
 				Data: osqueue.Item{
-					Kind:                  osqueue.KindQueueMigrate,
+					Kind:                  osqueue.KindCancel,
 					Identifier:            state.Identifier{},
 					QueueName:             &sysQueueName,
 					Throttle:              nil,
@@ -3547,4 +3380,60 @@ func TestRemoveQueueItemCleansStatusIndexes(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 1, count)
 	})
+}
+
+func TestAccountPeekLooksUpPrioritiesConcurrently(t *testing.T) {
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	defer rc.Close()
+
+	const (
+		accounts = 10
+		lookup   = 50 * time.Millisecond
+	)
+	var inFlight, maxInFlight atomic.Int32
+	_, shard := newQueue(
+		t,
+		rc,
+		osqueue.WithAccountPriorityFinder(func(ctx context.Context, accountID uuid.UUID) uint {
+			n := inFlight.Add(1)
+			for {
+				m := maxInFlight.Load()
+				if n <= m || maxInFlight.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			time.Sleep(lookup)
+			inFlight.Add(-1)
+			return osqueue.PriorityDefault
+		}),
+	)
+	ctx := context.Background()
+
+	now := time.Now().Truncate(time.Second).UTC()
+	want := map[uuid.UUID]bool{}
+	for range accounts {
+		acct, fn := uuid.New(), uuid.New()
+		want[acct] = true
+		_, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
+			FunctionID: fn,
+			Data: osqueue.Item{
+				Identifier: state.Identifier{WorkflowID: fn, AccountID: acct},
+			},
+		}, now, osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+	}
+
+	peeked, err := shard.AccountPeek(ctx, false, now.Add(time.Minute), osqueue.AccountPeekMax)
+	require.NoError(t, err)
+
+	require.Len(t, peeked, accounts)
+	for _, acct := range peeked {
+		require.True(t, want[acct], "unexpected account %s", acct)
+	}
+	require.Greater(t, maxInFlight.Load(), int32(1), "priority lookups should overlap")
 }

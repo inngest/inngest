@@ -5,6 +5,9 @@
 
 import type { ReactNode } from 'react';
 
+import type { SandboxBarData } from './utils/sandboxes';
+import type { StepWarning } from './warnings';
+
 // ============================================================================
 // Core Component Types
 // ============================================================================
@@ -44,6 +47,7 @@ export type BarStyleKey =
   | 'step.sleep'
   | 'step.waitForEvent'
   | 'step.invoke'
+  | 'span.group'
   // Timing categories
   | 'timing.inngest' // Queue/delay time (short, gray)
   | 'timing.inngest.queue' // Run queue delay (short, solid gray)
@@ -96,6 +100,25 @@ export interface BarStyle {
 
   /** Whether this bar should use status-based coloring (green/red/etc based on run status) */
   statusBased?: boolean;
+}
+
+/**
+ * A small tonal dot drawn on a bar at one moment, whatever the row's state.
+ */
+export interface BarMarker {
+  /** Unique identifier for the marker */
+  id: string;
+
+  /** Position on the timeline as a percentage of its width (0-100) */
+  startPercent: number;
+}
+
+/**
+ * A marker as the data layer states it: at a time, not yet a position.
+ */
+export interface BarMarkerData {
+  id: string;
+  at: Date;
 }
 
 /**
@@ -226,6 +249,31 @@ export interface TimelineBarProps {
     variantWeights?: Record<string, number>;
     functionSlug?: string;
   };
+
+  /** Scores recorded on this span (shows badge with hover card) */
+  scores?: ScoreBadgeData[];
+
+  /** Messages from warning metadata (`inngest.warnings` or `inngest.warning.<code>`) (shows a warning icon beside the name) */
+  warnings?: StepWarning[];
+  /** The sandbox this row ran on (shows an `S1` badge before its name) */
+  sandbox?: SandboxBarData;
+
+  /** A span group's kind, shown as a tag before its name */
+  groupKind?: string;
+
+  /** Draw the row faded: Inngest's own libraries added it and it didn't fail */
+  dimmed?: boolean;
+
+  /** Small circles drawn on the bar at moments, such as messages arriving */
+  markers?: BarMarker[];
+}
+
+/**
+ * A single score recorded on a span, shown in the score badge hover card.
+ */
+export interface ScoreBadgeData {
+  name: string;
+  value: number | boolean;
 }
 
 /**
@@ -312,6 +360,23 @@ export interface TimelineBarData {
     variantWeights?: Record<string, number>;
     functionSlug?: string;
   };
+
+  /** Scores recorded on this span */
+  scores?: ScoreBadgeData[];
+
+  /** Messages from warning metadata (`inngest.warnings` or `inngest.warning.<code>`) */
+  warnings?: StepWarning[];
+  /** The sandbox this row ran on, from `inngest.sandbox` metadata */
+  sandbox?: SandboxBarData;
+
+  /** A span group's kind, as its caller named it */
+  groupKind?: string;
+
+  /** Draw the row faded: Inngest's own libraries added it and it didn't fail */
+  dimmed?: boolean;
+
+  /** Small circles drawn on the bar at moments, such as messages arriving */
+  markers?: BarMarkerData[];
 }
 
 /**

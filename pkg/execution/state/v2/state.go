@@ -3,6 +3,7 @@ package state
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/enums"
@@ -21,6 +22,12 @@ var (
 	ErrDeferInputAggregateExceeded = fmt.Errorf("defer input aggregate size exceeded")
 )
 
+// IsRunNotFound reports whether err means that the state of the run is
+// deleted or was never written.
+func IsRunNotFound(err error) bool {
+	return errors.Is(err, ErrRunNotFound) || errors.Is(err, ErrMetadataNotFound)
+}
+
 type State struct {
 	Metadata Metadata
 	// Events stores json-encoded events directly within state.
@@ -35,6 +42,12 @@ type DeferMeta struct {
 	FnSlug         string
 	HashedID       string
 	ScheduleStatus enums.DeferStatus
+
+	// Meta carries control metadata (e.g. propagated session layers) from
+	// defer call-time to the parent run's finalize, where buildDeferEvents
+	// stamps it onto the inngest/deferred.schedule event. Opaque JSON blob;
+	// kept separate from Input (the user payload). Keep in sync with Defer.
+	Meta json.RawMessage
 }
 
 type Defer struct {
@@ -58,6 +71,13 @@ type Defer struct {
 
 	// Data passed to the defer
 	Input json.RawMessage
+
+	// Meta carries control metadata (e.g. propagated session layers) from
+	// defer call-time to the parent run's finalize, where buildDeferEvents
+	// stamps it onto the inngest/deferred.schedule event. Opaque JSON blob;
+	// kept separate from Input (the user payload) so it is not size-capped
+	// or nulled on abort. Keep in sync with DeferMeta.
+	Meta json.RawMessage
 }
 
 func (d Defer) Validate() error {

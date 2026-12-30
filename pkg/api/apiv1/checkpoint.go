@@ -68,6 +68,12 @@ type RunOutputReader interface {
 	RunOutput(ctx context.Context, envID uuid.UUID, runID ulid.ULID) ([]byte, error)
 }
 
+// AsyncCheckpointRouter may handle an authenticated, decoded checkpoint before
+// the local state store is written. The request body has already been consumed;
+// a callback that forwards the checkpoint must build a new body from the decoded
+// CheckpointAsyncStepsRequest. A true result means it wrote the response.
+type AsyncCheckpointRouter func(http.ResponseWriter, *http.Request, uuid.UUID, CheckpointAsyncStepsRequest) bool
+
 // CheckpointAPIOpts represents options for the checkpoint API.
 type CheckpointAPIOpts struct {
 	// CheckpointMetrics records metrics for checkpoints.
@@ -79,13 +85,12 @@ type CheckpointAPIOpts struct {
 	RunJWTSecret []byte
 	// BackoffFunc computes retry timing. If nil, uses the default backoff table.
 	BackoffFunc backoff.BackoffFunc
-	// AllowStepMetadata controls whether step metadata is allowed for a given account.
-	AllowStepMetadata executor.AllowStepMetadata
-	// EnforceStepSizeLimits controls whether step output size limits are enforced for a given account.
-	// The default is to always enforce the limits.
-	EnforceStepSizeLimits func(ctx context.Context, accountID uuid.UUID) bool
 	// AllowAsyncDispatchValidation gates the dispatch validator per account.
 	AllowAsyncDispatchValidation checkpoint.AllowAsyncDispatchValidation
+	// RouteAsyncCheckpoint can handle an authenticated async checkpoint after
+	// decoding its queue item reference, before writing run state. Returning
+	// true means the callback wrote the HTTP response.
+	RouteAsyncCheckpoint AsyncCheckpointRouter
 }
 
 // checkpointAPI is the base implementation.
@@ -102,30 +107,35 @@ type checkpointAPI struct {
 	// runClaimsSecret is the secret for creating run claims JWTs
 	runClaimsSecret []byte
 	// outputReader allows us to read run output for a given env / run ID
-	outputReader RunOutputReader
+	outputReader         RunOutputReader
+	routeAsyncCheckpoint AsyncCheckpointRouter
 }
 
 func NewCheckpointAPI(o Opts) CheckpointAPI {
 	c := checkpoint.New(checkpoint.Opts{
-		State:                        o.State,
-		FnReader:                     o.FunctionReader,
-		Executor:                     o.Executor,
-		TracerProvider:               o.TracerProvider,
-		Queue:                        o.Queue,
+		State:          o.State,
+		FnReader:       o.FunctionReader,
+		Executor:       o.Executor,
+		TracerProvider: o.TracerProvider,
+		Queue: checkpointQueue{
+			Producer:        o.QueueProducer,
+			QueueItemReader: o.QueueItemReader,
+			AttemptResetter: o.AttemptResetter,
+		},
 		MetricsProvider:              o.CheckpointOpts.CheckpointMetrics,
 		BackoffFunc:                  o.CheckpointOpts.BackoffFunc,
-		AllowStepMetadata:            o.CheckpointOpts.AllowStepMetadata,
-		EnforceStepSizeLimits:        o.CheckpointOpts.EnforceStepSizeLimits,
 		AllowAsyncDispatchValidation: o.CheckpointOpts.AllowAsyncDispatchValidation,
+		SyncLifecycleListeners:       o.SyncLifecycleListeners,
 	})
 
 	api := checkpointAPI{
-		Router:          chi.NewRouter(),
-		Opts:            o,
-		upserted:        ccache.New(ccache.Configure().MaxSize(10_000)),
-		runClaimsSecret: o.CheckpointOpts.RunJWTSecret,
-		outputReader:    o.CheckpointOpts.RunOutputReader,
-		checkpointer:    c,
+		Router:               chi.NewRouter(),
+		Opts:                 o,
+		upserted:             ccache.New(ccache.Configure().MaxSize(10_000)),
+		runClaimsSecret:      o.CheckpointOpts.RunJWTSecret,
+		outputReader:         o.CheckpointOpts.RunOutputReader,
+		checkpointer:         c,
+		routeAsyncCheckpoint: o.CheckpointOpts.RouteAsyncCheckpoint,
 	}
 
 	api.Post("/", api.CheckpointNewRun)             // sync, API-based fns
@@ -164,6 +174,10 @@ func (a checkpointAPI) CheckpointNewRun(w http.ResponseWriter, r *http.Request) 
 		WorkspaceID: auth.WorkspaceID(),
 		Event:       runEvent(*input),
 	}
+	if err := evt.Event.Validate(ctx); err != nil {
+		_ = publicerr.WriteHTTP(w, publicerr.Wrap(err, http.StatusBadRequest, "Invalid event"))
+		return
+	}
 
 	// Publish the event in a goroutine to lower latency in the API.  This is, while extremely important for
 	// o11y, actually not required to have the function continue to execute.
@@ -195,6 +209,7 @@ func (a checkpointAPI) CheckpointNewRun(w http.ResponseWriter, r *http.Request) 
 		AccountID:      auth.AccountID(),
 		WorkspaceID:    auth.WorkspaceID(),
 		AppID:          input.AppID(auth.WorkspaceID()),
+		AppName:        input.AppSlug(),
 		RunMode:        enums.RunModeSync,
 		Events:         []event.TrackedEvent{evt},
 		URL:            input.URL(),
@@ -210,12 +225,16 @@ func (a checkpointAPI) CheckpointNewRun(w http.ResponseWriter, r *http.Request) 
 	})
 
 	if err != nil {
-		switch err {
-		case state.ErrIdentifierExists:
+		var skipped executor.SkippedError
+		switch {
+		case errors.Is(err, state.ErrIdentifierExists):
 			_ = publicerr.WriteHTTP(w, publicerr.Errorf(http.StatusConflict, "Run already exists"))
 			return
-		case executor.ErrFunctionRateLimited:
+		case errors.Is(err, executor.ErrFunctionRateLimited):
 			_ = publicerr.WriteHTTP(w, publicerr.Wrap(err, http.StatusTooManyRequests, "Rate limits exceeded"))
+			return
+		case errors.As(err, &skipped):
+			_ = publicerr.WriteHTTP(w, publicerr.Wrapf(err, http.StatusForbidden, "Run skipped: %s", skipped.Reason))
 			return
 		default:
 			_ = publicerr.WriteHTTP(w, publicerr.Wrap(err, http.StatusInternalServerError, "Failed to schedule run"))
@@ -240,6 +259,7 @@ func (a checkpointAPI) CheckpointNewRun(w http.ResponseWriter, r *http.Request) 
 			EnvID:     auth.WorkspaceID(),
 			Steps:     input.Steps,
 			Metadata:  md,
+			Function:  &fn,
 		})
 		if err != nil {
 			logger.StdlibLogger(ctx).Error("error checkpointing sync steps", "error", err)
@@ -276,7 +296,7 @@ func (a checkpointAPI) CheckpointNewRun(w http.ResponseWriter, r *http.Request) 
 			}},
 			realtime.NewJWTOpts{
 				// Add a minute buffer just in case.
-				Expiry: util.ToPtr(realtime.MaxDurpStreamingRun + time.Minute),
+				Expiry: new(realtime.MaxDurpStreamingRun + time.Minute),
 			},
 		)
 		if err != nil {
@@ -366,9 +386,12 @@ func (a checkpointAPI) CheckpointAsyncSteps(w http.ResponseWriter, r *http.Reque
 	}
 
 	// checkpoint those steps by writing to state.
-	input := checkpointAsyncSteps{}
+	input := CheckpointAsyncStepsRequest{}
 	if err = json.NewDecoder(r.Body).Decode(&input); err != nil {
 		_ = publicerr.WriteHTTP(w, publicerr.Wrapf(err, 400, "invalid request body: %s", err))
+		return
+	}
+	if a.routeAsyncCheckpoint != nil && a.routeAsyncCheckpoint(w, r.WithContext(ctx), auth.AccountID(), input) {
 		return
 	}
 

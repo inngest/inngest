@@ -16,6 +16,8 @@ export type FlattenedApp = Omit<
   'latestSync' | 'functions'
 > & {
   __typename?: 'App';
+  /** True for serve apps deployed on Inngest Compute (method INNGEST_SERVE). */
+  isDeployedOnInngest?: boolean;
   lastSyncedAt?: Date;
   error?: string | null;
   framework?: string | null;
@@ -38,6 +40,16 @@ const query = graphql(`
         name
         method
         isParentArchived
+        sdkFeatureReadiness {
+          aiMetadataExtraction {
+            ready
+            reason
+          }
+          extendedTraces {
+            ready
+            reason
+          }
+        }
         latestSync {
           error
           framework
@@ -129,6 +141,10 @@ export function useApps({
             return {
               ...app,
               ...latestSyncData,
+              // Only serve apps deployed on Inngest Compute sync with this
+              // method. Hosted connect apps report CONNECT, like self-hosted
+              // ones, so they don't get the pill yet.
+              isDeployedOnInngest: app.method === methodTypes.InngestServe,
               functions: functions.map((fn) => ({
                 ...fn,
                 triggers: fn.triggers,
@@ -136,7 +152,12 @@ export function useApps({
               __typename: 'App' as const,
             };
           })
-          .filter((app) => app.lastSyncedAt || app.method === methodTypes.Api);
+          .filter(
+            (app) =>
+              app.lastSyncedAt ||
+              app.method === methodTypes.Api ||
+              app.method === methodTypes.InngestServe,
+          );
 
         return apps;
       }

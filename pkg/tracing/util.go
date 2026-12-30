@@ -17,7 +17,6 @@ import (
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/inngest/inngest/pkg/util/aigateway"
-	"github.com/inngest/inngestgo"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -93,7 +92,7 @@ func DriverResponseOutputAttrs(resp *state.DriverResponse) *meta.SerializableAtt
 	}
 
 	if resp.Retryable() {
-		meta.AddAttr(rawAttrs, meta.Attrs.Retryable, inngestgo.Ptr(true))
+		meta.AddAttr(rawAttrs, meta.Attrs.Retryable, new(true))
 	}
 
 	size := resp.OutputSize
@@ -106,22 +105,25 @@ func DriverResponseOutputAttrs(resp *state.DriverResponse) *meta.SerializableAtt
 	return rawAttrs
 }
 
-// ExecutionDriverResponseAttrs applies details from the given `DriverResponse`
-// to the executor.execution span after execution completes. It does not attach
-// step.output; use finalizeDriverResponseAttrs in finalize.go for the run span.
+// ExecutionDriverResponseAttrs records the SDK request without copying output
+// from the step or non-step spans that describe the work it performed.
 func ExecutionDriverResponseAttrs(resp *state.DriverResponse) *meta.SerializableAttrs {
-	rawAttrs := meta.NewAttrSet()
-
+	attrs := DriverResponseMetadataAttrs(resp)
 	if resp.Retryable() {
-		meta.AddAttr(rawAttrs, meta.Attrs.Retryable, inngestgo.Ptr(true))
+		meta.AddAttr(attrs, meta.Attrs.Retryable, new(true))
 	}
+	return attrs
+}
 
+// DriverResponseMetadataAttrs records response metadata shared by request and run spans.
+func DriverResponseMetadataAttrs(resp *state.DriverResponse) *meta.SerializableAttrs {
+	rawAttrs := meta.NewAttrSet()
 	redactedHeaders := headers.Compact(headers.Redact(resp.Header))
 
 	meta.AddAttr(rawAttrs, meta.Attrs.ResponseHeaders, &redactedHeaders)
 	meta.AddAttr(rawAttrs, meta.Attrs.ResponseStatusCode, &resp.StatusCode)
 
-	// always add all steps received as a debugging attie
+	// Keep the full list of reported operations, including discovery responses.
 	steps := make(meta.ResponseOps, len(resp.Generator))
 	for n, s := range resp.Generator {
 		steps[n] = meta.ResponseOp{
@@ -148,9 +150,17 @@ func generatorAttrs(op *state.GeneratorOpcode) *meta.SerializableAttrs {
 		meta.Attr(meta.Attrs.StepName, &stepName),
 	)
 
-	// Try get stack line
-	if stack, err := op.StackLine(); err == nil && stack != nil && *stack != "" {
-		meta.AddAttr(rawAttrs, meta.Attrs.StepCodeLocation, stack)
+	var opts state.GenericOpts
+	if err := opts.UnmarshalAny(op.Opts); err == nil {
+		if opts.StackLine != "" {
+			meta.AddAttr(rawAttrs, meta.Attrs.StepCodeLocation, &opts.StackLine)
+		}
+		if len(opts.Span.Value) > 0 {
+			meta.AddAttr(rawAttrs, meta.Attrs.StepSpanPath, &opts.Span.Value)
+		}
+		if opts.Origin.Value != "" {
+			meta.AddAttr(rawAttrs, meta.Attrs.StepOrigin, &opts.Origin.Value)
+		}
 	}
 
 	// Always try to capture input
@@ -191,8 +201,14 @@ func generatorAttrs(op *state.GeneratorOpcode) *meta.SerializableAttrs {
 			if opts, err := op.InvokeFunctionOpts(); err == nil {
 				meta.AddAttr(rawAttrs, meta.Attrs.StepInvokeFunctionID, &opts.FunctionID)
 
-				if id, err := ulid.Parse(opts.Payload.ID); err == nil {
-					meta.AddAttr(rawAttrs, meta.Attrs.StepInvokeTriggerEventID, &id)
+				// opts.Payload is explicitly allowed to be nil —
+				// InvokeFunctionOpts.Validate() treats a nil Payload as
+				// valid, not an error — so it must be nil-checked before
+				// dereferencing .ID.
+				if opts.Payload != nil {
+					if id, err := ulid.Parse(opts.Payload.ID); err == nil {
+						meta.AddAttr(rawAttrs, meta.Attrs.StepInvokeTriggerEventID, &id)
+					}
 				}
 
 				if expiry, err := opts.Expires(); err == nil {
@@ -441,6 +457,72 @@ func NonStepDynamicSeed(item queue.Item) []byte {
 	return fmt.Appendf(nil, "nonstep:%s:%d", item.GroupID, item.Attempt)
 }
 
+// SleepStepDynamicSeed derives the dynamic_span_id seed for a sleep step's
+// own span.
+func SleepStepDynamicSeed(stepID string) []byte {
+	return fmt.Appendf(nil, "sleep-step:%s", stepID)
+}
+
+// SleepDiscoveryDynamicSeed derives the dynamic_span_id seed for the
+// post-sleep discovery placeholder span.
+func SleepDiscoveryDynamicSeed(stepID string) []byte {
+	return fmt.Appendf(nil, "sleep-discovery:%s", stepID)
+}
+
+// SleepStepSpanRef reconstructs the SpanReference for a sleep step's own span
+func SleepStepSpanRef(runID ulid.ULID, stepID string) *meta.SpanReference {
+	cfg := DeterministicSpanConfig(runID[:])
+	stepSpanID := DeterministicSpanConfig(SleepStepDynamicSeed(stepID)).SpanID
+	return &meta.SpanReference{
+		DynamicSpanID:          stepSpanID.String(),
+		DynamicSpanTraceParent: fmt.Sprintf("00-%s-%s-00", cfg.TraceID.String(), cfg.SpanID.String()),
+		TraceParent:            fmt.Sprintf("00-%s-%s-00", cfg.TraceID.String(), stepSpanID.String()),
+	}
+}
+
+// SleepDiscoverySpanRef reconstructs the SpanReference for the post-sleep
+// discovery placeholder span.
+func SleepDiscoverySpanRef(runID ulid.ULID, stepID string) *meta.SpanReference {
+	cfg := DeterministicSpanConfig(runID[:])
+	spanID := DeterministicSpanConfig(SleepDiscoveryDynamicSeed(stepID)).SpanID
+	return &meta.SpanReference{
+		DynamicSpanID:          spanID.String(),
+		DynamicSpanTraceParent: fmt.Sprintf("00-%s-%s-00", cfg.TraceID.String(), cfg.SpanID.String()),
+		TraceParent:            fmt.Sprintf("00-%s-%s-00", cfg.TraceID.String(), spanID.String()),
+	}
+}
+
+// SleepStepSpanRefResolve returns the sleep step's span ref for a resumed
+// sleep item. Legacy items carry the ref in item.Metadata[PropagationKey];
+// new items have it reconstructed deterministically and rehydrated
+// (along with the "discovery" ref) into item.Metadata so
+// downstream reads work uniformly. Returns nil if neither path is available.
+func SleepStepSpanRefResolve(item *queue.Item, runID ulid.ULID) *meta.SpanReference {
+	if ref := SpanRefFromQueueItem(item); ref != nil {
+		return ref
+	}
+	payload, ok := item.Payload.(queue.PayloadEdge)
+	if !ok || payload.Edge.Outgoing == "" {
+		return nil
+	}
+	ref := SleepStepSpanRef(runID, payload.Edge.Outgoing)
+	if ref == nil {
+		return nil
+	}
+	if item.Metadata == nil {
+		item.Metadata = map[string]any{}
+	}
+	if byt, err := json.Marshal(ref); err == nil {
+		item.Metadata[meta.PropagationKey] = string(byt)
+	}
+	if disc := SleepDiscoverySpanRef(runID, payload.Edge.Outgoing); disc != nil {
+		if byt, err := json.Marshal(disc); err == nil {
+			item.Metadata["discovery"] = string(byt)
+		}
+	}
+	return ref
+}
+
 // DeferSpanSeed returns the deterministic seed used to identify the
 // executor.defer span.
 func DeferSpanSeed(parentRunID ulid.ULID, hashedDeferID string) []byte {
@@ -462,7 +544,11 @@ func DeferSpanRef(parentRunID ulid.ULID, hashedID string) *meta.SpanReference {
 	}
 }
 
-func spanContextFromMetadata(m *meta.SpanReference) trace.SpanContext {
+// SpanContextFromMetadata builds a trace.SpanContext from a SpanReference's
+// W3C traceparent/tracestate. Exported for pkg/tracing/v3, a second
+// TracerProvider implementation that can't reach this package's other
+// unexported helpers — see its doc comment.
+func SpanContextFromMetadata(m *meta.SpanReference) trace.SpanContext {
 	if m == nil {
 		return trace.SpanContext{}
 	}

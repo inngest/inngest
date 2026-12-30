@@ -97,8 +97,30 @@ func ProcessFunctions(ctx context.Context, req sdk.RegisterRequest, opts Process
 			continue
 		}
 
+		if fn.Object != nil && req.Capabilities.Object != sdk.ObjectV1 {
+			errs = multierror.Append(errs, fmt.Errorf("The function '%s' has an object block but the SDK must declare the object capability", fn.Name))
+			continue
+		}
+
 		if opts.UseDeterministicIDs {
 			fn.ID = fn.DeterministicUUID()
+		}
+
+		// an object runs one input per key at a time.  the keyed function
+		// semaphore with limit 1 gives that, and the object key doubles as
+		// the semaphore key.  Validate rejects user function concurrency
+		// on an object, so this is the only function level entry.
+		if fn.Object != nil {
+			if fn.Concurrency == nil {
+				fn.Concurrency = &inngest.ConcurrencyLimits{}
+			}
+			key := fn.Object.Key
+			fn.Concurrency.Fn = []inngest.FnConcurrency{
+				{
+					Limit: 1,
+					Key:   &key,
+				},
+			}
 		}
 
 		// Inject app semaphore for connect apps. Runs AFTER Validate()

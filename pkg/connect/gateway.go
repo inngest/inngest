@@ -443,15 +443,22 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 			err := wsproto.Write(closingWriteCtx, ws, &connectpb.ConnectMessage{
 				Kind: connectpb.GatewayMessageType_GATEWAY_CLOSING,
 			})
+
+			// Report the drain to listeners now, while draining is the connection's
+			// most advanced state. Deferring this until the drain ack window closes
+			// lets it race the disconnect cleanup below, which reports DRAINING
+			// after DISCONNECTED and leaves stale draining state in connection
+			// history.
+			for _, l := range c.lifecycles {
+				go l.OnStartDraining(context.Background(), conn)
+			}
+
 			if err != nil {
 				// Can't tell the worker so we mark as DRAINING immediately.
 				if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING, "gateway drain started after failed closing write", "err", err); statusErr != nil {
 					ch.log.ReportError(statusErr, "could not update connection status after context done")
 				}
 				ch.stopForwardingOnce.Do(func() { close(ch.stopForwarding) })
-				for _, l := range c.lifecycles {
-					go l.OnStartDraining(context.Background(), conn)
-				}
 				return
 			}
 
@@ -464,14 +471,22 @@ func (c *connectGatewaySvc) Handler() http.Handler {
 				ch.log.Debug("timed out waiting for drain ack, marking connection as draining")
 			}
 
-			if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING, "gateway drain completed or timed out", "drain_ack_wait_ms", time.Since(drainStart).Milliseconds()); statusErr != nil {
+			// Cleanup may have started while we waited: the worker closing the
+			// socket ends the read loop, which both moves the phase to
+			// Disconnecting and releases workerDrainedCtx. Unlike the phase,
+			// status is not ordered, so marking the connection as DRAINING here
+			// would move it backwards from DISCONNECTING/DISCONNECTED, leaving
+			// stale draining state behind, or even resurrect it after cleanup
+			// deleted the connection from the state store.
+			if phase := ch.phase(); phase >= gatewayConnPhaseDisconnecting {
+				ch.log.Debug("skipping draining status update because connection is already disconnecting",
+					"phase", phase.String(),
+					"drain_ack_wait_ms", time.Since(drainStart).Milliseconds(),
+				)
+			} else if statusErr := ch.updateConnStatus(connectpb.ConnectionStatus_DRAINING, "gateway drain completed or timed out", "drain_ack_wait_ms", time.Since(drainStart).Milliseconds()); statusErr != nil {
 				ch.log.ReportError(statusErr, "could not update connection status after drain ack")
 			}
 			ch.stopForwardingOnce.Do(func() { close(ch.stopForwarding) })
-
-			for _, l := range c.lifecycles {
-				go l.OnStartDraining(context.Background(), conn)
-			}
 
 			metrics.HistogramConnectGatewayDrainDuration(context.Background(), time.Since(drainStart).Milliseconds(), metrics.HistogramOpt{
 				PkgName: pkgName,
@@ -934,6 +949,8 @@ func (c *connectionHandler) receiveRouterMessagesFromGRPC(ctx context.Context, o
 					logger.WithErrorReportTags(map[string]string{
 						"gateway_id": c.conn.GatewayId.String(),
 						"conn_id":    c.conn.ConnectionId.String(),
+						"req_id":     data.RequestId,
+						"run_id":     data.RunId,
 					}))
 				msg.Result <- err
 				continue
@@ -1022,7 +1039,7 @@ func (c *connectionHandler) receiveRouterMessagesFromGRPC(ctx context.Context, o
 				case <-time.After(consts.ConnectWorkerRequestLeaseDuration + consts.ConnectWorkerRequestGracePeriod):
 					if c.pendingAcks.CompareAndDelete(data.RequestId, ackCh) {
 						msg.Result <- fmt.Errorf("worker did not ACK request %s", data.RequestId)
-						log.Warn("worker did not ACK request in time", "req_id", data.RequestId)
+						log.Warn("worker did not ACK request in time")
 					} else {
 						msg.Result <- <-ackCh
 					}
@@ -1296,6 +1313,18 @@ func (c *connectionHandler) handleSdkReply(ctx context.Context, msg *connectpb.C
 
 	// Persist response in buffer, which is polled by executor.
 	err := c.svc.stateManager.SaveResponse(ctx, c.conn.EnvID, data.RequestId, data)
+	bufferOutcome := "success"
+	if errors.Is(err, state.ErrResponseAlreadyBuffered) {
+		bufferOutcome = "duplicate"
+	} else if err != nil {
+		bufferOutcome = "error"
+	}
+	bufferTags := c.svc.metricsTags()
+	bufferTags["outcome"] = bufferOutcome
+	metrics.IncrConnectGatewayResponseBufferWriteCounter(ctx, 1, metrics.CounterOpt{
+		PkgName: pkgName,
+		Tags:    bufferTags,
+	})
 	if err != nil && !errors.Is(err, state.ErrResponseAlreadyBuffered) {
 		return fmt.Errorf("could not save response: %w", err)
 	}
@@ -1303,16 +1332,40 @@ func (c *connectionHandler) handleSdkReply(ctx context.Context, msg *connectpb.C
 	{
 		// Send a best-effort gRPC message to fast-track the response,
 		// this should be reliable enough but we still combine it with a reliable store like the buffer above.
-		grpcClient, err := c.svc.getOrCreateGRPCClient(ctx, c.conn.EnvID, data.RequestId)
+		// Bound notification latency so an unreachable executor cannot delay the
+		// worker ACK indefinitely after its response has already been buffered.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, time.Second)
+		defer notifyCancel()
+		grpcClient, err := c.svc.getOrCreateGRPCClient(notifyCtx, c.conn.EnvID, data.RequestId)
 
 		switch {
 		case err == nil:
-			if _, err := grpcClient.Reply(ctx, &connectpb.ReplyRequest{Data: data}); err != nil {
+			result, err := grpcClient.Reply(notifyCtx, &connectpb.ReplyRequest{Data: data})
+			if err != nil {
+				tags := c.svc.metricsTags()
+				tags["reason"] = "reply_error"
+				metrics.IncrConnectGatewayGRPCExecutorReplyFailureCounter(ctx, 1, metrics.CounterOpt{
+					PkgName: pkgName,
+					Tags:    tags,
+				})
 				l.Warn("could not fast-track response through grpc, executor will poll buffered response", "err", err)
+			} else if result == nil || !result.Success {
+				tags := c.svc.metricsTags()
+				tags["reason"] = "reply_rejected"
+				metrics.IncrConnectGatewayGRPCExecutorReplyFailureCounter(ctx, 1, metrics.CounterOpt{
+					PkgName: pkgName,
+					Tags:    tags,
+				})
 			}
 		case errors.Is(err, state.ErrExecutorNotFound):
 			l.Debug("executor not found in lease, reply was likely picked up by polling")
 		default:
+			tags := c.svc.metricsTags()
+			tags["reason"] = "client_creation"
+			metrics.IncrConnectGatewayGRPCExecutorReplyFailureCounter(ctx, 1, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags:    tags,
+			})
 			l.Warn("could not create grpc client for sdk reply, executor will poll buffered response", "err", err)
 		}
 	}

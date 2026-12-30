@@ -19,6 +19,19 @@ export type Environment = {
   lastDeployedAt: string | null | undefined;
 };
 
+export function supportsCompute(env: Pick<Environment, 'type' | 'hasParent'>) {
+  return !env.hasParent && env.type !== EnvironmentType.BranchParent;
+}
+
+export function getEnvironmentSwitchPath(
+  env: Pick<Environment, 'slug' | 'type' | 'hasParent'>,
+  pathname: string,
+) {
+  const isCompute = pathname === '/compute' || pathname.startsWith('/compute/');
+  const path = isCompute && !supportsCompute(env) ? '/' : pathname;
+  return `/env/${env.slug}${path}`;
+}
+
 export function getActiveEnvironment(
   environments: NonEmptyArray<Environment>,
   environmentSlug: string,

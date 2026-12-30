@@ -16,6 +16,7 @@ var (
 	ErrMetadataSpanTooLarge    = errors.New("metadata span exceeds maximum size")
 	ErrRunMetadataSizeExceeded = errors.New("run cumulative metadata size exceeded")
 	ErrScoreNameInvalid        = errors.New("score name contains invalid characters")
+	ErrScoreNameTooLong        = errors.New("score name exceeds maximum length")
 	ErrScoreValueInvalid       = errors.New("score value must be a finite number or boolean")
 )
 
@@ -23,11 +24,11 @@ type Opcode = enums.MetadataOpcode
 
 type Scope = enums.MetadataScope
 
+// Structured is metadata the server writes. It has no op since every metadata
+// span is written as a set (IE a full replace of its kind on its span).
 type Structured interface {
 	Kind() Kind
 	Serialize() (Values, error)
-
-	Op() enums.MetadataOpcode
 }
 
 type Values map[string]json.RawMessage
@@ -67,6 +68,8 @@ func (m *Values) FromStruct(v any) error {
 	return json.Unmarshal(data, m)
 }
 
+// Combine folds o into m. New writes are always set, the other ops are
+// legacy but still need folding for stored metadata.
 func (m Values) Combine(o Values, op enums.MetadataOpcode) error {
 	switch op {
 	case enums.MetadataOpcodeMerge:
@@ -123,6 +126,22 @@ type ScopedUpdate struct {
 	Update
 }
 
+// UnmarshalJSON reads a legacy step_attempt scope as step (see
+// enums.MetadataScopeStepAttempt): inngest-js sent it for attempt-targeted
+// step metadata before 4.1.1.
+func (m *ScopedUpdate) UnmarshalJSON(data []byte) error {
+	type scopedUpdate ScopedUpdate
+	var u scopedUpdate
+	if err := json.Unmarshal(data, &u); err != nil {
+		return err
+	}
+	if u.Scope == enums.MetadataScopeStepAttempt {
+		u.Scope = enums.MetadataScopeStep
+	}
+	*m = ScopedUpdate(u)
+	return nil
+}
+
 type Update struct {
 	RawUpdate
 }
@@ -131,6 +150,8 @@ func (m Update) Kind() Kind {
 	return m.RawUpdate.Kind
 }
 
+// Op is the op the SDK sent. It's only kept for metrics, the update is still
+// written as a set.
 func (m Update) Op() Opcode {
 	return m.RawUpdate.Op
 }
@@ -158,8 +179,15 @@ func (m Update) ValidateAllowed() error {
 		return err
 	}
 
-	if m.Kind().IsScoped(KindInngestScore) {
-		return validateNamedScoreValue(m.Kind(), m.RawUpdate.Values)
+	if m.Kind() == KindInngestScore {
+		if err := validateNamedScoreValue(m.Values); err != nil {
+			return err
+		}
+	}
+	if name, ok := m.Kind().ScoreName(); ok {
+		if err := validateScoreKindValues(name, m.Values); err != nil {
+			return err
+		}
 	}
 
 	return nil

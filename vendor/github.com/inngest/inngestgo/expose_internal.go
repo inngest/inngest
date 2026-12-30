@@ -104,4 +104,30 @@ type (
 	// InputCtx is the additional context for a given function run, including the run ID,
 	// function ID, step ID, attempt, etc.
 	InputCtx = fn.InputCtx
+
+	// ObjectInput is the read-only input for an object or fsm run.  Object says
+	// what started it.  the state is the handler's third argument.
+	ObjectInput[EVENT any] = fn.ObjectInput[EVENT]
+
+	// ObjectCtx says what started an object run and which state version it loaded.
+	ObjectCtx = fn.ObjectCtx
+
+	// ObjectInputKind names the kinds of input that start an object run.
+	ObjectInputKind = fn.ObjectInputKind
+)
+
+const (
+	// ObjectInputEvent is a run started by a triggering event.
+	ObjectInputEvent = fn.ObjectInputEvent
+	// ObjectInputSubscription is a run started by an event the instance
+	// subscribed to.  ObjectCtx.ID is the subscription id.
+	ObjectInputSubscription = fn.ObjectInputSubscription
+	// ObjectInputWake is a run started by a wake the instance asked for.
+	// ObjectCtx.ID is the wake id.
+	ObjectInputWake = fn.ObjectInputWake
+	// ObjectInputTick is a run started by the tick interval in ObjectOpts.
+	ObjectInputTick = fn.ObjectInputTick
+	// ObjectInputExpired is a run started after a subscription reached its
+	// ttl and was removed.  ObjectCtx.ID is the subscription id.
+	ObjectInputExpired = fn.ObjectInputExpired
 )

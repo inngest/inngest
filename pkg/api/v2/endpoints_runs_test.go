@@ -65,6 +65,49 @@ func TestToFunctionRun(t *testing.T) {
 	require.Nil(t, result.Output)
 }
 
+func TestToFunctionRunInfersPausedStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pausedAt time.Time
+		want     apiv2.FunctionRunStatus
+	}{
+		{name: "active pause", pausedAt: time.Now().Add(-time.Hour), want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED},
+		{name: "future pause", pausedAt: time.Now().Add(time.Hour), want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_RUNNING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := toFunctionRun(&cqrs.FunctionRun{
+				Status: enums.RunStatusRunning,
+			}, inngest.DeployedFunction{PausedAt: tc.pausedAt})
+
+			require.Equal(t, tc.want, result.Status)
+		})
+	}
+}
+
+func TestRunCancellability(t *testing.T) {
+	tests := []struct {
+		name   string
+		status enums.RunStatus
+		err    error
+	}{
+		{name: "cancelled", status: enums.RunStatusCancelled, err: ErrRunAlreadyCancelled},
+		{name: "completed", status: enums.RunStatusCompleted, err: ErrRunEnded},
+		{name: "running", status: enums.RunStatusRunning},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := RunCancellability(test.status)
+
+			if test.err == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, test.err)
+		})
+	}
+}
+
 func TestToFunctionRunOmitsOptionalFields(t *testing.T) {
 	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
 
@@ -138,19 +181,22 @@ func TestAppRefID(t *testing.T) {
 
 func TestToFunctionRunStatus(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status enums.RunStatus
-		want   apiv2.FunctionRunStatus
+		name           string
+		status         enums.RunStatus
+		functionPaused bool
+		want           apiv2.FunctionRunStatus
 	}{
 		{name: "completed", status: enums.RunStatusCompleted, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED},
 		{name: "failed", status: enums.RunStatusFailed, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_FAILED},
 		{name: "cancelled", status: enums.RunStatusCancelled, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_CANCELLED},
 		{name: "running", status: enums.RunStatusRunning, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_RUNNING},
+		{name: "paused", status: enums.RunStatusRunning, functionPaused: true, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED},
+		{name: "skipped", status: enums.RunStatusSkipped, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_SKIPPED},
 		{name: "scheduled", status: enums.RunStatusScheduled, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_QUEUED},
-		{name: "unknown", status: enums.RunStatusUnknown, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_QUEUED},
+		{name: "unknown", status: enums.RunStatusUnknown, want: apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_UNKNOWN},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, toFunctionRunStatus(tc.status))
+			require.Equal(t, tc.want, toFunctionRunStatus(tc.status, tc.functionPaused))
 		})
 	}
 }
@@ -191,7 +237,7 @@ func TestJSONToStruct(t *testing.T) {
 }
 
 func TestOptionalString(t *testing.T) {
-	value := optionalString("value")
+	value := new("value")
 
 	require.NotNil(t, value)
 	require.Equal(t, "value", *value)
@@ -235,8 +281,8 @@ func TestToFunctionTraceReturnsConvertError(t *testing.T) {
 		},
 		RunID: runID,
 		Attributes: &meta.ExtractedValues{
-			IsUserland:   boolPtr(true),
-			UserlandName: strPtr("userland"),
+			IsUserland:   new(true),
+			UserlandName: new("userland"),
 		},
 	}, false)
 
@@ -275,6 +321,7 @@ func TestToTraceSpan(t *testing.T) {
 		EndedAt:   &endedAt,
 		StepOp:    &stepOp,
 		StepID:    &stepID,
+		StepType:  "RUN",
 		Metadata: []*models.SpanMetadata{
 			nil,
 			{
@@ -286,10 +333,13 @@ func TestToTraceSpan(t *testing.T) {
 		},
 		ChildrenSpans: []*models.RunTraceSpan{
 			{
-				SpanID:   "child",
-				Name:     "Child",
-				Status:   models.RunTraceSpanStatusRunning,
-				QueuedAt: startedAt,
+				SpanID:    "child",
+				Name:      "Child",
+				Status:    models.RunTraceSpanStatusRunning,
+				QueuedAt:  startedAt,
+				StepType:  "SPAN_GROUP",
+				GroupKind: new("job"),
+				Origin:    new("@inngest/ci@0.1.0"),
 			},
 		},
 	}, true)
@@ -300,6 +350,7 @@ func TestToTraceSpan(t *testing.T) {
 	require.Equal(t, apiv2.TraceSpanStatus_TRACE_SPAN_STATUS_COMPLETED, result.Status)
 	require.Equal(t, apiv2.TraceStepOp_TRACE_STEP_OP_RUN, *result.StepOp)
 	require.Equal(t, stepID, *result.StepId)
+	require.Equal(t, "RUN", *result.StepType)
 	require.Equal(t, uint64(123), *result.DurationMs)
 	require.Equal(t, startedAt.Add(-time.Second), result.QueuedAt.AsTime())
 	require.Equal(t, startedAt, result.StartedAt.AsTime())
@@ -313,6 +364,11 @@ func TestToTraceSpan(t *testing.T) {
 	require.Equal(t, updatedAt, result.Metadata[0].UpdatedAt.AsTime())
 	require.Len(t, result.Children, 1)
 	require.Equal(t, "child", result.Children[0].Id)
+	require.Equal(t, "SPAN_GROUP", *result.Children[0].StepType)
+	require.Equal(t, "job", *result.Children[0].GroupKind)
+	require.Nil(t, result.GroupKind)
+	require.Equal(t, "@inngest/ci@0.1.0", *result.Children[0].Origin)
+	require.Nil(t, result.Origin)
 }
 
 func TestToTraceSpanOmitsOutputWithoutOutputID(t *testing.T) {
@@ -326,6 +382,7 @@ func TestToTraceSpanOmitsOutputWithoutOutputID(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, result.Input)
 	require.Nil(t, result.Output)
+	require.Nil(t, result.StepType)
 }
 
 func TestToTraceSpanPropagatesOutputErrors(t *testing.T) {
@@ -379,6 +436,7 @@ func TestToTraceSpanMetadata(t *testing.T) {
 		{
 			Scope:     enums.MetadataScopeRun,
 			Kind:      tracemetadata.Kind("userland.custom"),
+			IsUser:    true,
 			Values:    tracemetadata.Values{"key": json.RawMessage(`"value"`)},
 			UpdatedAt: updatedAt,
 		},
@@ -387,6 +445,7 @@ func TestToTraceSpanMetadata(t *testing.T) {
 	require.Len(t, result, 1)
 	require.Equal(t, "run", result[0].Scope)
 	require.Equal(t, "userland.custom", result[0].Kind)
+	require.True(t, result[0].IsUser)
 	require.Equal(t, map[string]string{"key": `"value"`}, result[0].Values)
 	require.Equal(t, updatedAt, result[0].UpdatedAt.AsTime())
 	require.Nil(t, toTraceSpanMetadata(nil))
@@ -452,4 +511,83 @@ func TestLoadTraceOutputReturnsDecodeError(t *testing.T) {
 
 	require.Nil(t, result)
 	require.Error(t, err)
+}
+
+func TestValidRunsCursor(t *testing.T) {
+	encodeCursor := func(t *testing.T, id string, cursors map[string]cqrs.TraceCursor) string {
+		t.Helper()
+		encoded, err := (&cqrs.TracePageCursor{
+			ID:      id,
+			Cursors: cursors,
+		}).Encode()
+		require.NoError(t, err)
+		return encoded
+	}
+
+	defaultCursors := map[string]cqrs.TraceCursor{
+		"start_time": {Field: "start_time", Value: int64(1700000000000000)},
+	}
+
+	tests := []struct {
+		name   string
+		cursor string
+		want   bool
+	}{
+		{
+			name:   "valid uppercase ULID",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CY", defaultCursors),
+			want:   true,
+		},
+		{
+			name:   "valid lowercase ULID",
+			cursor: encodeCursor(t, "01hp1zx8m3ng9vp6qn0xk7j4cy", defaultCursors),
+			want:   true,
+		},
+		{
+			name:   "empty ID",
+			cursor: encodeCursor(t, "", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "missing cursors map",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CY", nil),
+			want:   false,
+		},
+		{
+			name:   "invalid base64",
+			cursor: "not-a-cursor",
+			want:   false,
+		},
+		{
+			name:   "invalid ULID characters",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4C!", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "invalid Crockford base32 character",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4CI", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "wrong ULID length",
+			cursor: encodeCursor(t, "01HP1ZX8M3NG9VP6QN0XK7J4C", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "overflow ULID",
+			cursor: encodeCursor(t, "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", defaultCursors),
+			want:   false,
+		},
+		{
+			name:   "SQLi-style ID",
+			cursor: encodeCursor(t, "x')))) UNION ALL SELECT 1 --", defaultCursors),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, validRunsCursor(tc.cursor))
+		})
+	}
 }

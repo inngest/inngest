@@ -168,6 +168,21 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 	if os.Getenv("enable-step-metadata") == "" {
 		features["enable-step-metadata"] = true
 	}
+	// Not user-toggleable: reflects whether --duckdb dual-write actually
+	// started, which is what gates the insights GQL field.
+	features["duckdb-insights"] = a.devserver.DuckDB != nil
+	// Also not user-toggleable: whether runs/events are actually read from
+	// DuckDB (--duckdb-reads on top of a started dual-write), which is what
+	// gates CEL event search.
+	features["duckdb-reads"] = a.devserver.DuckDB != nil && a.devserver.Opts.EnableDuckDBReads
+	// ClickHouse counterparts to duckdb-insights / duckdb-reads. Uses Alive()
+	// so flags flip off if a managed local subprocess crashes, and gates
+	// clickhouse-insights on ReadOnly != nil so remote mode without
+	// --clickhouse-readonly-dsn does not advertise Insights in the UI.
+	chAlive := a.devserver.ClickHouse != nil && a.devserver.ClickHouse.Alive()
+	features["clickhouse-insights"] = chAlive && a.devserver.ClickHouse.ReadOnly != nil
+	features["clickhouse-sessions"] = chAlive
+	features["clickhouse-reads"] = chAlive && a.devserver.Opts.EnableClickHouseReads
 
 	//
 	// inngest feature flags are a map of arbitrary key value
@@ -252,11 +267,6 @@ func (a devapi) register(ctx context.Context, r sdk.RegisterRequest) (*sync.Repl
 	// TODO Retrieve same syncID for connect, if r.IdempotencyKey is the same
 	syncID := uuid.New()
 
-	method := enums.AppMethodServe
-	if r.IsConnect() {
-		method = enums.AppMethodConnect
-	}
-
 	if len(r.AppName) == 0 {
 		return nil, publicerr.Wrap(err, 400, "App ID required")
 	}
@@ -280,8 +290,9 @@ func (a devapi) register(ctx context.Context, r sdk.RegisterRequest) (*sync.Repl
 			Valid:  r.Framework != "",
 		},
 		Url:        r.URL,
+		Metadata:   registration.AppMetadataForRegisterRequest(r),
 		Checksum:   sum,
-		Method:     method.String(),
+		Method:     r.AppMethod().String(),
 		AppVersion: r.AppVersion,
 	}
 
@@ -353,6 +364,12 @@ func (a devapi) register(ctx context.Context, r sdk.RegisterRequest) (*sync.Repl
 
 	if app, err := a.devserver.Data.GetAppByChecksum(ctx, consts.DevServerEnvID, sum); err == nil {
 		if !app.Error.Valid {
+			if r.FeatureObservations != nil && r.FeatureObservations.HasAny() {
+				if _, err := a.devserver.Data.UpsertAppByName(ctx, appParams); err != nil {
+					return nil, publicerr.Wrap(err, 500, "Error updating app observations")
+				}
+			}
+
 			// Skip registration since the app was already successfully
 			// registered.
 			return &sync.Reply{

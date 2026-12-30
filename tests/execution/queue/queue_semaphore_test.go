@@ -22,6 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func dispatchToQueueWorkers(workers chan queue.ProcessItem) queue.DispatchFunc {
+	return func(_ context.Context, item queue.ProcessItem) (queue.DispatchedItem, error) {
+		workers <- item
+		return queue.NewCompletedDispatchedItem(queue.DispatchedItemResult{}), nil
+	}
+}
+
 func TestQueueSemaphoreWithConstraintAPI(t *testing.T) {
 	ctx := context.Background()
 
@@ -115,6 +122,7 @@ func TestQueueSemaphoreWithConstraintAPI(t *testing.T) {
 		Partition:  &partition,
 		Items:      []*queue.QueueItem{&qi1, &qi2},
 		Queue:      q,
+		Dispatch:   dispatchToQueueWorkers(q.Workers()),
 		StaticTime: clock.Now(),
 	}
 
@@ -145,6 +153,90 @@ func TestQueueSemaphoreWithConstraintAPI(t *testing.T) {
 	require.Equal(t, int64(1), q.Semaphore().Count())
 }
 
+func TestLeaseItemReturnsRetryAfterForConstraintLimit(t *testing.T) {
+	ctx := context.Background()
+
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	defer rc.Close()
+
+	clock := clockwork.NewFakeClock()
+	queueClient := redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey)
+
+	cm, err := constraintapi.NewRedisCapacityManager(
+		constraintapi.WithClient(rc),
+		constraintapi.WithShardName("test"),
+		constraintapi.WithClock(clock),
+	)
+	require.NoError(t, err)
+
+	options := []queue.QueueOpt{
+		queue.WithClock(clock),
+		queue.WithCapacityManager(cm),
+		queue.WithAcquireCapacityLeaseOnBacklogRefill(true),
+		queue.WithPartitionConstraintConfigGetter(func(ctx context.Context, p queue.PartitionIdentifier) queue.PartitionConstraintConfig {
+			return queue.PartitionConstraintConfig{
+				FunctionVersion: 1,
+				Concurrency: queue.PartitionConcurrency{
+					AccountConcurrency:  1,
+					FunctionConcurrency: 1,
+				},
+			}
+		}),
+	}
+
+	shard := redis_state.NewQueueShard("test", queueClient, options...)
+	shardRegistry, err := queue.NewSingleShardRegistry(shard)
+	require.NoError(t, err)
+	q, err := queue.New(ctx, "test", shardRegistry, options...)
+	require.NoError(t, err)
+
+	accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+	makeItem := func() queue.QueueItem {
+		return queue.QueueItem{
+			Data: queue.Item{
+				Kind: queue.KindStart,
+				Identifier: state.Identifier{
+					AccountID:   accountID,
+					WorkspaceID: envID,
+					WorkflowID:  fnID,
+					RunID:       ulid.MustNew(ulid.Timestamp(clock.Now()), rand.Reader),
+				},
+				WorkspaceID: envID,
+			},
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+		}
+	}
+
+	qi1, err := shard.EnqueueItem(ctx, makeItem(), clock.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+	qi2, err := shard.EnqueueItem(ctx, makeItem(), clock.Now(), queue.EnqueueOpts{})
+	require.NoError(t, err)
+
+	dispatch := dispatchToQueueWorkers(q.Workers())
+	req := func(item *queue.QueueItem) queue.LeaseItemRequest {
+		return queue.LeaseItemRequest{
+			Item:       item,
+			StaticTime: clock.Now(),
+		}
+	}
+
+	result, err := q.LeaseItem(ctx, req(&qi1), dispatch)
+	require.NoError(t, err)
+	require.Equal(t, queue.LeaseItemStatusDispatched, result.Status)
+	require.Zero(t, result.RetryAfter)
+
+	result, err = q.LeaseItem(ctx, req(&qi2), dispatch)
+	require.ErrorIs(t, err, queue.ErrProcessNoUserConstraintCapacity)
+	require.Equal(t, queue.LeaseItemStatusConcurrencyLimited, result.Status)
+	require.WithinDuration(t, clock.Now().Add(constraintapi.ConcurrencyLimitRetryAfter), result.RetryAfter, time.Millisecond)
+}
+
 func TestQueueSemaphoreDisableFlagSkipsSemaphoreOnlyValidCapacityLeaseAcquire(t *testing.T) {
 	ctx := context.Background()
 
@@ -159,18 +251,18 @@ func TestQueueSemaphoreDisableFlagSkipsSemaphoreOnlyValidCapacityLeaseAcquire(t 
 	testCases := []struct {
 		name                      string
 		disableSemaphoreChecks    bool
-		expectedAcquireCalls      int
+		expectedUpdateCalls       int
 		expectedFilteredEmptyCall bool
 	}{
 		{
-			name:                      "disabled flag off documents downstream empty acquire",
-			expectedAcquireCalls:      1,
+			name:                      "disabled flag off attempts atomic semaphore update",
+			expectedUpdateCalls:       1,
 			expectedFilteredEmptyCall: true,
 		},
 		{
-			name:                   "disabled flag on skips semaphore-only acquire with valid lease",
+			name:                   "disabled flag on skips semaphore update with valid lease",
 			disableSemaphoreChecks: true,
-			expectedAcquireCalls:   0,
+			expectedUpdateCalls:    0,
 		},
 	}
 
@@ -272,12 +364,11 @@ func TestQueueSemaphoreDisableFlagSkipsSemaphoreOnlyValidCapacityLeaseAcquire(t 
 			}
 
 			require.Equal(t, accountID, flagAccountID)
-			require.Len(t, cm.acquireCalls, tc.expectedAcquireCalls)
-			require.Len(t, cm.filteredAcquireCalls, tc.expectedAcquireCalls)
+			require.Empty(t, cm.acquireCalls)
+			require.Len(t, cm.updateCalls, tc.expectedUpdateCalls)
 			if tc.expectedFilteredEmptyCall {
-				require.Len(t, cm.acquireCalls[0].Constraints, 1)
-				require.Equal(t, constraintapi.ConstraintKindSemaphore, cm.acquireCalls[0].Constraints[0].Kind)
-				require.Empty(t, cm.filteredAcquireCalls[0].Constraints)
+				require.Len(t, cm.updateCalls[0], 1)
+				require.Equal(t, constraintapi.ConstraintKindSemaphore, cm.updateCalls[0][0].Kind)
 			}
 		})
 	}
@@ -342,6 +433,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -396,6 +488,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -437,6 +530,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -490,6 +584,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -552,6 +647,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi, &qi2},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -610,6 +706,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -671,6 +768,7 @@ func TestQueueSemaphore(t *testing.T) {
 					Partition:  &partition,
 					Items:      []*queue.QueueItem{&qi, &qi2},
 					Queue:      deps.qp,
+					Dispatch:   dispatchToQueueWorkers(deps.qp.Workers()),
 					StaticTime: clock.Now(),
 				}
 
@@ -802,34 +900,18 @@ func newFailingCapacityManager(acquireCallCounter *int64) constraintapi.Capacity
 }
 
 type semaphoreFilteringCapacityManager struct {
-	acquireCalls         []*constraintapi.CapacityAcquireRequest
-	filteredAcquireCalls []*constraintapi.CapacityAcquireRequest
+	acquireCalls []*constraintapi.CapacityAcquireRequest
+	updateCalls  [][]constraintapi.ConstraintItem
 }
 
-func (f *semaphoreFilteringCapacityManager) Acquire(ctx context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
+func (f *semaphoreFilteringCapacityManager) Acquire(_ context.Context, req *constraintapi.CapacityAcquireRequest) (*constraintapi.CapacityAcquireResponse, errs.InternalError) {
 	f.acquireCalls = append(f.acquireCalls, req)
+	return nil, errs.Wrap(0, false, "unexpected second acquire")
+}
 
-	filteredReq := *req
-	filteredReq.Constraints = make([]constraintapi.ConstraintItem, 0, len(req.Constraints))
-	for _, item := range req.Constraints {
-		if item.Kind == constraintapi.ConstraintKindSemaphore {
-			continue
-		}
-		filteredReq.Constraints = append(filteredReq.Constraints, item)
-	}
-	f.filteredAcquireCalls = append(f.filteredAcquireCalls, &filteredReq)
-
-	if len(filteredReq.Constraints) == 0 {
-		return nil, errs.Wrap(0, false, "invalid request: 1 error occurred:\n\t* must provide constraints")
-	}
-
-	leaseID := ulid.MustNew(ulid.Timestamp(req.CurrentTime.Add(req.Duration)), rand.Reader)
-	return &constraintapi.CapacityAcquireResponse{
-		Leases: []constraintapi.CapacityLease{{
-			LeaseID:        leaseID,
-			IdempotencyKey: req.LeaseIdempotencyKeys[0],
-		}},
-	}, nil
+func (f *semaphoreFilteringCapacityManager) AddLeaseConstraints(_ context.Context, _ *constraintapi.CapacityExtendLeaseRequest, constraints []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	f.updateCalls = append(f.updateCalls, constraints)
+	return nil, nil, errs.Wrap(0, false, "must provide constraints")
 }
 
 func (f *semaphoreFilteringCapacityManager) Check(ctx context.Context, req *constraintapi.CapacityCheckRequest) (*constraintapi.CapacityCheckResponse, errs.UserError, errs.InternalError) {
@@ -842,4 +924,8 @@ func (f *semaphoreFilteringCapacityManager) ExtendLease(ctx context.Context, req
 
 func (f *semaphoreFilteringCapacityManager) Release(ctx context.Context, req *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
 	return nil, errs.Wrap(0, false, "not implemented")
+}
+
+func (*failingCapacityManagerImpl) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	return nil, nil, errs.Wrap(0, false, "fake err")
 }

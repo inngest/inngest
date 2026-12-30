@@ -16,6 +16,9 @@ const (
 	// AbsoluteMaxEventSize is the absolute maximum size of the event payload we process.
 	AbsoluteMaxEventSize = 3 * 1024 * 1024
 
+	// MaxEventNameLength is the maximum event name accepted by event ingestion.
+	MaxEventNameLength = 512
+
 	// DefaultMaxStepLimit is the maximum number of steps per function allowed.
 	DefaultMaxStepLimit = 1_000
 
@@ -43,6 +46,48 @@ const (
 
 	// DefaultMaxStateSizeLimit is the maximum number of bytes of output state per function run allowed.
 	DefaultMaxStateSizeLimit = 1024 * 1024 * 32 // 32MB
+
+	// MaxObjectStateSize is the largest object state an ObjectReturn can commit.
+	// a larger state fails the run without retry and commits nothing.
+	MaxObjectStateSize = 4 * 1024 * 1024
+
+	// MaxObjectCardSize is the largest public status card an ObjectReturn can commit.
+	// a larger card fails the run without retry and commits nothing.
+	MaxObjectCardSize = 4 * 1024
+
+	// MaxObjectsPerScope is the most active object instances one scope index can hold.
+	MaxObjectsPerScope = 1000
+
+	// MaxObjectScopeIndexBytes is the most bytes of index entries one scope index can hold.
+	MaxObjectScopeIndexBytes = 4 * 1024 * 1024
+
+	// MaxObjectInboxEvents is the most unread events one object inbox can
+	// contain.  an event that arrives for a full inbox is dropped.
+	MaxObjectInboxEvents = 50
+
+	// MaxObjectInboxSize is the most bytes of unread events one object inbox can
+	// contain.  an event that takes the inbox past it is dropped.
+	MaxObjectInboxSize = 4 * 1024 * 1024
+
+	// MaxObjectSubscriptions is the most inboxes one object instance can subscribe
+	// to.  every run copies the unread events of each inbox into its state.
+	MaxObjectSubscriptions = 20
+
+	// MinObjectIdleTTL is the shortest idle_ttl an object can sync with.
+	MinObjectIdleTTL = 5 * time.Minute
+
+	// MaxObjectIdleTTL is the longest idle_ttl an object can sync with.  it is
+	// also the longest wake an ObjectReturn can schedule.  an object that waits
+	// longer wakes again from the wake run.
+	MaxObjectIdleTTL = 7 * 24 * time.Hour
+
+	// MinObjectTickTTLGap is how much shorter than the idle_ttl an object tick
+	// must be.  a commit sets the expiry to the idle_ttl, so this is the
+	// time the queue has to run the tick before the instance expires.
+	MinObjectTickTTLGap = time.Minute
+
+	// DefaultObjectIdleTTL is the idle_ttl of an object that syncs without one.
+	DefaultObjectIdleTTL = 7 * 24 * time.Hour
 
 	// MaxMetadataSpanSize is the maximum size of a single metadata span in bytes (64 KB).
 	MaxMetadataSpanSize = 64 * 1024
@@ -81,6 +126,15 @@ const (
 	// lets users delay functions for up to MaxDebouncePeriod when events are received.
 	MaxDebouncePeriod = time.Hour * 24 * 7
 
+	// MaxSleepDuration is the furthest into the future a step can sleep.
+	// 366 days, so that a one-year sleep spanning a leap day still fits.
+	MaxSleepDuration = time.Hour * 24 * 366
+
+	// MaxWaitForEventTimeout is the furthest into the future a wait-for-event
+	// timeout can expire.  366 days, so that a one-year timeout spanning a
+	// leap day still fits.
+	MaxWaitForEventTimeout = time.Hour * 24 * 366
+
 	// MaxCancellations represents the max automatic cancellation signals per function
 	MaxCancellations = 5
 
@@ -95,6 +149,19 @@ const (
 	// separate budget than DefaultMaxStateSizeLimit, so that defers can't fail
 	// the parent run.
 	MaxDeferInputAggregateSize = 1024 * 1024 * 4 // 4MB
+
+	// MaxEventMetaSize is the maximum size, in bytes, of a raw event-meta blob
+	// carried opaquely on an op that persists it before validation.
+	//
+	// Currently, only DeferAdd validates. Other uses of EventMeta perform other
+	// validation before persistence.
+	//
+	// Sized from the sessions worst case: two full session layers
+	// (MaxEventSessions entries each at MaxEventSessionKeyLength +
+	// MaxEventSessionIDLength ≈ 3.2KB per layer) plus a null tombstone for every
+	// inheritable key (~0.7KB) is ~7KB, so 32KB leaves ~4.5x headroom for real
+	// tombstone use and modest future meta fields.
+	MaxEventMetaSize = 32 * 1024 // 32KB
 
 	// MaxConcurrencyLimits limits the max concurrency constraints for a specific function.
 	MaxConcurrencyLimits = 2
@@ -206,8 +273,8 @@ const (
 )
 
 var (
-	ConnectWorkerRequestToWorkerMappingTTL  = 6 * ConnectWorkerRequestLeaseDuration  // 2 minutes so in case of gateway failure, we don't lose the mapping for too long
-	ConnectWorkerCapacityManagerTTL         = 45 * ConnectWorkerRequestLeaseDuration // 15 minutes
+	ConnectWorkerRequestToWorkerMappingTTL  = 6 * ConnectWorkerRequestLeaseDuration  // 12 minutes so in case of gateway failure, we don't lose the mapping for too long
+	ConnectWorkerCapacityManagerTTL         = 45 * ConnectWorkerRequestLeaseDuration // 90 minutes
 	ConnectWorkerRequestExtendLeaseInterval = ConnectWorkerRequestLeaseDuration / 4
 	QueueShadowContinuationCooldownPeriod   = QueueContinuationCooldownPeriod
 	QueueShadowContinuationMaxPartitions    = QueueContinuationMaxPartitions

@@ -19,13 +19,13 @@ import (
 	"time"
 	"unicode"
 
-	openapiv2 "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
+	cliauth "github.com/inngest/inngest/cmd/internal/auth"
 	localconfig "github.com/inngest/inngest/cmd/internal/config"
 	"github.com/inngest/inngest/pkg/api"
-	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
+	"github.com/inngest/inngest/pkg/api/tel"
+	"github.com/inngest/inngest/pkg/api/v2/apiv2endpoint"
+	"github.com/inngest/inngest/pkg/inngest/version"
 	"github.com/urfave/cli/v3"
-	"google.golang.org/genproto/googleapis/api/annotations"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -39,11 +39,6 @@ const (
 
 var pathParamPattern = regexp.MustCompile(`\{([^}=]+)(=[^}]*)?}`)
 
-var hiddenEndpointMethods = map[string]struct{}{
-	"CreatePartnerAccount": {},
-	"FetchPartnerAccounts": {},
-}
-
 type endpoint struct {
 	name       string
 	method     string
@@ -53,6 +48,7 @@ type endpoint struct {
 	body       string
 	input      protoreflect.MessageDescriptor
 	pathParams []string
+	streaming  bool
 }
 
 func Command() *cli.Command {
@@ -64,6 +60,7 @@ func Command() *cli.Command {
 			"Beta: this command is under active development and may change.",
 			"By default, the command targets the local dev server.",
 			"Set --prod to target Inngest Cloud Production, or --api-host/--api-port to target a custom API server.",
+			"Authentication: https://api-docs.inngest.com/authentication",
 		}, "\n"),
 		Flags:    commonFlags(),
 		Commands: endpointCommands(),
@@ -96,12 +93,29 @@ func endpointCommands() []*cli.Command {
 			Flags:       endpointFlags(ep),
 			Arguments:   endpointArguments(ep),
 			Action: func(ctx context.Context, cmd *cli.Command) error {
+				tel.SendCommandExecutedEvent(ctx, "inngest api", commandTelemetryContext(cmd, ep))
 				return callEndpoint(ctx, cmd, ep)
 			},
 		})
 	}
 
 	return cmds
+}
+
+func commandTelemetryContext(cmd *cli.Command, ep endpoint) map[string]any {
+	flags := []string{}
+	for _, flag := range append(commonFlags(), endpointFlags(ep)...) {
+		name := flag.Names()[0]
+		if cmd.IsSet(name) {
+			flags = append(flags, name)
+		}
+	}
+	slices.Sort(flags)
+
+	return map[string]any{
+		"endpoint": ep.name,
+		"flags":    flags,
+	}
 }
 
 func commonFlags() []cli.Flag {
@@ -137,12 +151,11 @@ func commonFlags() []cli.Flag {
 			Category: "Auth",
 			Name:     "signing-key",
 			Usage:    "Signing key sent as a Bearer token",
-			Sources:  cli.EnvVars("INNGEST_SIGNING_KEY"),
 		},
 		&cli.StringFlag{
 			Category: "Auth",
 			Name:     "env",
-			Usage:    "Environment name sent as X-Inngest-Env",
+			Usage:    "Environment slug; required for environment-specific requests with all-environment credentials",
 			Sources:  cli.EnvVars("INNGEST_ENV"),
 		},
 		&cli.DurationFlag{
@@ -184,7 +197,21 @@ func endpointArguments(ep endpoint) []cli.Argument {
 
 func endpointFlags(ep endpoint) []cli.Flag {
 	var flags []cli.Flag
-	if ep.body != "" {
+	rawBody := isRawHTTPBodyEndpoint(ep)
+	if rawBody {
+		flags = append(flags,
+			&cli.StringFlag{
+				Category: "Body",
+				Name:     "body",
+				Usage:    "Raw request body.",
+			},
+			&cli.StringFlag{
+				Category: "Body",
+				Name:     "body-file",
+				Usage:    "Path to a raw request body file, or '-' for stdin.",
+			},
+		)
+	} else if ep.body != "" {
 		flags = append(flags,
 			&cli.StringFlag{
 				Category: "Body",
@@ -203,15 +230,33 @@ func endpointFlags(ep endpoint) []cli.Flag {
 	for i := 0; i < fields.Len(); i++ {
 		field := fields.Get(i)
 		name := string(field.Name())
+		if rawBody && name == ep.body {
+			continue
+		}
 		flagName := kebab(name)
 		category := "Query"
 		if slices.Contains(ep.pathParams, name) {
 			category = "Path"
-		} else if ep.body != "" {
+		} else if ep.body != "" && !rawBody {
 			category = "Body"
 		}
 
+		if ep.name == "rerun" && flagName == "from-step" {
+			flags = append(flags, &cli.StringFlag{
+				Category: category,
+				Name:     flagName,
+				Usage:    "Step name to rerun from.",
+			})
+			continue
+		}
 		flags = append(flags, flagForField(category, flagName, field))
+	}
+	if ep.name == "rerun" {
+		flags = append(flags, &cli.StringFlag{
+			Category: "Body",
+			Name:     "input",
+			Usage:    "Optional replacement step input as a JSON array.",
+		})
 	}
 
 	return flags
@@ -219,30 +264,26 @@ func endpointFlags(ep endpoint) []cli.Flag {
 
 func flagForField(category, name string, field protoreflect.FieldDescriptor) cli.Flag {
 	usage := fieldUsage(field)
+	hidden := apiv2endpoint.IsDeprecated(field)
 	if field.IsList() {
 		return &cli.StringSliceFlag{
 			Category: category,
 			Name:     name,
 			Usage:    usage,
+			Hidden:   hidden,
 		}
 	}
 
 	switch field.Kind() {
 	case protoreflect.BoolKind:
-		return &cli.BoolFlag{Category: category, Name: name, Usage: usage}
+		return &cli.BoolFlag{Category: category, Name: name, Usage: usage, Hidden: hidden}
 	default:
-		return &cli.StringFlag{Category: category, Name: name, Usage: usage}
+		return &cli.StringFlag{Category: category, Name: name, Usage: usage, Hidden: hidden}
 	}
 }
 
 func fieldUsage(field protoreflect.FieldDescriptor) string {
-	usage := string(field.JSONName())
-	opts := field.Options()
-	if proto.HasExtension(opts, openapiv2.E_Openapiv2Field) {
-		if schema, ok := proto.GetExtension(opts, openapiv2.E_Openapiv2Field).(*openapiv2.JSONSchema); ok && schema.GetDescription() != "" {
-			usage = schema.GetDescription()
-		}
-	}
+	usage := apiv2endpoint.FieldDescription(field)
 
 	if isRequiredField(field) {
 		usage += " (required)"
@@ -252,47 +293,41 @@ func fieldUsage(field protoreflect.FieldDescriptor) string {
 }
 
 func discoverEndpoints() []endpoint {
-	service := apiv2.File_api_v2_service_proto.Services().ByName("V2")
-	if service == nil {
-		return nil
-	}
-
-	endpoints := []endpoint{}
-	methods := service.Methods()
-	for i := 0; i < methods.Len(); i++ {
-		method := methods.Get(i)
-		methodName := string(method.Name())
-		if strings.HasPrefix(methodName, "_") {
-			continue
-		}
-		if _, hidden := hiddenEndpointMethods[methodName]; hidden {
-			continue
-		}
-
-		httpRule := httpRule(method)
-		if httpRule == nil {
-			continue
-		}
-
-		httpMethod, path := methodAndPath(httpRule)
-		if path == "" {
-			continue
-		}
-
-		summary, help := methodHelp(method)
+	shared := canonicalCommandEndpoints(apiv2endpoint.Discover())
+	endpoints := make([]endpoint, 0, len(shared))
+	for _, discovered := range shared {
 		endpoints = append(endpoints, endpoint{
-			name:       endpointCommandName(methodName),
-			method:     httpMethod,
-			path:       path,
-			summary:    summary,
-			help:       help,
-			body:       httpRule.Body,
-			input:      method.Input(),
-			pathParams: pathParams(path),
+			name:       discovered.CommandName,
+			method:     discovered.HTTPMethod,
+			path:       discovered.Path,
+			summary:    discovered.Summary,
+			help:       discovered.Description,
+			body:       discovered.Body,
+			input:      discovered.Input,
+			pathParams: discovered.PathParams,
+			streaming:  discovered.ServerStreaming,
 		})
 	}
 
 	return endpoints
+}
+
+func canonicalCommandEndpoints(endpoints []apiv2endpoint.Endpoint) []apiv2endpoint.Endpoint {
+	explicitOwners := map[string]string{}
+	for _, endpoint := range endpoints {
+		if endpoint.CommandNameExplicit {
+			explicitOwners[endpoint.CommandName] = endpoint.MethodName
+		}
+	}
+
+	result := make([]apiv2endpoint.Endpoint, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if owner, ok := explicitOwners[endpoint.CommandName]; ok && owner != endpoint.MethodName {
+			continue
+		}
+		result = append(result, endpoint)
+	}
+	return result
 }
 
 func endpointUsage(ep endpoint) string {
@@ -311,65 +346,22 @@ func endpointDescription(ep endpoint) string {
 	lines = append(lines,
 		fmt.Sprintf("Endpoint: %s %s", ep.method, ep.path),
 		"",
-		"Target, auth, and output flags are inherited from `inngest alpha api`:",
+		"Target, auth, and output flags are inherited from `inngest api`:",
 		"  --prod                  Target Inngest Cloud Production",
 		"  --api-host, --api-port  Target a custom API server; host may include /api/v2 or /v2",
 		"  --api-key               API key, or INNGEST_API_KEY",
 		"  --signing-key           Signing key, or INNGEST_SIGNING_KEY",
-		"  --env                   Environment name, or INNGEST_ENV",
+		"  --env                   Environment slug or INNGEST_ENV; required for environment-specific requests with all-environment credentials",
 		"  --raw                   Print the response body without formatting",
+		"",
+		"Authentication: https://api-docs.inngest.com/authentication",
 	)
 
 	return strings.Join(lines, "\n")
 }
 
-func methodHelp(method protoreflect.MethodDescriptor) (string, string) {
-	opts := method.Options()
-	if !proto.HasExtension(opts, openapiv2.E_Openapiv2Operation) {
-		return "", ""
-	}
-
-	op, ok := proto.GetExtension(opts, openapiv2.E_Openapiv2Operation).(*openapiv2.Operation)
-	if !ok {
-		return "", ""
-	}
-
-	return op.GetSummary(), op.GetDescription()
-}
-
 func endpointCommandName(methodName string) string {
-	name := kebab(methodName)
-	for _, prefix := range []string{"fetch-", "list-"} {
-		if strings.HasPrefix(name, prefix) {
-			return "get-" + strings.TrimPrefix(name, prefix)
-		}
-	}
-	return name
-}
-
-func httpRule(method protoreflect.MethodDescriptor) *annotations.HttpRule {
-	opts := method.Options()
-	if !proto.HasExtension(opts, annotations.E_Http) {
-		return nil
-	}
-	return proto.GetExtension(opts, annotations.E_Http).(*annotations.HttpRule)
-}
-
-func methodAndPath(rule *annotations.HttpRule) (string, string) {
-	switch pattern := rule.Pattern.(type) {
-	case *annotations.HttpRule_Get:
-		return http.MethodGet, pattern.Get
-	case *annotations.HttpRule_Post:
-		return http.MethodPost, pattern.Post
-	case *annotations.HttpRule_Put:
-		return http.MethodPut, pattern.Put
-	case *annotations.HttpRule_Delete:
-		return http.MethodDelete, pattern.Delete
-	case *annotations.HttpRule_Patch:
-		return http.MethodPatch, pattern.Patch
-	default:
-		return http.MethodPost, ""
-	}
+	return apiv2endpoint.CommandName(methodName)
 }
 
 func callEndpoint(ctx context.Context, cmd *cli.Command, ep endpoint) error {
@@ -382,7 +374,11 @@ func callEndpoint(ctx context.Context, cmd *cli.Command, ep endpoint) error {
 		return err
 	}
 
-	client := &http.Client{Timeout: cmd.Duration("timeout")}
+	timeout := cmd.Duration("timeout")
+	if ep.streaming && !cmd.IsSet("timeout") {
+		timeout = 0
+	}
+	client := &http.Client{Timeout: timeout, CheckRedirect: checkAPIRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		if req.URL.Scheme+"://"+req.URL.Host == defaultDevServerOrigin {
@@ -392,21 +388,40 @@ func callEndpoint(ctx context.Context, cmd *cli.Command, ep endpoint) error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		return err
-	}
-	if int64(len(body)) > maxResponseBytes {
-		return fmt.Errorf("response body exceeded %d bytes", maxResponseBytes)
-	}
-
 	if resp.StatusCode >= http.StatusBadRequest {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(body)) > maxResponseBytes {
+			return fmt.Errorf("response body exceeded %d bytes", maxResponseBytes)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && req.Header.Get("Authorization") == "" {
+			return errors.New("Authentication required. Log into Inngest Cloud with:\n\ninngest login\n\nor\n\nnpx inngest-cli@latest login\n\nor provide an API key\n")
+		}
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 
 	writer := cmd.Root().Writer
 	if writer == nil {
 		writer = os.Stdout
+	}
+	if ep.streaming {
+		_, err = io.Copy(writer, resp.Body)
+		return err
+	}
+
+	responseLimit := int64(maxResponseBytes)
+	if ep.name == "list-events" {
+		// sender ids and versions can fill summaries and repeat in payloads
+		responseLimit = 160 << 20
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(body)) > responseLimit {
+		return fmt.Errorf("response body exceeded %d bytes", responseLimit)
 	}
 
 	if cmd.Bool("raw") {
@@ -441,11 +456,6 @@ func buildRequest(ctx context.Context, cmd *cli.Command, ep endpoint) (*http.Req
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + path
 
-	body, err := requestBody(cmd, ep)
-	if err != nil {
-		return nil, err
-	}
-
 	query, err := queryParams(cmd, ep)
 	if err != nil {
 		return nil, err
@@ -453,7 +463,15 @@ func buildRequest(ctx context.Context, cmd *cli.Command, ep endpoint) (*http.Req
 	u.RawQuery = query.Encode()
 
 	var reader io.Reader
-	if body != nil {
+	rawBody := isRawHTTPBodyEndpoint(ep)
+	if rawBody {
+		reader, err = rawHTTPRequestBody(cmd)
+		if err != nil {
+			return nil, err
+		}
+	} else if body, err := requestBody(cmd, ep); err != nil {
+		return nil, err
+	} else if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
@@ -465,12 +483,15 @@ func buildRequest(ctx context.Context, cmd *cli.Command, ep endpoint) (*http.Req
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
+	if rawBody {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	} else if reader != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "inngest-cli/"+version.Version)
 
-	if token, err := authToken(cmd); err != nil {
+	if token, err := authToken(ctx, cmd, baseURL); err != nil {
 		return nil, err
 	} else if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -487,7 +508,14 @@ func buildRequest(ctx context.Context, cmd *cli.Command, ep endpoint) (*http.Req
 	return req, nil
 }
 
-// don't ship credentials to a non-local host over http
+func checkAPIRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return guardPlaintextAuth(req)
+}
+
+// never send credentials over remote http
 func guardPlaintextAuth(req *http.Request) error {
 	if req.Header.Get("Authorization") == "" {
 		return nil
@@ -629,7 +657,7 @@ func pathParamValue(cmd *cli.Command, _ endpoint, name string) (string, bool) {
 
 func queryParams(cmd *cli.Command, ep endpoint) (url.Values, error) {
 	values := url.Values{}
-	if ep.body != "" {
+	if ep.body != "" && !isRawHTTPBodyEndpoint(ep) {
 		return values, nil
 	}
 
@@ -637,7 +665,7 @@ func queryParams(cmd *cli.Command, ep endpoint) (url.Values, error) {
 	for i := 0; i < fields.Len(); i++ {
 		field := fields.Get(i)
 		name := string(field.Name())
-		if slices.Contains(ep.pathParams, name) {
+		if slices.Contains(ep.pathParams, name) || name == ep.body {
 			continue
 		}
 
@@ -657,6 +685,35 @@ func queryParams(cmd *cli.Command, ep endpoint) (url.Values, error) {
 	return values, nil
 }
 
+func isRawHTTPBodyEndpoint(ep endpoint) bool {
+	if ep.body == "" || ep.body == "*" {
+		return false
+	}
+	field := ep.input.Fields().ByName(protoreflect.Name(ep.body))
+	return field != nil && field.Message() != nil && field.Message().FullName() == "google.api.HttpBody"
+}
+
+func rawHTTPRequestBody(cmd *cli.Command) (io.Reader, error) {
+	if cmd.IsSet("body") && cmd.IsSet("body-file") {
+		return nil, errors.New("--body and --body-file cannot both be set")
+	}
+	if cmd.IsSet("body") {
+		return strings.NewReader(cmd.String("body")), nil
+	}
+	if !cmd.IsSet("body-file") {
+		return nil, errors.New("missing --body or --body-file")
+	}
+	path := cmd.String("body-file")
+	if path == "-" {
+		reader := cmd.Root().Reader
+		if reader == nil {
+			reader = os.Stdin
+		}
+		return reader, nil
+	}
+	return os.Open(path)
+}
+
 func requestBody(cmd *cli.Command, ep endpoint) (map[string]any, error) {
 	if ep.body == "" {
 		return nil, nil
@@ -665,6 +722,11 @@ func requestBody(cmd *cli.Command, ep endpoint) (map[string]any, error) {
 	body, err := rawBody(cmd)
 	if err != nil {
 		return nil, err
+	}
+	if ep.name == "rerun" {
+		if err := addRerunFromStepBody(cmd, body); err != nil {
+			return nil, err
+		}
 	}
 
 	fields := ep.input.Fields()
@@ -676,6 +738,9 @@ func requestBody(cmd *cli.Command, ep endpoint) (map[string]any, error) {
 		}
 
 		flagName := kebab(name)
+		if ep.name == "rerun" && flagName == "from-step" {
+			continue
+		}
 		if !cmd.IsSet(flagName) {
 			continue
 		}
@@ -692,6 +757,30 @@ func requestBody(cmd *cli.Command, ep endpoint) (map[string]any, error) {
 	}
 
 	return body, nil
+}
+
+func addRerunFromStepBody(cmd *cli.Command, body map[string]any) error {
+	if !cmd.IsSet("from-step") {
+		if cmd.IsSet("input") {
+			return errors.New("--input requires --from-step")
+		}
+		return nil
+	}
+
+	fromStep := map[string]any{"stepId": cmd.String("from-step")}
+
+	if cmd.IsSet("input") {
+		var input []any
+		if err := json.Unmarshal([]byte(cmd.String("input")), &input); err != nil {
+			return fmt.Errorf("--input must be a valid JSON array: %w", err)
+		}
+		if input == nil {
+			return errors.New("--input must be a valid JSON array")
+		}
+		fromStep["input"] = input
+	}
+	body["fromStep"] = fromStep
+	return nil
 }
 
 func rawBody(cmd *cli.Command) (map[string]any, error) {
@@ -755,18 +844,8 @@ func validateBody(cmd *cli.Command, ep endpoint, body map[string]any) error {
 	return nil
 }
 
-// isRequiredField reports whether the field carries a
-// `(google.api.field_behavior) = REQUIRED` annotation.
 func isRequiredField(field protoreflect.FieldDescriptor) bool {
-	opts := field.Options()
-	if !proto.HasExtension(opts, annotations.E_FieldBehavior) {
-		return false
-	}
-	behaviors, ok := proto.GetExtension(opts, annotations.E_FieldBehavior).([]annotations.FieldBehavior)
-	if !ok {
-		return false
-	}
-	return slices.Contains(behaviors, annotations.FieldBehavior_REQUIRED)
+	return apiv2endpoint.IsRequired(field)
 }
 
 func fieldValue(cmd *cli.Command, field protoreflect.FieldDescriptor, flagName string) (any, error) {
@@ -794,6 +873,14 @@ func fieldValue(cmd *cli.Command, field protoreflect.FieldDescriptor, flagName s
 	case protoreflect.EnumKind:
 		return cmd.String(flagName), nil
 	case protoreflect.MessageKind, protoreflect.GroupKind:
+		if field.Message().FullName() == "google.protobuf.Timestamp" {
+			value, err := parseTimestamp(cmd.String(flagName))
+			if err != nil {
+				return nil, fmt.Errorf("--%s must be an RFC 3339 timestamp: %w", flagName, err)
+			}
+			return value, nil
+		}
+
 		var value any
 		if err := json.Unmarshal([]byte(cmd.String(flagName)), &value); err != nil {
 			return nil, fmt.Errorf("--%s must be valid JSON: %w", flagName, err)
@@ -806,11 +893,37 @@ func fieldValue(cmd *cli.Command, field protoreflect.FieldDescriptor, flagName s
 	}
 }
 
-func authToken(cmd *cli.Command) (string, error) {
+func parseTimestamp(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if strings.HasPrefix(trimmed, `"`) {
+		if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
+			return "", err
+		}
+	}
+
+	if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func authToken(ctx context.Context, cmd *cli.Command, resource string) (string, error) {
 	if apiKey := cmd.String("api-key"); apiKey != "" {
 		return apiKey, nil
 	}
-	return cmd.String("signing-key"), nil
+	// an explicit key overrides the stored login
+	if signingKey := cmd.String("signing-key"); signingKey != "" {
+		return signingKey, nil
+	}
+	manager, err := cliauth.NewManager()
+	if err != nil {
+		return "", err
+	}
+	token, _, err := manager.AccessToken(ctx, resource)
+	if errors.Is(err, cliauth.ErrNotLoggedIn) {
+		return os.Getenv("INNGEST_SIGNING_KEY"), nil
+	}
+	return token, err
 }
 
 func addQueryValue(values url.Values, key string, value any) {
@@ -822,17 +935,6 @@ func addQueryValue(values url.Values, key string, value any) {
 	default:
 		values.Set(key, fmt.Sprint(v))
 	}
-}
-
-func pathParams(path string) []string {
-	matches := pathParamPattern.FindAllStringSubmatch(path, -1)
-	params := make([]string, 0, len(matches))
-	for _, match := range matches {
-		if len(match) > 1 {
-			params = append(params, match[1])
-		}
-	}
-	return params
 }
 
 func parseInt(value string, bitSize int) (int64, error) {

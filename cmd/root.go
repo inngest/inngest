@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/inngest/inngest/cmd/apiv2cli"
+	authcmd "github.com/inngest/inngest/cmd/auth"
+	clickhousecmd "github.com/inngest/inngest/cmd/clickhouse"
+	computecmd "github.com/inngest/inngest/cmd/compute"
 	"github.com/inngest/inngest/cmd/devserver"
+	"github.com/inngest/inngest/cmd/duckdb"
 	"github.com/inngest/inngest/cmd/start"
 	"github.com/inngest/inngest/cmd/version"
 	"github.com/inngest/inngest/pkg/api/tel"
 	inncli "github.com/inngest/inngest/pkg/cli"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	inngestversion "github.com/inngest/inngest/pkg/inngest/version"
 	"github.com/inngest/inngest/pkg/update"
 	isatty "github.com/mattn/go-isatty"
@@ -26,7 +32,27 @@ func init() {
 	cli.HelpPrinter = func(w io.Writer, templ string, data interface{}) {
 		defaultHelp(w, templ, data)
 		update.Notify(os.Stderr, inngestversion.Version)
+		sendHelpTelemetry(data)
 	}
+}
+
+// sendHelpEvent is swapped out in tests.
+var sendHelpEvent = func(ctx context.Context, command string, eventContext map[string]any) {
+	tel.SendCommandExecutedEvent(ctx, command, eventContext)
+}
+
+// sendHelpTelemetry reports `inngest dev` help views. Help short-circuits
+// before any Before/Action runs for `dev --help`, `dev -h`, and `dev help`, so
+// this is the only path that sees all of them. Events are flushed by the
+// tel.Wait() after app.Run in execute().
+func sendHelpTelemetry(data any) {
+	cmd, ok := data.(*cli.Command)
+	if !ok || cmd.FullName() != "inngest dev" {
+		return
+	}
+	sendHelpEvent(context.Background(), "inngest dev", map[string]any{
+		"flags": map[string]bool{"help": true},
+	})
 }
 
 // globalFlags are the flags that should be available on all commands
@@ -48,6 +74,8 @@ var globalFlags = []cli.Flag{
 }
 
 func execute() {
+	chdriver.EnableCLIWatcher()
+
 	app := &cli.Command{
 		Name: "inngest",
 		Usage: inncli.TextStyle.Render(fmt.Sprintf(
@@ -75,7 +103,17 @@ func execute() {
 				}
 			}
 
-			tel.SendCmdExecutedEvent(ctx, cmd)
+			// Internal parent-death watcher (`inngest clickhouse watch`) must
+			// stay lightweight and silent -- skip telemetry and update checks.
+			if cmd.Args().Get(0) == "clickhouse" && cmd.Args().Get(1) == "watch" {
+				return ctx, nil
+			}
+
+			// `api` and `dev` send their own events w/ flag context (`dev`
+			// help views are sent from the HelpPrinter wrapper).
+			if cmd.Args().Len() == 0 || (cmd.Args().Get(0) != "api" && cmd.Args().Get(0) != "dev") {
+				tel.SendCmdExecutedEvent(ctx, cmd)
+			}
 
 			// Best-effort background refresh of the cached "latest version"
 			// record. Dedup'd by the cache TTL, so cheap on every invocation.
@@ -92,8 +130,15 @@ func execute() {
 
 		Flags: globalFlags,
 		Commands: []*cli.Command{
+			authcmd.LoginCommand(),
+			authcmd.LogoutCommand(),
+			authcmd.AuthCommand(),
+			computecmd.Command(),
+			computecmd.DeployCommand(),
 			apiv2cli.Command(),
 			devserver.Command(),
+			clickhousecmd.Command(),
+			duckdb.Command(),
 			version.Command(),
 			start.Command(),
 			alpha(),
@@ -105,7 +150,14 @@ func execute() {
 		os.Setenv("LOG_HANDLER", "json")
 	}
 
-	if err := app.Run(context.Background(), os.Args); err != nil {
+	err := app.Run(context.Background(), os.Args)
+	// Flush telemetry sent from paths that skip the root After hook (IE help).
+	tel.Wait()
+	if err != nil {
+		var reported *authcmd.ReportedError
+		if errors.As(err, &reported) {
+			os.Exit(1)
+		}
 		fmt.Println(err)
 		os.Exit(1)
 	}

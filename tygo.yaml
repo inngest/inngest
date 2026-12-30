@@ -9,18 +9,26 @@ packages:
 
       // Span metadata kind types (derived from generated constants)
       export type SpanMetadataKindUserland = `userland.${string}`;
-      // Score kinds embed the user-supplied score name in the suffix
-      // (e.g. `inngest.score.accuracy`). The KindInngestScore constant is
-      // the base prefix, not a complete kind.
-      export type SpanMetadataKindInngestScore = `${typeof KindInngestScore}.${string}`;
+      // Scores are either one kind per name (`inngest.score.<name>` w/
+      // `{value}`) or the legacy `inngest.score` kind keyed by score name.
+      export type SpanMetadataKindInngestScore =
+        | typeof KindInngestScore
+        | `${typeof KindPrefixInngestScore}${string}`;
+      // Warnings are either one kind per code (`inngest.warning.<code>`) or
+      // the legacy `inngest.warnings` kind keyed by code.
+      export type SpanMetadataKindInngestWarnings =
+        | typeof KindInngestWarnings
+        | `${typeof KindPrefixInngestWarning}${string}`;
       export type SpanMetadataKind =
         | typeof KindInngestAI
+        | typeof KindInngestAISummary
         | typeof KindInngestHTTP
         | typeof KindInngestHTTPTiming
         | typeof KindInngestResponseHeaders
         | typeof KindInngestTiming
         | typeof KindInngestExperiment
-        | typeof KindInngestWarnings
+        | typeof KindInngestSandbox
+        | SpanMetadataKindInngestWarnings
         | SpanMetadataKindInngestScore
         | SpanMetadataKindUserland;
     type_mappings:

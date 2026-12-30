@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,18 @@ import (
 	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
 )
+
+type capacityExpiryTestClock struct {
+	clockwork.Clock
+	timerReady chan struct{}
+	timerOnce  sync.Once
+}
+
+func (c *capacityExpiryTestClock) NewTimer(d time.Duration) clockwork.Timer {
+	timer := c.Clock.NewTimer(d)
+	c.timerOnce.Do(func() { close(c.timerReady) })
+	return timer
+}
 
 func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 	r := miniredis.RunT(t)
@@ -89,13 +102,10 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
 		require.NoError(t, err)
 
-		p := osqueue.ItemPartition(ctx, qi)
-
 		var counter int64
 
-		err = q.ProcessItem(ctx, osqueue.ProcessItem{
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
 			I:             qi,
-			P:             p,
 			CapacityLease: nil,
 		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
 			atomic.AddInt64(&counter, 1)
@@ -124,13 +134,10 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
 		require.NoError(t, err)
 
-		p := osqueue.ItemPartition(ctx, qi)
-
 		var counter int64
 
-		err = q.ProcessItem(ctx, osqueue.ProcessItem{
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
 			I:             qi,
-			P:             p,
 			CapacityLease: nil,
 		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
 			<-time.After(3 * time.Second)
@@ -162,8 +169,6 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 
 		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
 		require.NoError(t, err)
-
-		p := osqueue.ItemPartition(ctx, qi)
 
 		// Acquire a lease
 		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
@@ -210,9 +215,8 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 
 		var counter int64
 
-		err = q.ProcessItem(ctx, osqueue.ProcessItem{
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
 			I: qi,
-			P: p,
 			CapacityLease: &osqueue.CapacityLease{
 				LeaseID:    resp.Leases[0].LeaseID,
 				IssuedAtMS: clock.Now().UnixMilli(),
@@ -247,6 +251,132 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 		require.Equal(t, len(cmLifecycles.ReleaseCalls), 1)
 	})
 
+	t.Run("stops processing when capacity lease expires before renewal", func(t *testing.T) {
+		reset()
+		expiryClock := &capacityExpiryTestClock{Clock: clock, timerReady: make(chan struct{})}
+
+		q, shard := newQueue(
+			t, rc,
+			osqueue.WithClock(expiryClock),
+			osqueue.WithAllowKeyQueues(func(ctx context.Context, acctID uuid.UUID, envID, fnID uuid.UUID) bool {
+				return true
+			}),
+			osqueue.WithAcquireCapacityLeaseOnBacklogRefill(true),
+			osqueue.WithCapacityManager(cm),
+			osqueue.WithCapacityLeaseExtendInterval(10*time.Second),
+			osqueue.WithLogger(l),
+		)
+
+		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+		queueLeaseID, err := shard.Lease(ctx, qi, osqueue.QueueLeaseDuration, clock.Now())
+		require.NoError(t, err)
+		qi.LeaseID = queueLeaseID
+
+		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+			AccountID:            accountID,
+			EnvID:                envID,
+			IdempotencyKey:       qi.ID,
+			FunctionID:           fnID,
+			LeaseIdempotencyKeys: []string{qi.ID},
+			Amount:               1,
+			Configuration: constraintapi.ConstraintConfig{
+				FunctionVersion: 1,
+				Concurrency: constraintapi.ConcurrencyConfig{
+					FunctionConcurrency: 1,
+				},
+			},
+			Constraints: []constraintapi.ConstraintItem{{
+				Kind: constraintapi.ConstraintKindConcurrency,
+				Concurrency: &constraintapi.ConcurrencyConstraint{
+					Scope: enums.ConcurrencyScopeFn,
+				},
+			}},
+			CurrentTime:     clock.Now(),
+			Duration:        5 * time.Second,
+			MaximumLifetime: time.Minute,
+			Source: constraintapi.LeaseSource{
+				Service:           constraintapi.ServiceExecutor,
+				Location:          constraintapi.CallerLocationItemLease,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Leases, 1)
+
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		done := make(chan error, 1)
+		processDone := make(chan struct{})
+		stopHandler := make(chan struct{})
+		t.Cleanup(func() {
+			// A failed assertion must not leave ProcessItem running against the
+			// Redis state and lifecycle recorder reused by the next subtest.
+			close(stopHandler)
+			select {
+			case <-processDone:
+				service.Wait()
+			case <-time.After(time.Second):
+				t.Error("timed out waiting for capacity-lease test cleanup")
+			}
+		})
+		go func() {
+			defer close(processDone)
+			_, err := q.ProcessItem(ctx, osqueue.ProcessItem{
+				I: qi,
+				CapacityLease: &osqueue.CapacityLease{
+					LeaseID:    resp.Leases[0].LeaseID,
+					IssuedAtMS: clock.Now().UnixMilli(),
+				},
+			}, func(ctx context.Context, _ osqueue.RunInfo, _ osqueue.Item) (osqueue.RunResult, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					close(cancelled)
+				case <-stopHandler:
+				}
+				return osqueue.RunResult{}, nil
+			})
+			done <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for item processing to start")
+		}
+
+		// Starting the handler does not guarantee that the independent expiry
+		// watcher has registered its timer. Advancing first can instead register
+		// a fresh five-second timer after the six-second jump.
+		select {
+		case <-expiryClock.timerReady:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for capacity lease expiry timer")
+		}
+
+		clock.Advance(6 * time.Second)
+		r.SetTime(clock.Now())
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("item continued processing after its capacity lease expired")
+		}
+		select {
+		case <-cancelled:
+		default:
+			t.Fatal("item context was not cancelled when its capacity lease expired")
+		}
+
+		service.Wait()
+		require.Empty(t, cmLifecycles.ExtendCalls)
+		loaded, err := shard.LoadQueueItem(ctx, qi.ID)
+		require.NoError(t, err)
+		require.Nil(t, loaded.LeaseID)
+	})
+
 	t.Run("with matching lease extension intervals", func(t *testing.T) {
 		reset()
 
@@ -269,8 +399,6 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 
 		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
 		require.NoError(t, err)
-
-		p := osqueue.ItemPartition(ctx, qi)
 
 		// Acquire a lease (same pattern as existing test)
 		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
@@ -322,9 +450,8 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 
 		var counter int64
 
-		err = q.ProcessItem(ctx, osqueue.ProcessItem{
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
 			I: qi,
-			P: p,
 			CapacityLease: &osqueue.CapacityLease{
 				LeaseID:    resp.Leases[0].LeaseID,
 				IssuedAtMS: clock.Now().UnixMilli(),
@@ -385,8 +512,6 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
 		require.NoError(t, err)
 
-		p := osqueue.ItemPartition(ctx, qi)
-
 		// Acquire a lease
 		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
 			AccountID:            accountID,
@@ -432,16 +557,16 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 
 		var counter int64
 
-		err = q.ProcessItem(ctx, osqueue.ProcessItem{
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
 			I: qi,
-			P: p,
 			CapacityLease: &osqueue.CapacityLease{
 				LeaseID:    resp.Leases[0].LeaseID,
 				IssuedAtMS: clock.Now().UnixMilli(),
 			},
 		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
 			released := make(chan struct{})
-			go func() {
+			var advancerDone sync.WaitGroup
+			advancerDone.Go(func() {
 				for {
 					select {
 					case <-released:
@@ -455,17 +580,22 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 						clock.Advance(time.Second)
 					}
 				}
-			}()
+			})
 
 			<-time.After(3 * time.Second)
 
 			// Release the capacity early
 			require.NotNil(t, ri.CapacityLease)
 
-			// Stop clock advances before releasing the lease. This prevents
-			// advancing after the lease is released, which would cause the
-			// extend goroutine to see a stale/released lease.
+			// Stop clock advances and wait for the advancer goroutine to exit
+			// before releasing the lease. This prevents advancing after the
+			// lease is released, which would cause the extend goroutine to see
+			// a stale/released lease. Note that a tick fired by the final
+			// advance may still be buffered in the extend ticker's channel;
+			// ProcessItem handles that race by discarding extend failures once
+			// the lease has been released.
 			close(released)
+			advancerDone.Wait()
 
 			err := ri.CapacityLease.Release()
 			require.NoError(t, err)
@@ -484,8 +614,105 @@ func TestQueueItemProcessWithConstraintChecks(t *testing.T) {
 		// Expect at least 1 extend call
 		require.Greater(t, len(cmLifecycles.ExtendCalls), 0)
 
-		// Expect exactly 2 release calls
-		require.Equal(t, 2, len(cmLifecycles.ReleaseCalls))
+		// Early release and deferred cleanup share one successful release.
+		require.Equal(t, 1, len(cmLifecycles.ReleaseCalls))
+	})
+
+	t.Run("with constraint api and early release racing extend tick", func(t *testing.T) {
+		reset()
+
+		q, shard := newQueue(
+			t, rc,
+			osqueue.WithClock(clock),
+			osqueue.WithAllowKeyQueues(func(ctx context.Context, acctID uuid.UUID, envID, fnID uuid.UUID) bool {
+				return true
+			}),
+			osqueue.WithAcquireCapacityLeaseOnBacklogRefill(true),
+			osqueue.WithCapacityManager(cm),
+			// make lease extensions more frequent
+			osqueue.WithCapacityLeaseExtendInterval(time.Second),
+			osqueue.WithLogger(l),
+		)
+
+		qi, err := shard.EnqueueItem(ctx, item, start, osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+
+		// Acquire a lease
+		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+			AccountID:            accountID,
+			EnvID:                envID,
+			IdempotencyKey:       qi.ID,
+			FunctionID:           fnID,
+			LeaseIdempotencyKeys: []string{qi.ID},
+			Amount:               1,
+			Configuration: constraintapi.ConstraintConfig{
+				FunctionVersion: 1,
+				Concurrency: constraintapi.ConcurrencyConfig{
+					AccountConcurrency:  5,
+					FunctionConcurrency: 2,
+				},
+			},
+			Constraints: []constraintapi.ConstraintItem{
+				{
+					Kind: constraintapi.ConstraintKindConcurrency,
+					Concurrency: &constraintapi.ConcurrencyConstraint{
+						Scope: enums.ConcurrencyScopeAccount,
+					},
+				},
+				{
+					Kind: constraintapi.ConstraintKindConcurrency,
+					Concurrency: &constraintapi.ConcurrencyConstraint{
+						Scope: enums.ConcurrencyScopeFn,
+					},
+				},
+			},
+			CurrentTime:     clock.Now(),
+			Duration:        10 * time.Second,
+			MaximumLifetime: time.Minute,
+			Source: constraintapi.LeaseSource{
+				Service:           constraintapi.ServiceExecutor,
+				Location:          constraintapi.CallerLocationItemLease,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Leases, 1)
+
+		var counter int64
+
+		_, err = q.ProcessItem(ctx, osqueue.ProcessItem{
+			I: qi,
+			CapacityLease: &osqueue.CapacityLease{
+				LeaseID:    resp.Leases[0].LeaseID,
+				IssuedAtMS: clock.Now().UnixMilli(),
+			},
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			require.NotNil(t, ri.CapacityLease)
+
+			// Fire the capacity-lease extend ticker, then release the lease
+			// immediately, before the extend goroutine has necessarily
+			// consumed the tick. The tick stays buffered in the ticker
+			// channel, so the extend goroutine can observe it after Release()
+			// cancelled the extend context and released the lease.
+			// ProcessItem must treat the resulting stale tick (or in-flight
+			// extension failure) as benign instead of requeueing the item and
+			// aborting the handler.
+			clock.BlockUntil(2)
+			clock.Advance(time.Second)
+
+			err := ri.CapacityLease.Release()
+			require.NoError(t, err)
+
+			// And do some more processing before returning
+			<-time.After(100 * time.Millisecond)
+			atomic.AddInt64(&counter, 1)
+			return osqueue.RunResult{}, nil
+		})
+		require.NoError(t, err)
+
+		require.Equal(t, 1, int(counter))
+
+		service.Wait()
 	})
 }
 
@@ -557,8 +784,7 @@ func TestQueueItemProcessCleanupUsesRenewedLease(t *testing.T) {
 			started := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
-				done <- q.ProcessItem(ctx, osqueue.ProcessItem{
-					P: osqueue.ItemPartition(ctx, item),
+				_, err := q.ProcessItem(ctx, osqueue.ProcessItem{
 					I: item,
 				}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
 					close(started)
@@ -581,6 +807,7 @@ func TestQueueItemProcessCleanupUsesRenewedLease(t *testing.T) {
 						}
 					}
 				})
+				done <- err
 			}()
 
 			require.Eventually(t, func() bool {
@@ -701,11 +928,15 @@ func TestQueueProcessorPreLeaseWithConstraintAPI(t *testing.T) {
 			Items:                []*osqueue.QueueItem{&qi},
 			PartitionContinueCtr: 0,
 			Queue:                q,
-			StaticTime:           clock.Now(),
-			Parallel:             false,
+			Dispatch: func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+				q.Workers() <- item
+				return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+			},
+			StaticTime: clock.Now(),
+			Parallel:   false,
 		}
 
-		err = iter.Process(ctx, &qi)
+		err = iter.LeaseItem(ctx, &qi)
 		require.NoError(t, err)
 
 		require.Equal(t, 1, len(cmLifecycles.AcquireCalls))
@@ -748,11 +979,15 @@ func TestQueueProcessorPreLeaseWithConstraintAPI(t *testing.T) {
 			Items:                []*osqueue.QueueItem{&qi},
 			PartitionContinueCtr: 0,
 			Queue:                q,
-			StaticTime:           clock.Now(),
-			Parallel:             false,
+			Dispatch: func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+				q.Workers() <- item
+				return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+			},
+			StaticTime: clock.Now(),
+			Parallel:   false,
 		}
 
-		err = iter.Process(ctx, &qi)
+		err = iter.LeaseItem(ctx, &qi)
 		require.NoError(t, err)
 
 		require.Equal(t, 1, len(cmLifecycles.AcquireCalls))
@@ -837,11 +1072,15 @@ func TestQueueProcessorPreLeaseWithConstraintAPI(t *testing.T) {
 			Items:                []*osqueue.QueueItem{&qi},
 			PartitionContinueCtr: 0,
 			Queue:                q,
-			StaticTime:           clock.Now(),
-			Parallel:             false,
+			Dispatch: func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+				q.Workers() <- item
+				return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+			},
+			StaticTime: clock.Now(),
+			Parallel:   false,
 		}
 
-		err = iter.Process(ctx, &qi)
+		err = iter.LeaseItem(ctx, &qi)
 		require.NoError(t, err)
 
 		// No further Constraint API calls should be made
@@ -952,8 +1191,12 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 			Items:                items,
 			PartitionContinueCtr: 0,
 			Queue:                q,
-			StaticTime:           clock.Now(),
-			Parallel:             false,
+			Dispatch: func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+				q.Workers() <- item
+				return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+			},
+			StaticTime: clock.Now(),
+			Parallel:   false,
 		}
 
 		require.False(t, iter.IsRequeuable())
@@ -1020,7 +1263,10 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 		// score in global set is at earliest item
 		require.Equal(t, start.Unix(), int64(score(t, r, kg.GlobalPartitionIndex(), p.ID)))
 
-		err = q.ProcessPartition(ctx, &p, 0, false)
+		err = q.ProcessPartition(ctx, &p, 0, false, func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+			q.Workers() <- item
+			return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+		})
 		require.NoError(t, err)
 
 		require.Equal(t, 0, zcard(t, rc, partitionConcurrencyKey(p, kg)))
@@ -1085,8 +1331,12 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 			Items:                items,
 			PartitionContinueCtr: 0,
 			Queue:                q,
-			StaticTime:           clock.Now(),
-			Parallel:             false,
+			Dispatch: func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+				q.Workers() <- item
+				return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+			},
+			StaticTime: clock.Now(),
+			Parallel:   false,
 		}
 
 		require.False(t, iter.IsRequeuable())
@@ -1156,7 +1406,10 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 		// score in global set is at earliest item
 		require.Equal(t, start.Unix(), int64(score(t, r, kg.GlobalPartitionIndex(), p.ID)))
 
-		err = q.ProcessPartition(ctx, &p, 0, false)
+		err = q.ProcessPartition(ctx, &p, 0, false, func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+			q.Workers() <- item
+			return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+		})
 		require.NoError(t, err)
 
 		// first two items were successfully leased
@@ -1293,7 +1546,10 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 		// score in global set is at earliest item
 		require.Equal(t, start.Unix(), int64(score(t, r, kg.GlobalPartitionIndex(), p.ID)))
 
-		err = q.ProcessPartition(logger.WithStdlib(ctx, l), &p, 0, false)
+		err = q.ProcessPartition(logger.WithStdlib(ctx, l), &p, 0, false, func(_ context.Context, item osqueue.ProcessItem) (osqueue.DispatchedItem, error) {
+			q.Workers() <- item
+			return osqueue.NewCompletedDispatchedItem(osqueue.DispatchedItemResult{}), nil
+		})
 		require.NoError(t, err)
 
 		// first two items were successfully leased
@@ -1311,5 +1567,249 @@ func TestPartitionProcessRequeueAfterLimitedWithConstraintAPI(t *testing.T) {
 
 		// partition was requeued
 		require.Equal(t, start.Add(osqueue.PartitionConcurrencyLimitRequeueExtension).Unix(), int64(score(t, r, kg.GlobalPartitionIndex(), p.ID)))
+	})
+}
+
+// a start item carries the run's function concurrency slot.  the slot goes
+// back with the capacity lease on every exit, unless the run function calls
+// CapacityLease.KeepManualSemaphores.  after that call the run has the slot
+// through a retry, and the retry does not take one more.
+func TestQueueItemProcessRequeueReleasesManualSemaphore(t *testing.T) {
+	type env struct {
+		ctx          context.Context
+		clock        *clockwork.FakeClock
+		r            *miniredis.Miniredis
+		cm           constraintapi.CapacityManager
+		cmLifecycles *constraintapi.ConstraintApiDebugLifecycles
+		q            queueImpl
+		shard        RedisQueueShard
+		item         osqueue.QueueItem
+		lease        *osqueue.CapacityLease
+		usageKey     string
+	}
+
+	setup := func(t *testing.T) env {
+		ctx := context.Background()
+		clock := clockwork.NewFakeClock()
+
+		r := miniredis.RunT(t)
+		r.SetTime(clock.Now())
+		rc, err := rueidis.NewClient(rueidis.ClientOption{
+			InitAddress:  []string{r.Addr()},
+			DisableCache: true,
+		})
+		require.NoError(t, err)
+		t.Cleanup(rc.Close)
+
+		cmLifecycles := constraintapi.NewConstraintAPIDebugLifecycles()
+		cm, err := constraintapi.NewRedisCapacityManager(
+			constraintapi.WithClient(rc),
+			constraintapi.WithShardName(consts.DefaultQueueShardName),
+			constraintapi.WithClock(clock),
+			constraintapi.WithLifecycles(cmLifecycles),
+		)
+		require.NoError(t, err)
+
+		q, shard := newQueue(
+			t, rc,
+			osqueue.WithClock(clock),
+			osqueue.WithCapacityManager(cm),
+			osqueue.WithBackoffFunc(func(int) time.Time {
+				return clock.Now().Add(time.Minute)
+			}),
+		)
+
+		accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+		sem := constraintapi.Semaphore{
+			ID:      constraintapi.SemaphoreIDFn(fnID),
+			Weight:  1,
+			Release: constraintapi.SemaphoreReleaseManual,
+		}
+		constraint := constraintapi.SemaphoreConstraint{
+			ID:      sem.ID,
+			Weight:  sem.Weight,
+			Release: sem.Release,
+		}
+		require.NoError(t, r.Set(constraint.CapacityKey(accountID), "1"))
+
+		runID := ulid.MustNew(ulid.Timestamp(clock.Now()), rand.Reader)
+		item, err := shard.EnqueueItem(ctx, osqueue.QueueItem{
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data: osqueue.Item{
+				WorkspaceID: envID,
+				Kind:        osqueue.KindStart,
+				Identifier: state.Identifier{
+					AccountID:   accountID,
+					WorkspaceID: envID,
+					WorkflowID:  fnID,
+					RunID:       runID,
+				},
+				Semaphores: []constraintapi.Semaphore{sem},
+			},
+		}, clock.Now(), osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+
+		leaseID, err := shard.Lease(ctx, item, osqueue.QueueLeaseDuration, clock.Now())
+		require.NoError(t, err)
+		item.LeaseID = leaseID
+
+		resp, err := cm.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+			AccountID:            accountID,
+			EnvID:                envID,
+			FunctionID:           fnID,
+			IdempotencyKey:       item.ID,
+			LeaseIdempotencyKeys: []string{item.ID},
+			LeaseRunIDs:          map[string]ulid.ULID{item.ID: runID},
+			Amount:               1,
+			Configuration: constraintapi.ConstraintConfig{
+				FunctionVersion: 1,
+				Semaphores:      []constraintapi.Semaphore{sem},
+			},
+			Constraints: []constraintapi.ConstraintItem{
+				{Kind: constraintapi.ConstraintKindSemaphore, Semaphore: &constraint},
+			},
+			CurrentTime:     clock.Now(),
+			Duration:        10 * time.Second,
+			MaximumLifetime: time.Minute,
+			Source: constraintapi.LeaseSource{
+				Service:           constraintapi.ServiceExecutor,
+				Location:          constraintapi.CallerLocationItemLease,
+				RunProcessingMode: constraintapi.RunProcessingModeBackground,
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Leases, 1)
+
+		usageKey := constraint.UsageKey(accountID)
+		val, err := r.Get(usageKey)
+		require.NoError(t, err)
+		require.Equal(t, "1", val)
+
+		return env{
+			ctx:          ctx,
+			clock:        clock,
+			r:            r,
+			cm:           cm,
+			cmLifecycles: cmLifecycles,
+			q:            q,
+			shard:        shard,
+			item:         item,
+			lease: &osqueue.CapacityLease{
+				LeaseID:    resp.Leases[0].LeaseID,
+				IssuedAtMS: clock.Now().UnixMilli(),
+			},
+			usageKey: usageKey,
+		}
+	}
+
+	usage := func(t *testing.T, e env) string {
+		val, err := e.r.Get(e.usageKey)
+		require.NoError(t, err)
+		return val
+	}
+
+	t.Run("requeue gives the slot back", func(t *testing.T) {
+		e := setup(t)
+
+		_, err := e.q.ProcessItem(e.ctx, osqueue.ProcessItem{
+			I:             e.item,
+			CapacityLease: e.lease,
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			return osqueue.RunResult{}, errors.New("sdk unreachable")
+		})
+		require.NoError(t, err)
+		service.Wait()
+
+		loaded, err := e.shard.LoadQueueItem(e.ctx, e.item.ID)
+		require.NoError(t, err)
+		require.Equal(t, 1, loaded.Data.Attempt)
+
+		require.Len(t, e.cmLifecycles.ReleaseCalls, 1)
+		require.Equal(t, "0", usage(t, e), "the retry must not wait on its own slot")
+	})
+
+	t.Run("retry after the run started keeps the slot", func(t *testing.T) {
+		e := setup(t)
+
+		_, err := e.q.ProcessItem(e.ctx, osqueue.ProcessItem{
+			I:             e.item,
+			CapacityLease: e.lease,
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			ri.CapacityLease.KeepManualSemaphores()
+			return osqueue.RunResult{}, errors.New("step failed")
+		})
+		require.NoError(t, err)
+		service.Wait()
+
+		loaded, err := e.shard.LoadQueueItem(e.ctx, e.item.ID)
+		require.NoError(t, err)
+		require.Equal(t, 1, loaded.Data.Attempt)
+		require.Empty(t, constraintapi.ManualReleaseSemaphores(loaded.Data.Semaphores), "the retry must not take one more slot")
+
+		require.Len(t, e.cmLifecycles.ReleaseCalls, 1)
+		require.Equal(t, "1", usage(t, e), "the run has the slot through the retry")
+	})
+
+	t.Run("success that asks to keep the slot leaves it for finalize", func(t *testing.T) {
+		e := setup(t)
+
+		_, err := e.q.ProcessItem(e.ctx, osqueue.ProcessItem{
+			I:             e.item,
+			CapacityLease: e.lease,
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			ri.CapacityLease.KeepManualSemaphores()
+			return osqueue.RunResult{}, nil
+		})
+		require.NoError(t, err)
+		service.Wait()
+
+		_, err = e.shard.LoadQueueItem(e.ctx, e.item.ID)
+		require.ErrorIs(t, err, osqueue.ErrQueueItemNotFound)
+
+		require.Len(t, e.cmLifecycles.ReleaseCalls, 1)
+		require.Equal(t, "1", usage(t, e), "the slot stays taken until finalize")
+	})
+
+	t.Run("success that does not ask to keep the slot gives it back", func(t *testing.T) {
+		e := setup(t)
+
+		// a start item that exits without the keep call belongs to a run
+		// with no StartedAt, and finalize releases nothing for that run.
+		_, err := e.q.ProcessItem(e.ctx, osqueue.ProcessItem{
+			I:             e.item,
+			CapacityLease: e.lease,
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			return osqueue.RunResult{}, nil
+		})
+		require.NoError(t, err)
+		service.Wait()
+
+		_, err = e.shard.LoadQueueItem(e.ctx, e.item.ID)
+		require.ErrorIs(t, err, osqueue.ErrQueueItemNotFound)
+
+		require.Len(t, e.cmLifecycles.ReleaseCalls, 1)
+		require.Equal(t, "0", usage(t, e), "nothing else releases this slot")
+	})
+
+	t.Run("item gone on requeue gives the slot back", func(t *testing.T) {
+		e := setup(t)
+
+		_, err := e.q.ProcessItem(e.ctx, osqueue.ProcessItem{
+			I:             e.item,
+			CapacityLease: e.lease,
+		}, func(ctx context.Context, ri osqueue.RunInfo, i osqueue.Item) (osqueue.RunResult, error) {
+			// finalize dequeues the start item while the job is in flight.
+			require.NoError(t, e.shard.Dequeue(ctx, e.item))
+			return osqueue.RunResult{}, errors.New("sdk unreachable")
+		})
+		require.NoError(t, err)
+		service.Wait()
+
+		_, err = e.shard.LoadQueueItem(e.ctx, e.item.ID)
+		require.ErrorIs(t, err, osqueue.ErrQueueItemNotFound)
+
+		require.Len(t, e.cmLifecycles.ReleaseCalls, 1)
+		require.Equal(t, "0", usage(t, e), "finalize releases only for a run that has StartedAt")
 	})
 }

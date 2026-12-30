@@ -40,6 +40,9 @@ const (
 	// ConstraintAPIExtendLeaseProcedure is the fully-qualified name of the ConstraintAPI's ExtendLease
 	// RPC.
 	ConstraintAPIExtendLeaseProcedure = "/constraintapi.v1.ConstraintAPI/ExtendLease"
+	// ConstraintAPIAddLeaseConstraintsProcedure is the fully-qualified name of the ConstraintAPI's
+	// AddLeaseConstraints RPC.
+	ConstraintAPIAddLeaseConstraintsProcedure = "/constraintapi.v1.ConstraintAPI/AddLeaseConstraints"
 	// ConstraintAPIReleaseProcedure is the fully-qualified name of the ConstraintAPI's Release RPC.
 	ConstraintAPIReleaseProcedure = "/constraintapi.v1.ConstraintAPI/Release"
 	// ConstraintAPISetSemaphoreCapacityProcedure is the fully-qualified name of the ConstraintAPI's
@@ -61,6 +64,7 @@ type ConstraintAPIClient interface {
 	Check(context.Context, *connect.Request[v1.CapacityCheckRequest]) (*connect.Response[v1.CapacityCheckResponse], error)
 	Acquire(context.Context, *connect.Request[v1.CapacityAcquireRequest]) (*connect.Response[v1.CapacityAcquireResponse], error)
 	ExtendLease(context.Context, *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error)
+	AddLeaseConstraints(context.Context, *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
 	Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreSetCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
@@ -96,6 +100,12 @@ func NewConstraintAPIClient(httpClient connect.HTTPClient, baseURL string, opts 
 			httpClient,
 			baseURL+ConstraintAPIExtendLeaseProcedure,
 			connect.WithSchema(constraintAPIMethods.ByName("ExtendLease")),
+			connect.WithClientOptions(opts...),
+		),
+		addLeaseConstraints: connect.NewClient[v1.AddLeaseConstraintsRequest, v1.AddLeaseConstraintsResponse](
+			httpClient,
+			baseURL+ConstraintAPIAddLeaseConstraintsProcedure,
+			connect.WithSchema(constraintAPIMethods.ByName("AddLeaseConstraints")),
 			connect.WithClientOptions(opts...),
 		),
 		release: connect.NewClient[v1.CapacityReleaseRequest, v1.CapacityReleaseResponse](
@@ -136,6 +146,7 @@ type constraintAPIClient struct {
 	check                   *connect.Client[v1.CapacityCheckRequest, v1.CapacityCheckResponse]
 	acquire                 *connect.Client[v1.CapacityAcquireRequest, v1.CapacityAcquireResponse]
 	extendLease             *connect.Client[v1.CapacityExtendLeaseRequest, v1.CapacityExtendLeaseResponse]
+	addLeaseConstraints     *connect.Client[v1.AddLeaseConstraintsRequest, v1.AddLeaseConstraintsResponse]
 	release                 *connect.Client[v1.CapacityReleaseRequest, v1.CapacityReleaseResponse]
 	setSemaphoreCapacity    *connect.Client[v1.SemaphoreSetCapacityRequest, v1.SemaphoreResponse]
 	adjustSemaphoreCapacity *connect.Client[v1.SemaphoreAdjustCapacityRequest, v1.SemaphoreResponse]
@@ -156,6 +167,11 @@ func (c *constraintAPIClient) Acquire(ctx context.Context, req *connect.Request[
 // ExtendLease calls constraintapi.v1.ConstraintAPI.ExtendLease.
 func (c *constraintAPIClient) ExtendLease(ctx context.Context, req *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error) {
 	return c.extendLease.CallUnary(ctx, req)
+}
+
+// AddLeaseConstraints calls constraintapi.v1.ConstraintAPI.AddLeaseConstraints.
+func (c *constraintAPIClient) AddLeaseConstraints(ctx context.Context, req *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error) {
+	return c.addLeaseConstraints.CallUnary(ctx, req)
 }
 
 // Release calls constraintapi.v1.ConstraintAPI.Release.
@@ -188,6 +204,7 @@ type ConstraintAPIHandler interface {
 	Check(context.Context, *connect.Request[v1.CapacityCheckRequest]) (*connect.Response[v1.CapacityCheckResponse], error)
 	Acquire(context.Context, *connect.Request[v1.CapacityAcquireRequest]) (*connect.Response[v1.CapacityAcquireResponse], error)
 	ExtendLease(context.Context, *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error)
+	AddLeaseConstraints(context.Context, *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error)
 	Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error)
 	// Semaphore management
 	SetSemaphoreCapacity(context.Context, *connect.Request[v1.SemaphoreSetCapacityRequest]) (*connect.Response[v1.SemaphoreResponse], error)
@@ -219,6 +236,12 @@ func NewConstraintAPIHandler(svc ConstraintAPIHandler, opts ...connect.HandlerOp
 		ConstraintAPIExtendLeaseProcedure,
 		svc.ExtendLease,
 		connect.WithSchema(constraintAPIMethods.ByName("ExtendLease")),
+		connect.WithHandlerOptions(opts...),
+	)
+	constraintAPIAddLeaseConstraintsHandler := connect.NewUnaryHandler(
+		ConstraintAPIAddLeaseConstraintsProcedure,
+		svc.AddLeaseConstraints,
+		connect.WithSchema(constraintAPIMethods.ByName("AddLeaseConstraints")),
 		connect.WithHandlerOptions(opts...),
 	)
 	constraintAPIReleaseHandler := connect.NewUnaryHandler(
@@ -259,6 +282,8 @@ func NewConstraintAPIHandler(svc ConstraintAPIHandler, opts ...connect.HandlerOp
 			constraintAPIAcquireHandler.ServeHTTP(w, r)
 		case ConstraintAPIExtendLeaseProcedure:
 			constraintAPIExtendLeaseHandler.ServeHTTP(w, r)
+		case ConstraintAPIAddLeaseConstraintsProcedure:
+			constraintAPIAddLeaseConstraintsHandler.ServeHTTP(w, r)
 		case ConstraintAPIReleaseProcedure:
 			constraintAPIReleaseHandler.ServeHTTP(w, r)
 		case ConstraintAPISetSemaphoreCapacityProcedure:
@@ -288,6 +313,10 @@ func (UnimplementedConstraintAPIHandler) Acquire(context.Context, *connect.Reque
 
 func (UnimplementedConstraintAPIHandler) ExtendLease(context.Context, *connect.Request[v1.CapacityExtendLeaseRequest]) (*connect.Response[v1.CapacityExtendLeaseResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.ExtendLease is not implemented"))
+}
+
+func (UnimplementedConstraintAPIHandler) AddLeaseConstraints(context.Context, *connect.Request[v1.AddLeaseConstraintsRequest]) (*connect.Response[v1.AddLeaseConstraintsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("constraintapi.v1.ConstraintAPI.AddLeaseConstraints is not implemented"))
 }
 
 func (UnimplementedConstraintAPIHandler) Release(context.Context, *connect.Request[v1.CapacityReleaseRequest]) (*connect.Response[v1.CapacityReleaseResponse], error) {

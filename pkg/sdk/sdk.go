@@ -8,18 +8,20 @@ import (
 	"io"
 	"strings"
 
+	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/util"
 )
 
-var (
-	ErrNoFunctions = fmt.Errorf("No functions registered within your app")
-)
+var ErrNoFunctions = fmt.Errorf("No functions registered within your app")
 
 type DeployType string
 
 const (
 	DeployTypePing    DeployType = "ping"
 	DeployTypeConnect DeployType = "connect"
+	// DeployTypeIngnestServe represents an inngest-hosted lambda for serve
+	// type endpoints.
+	DeployTypeInngestServe DeployType = "inngest://serve"
 )
 
 type FromReadCloserOpts struct {
@@ -85,6 +87,10 @@ type RegisterRequest struct {
 	// IdempotencyKey is an optional input to deduplicate syncs.
 	IdempotencyKey string `json:"idempotencyKey"`
 
+	// FeatureObservations contains SDK-collected readiness data for optional
+	// features. The JSON shape mirrors the SDK payload.
+	FeatureObservations *FeatureObservations `json:"featureObservations,omitempty"`
+
 	// checksum is a memoized field.
 	checksum string
 
@@ -95,12 +101,16 @@ const (
 	InBandSyncV1 string = "v1"
 	TrustProbeV1 string = "v1"
 	ConnectV1    string = "v1"
+	ObjectV1     string = "v1"
 )
 
 type Capabilities struct {
 	InBandSync string `json:"in_band_sync"`
 	TrustProbe string `json:"trust_probe"`
 	Connect    string `json:"connect"`
+	// Object is set when the SDK can run object functions.  a function with an
+	// object block is rejected at sync when this is empty.
+	Object string `json:"object"`
 }
 
 type Headers struct {
@@ -112,7 +122,16 @@ func (f *RegisterRequest) Checksum() (string, error) {
 	if f.checksum != "" {
 		return f.checksum, nil
 	}
-	byt, err := json.Marshal(f)
+
+	checksumRequest := *f
+	// Ignore feature observations in the checksum. This prevents feature
+	// observation changes from affecting sync dedupe logic. In other words, if
+	// the only change was a feature observation then it shouldn't cause us to
+	// go thru the whole app sync flow.
+	checksumRequest.FeatureObservations = nil
+	checksumRequest.checksum = ""
+
+	byt, err := json.Marshal(checksumRequest)
 	if err != nil {
 		return "", err
 	}
@@ -141,6 +160,17 @@ func (f RegisterRequest) IsConnect() bool {
 	return f.Capabilities.Connect == ConnectV1 && f.DeployType == DeployTypeConnect
 }
 
+func (f RegisterRequest) AppMethod() enums.AppMethod {
+	if f.IsConnect() {
+		return enums.AppMethodConnect
+	}
+	switch f.DeployType {
+	case DeployTypeInngestServe:
+		return enums.AppMethodInngestServe
+	default:
+		return enums.AppMethodServe
+	}
+}
 
 func (f *RegisterRequest) normalize(forceHTTPS bool) error {
 	f.URL = util.NormalizeAppURL(f.URL, forceHTTPS)

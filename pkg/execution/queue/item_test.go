@@ -233,7 +233,7 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 				RateLimit: &inngest.RateLimit{
 					Limit:  10,
 					Period: "60s",
-					Key:    stringPtr("event.user.id"),
+					Key:    new("event.user.id"),
 				},
 			},
 			expected: constraintapi.ConstraintConfig{
@@ -292,13 +292,13 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 						},
 						{
 							Limit: 3,
-							Key:   stringPtr("event.user.id"),
+							Key:   new("event.user.id"),
 							Scope: enums.ConcurrencyScopeAccount,
 							Hash:  "user-key-hash",
 						},
 						{
 							Limit: 2,
-							Key:   stringPtr("event.organization.id"),
+							Key:   new("event.organization.id"),
 							Scope: enums.ConcurrencyScopeEnv,
 							Hash:  "org-key-hash",
 						},
@@ -368,7 +368,7 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 					Limit:  15,
 					Burst:  3,
 					Period: 30 * time.Second,
-					Key:    stringPtr("event.tenant.id"),
+					Key:    new("event.tenant.id"),
 				},
 			},
 			expected: constraintapi.ConstraintConfig{
@@ -398,7 +398,7 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 				RateLimit: &inngest.RateLimit{
 					Limit:  25,
 					Period: "120s",
-					Key:    stringPtr("event.api_key"),
+					Key:    new("event.api_key"),
 				},
 				Concurrency: &inngest.ConcurrencyLimits{
 					Limits: []inngest.StepConcurrency{
@@ -408,7 +408,7 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 						},
 						{
 							Limit: 5,
-							Key:   stringPtr("event.user.id"),
+							Key:   new("event.user.id"),
 							Scope: enums.ConcurrencyScopeAccount,
 							Hash:  "complete-user-hash",
 						},
@@ -418,7 +418,7 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 					Limit:  50,
 					Burst:  10,
 					Period: 90 * time.Second,
-					Key:    stringPtr("event.organization.slug"),
+					Key:    new("event.organization.slug"),
 				},
 			},
 			expected: constraintapi.ConstraintConfig{
@@ -490,7 +490,30 @@ func TestConvertToConstraintConfiguration(t *testing.T) {
 	}
 }
 
-// Helper function to create string pointers
-func stringPtr(s string) *string {
-	return &s
+func TestStartLatency(t *testing.T) {
+	now := time.UnixMilli(1_000_000)
+	ms := func(v int64) int64 { return now.UnixMilli() - v }
+
+	tests := []struct {
+		name     string
+		item     QueueItem
+		expected time.Duration
+	}{
+		{name: "unset", item: QueueItem{}, expected: 0},
+		{name: "wall time", item: QueueItem{WallTimeMS: ms(500), AtMS: ms(100)}, expected: 500 * time.Millisecond},
+		{name: "falls back to at", item: QueueItem{AtMS: ms(300)}, expected: 300 * time.Millisecond},
+		{name: "enqueued after due", item: QueueItem{WallTimeMS: ms(900), EnqueuedAt: ms(200)}, expected: 200 * time.Millisecond},
+		{name: "not yet due", item: QueueItem{WallTimeMS: now.UnixMilli() + 50}, expected: 0},
+		{
+			// Concurrency waits are included regardless of refill or peek stamps.
+			name:     "ignores refill and peek",
+			item:     QueueItem{WallTimeMS: ms(5000), EnqueuedAt: ms(5000), RefilledAt: ms(10), EarliestPeekTime: ms(4000)},
+			expected: 5 * time.Second,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, tt.item.StartLatency(now))
+		})
+	}
 }

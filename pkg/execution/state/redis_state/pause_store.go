@@ -19,20 +19,19 @@ import (
 
 // PauseStore implements pause operations using Redis.
 type PauseStore struct {
-	// unsharded is used for all pause-specific operations.
-	unsharded *UnshardedClient
+	client *PauseClient
 }
 
-// NewPauseStore creates a new PauseStore with the given clients.
-func NewPauseStore(unsharded *UnshardedClient) *PauseStore {
-	return &PauseStore{unsharded: unsharded}
+// NewPauseStore creates a new PauseStore with the given pause client.
+func NewPauseStore(client *PauseClient) *PauseStore {
+	return &PauseStore{client: client}
 }
 
 // PauseCreatedAt returns the timestamp a pause was created, using the given
 // workspace <> event Index.
 func (s *PauseStore) PauseCreatedAt(ctx context.Context, workspaceID uuid.UUID, event string, pauseID uuid.UUID) (time.Time, error) {
-	pc := s.unsharded.Pauses()
-	idx := pc.kg.PauseIndex(ctx, "add", workspaceID, event)
+	pc := s.client
+	idx := pc.KeyGenerator(workspaceID).PauseIndex(ctx, "add", workspaceID, event)
 	result, err := pc.Client().Do(ctx, pc.Client().B().Zmscore().Key(idx).Member(pauseID.String()).Build()).ToArray()
 	if err != nil {
 		if rueidis.IsRedisNil(err) {
@@ -80,7 +79,7 @@ func (s *PauseStore) SavePause(ctx context.Context, p state.Pause) (int64, error
 		signalCorrId = *p.SignalID
 	}
 
-	extendedExpiry := time.Until(p.Expires.Time().Add(10 * time.Minute)).Seconds()
+	extendedExpiry := p.Expires.Time().Add(10 * time.Minute).Unix()
 
 	createdAt := p.CreatedAt
 	if createdAt.IsZero() {
@@ -95,25 +94,31 @@ func (s *PauseStore) SavePause(ctx context.Context, p state.Pause) (int64, error
 		return 0, err
 	}
 
-	pause := s.unsharded.Pauses()
+	pause := s.client
 
-	// Warning: We need to access global keys, which must be colocated on the same Redis cluster
-	global := s.unsharded.Global()
+	kg := pause.KeyGenerator(p.WorkspaceID)
+	// Correlation indexes must share the pause's hash slot, not the global client's.
+	global := globalKeyGenerator{stateDefaultKey: pause.KeyPrefix(p.WorkspaceID)}
 
 	keys := []string{
-		pause.kg.Pause(ctx, p.ID),
-		pause.kg.PauseEvent(ctx, p.WorkspaceID, evt),
-		global.kg.Invoke(ctx, p.WorkspaceID),
-		global.kg.Signal(ctx, p.WorkspaceID),
-		pause.kg.PauseIndex(ctx, "add", p.WorkspaceID, evt),
-		pause.kg.PauseIndex(ctx, "exp", p.WorkspaceID, evt),
-		pause.kg.RunPauses(ctx, p.Identifier.RunID),
-		pause.kg.GlobalPauseIndex(ctx),
+		kg.Pause(ctx, p.ID),
+		kg.PauseEvent(ctx, p.WorkspaceID, evt),
+		global.Invoke(ctx, p.WorkspaceID),
+		global.Signal(ctx, p.WorkspaceID),
+		kg.PauseIndex(ctx, "add", p.WorkspaceID, evt),
+		kg.PauseIndex(ctx, "exp", p.WorkspaceID, evt),
+		kg.RunPauses(ctx, p.Identifier.RunID),
+		kg.GlobalPauseIndex(ctx),
 	}
 
 	replaceSignalOnConflict := "0"
 	if p.ReplaceSignalOnConflict {
 		replaceSignalOnConflict = "1"
+	}
+
+	expireEventBodies := "0"
+	if pause.expireEventBodies {
+		expireEventBodies = "1"
 	}
 
 	args, err := StrSlice([]any{
@@ -124,9 +129,10 @@ func (s *PauseStore) SavePause(ctx context.Context, p state.Pause) (int64, error
 		signalCorrId,
 		// Add at least 10 minutes to this pause, allowing us to process the
 		// pause by ID for 10 minutes past expiry.
-		int(extendedExpiry),
+		extendedExpiry,
 		nowUnixSeconds,
 		replaceSignalOnConflict,
+		expireEventBodies,
 	})
 	if err != nil {
 		return 0, err
@@ -156,7 +162,7 @@ func (s *PauseStore) SavePause(ctx context.Context, p state.Pause) (int64, error
 
 func (s *PauseStore) DeletePauseByID(ctx context.Context, pauseID uuid.UUID, workspaceID uuid.UUID) error {
 	// Attempt to fetch this pause.
-	pause, err := s.PauseByID(ctx, pauseID)
+	pause, err := s.PauseByID(ctx, pauseID, workspaceID)
 	if err != nil {
 		if err == state.ErrPauseNotFound {
 			// pause doesn't exist, nothing to delete
@@ -168,11 +174,11 @@ func (s *PauseStore) DeletePauseByID(ctx context.Context, pauseID uuid.UUID, wor
 	return s.DeletePause(ctx, *pause)
 }
 
-func (s *PauseStore) PauseIDsForRun(ctx context.Context, runID ulid.ULID) ([]uuid.UUID, error) {
+func (s *PauseStore) PauseIDsForRun(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) ([]uuid.UUID, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PauseIDsForRun"), redis_telemetry.ScopePauses)
 
-	pause := s.unsharded.Pauses()
-	pauseIDStrs, err := pause.Client().Do(ctx, pause.Client().B().Smembers().Key(pause.kg.RunPauses(ctx, runID)).Build()).AsStrSlice()
+	pause := s.client
+	pauseIDStrs, err := pause.Client().Do(ctx, pause.Client().B().Smembers().Key(pause.KeyGenerator(workspaceID).RunPauses(ctx, runID)).Build()).AsStrSlice()
 	if err != nil {
 		return nil, err
 	}
@@ -190,15 +196,15 @@ func (s *PauseStore) PauseIDsForRun(ctx context.Context, runID ulid.ULID) ([]uui
 	return pauseIDs, nil
 }
 
-func (s *PauseStore) DeleteRunPausesIndex(ctx context.Context, runID ulid.ULID) error {
+func (s *PauseStore) DeleteRunPausesIndex(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) error {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "DeleteRunPausesIndex"), redis_telemetry.ScopePauses)
 
-	pause := s.unsharded.Pauses()
-	return pause.Client().Do(ctx, pause.Client().B().Del().Key(pause.kg.RunPauses(ctx, runID)).Build()).Error()
+	pause := s.client
+	return pause.Client().Do(ctx, pause.Client().B().Del().Key(pause.KeyGenerator(workspaceID).RunPauses(ctx, runID)).Build()).Error()
 }
 
 func (s *PauseStore) DeletePausesForRun(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) error {
-	pauseIDs, err := s.PauseIDsForRun(ctx, runID)
+	pauseIDs, err := s.PauseIDsForRun(ctx, runID, workspaceID)
 	if err != nil {
 		return err
 	}
@@ -209,7 +215,7 @@ func (s *PauseStore) DeletePausesForRun(ctx context.Context, runID ulid.ULID, wo
 		}
 	}
 
-	return s.DeleteRunPausesIndex(ctx, runID)
+	return s.DeleteRunPausesIndex(ctx, runID, workspaceID)
 }
 
 func (s *PauseStore) DeletePause(ctx context.Context, p state.Pause, options ...state.DeletePauseOpt) error {
@@ -220,15 +226,16 @@ func (s *PauseStore) DeletePause(ctx context.Context, p state.Pause, options ...
 
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "DeletePause"), redis_telemetry.ScopePauses)
 
-	pause := s.unsharded.Pauses()
+	pause := s.client
 
-	global := s.unsharded.Global()
+	kg := pause.KeyGenerator(p.WorkspaceID)
+	global := globalKeyGenerator{stateDefaultKey: pause.KeyPrefix(p.WorkspaceID)}
 
 	// Add a default event here, which is null and overwritten by everything.  This is necessary
 	// to keep the same cluster key.
-	eventKey := pause.kg.PauseEvent(ctx, p.WorkspaceID, "-")
+	eventKey := kg.PauseEvent(ctx, p.WorkspaceID, "-")
 	if p.Event != nil {
-		eventKey = pause.kg.PauseEvent(ctx, p.WorkspaceID, *p.Event)
+		eventKey = kg.PauseEvent(ctx, p.WorkspaceID, *p.Event)
 	}
 
 	evt := ""
@@ -246,20 +253,19 @@ func (s *PauseStore) DeletePause(ctx context.Context, p state.Pause, options ...
 		signalCorrId = *p.SignalID
 	}
 
-	pauseKey := pause.kg.Pause(ctx, p.ID)
-	runPausesKey := pause.kg.RunPauses(ctx, p.Identifier.RunID)
+	pauseKey := kg.Pause(ctx, p.ID)
+	runPausesKey := kg.RunPauses(ctx, p.Identifier.RunID)
 
 	keys := []string{
 		pauseKey,
 		eventKey,
-		// Warning: We need to access global keys, which must be colocated on the same Redis cluster
-		global.kg.Invoke(ctx, p.WorkspaceID),
-		global.kg.Signal(ctx, p.WorkspaceID),
-		pause.kg.PauseIndex(ctx, "add", p.WorkspaceID, evt),
-		pause.kg.PauseIndex(ctx, "exp", p.WorkspaceID, evt),
+		global.Invoke(ctx, p.WorkspaceID),
+		global.Signal(ctx, p.WorkspaceID),
+		kg.PauseIndex(ctx, "add", p.WorkspaceID, evt),
+		kg.PauseIndex(ctx, "exp", p.WorkspaceID, evt),
 		runPausesKey,
-		pause.kg.GlobalPauseIndex(ctx),
-		pause.kg.PauseBlockIndex(ctx, p.ID),
+		kg.GlobalPauseIndex(ctx),
+		kg.PauseBlockIndex(ctx, p.ID),
 	}
 
 	// Marshal WriteBlockIndex to JSON if it has content, otherwise pass empty string
@@ -298,17 +304,17 @@ func (s *PauseStore) DeletePause(ctx context.Context, p state.Pause, options ...
 func (s *PauseStore) EventHasPauses(ctx context.Context, workspaceID uuid.UUID, event string) (bool, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "EventHasPauses"), redis_telemetry.ScopePauses)
 
-	pause := s.unsharded.Pauses()
-	key := pause.kg.PauseEvent(ctx, workspaceID, event)
+	pause := s.client
+	key := pause.KeyGenerator(workspaceID).PauseEvent(ctx, workspaceID, event)
 	cmd := pause.Client().B().Exists().Key(key).Build()
 	return pause.Client().Do(ctx, cmd).AsBool()
 }
 
-func (s *PauseStore) PauseByID(ctx context.Context, pauseID uuid.UUID) (*state.Pause, error) {
+func (s *PauseStore) PauseByID(ctx context.Context, pauseID uuid.UUID, workspaceID uuid.UUID) (*state.Pause, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PauseByID"), redis_telemetry.ScopePauses)
 
-	pauses := s.unsharded.Pauses()
-	cmd := pauses.Client().B().Get().Key(pauses.kg.Pause(ctx, pauseID)).Build()
+	pauses := s.client
+	cmd := pauses.Client().B().Get().Key(pauses.KeyGenerator(workspaceID).Pause(ctx, pauseID)).Build()
 	str, err := pauses.Client().Do(ctx, cmd).ToString()
 	if err == rueidis.Nil {
 		return nil, state.ErrPauseNotFound
@@ -324,10 +330,11 @@ func (s *PauseStore) PauseByID(ctx context.Context, pauseID uuid.UUID) (*state.P
 func (s *PauseStore) PauseByInvokeCorrelationID(ctx context.Context, wsID uuid.UUID, correlationID string) (*state.Pause, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PauseByInvokeCorrelationID"), redis_telemetry.ScopePauses)
 
-	global := s.unsharded.Global()
-	key := global.kg.Invoke(ctx, wsID)
-	cmd := global.Client().B().Hget().Key(key).Field(correlationID).Build()
-	pauseIDstr, err := global.Client().Do(ctx, cmd).ToString()
+	pc := s.client
+	global := globalKeyGenerator{stateDefaultKey: pc.KeyPrefix(wsID)}
+	key := global.Invoke(ctx, wsID)
+	cmd := pc.Client().B().Hget().Key(key).Field(correlationID).Build()
+	pauseIDstr, err := pc.Client().Do(ctx, cmd).ToString()
 	if err == rueidis.Nil {
 		return nil, state.ErrInvokePauseNotFound
 	}
@@ -339,16 +346,17 @@ func (s *PauseStore) PauseByInvokeCorrelationID(ctx context.Context, wsID uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse pauseID UUID: %w", err)
 	}
-	return s.PauseByID(ctx, pauseID)
+	return s.PauseByID(ctx, pauseID, wsID)
 }
 
 func (s *PauseStore) PauseBySignalID(ctx context.Context, wsID uuid.UUID, signalID string) (*state.Pause, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PauseBySignalID"), redis_telemetry.ScopePauses)
 
-	global := s.unsharded.Global()
-	key := global.kg.Signal(ctx, wsID)
-	cmd := global.Client().B().Hget().Key(key).Field(signalID).Build()
-	pauseIDstr, err := global.Client().Do(ctx, cmd).ToString()
+	pc := s.client
+	global := globalKeyGenerator{stateDefaultKey: pc.KeyPrefix(wsID)}
+	key := global.Signal(ctx, wsID)
+	cmd := pc.Client().B().Hget().Key(key).Field(signalID).Build()
+	pauseIDstr, err := pc.Client().Do(ctx, cmd).ToString()
 	if err == rueidis.Nil {
 		return nil, nil
 	}
@@ -361,7 +369,7 @@ func (s *PauseStore) PauseBySignalID(ctx context.Context, wsID uuid.UUID, signal
 		return nil, fmt.Errorf("failed to parse pauseID UUID: %w", err)
 	}
 
-	p, err := s.PauseByID(ctx, pauseID)
+	p, err := s.PauseByID(ctx, pauseID, wsID)
 	if err != nil {
 		if err == state.ErrPauseNotFound {
 			return nil, nil
@@ -375,8 +383,8 @@ func (s *PauseStore) PauseBySignalID(ctx context.Context, wsID uuid.UUID, signal
 
 func (s *PauseStore) PauseLen(ctx context.Context, workspaceID uuid.UUID, event string) (int64, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PuaseLen"), redis_telemetry.ScopePauses)
-	pauses := s.unsharded.Pauses()
-	key := pauses.kg.PauseEvent(ctx, workspaceID, event)
+	pauses := s.client
+	key := pauses.KeyGenerator(workspaceID).PauseEvent(ctx, workspaceID, event)
 	cntCmd := pauses.Client().B().Hlen().Key(key).Build()
 	return pauses.Client().Do(ctx, cntCmd).AsInt64()
 }
@@ -390,16 +398,16 @@ func (s *PauseStore) PausesByEvent(ctx context.Context, workspaceID uuid.UUID, e
 func (s *PauseStore) pausesByEvent(ctx context.Context, workspaceID uuid.UUID, event string, aggregateStart time.Time) (state.PauseIterator, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PausesByEvent"), redis_telemetry.ScopePauses)
 
-	pauses := s.unsharded.Pauses()
+	pauses := s.client
 
-	key := pauses.kg.PauseEvent(ctx, workspaceID, event)
+	key := pauses.KeyGenerator(workspaceID).PauseEvent(ctx, workspaceID, event)
 	// If there are > 1000 keys in the hmap, use scanning
 
 	cntCmd := pauses.Client().B().Hlen().Key(key).Build()
 	cnt, err := pauses.Client().Do(ctx, cntCmd).AsInt64()
 
 	if err != nil || cnt > 1000 {
-		key := pauses.kg.PauseEvent(ctx, workspaceID, event)
+		key := pauses.KeyGenerator(workspaceID).PauseEvent(ctx, workspaceID, event)
 		iter := &scanIter{
 			count:          cnt,
 			r:              pauses.Client(),
@@ -425,10 +433,10 @@ func (s *PauseStore) PausesByEventSince(ctx context.Context, workspaceID uuid.UU
 
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PausesByEventSince"), redis_telemetry.ScopePauses)
 
-	pauses := s.unsharded.Pauses()
+	pauses := s.client
 
 	// Load all items in the set.
-	addIndexKey := pauses.kg.PauseIndex(ctx, "add", workspaceID, event)
+	addIndexKey := pauses.KeyGenerator(workspaceID).PauseIndex(ctx, "add", workspaceID, event)
 	cmd := pauses.Client().B().
 		Zrangebyscore().
 		Key(addIndexKey).
@@ -442,7 +450,7 @@ func (s *PauseStore) PausesByEventSince(ctx context.Context, workspaceID uuid.UU
 
 	iter := &keyIter{
 		r:     pauses.Client(),
-		kf:    pauses.kg,
+		kf:    pauses.KeyGenerator(workspaceID),
 		start: start,
 	}
 	err = iter.init(ctx, ids, []float64{}, 100)
@@ -456,9 +464,9 @@ func (s *PauseStore) PausesByEventSinceWithCreatedAt(ctx context.Context, worksp
 
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "PausesByEventSinceWithCreatedAt"), redis_telemetry.ScopePauses)
 
-	pauses := s.unsharded.Pauses()
+	pauses := s.client
 
-	addIndexKey := pauses.kg.PauseIndex(ctx, "add", workspaceID, event)
+	addIndexKey := pauses.KeyGenerator(workspaceID).PauseIndex(ctx, "add", workspaceID, event)
 	cmd := pauses.Client().B().
 		Zrange().
 		Key(addIndexKey).
@@ -483,7 +491,7 @@ func (s *PauseStore) PausesByEventSinceWithCreatedAt(ctx context.Context, worksp
 
 	iter := &keyIter{
 		r:     pauses.Client(),
-		kf:    pauses.kg,
+		kf:    pauses.KeyGenerator(workspaceID),
 		start: start,
 	}
 	err = iter.init(ctx, ids, scores, 100)

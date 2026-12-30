@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,20 @@ type AccountShardIterationEnabled func(ctx context.Context, accountID uuid.UUID)
 // be ignored for an account while semaphores are rolled out.
 type DisableSemaphoreConstraintChecks func(ctx context.Context, accountID uuid.UUID) bool
 
+// CapacityReleaseWakeEnabled controls whether Redis partitions are woken, and
+// skip cached constraint exhaustion on their next scan, after capacity is
+// released for an account.
+type CapacityReleaseWakeEnabled func(ctx context.Context, accountID uuid.UUID) bool
+
+// BypassArchivedWorkspaceAppSemaphore reports whether the app semaphore may be
+// omitted so an item for an archived workspace can reach executor cleanup.
+type BypassArchivedWorkspaceAppSemaphore func(ctx context.Context, accountID, workspaceID uuid.UUID) bool
+
+// PermanentConstraintErrorHandler cleans up application state associated with
+// a queue item that cannot be routed to its configured constraint shard. The
+// queue only dequeues the item after this handler succeeds.
+type PermanentConstraintErrorHandler func(ctx context.Context, item QueueItem, cause error) error
+
 // QueueItemEarliestPeekTimeConfig controls earliest-peek-time side-key stamping.
 // Items already visited by the iterator are stamped individually when Enabled is
 // true. BulkStampLimit is only the additional tail budget used if the iterator
@@ -80,6 +95,28 @@ func WithPartitionPausedGetter(partitionPausedGetter PartitionPausedGetter) Queu
 	return func(q *QueueOptions) {
 		q.PartitionPausedGetter = partitionPausedGetter
 	}
+}
+
+// WithPartitionPeekMaxGetter overrides the partition scan limit at runtime for
+// each queue shard. The getter may be called concurrently and must be safe for
+// concurrent use. Non-positive values fall back to PartitionPeekMax.
+func WithPartitionPeekMaxGetter(getter func(context.Context, string) int64) QueueOpt {
+	return func(q *QueueOptions) {
+		q.partitionPeekMaxGetter = getter
+	}
+}
+
+// PartitionPeekLimit returns the current partition peek limit for a shard.
+// The default is PartitionPeekMax, but this can be overridden by WithPartitionPeekMaxGetter.
+// Positive values are clamped between PartitionSelectionMax and AbsolutePartitionPeekMax.
+func (o *QueueOptions) PartitionPeekLimit(ctx context.Context, shardName string) int64 {
+	limit := int64(PartitionPeekMax)
+	if o.partitionPeekMaxGetter != nil {
+		if value := o.partitionPeekMaxGetter(ctx, shardName); value > 0 {
+			limit = value
+		}
+	}
+	return min(max(limit, PartitionSelectionMax), AbsolutePartitionPeekMax)
 }
 
 func WithAccountPriorityFinder(apf AccountPriorityFinder) QueueOpt {
@@ -195,6 +232,51 @@ func WithBacklogNormalizationConcurrency(limit int64) QueueOpt {
 	}
 }
 
+func WithPartitionBacklogSizeConcurrency(limit int64) QueueOpt {
+	return func(q *QueueOptions) {
+		q.partitionBacklogSizeConcurrency = limit
+	}
+}
+
+func (o QueueOptions) PartitionBacklogSizeConcurrency() int64 {
+	if o.partitionBacklogSizeConcurrency <= 0 {
+		return defaultPartitionBacklogSizeConcurrency
+	}
+	return o.partitionBacklogSizeConcurrency
+}
+
+// WithPausedRequeueExtension overrides how far into the future a paused
+// partition is requeued once it is confirmed paused in the database. When not
+// set (or non-positive), PartitionPausedRequeueExtension is used.
+func WithPausedRequeueExtension(d time.Duration) QueueOpt {
+	return func(q *QueueOptions) {
+		q.pausedRequeueExtension = d
+	}
+}
+
+func (o QueueOptions) PausedRequeueExtension() time.Duration {
+	if o.pausedRequeueExtension <= 0 {
+		return PartitionPausedRequeueExtension
+	}
+	return o.pausedRequeueExtension
+}
+
+// WithSemaphoreRequeueExtension overrides how far into the future a partition
+// is requeued when only the local semaphore limit is reached. When not set (or
+// non-positive), PartitionSemaphoreLimitRequeueExtension is used.
+func WithSemaphoreRequeueExtension(d time.Duration) QueueOpt {
+	return func(q *QueueOptions) {
+		q.semaphoreRequeueExtension = d
+	}
+}
+
+func (o QueueOptions) SemaphoreRequeueExtension() time.Duration {
+	if o.semaphoreRequeueExtension <= 0 {
+		return PartitionSemaphoreLimitRequeueExtension
+	}
+	return o.semaphoreRequeueExtension
+}
+
 func WithPeekConcurrencyMultiplier(m int64) QueueOpt {
 	return func(q *QueueOptions) {
 		q.peekCurrMultiplier = m
@@ -299,6 +381,28 @@ func WithPeekSizeForFunction(mapping map[string]int64) QueueOpt {
 	}
 }
 
+// WithScavengePeekSizeForQueue overrides the number of expired jobs recovered
+// per pass for named system queues. A key also applies to queue names it
+// prefixes before a colon, so "cron" covers bucketed partitions like
+// "cron:prod:5". Other partitions retain the default limit.
+func WithScavengePeekSizeForQueue(mapping map[string]int64) QueueOpt {
+	return func(q *QueueOptions) {
+		q.scavengePeekSizes = mapping
+	}
+}
+
+func (o QueueOptions) ScavengePeekSizeForQueue(queueName string) int64 {
+	if limit := o.scavengePeekSizes[queueName]; limit > 0 {
+		return limit
+	}
+	if prefix, _, ok := strings.Cut(queueName, ":"); ok {
+		if limit := o.scavengePeekSizes[prefix]; limit > 0 {
+			return limit
+		}
+	}
+	return ScavengeConcurrencyQueuePeekSize
+}
+
 func WithDisableFifoForAccounts(mapping map[string]struct{}) QueueOpt {
 	return func(q *QueueOptions) {
 		q.disableFifoForAccounts = mapping
@@ -398,6 +502,7 @@ type QueueRunMode struct {
 }
 
 type QueueOptions struct {
+	itemHints                        *ItemHintOptions
 	PartitionPriorityFinder          PartitionPriorityFinder
 	AccountPriorityFinder            AccountPriorityFinder
 	AccountExists                    AccountExists
@@ -407,8 +512,11 @@ type QueueOptions struct {
 
 	lifecycles QueueLifecycleListeners
 
-	AllowKeyQueues                  AllowKeyQueues
-	PartitionConstraintConfigGetter PartitionConstraintConfigGetter
+	AllowKeyQueues                    AllowKeyQueues
+	AllowKeyQueueRefill               AllowKeyQueueRefill
+	AllowKeyQueueCapacityLeaseRepair  AllowKeyQueueCapacityLeaseRepair
+	keyQueueCapacityLeaseRepairBudget *KeyQueueCapacityLeaseRepairBudget
+	PartitionConstraintConfigGetter   PartitionConstraintConfigGetter
 
 	shadowPartitionProcessCount QueueShadowPartitionProcessCount
 
@@ -433,8 +541,9 @@ type QueueOptions struct {
 	// numBacklogNormalizationWorkers stores the maximum number of workers available to concurrenctly scan normalization partitions
 	numBacklogNormalizationWorkers int32
 	// peek min & max sets the range for partitions to peek for items
-	PeekMin int64
-	PeekMax int64
+	PeekMin                int64
+	PeekMax                int64
+	partitionPeekMaxGetter func(context.Context, string) int64
 	// PeekSizeExponent is the exp. on the random skewed distribution
 	PeekSizeExponent float64
 	// usePeekEWMA specifies whether we should use EWMA for peeking.
@@ -446,9 +555,18 @@ type QueueOptions struct {
 	PeekEWMALen int
 	// queueKindMapping stores a map of job kind => queue names
 	queueKindMapping        map[string]string
+	queueProducer           Producer
+	queueConsumer           Consumer
+	queueRunReader          RunQueueReader
+	queueStatusReader       QueueStatusReader
+	queuePartitionReader    QueuePartitionReader
+	queueBacklogReader      QueueBacklogReader
+	queueItemReader         QueueItemReader
+	queueAttemptResetter    AttemptResetter
 	disableFifoForFunctions map[string]struct{}
 	disableFifoForAccounts  map[string]struct{}
 	peekSizeForFunctions    map[string]int64
+	scavengePeekSizes       map[string]int64
 	log                     logger.Logger
 
 	// DenyQueues provides a denylist ensuring that the queue will never claim
@@ -481,10 +599,20 @@ type QueueOptions struct {
 
 	shadowContinuationLimit uint
 
-	shadowPeekMin               int64
-	shadowPeekMax               int64
-	backlogRefillLimit          int64
-	backlogNormalizeConcurrency int64
+	shadowPeekMin                   int64
+	shadowPeekMax                   int64
+	backlogRefillLimit              int64
+	backlogNormalizeConcurrency     int64
+	partitionBacklogSizeConcurrency int64
+
+	// pausedRequeueExtension is how far into the future a paused partition is
+	// requeued when it is confirmed paused in the database. Falls back to
+	// PartitionPausedRequeueExtension when unset.
+	pausedRequeueExtension time.Duration
+	// semaphoreRequeueExtension is how far into the future a partition is
+	// requeued when only the local semaphore limit is reached. Falls back to
+	// PartitionSemaphoreLimitRequeueExtension when unset.
+	semaphoreRequeueExtension time.Duration
 
 	NormalizeRefreshItemCustomConcurrencyKeys NormalizeRefreshItemCustomConcurrencyKeysFn
 	RefreshItemThrottle                       RefreshItemThrottleFn
@@ -494,10 +622,13 @@ type QueueOptions struct {
 	latencyPartition *LatencyPartitionOptions
 
 	CapacityManager                     constraintapi.CapacityManager
+	PermanentConstraintErrorHandler     PermanentConstraintErrorHandler
 	EnableCapacityLeaseInstrumentation  constraintapi.EnableHighCardinalityInstrumentation
 	CapacityLeaseExtendInterval         time.Duration
 	AcquireCapacityLeaseOnBacklogRefill bool
 	DisableSemaphoreConstraintChecks    DisableSemaphoreConstraintChecks
+	BypassArchivedWorkspaceAppSemaphore BypassArchivedWorkspaceAppSemaphore
+	CapacityReleaseWakeEnabled          CapacityReleaseWakeEnabled
 
 	ConditionalTracer trace.ConditionalTracer
 
@@ -551,6 +682,30 @@ func WithAllowKeyQueues(kq AllowKeyQueues) QueueOpt {
 	}
 }
 
+// AllowKeyQueueRefill controls backlog admission independently of key-queue routing,
+// ready-item execution, and backlog normalization. Returning false pauses all
+// refills for the function, including subsequent steps of existing runs.
+type AllowKeyQueueRefill func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool
+
+func WithAllowKeyQueueRefill(allow AllowKeyQueueRefill) QueueOpt {
+	return func(q *QueueOptions) {
+		q.AllowKeyQueueRefill = allow
+	}
+}
+
+// AllowKeyQueueCapacityLeaseRepair gates automatic repair independently of key
+// queue routing and refill. It defaults off so item-leasing processes can deploy
+// generation fencing before any scanner starts repairing legacy items.
+type AllowKeyQueueCapacityLeaseRepair func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool
+
+func WithAllowKeyQueueCapacityLeaseRepair(allow AllowKeyQueueCapacityLeaseRepair) QueueOpt {
+	return func(q *QueueOptions) { q.AllowKeyQueueCapacityLeaseRepair = allow }
+}
+
+func WithKeyQueueCapacityLeaseRepairBudget(budget *KeyQueueCapacityLeaseRepairBudget) QueueOpt {
+	return func(q *QueueOptions) { q.keyQueueCapacityLeaseRepairBudget = budget }
+}
+
 // QueueShadowPartitionProcessCount determines how many times the shadow scanner
 // continue to process a shadow partition's backlog.
 // This helps with reducing churn on leases for the shadow partition and allow handling
@@ -602,9 +757,62 @@ func WithEnableJobPromotion(enable bool) QueueOpt {
 	}
 }
 
+func WithQueueProducer(producer Producer) QueueOpt {
+	return func(q *QueueOptions) {
+		q.queueProducer = producer
+	}
+}
+
+func WithQueueConsumer(consumer Consumer) QueueOpt {
+	return func(q *QueueOptions) {
+		q.queueConsumer = consumer
+	}
+}
+
+// WithQueueRunReader overrides the queue's default run reader.
+func WithQueueRunReader(reader RunQueueReader) QueueOpt {
+	return func(q *QueueOptions) { q.queueRunReader = reader }
+}
+
+// WithQueueStatusReader overrides the queue's default status reader.
+func WithQueueStatusReader(reader QueueStatusReader) QueueOpt {
+	return func(q *QueueOptions) { q.queueStatusReader = reader }
+}
+
+// WithQueuePartitionReader overrides the queue's default partition reader.
+func WithQueuePartitionReader(reader QueuePartitionReader) QueueOpt {
+	return func(q *QueueOptions) { q.queuePartitionReader = reader }
+}
+
+// WithQueueBacklogReader overrides the queue's default backlog reader.
+func WithQueueBacklogReader(reader QueueBacklogReader) QueueOpt {
+	return func(q *QueueOptions) { q.queueBacklogReader = reader }
+}
+
+// WithQueueItemReader overrides the queue's default item reader.
+func WithQueueItemReader(reader QueueItemReader) QueueOpt {
+	return func(q *QueueOptions) { q.queueItemReader = reader }
+}
+
+// WithQueueAttemptResetter overrides the queue's default shard-backed attempt resetter.
+func WithQueueAttemptResetter(resetter AttemptResetter) QueueOpt {
+	return func(q *QueueOptions) {
+		q.queueAttemptResetter = resetter
+	}
+}
+
 func WithCapacityManager(capacityManager constraintapi.CapacityManager) QueueOpt {
 	return func(q *QueueOptions) {
 		q.CapacityManager = capacityManager
+	}
+}
+
+// WithPermanentConstraintErrorHandler allows permanently unroutable queue
+// items to be cleaned up and dequeued instead of blocking every future scan.
+// Without this option, the queue retains its existing retry behavior.
+func WithPermanentConstraintErrorHandler(handler PermanentConstraintErrorHandler) QueueOpt {
+	return func(q *QueueOptions) {
+		q.PermanentConstraintErrorHandler = handler
 	}
 }
 
@@ -629,6 +837,20 @@ func WithAcquireCapacityLeaseOnBacklogRefill(acquire bool) QueueOpt {
 func WithDisableSemaphoreConstraintChecks(f DisableSemaphoreConstraintChecks) QueueOpt {
 	return func(q *QueueOptions) {
 		q.DisableSemaphoreConstraintChecks = f
+	}
+}
+
+func WithBypassArchivedWorkspaceAppSemaphore(f BypassArchivedWorkspaceAppSemaphore) QueueOpt {
+	return func(q *QueueOptions) {
+		q.BypassArchivedWorkspaceAppSemaphore = f
+	}
+}
+
+// WithCapacityReleaseWakeEnabled gates CapacityReleaseNotifier wakes per
+// account. When unset, wakes are disabled for every account.
+func WithCapacityReleaseWakeEnabled(f CapacityReleaseWakeEnabled) QueueOpt {
+	return func(q *QueueOptions) {
+		q.CapacityReleaseWakeEnabled = f
 	}
 }
 
@@ -685,19 +907,19 @@ type ShadowContinuation struct {
 	Count      uint
 }
 
-// ProcessItem references the queue partition and queue item to be processed by a worker.
-// both items need to be passed to a worker as both items are needed to generate concurrency
-// keys to extend leases and dequeue.
+// ProcessItem references the queue item and scanner-provided metadata to be processed by a worker.
 type ProcessItem struct {
-	P QueuePartition
 	I QueueItem
 
-	// PCtr represents the number of times the partition has been continued.
-	PCtr uint
+	Priority      uint
+	ContinueCount uint
 
 	CapacityLease *CapacityLease
 
 	ConditionalTraceCtx context.Context
+	// fromHint identifies the dispatch that won the lease, not enqueue intent.
+	fromHint bool
+	result   *dispatchedItemHandle
 }
 
 type capacityLease struct {
@@ -782,13 +1004,14 @@ func NewQueueOptions(
 		PartitionPausedGetter: func(ctx context.Context, fnID uuid.UUID) PartitionPausedInfo {
 			return PartitionPausedInfo{}
 		},
-		PeekMin:                     DefaultQueuePeekMin,
-		PeekMax:                     DefaultQueuePeekMax,
-		PeekSizeExponent:            7,
-		shadowPeekMin:               ShadowPartitionPeekMinBacklogs,
-		shadowPeekMax:               ShadowPartitionPeekMaxBacklogs,
-		backlogRefillLimit:          BacklogRefillHardLimit,
-		backlogNormalizeConcurrency: defaultBacklogNormalizeConcurrency,
+		PeekMin:                         DefaultQueuePeekMin,
+		PeekMax:                         DefaultQueuePeekMax,
+		PeekSizeExponent:                7,
+		shadowPeekMin:                   ShadowPartitionPeekMinBacklogs,
+		shadowPeekMax:                   ShadowPartitionPeekMaxBacklogs,
+		backlogRefillLimit:              BacklogRefillHardLimit,
+		backlogNormalizeConcurrency:     defaultBacklogNormalizeConcurrency,
+		partitionBacklogSizeConcurrency: defaultPartitionBacklogSizeConcurrency,
 		runMode: QueueRunMode{
 			Sequential:                        true,
 			Scavenger:                         true,
@@ -824,6 +1047,9 @@ func NewQueueOptions(
 		},
 		AllowKeyQueues: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
 			return false
+		},
+		AllowKeyQueueRefill: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
+			return true
 		},
 		QueueItemEarliestPeekTimeEnabled: func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) QueueItemEarliestPeekTimeConfig {
 			return QueueItemEarliestPeekTimeConfig{}
@@ -862,11 +1088,32 @@ func (q *queueProcessor) configureQueueRoles() {
 	q.roles = filterQueueRoles(q.QueueOptions, q.roles)
 }
 
+// configureScannerRoles appends roles declared by the selected scanner.
+// Registration happens after shard selection and before role goroutines start,
+// which also supports dynamically assigned shard groups.
+func (q *queueProcessor) configureScannerRoles(scanner QueueScanner) error {
+	provider, ok := scanner.(QueueScannerRoleProvider)
+	if !ok {
+		return nil
+	}
+	provided := filterQueueRoles(q.QueueOptions, provider.QueueScannerRoles())
+	existing := make(map[string]struct{}, len(q.roles)+len(provided))
+	for _, role := range q.roles {
+		existing[role.Name()] = struct{}{}
+	}
+	for _, role := range provided {
+		name := role.Name()
+		if _, ok := existing[name]; ok {
+			return fmt.Errorf("queue scanner role %q is already configured", name)
+		}
+		existing[name] = struct{}{}
+	}
+	q.roles = append(q.roles, provided...)
+	return nil
+}
+
 func (q *queueProcessor) defaultQueueRoles() []QueueRole {
 	roles := []QueueRole{}
-	if includeSequentialRole(q.QueueOptions) {
-		roles = append(roles, NewSequentialRole())
-	}
 	if q.runMode.Scavenger {
 		roles = append(roles, NewScavengerRole())
 	}

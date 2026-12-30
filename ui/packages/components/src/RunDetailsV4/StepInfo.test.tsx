@@ -6,11 +6,18 @@
  */
 
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TooltipProvider } from '../Tooltip/Tooltip';
 import { StepInfo } from './StepInfo';
 import type { StepInfoWait, Trace } from './types';
+
+const useGetTraceResultMock = vi.hoisted(() =>
+  vi.fn(() => ({
+    loading: false,
+    data: null,
+  }))
+);
 
 // jsdom doesn't provide ResizeObserver
 beforeAll(() => {
@@ -56,12 +63,14 @@ vi.mock('../Time', () => ({
   Time: ({ value }: { value: Date }) => <time>{value.toISOString()}</time>,
 }));
 
-vi.mock('../AI/AITrace', () => ({
-  AITrace: () => null,
-}));
-
 vi.mock('../Rerun/RerunModal', () => ({
-  RerunModal: () => null,
+  RerunModal: ({ editableInput, stepID }: { editableInput?: boolean; stepID: string }) => (
+    <div
+      data-input-editable={String(editableInput)}
+      data-step-id={stepID}
+      data-testid="mock-rerun-modal"
+    />
+  ),
 }));
 
 vi.mock('./ErrorInfo', () => ({
@@ -96,7 +105,7 @@ vi.mock('../SharedContext/useBooleanFlag', () => ({
 }));
 
 vi.mock('../SharedContext/useGetTraceResult', () => ({
-  useGetTraceResult: () => ({ loading: false, data: null }),
+  useGetTraceResult: useGetTraceResultMock,
 }));
 
 vi.mock('../SharedContext/usePathCreator', () => ({
@@ -109,8 +118,16 @@ vi.mock('../SharedContext/usePathCreator', () => ({
   }),
 }));
 
+beforeEach(() => {
+  useGetTraceResultMock.mockReturnValue({
+    loading: false,
+    data: null,
+  });
+});
+
 afterEach(() => {
   cleanup();
+  useGetTraceResultMock.mockReset();
 });
 
 function makeTrace(overrides: Partial<Trace> = {}): Trace {
@@ -138,6 +155,15 @@ function renderStepInfo(trace: Trace, { debug = false }: { debug?: boolean } = {
     </TooltipProvider>
   );
 }
+
+describe('StepInfo trace result', () => {
+  it('requests trace results from the preview backend', () => {
+    const trace = makeTrace();
+    renderStepInfo(trace);
+
+    expect(useGetTraceResultMock).toHaveBeenCalledWith(expect.objectContaining({ preview: true }));
+  });
+});
 
 describe('StepInfo retry attempt badge', () => {
   it('renders "2 retries" when trace.attempts = 2', () => {
@@ -304,6 +330,8 @@ describe('Step operation type', () => {
     ['WAIT_FOR_EVENT', 'step.waitForEvent'],
     ['AI_GATEWAY', 'step.ai'],
     ['WAIT_FOR_SIGNAL', 'step.waitForSignal'],
+    ['SUBSCRIBE', 'step.subscribe'],
+    ['INBOX_READ', 'inbox read'],
   ])('maps stepOp "%s" to label "%s"', (stepOp, expectedLabel) => {
     const trace = makeTrace({ stepOp });
     const { unmount } = renderStepInfo(trace);
@@ -328,6 +356,63 @@ describe('Step operation type', () => {
   });
 });
 
+describe('Rerun from step visibility', () => {
+  it.each(['RUN', 'AI_GATEWAY'])('renders for input-compatible stepOp "%s"', (stepOp) => {
+    const trace = makeTrace({ stepID: 'step-1', stepOp });
+    renderStepInfo(trace);
+    expect(screen.queryByText('Rerun from step')).toBeTruthy();
+    expect(screen.getByTestId('mock-rerun-modal').getAttribute('data-input-editable')).toBe('true');
+  });
+
+  it.each(['INVOKE', 'SLEEP', 'WAIT_FOR_EVENT', 'WAIT_FOR_SIGNAL'])(
+    'renders with input editing disabled for stepOp "%s" without existing input',
+    (stepOp) => {
+      const trace = makeTrace({ stepID: 'step-1', stepOp });
+      renderStepInfo(trace);
+      expect(screen.queryByText('Rerun from step')).toBeTruthy();
+      expect(screen.getByTestId('mock-rerun-modal').getAttribute('data-input-editable')).toBe(
+        'false'
+      );
+    }
+  );
+
+  it('enables input editing for unsupported stepOp when existing input is available', () => {
+    useGetTraceResultMock.mockReturnValue({
+      loading: false,
+      data: {
+        input: '{"value":true}',
+      },
+    });
+
+    const trace = makeTrace({ stepID: 'step-1', stepOp: 'SLEEP' });
+    renderStepInfo(trace);
+    expect(screen.queryByText('Rerun from step')).toBeTruthy();
+    expect(screen.getByTestId('mock-rerun-modal').getAttribute('data-input-editable')).toBe('true');
+  });
+
+  it('does not render without a step ID', () => {
+    const trace = makeTrace({ stepID: null, stepOp: 'RUN' });
+    renderStepInfo(trace);
+    expect(screen.queryByText('Rerun from step')).toBeNull();
+  });
+
+  it('reruns a span group from its first step', () => {
+    const group = (spanID: string, childrenSpans: Trace[]) =>
+      makeTrace({ spanID, stepID: null, stepOp: null, stepType: 'SPAN_GROUP', childrenSpans });
+    const trace = group('span:outer', [
+      group('span:inner', [makeTrace({ stepID: 'first', queuedAt: '2024-01-01T00:00:01Z' })]),
+      makeTrace({ stepID: 'later', queuedAt: '2024-01-01T00:00:05Z' }),
+    ]);
+
+    renderStepInfo(trace);
+
+    expect(screen.queryByText('Rerun from start of span')).toBeTruthy();
+    const modal = screen.getByTestId('mock-rerun-modal');
+    expect(modal.getAttribute('data-step-id')).toBe('first');
+    expect(modal.getAttribute('data-input-editable')).toBe('false');
+  });
+});
+
 describe('Debug Run ID', () => {
   it('renders when debug=true and debugRunID is non-null', () => {
     const trace = makeTrace({ debugRunID: '01DEBUGRUNID123' });
@@ -347,5 +432,86 @@ describe('Debug Run ID', () => {
     const trace = makeTrace({ debugRunID: null });
     renderStepInfo(trace, { debug: true });
     expect(document.querySelector('[data-label="Debug Run ID"]')).toBeNull();
+  });
+});
+
+describe('Step warnings callout', () => {
+  const warningsMetadata = (values: Record<string, string>) =>
+    [
+      { scope: 'step', kind: 'inngest.warnings', updatedAt: '2026-01-01T00:00:02Z', values },
+    ] as Trace['metadata'];
+
+  it('shows each inngest.warnings message', () => {
+    renderStepInfo(
+      makeTrace({ metadata: warningsMetadata({ a: 'build ahead of time', b: 'other' }) })
+    );
+    const callout = screen.getByTestId('step-warnings');
+    expect(callout.textContent).toContain('2 warnings');
+    expect(callout.textContent).toContain('build ahead of time');
+    expect(callout.textContent).toContain('other');
+  });
+
+  it('shows per-code inngest.warning.<code> messages alongside the legacy form', () => {
+    renderStepInfo(
+      makeTrace({
+        metadata: [
+          ...(warningsMetadata({ a: 'legacy a' }) ?? []),
+          {
+            scope: 'step',
+            kind: 'inngest.warning.b',
+            updatedAt: '2026-01-01T00:00:03Z',
+            values: { b: 'per-code b' },
+          },
+        ] as Trace['metadata'],
+      })
+    );
+    const callout = screen.getByTestId('step-warnings');
+    expect(callout.textContent).toContain('2 warnings');
+    expect(callout.textContent).toContain('legacy a');
+    expect(callout.textContent).toContain('per-code b');
+  });
+
+  it('is hidden without warnings metadata', () => {
+    renderStepInfo(makeTrace());
+    expect(screen.queryByTestId('step-warnings')).toBeNull();
+  });
+});
+
+describe('Step warnings and the Metadata tab', () => {
+  const md = (kind: string): NonNullable<Trace['metadata']>[number] => {
+    return {
+      scope: 'step',
+      kind,
+      updatedAt: '2026-01-01T00:00:02Z',
+      values: { a: 'b' },
+    } as NonNullable<Trace['metadata']>[number];
+  };
+
+  it('does not count inngest.warnings as metadata (empty state still shows)', () => {
+    renderStepInfo(makeTrace({ metadata: [md('inngest.warnings')] }));
+    expect(screen.getByText('No output available')).toBeTruthy();
+  });
+
+  it('does not count inngest.warning.<code> as metadata', () => {
+    renderStepInfo(makeTrace({ metadata: [md('inngest.warning.dynamic_step')] }));
+    expect(screen.getByText('No output available')).toBeTruthy();
+  });
+
+  it('counts other metadata alongside warnings (no empty state)', () => {
+    renderStepInfo(makeTrace({ metadata: [md('inngest.warnings'), md('userland.x')] }));
+    expect(screen.queryByText('No output available')).toBeNull();
+  });
+});
+
+describe('Added by', () => {
+  it('names the library that added the step', () => {
+    renderStepInfo(makeTrace({ origin: '@inngest/ci@0.1.0' }));
+    const wrapper = document.querySelector('[data-label="Added by"]');
+    expect(wrapper!.textContent).toBe('@inngest/ci@0.1.0');
+  });
+
+  it('is hidden for the user’s own steps', () => {
+    renderStepInfo(makeTrace({ origin: null }));
+    expect(document.querySelector('[data-label="Added by"]')).toBeNull();
   });
 });

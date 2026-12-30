@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"sync"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -15,7 +15,9 @@ import (
 	osqueue "github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/telemetry/redis_telemetry"
+	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/redis/rueidis"
+	"github.com/sourcegraph/conc/pool"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -85,7 +87,18 @@ func (q *queue) BacklogRefill(
 	}
 
 	partitionID := sp.Identifier()
-	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.BacklogRefill", partitionID.AccountID, partitionID.EnvID, partitionID.FunctionID)
+	scope := itrace.Scope(itrace.UserScope{
+		AccountID: partitionID.AccountID,
+		EnvID:     partitionID.EnvID,
+		FnID:      partitionID.FunctionID,
+	})
+	if partitionID.SystemQueueName != nil {
+		scope = itrace.SystemScope{
+			QueueName:      partitionID.SystemQueueName,
+			QueueShardName: q.Name(),
+		}
+	}
+	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.BacklogRefill", scope)
 	defer span.End()
 	span.SetAttributes(attribute.String("partition_id", sp.PartitionID))
 	span.SetAttributes(attribute.String("backlog_id", b.BacklogID))
@@ -191,7 +204,18 @@ func (q *queue) BacklogRequeue(ctx context.Context, backlog *osqueue.QueueBacklo
 	}
 
 	partitionID := sp.Identifier()
-	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.BacklogRequeue", partitionID.AccountID, partitionID.EnvID, partitionID.FunctionID)
+	scope := itrace.Scope(itrace.UserScope{
+		AccountID: partitionID.AccountID,
+		EnvID:     partitionID.EnvID,
+		FnID:      partitionID.FunctionID,
+	})
+	if partitionID.SystemQueueName != nil {
+		scope = itrace.SystemScope{
+			QueueName:      partitionID.SystemQueueName,
+			QueueShardName: q.Name(),
+		}
+	}
+	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.BacklogRequeue", scope)
 	defer span.End()
 	span.SetAttributes(attribute.String("partition_id", sp.PartitionID))
 	span.SetAttributes(attribute.String("backlog_id", backlog.BacklogID))
@@ -390,10 +414,31 @@ func (q *queue) BacklogsByPartition(ctx context.Context, partitionID string, fro
 	)
 
 	kg := q.RedisClient.kg
+	shadowPartitionSet := kg.ShadowPartitionSet(partitionID)
+	minScore := "-inf"
+	if !from.IsZero() {
+		minScore = strconv.FormatInt(from.UnixMilli(), 10)
+	}
+	maxScore := strconv.FormatInt(until.UnixMilli(), 10)
+	// Save the current maximum score so concurrent requeues to later scores cannot extend the scan.
+	// IDs are deduplicated below so requeues within the range aren't counted twice.
+	snapshotTail, err := q.RedisClient.Client().Do(
+		ctx,
+		q.RedisClient.Client().B().Zrevrangebyscore().Key(shadowPartitionSet).
+			Max(maxScore).Min(minScore).Withscores().Limit(0, 1).Build(),
+	).AsZScores()
+	if err != nil {
+		return nil, fmt.Errorf("could not snapshot partition backlog range: %w", err)
+	}
+	if len(snapshotTail) == 0 {
+		return func(func(*osqueue.QueueBacklog) bool) {}, nil
+	}
+	until = time.UnixMilli(int64(snapshotTail[0].Score))
 
 	return func(yield func(*osqueue.QueueBacklog) bool) {
 		hashKey := kg.BacklogMeta()
 		ptFrom := from
+		seen := map[string]struct{}{}
 
 		for {
 			var iterated int
@@ -415,16 +460,23 @@ func (q *queue) BacklogsByPartition(ctx context.Context, partitionID string, fro
 			}
 
 			isSequential := true
-			res, err := peeker.peek(ctx, kg.ShadowPartitionSet(partitionID), isSequential, until, opt.BatchSize)
+			res, err := peeker.peek(ctx, shadowPartitionSet, isSequential, until, opt.BatchSize)
 			if err != nil {
 				l.Error("error peeking backlogs for partition", "partition_id", partitionID, "err", err)
 				return
+			}
+			if res.TotalCount == 0 {
+				break
 			}
 
 			for _, bl := range res.Items {
 				if bl == nil {
 					continue
 				}
+				if _, ok := seen[bl.BacklogID]; ok {
+					continue
+				}
+				seen[bl.BacklogID] = struct{}{}
 
 				if !yield(bl) {
 					return
@@ -433,12 +485,12 @@ func (q *queue) BacklogsByPartition(ctx context.Context, partitionID string, fro
 				iterated++
 			}
 
+			cursorAdvanced := ptFrom.IsZero() || res.Cursor > ptFrom.UnixMilli()
 			ptFrom = time.UnixMilli(res.Cursor)
 
 			l.Trace("iterated backlogs in partition", "count", iterated)
 
-			// didn't process anything, exit loop
-			if iterated == 0 {
+			if !opt.EnableMillisecondIncrease && !cursorAdvanced {
 				break
 			}
 
@@ -473,33 +525,50 @@ func (q *queue) PartitionBacklogSize(ctx context.Context, scope osqueue.Scope, p
 		return 0, fmt.Errorf("could not prepare backlog iterator: %w", err)
 	}
 
-	bwg := sync.WaitGroup{}
+	count = boundedPartitionBacklogSize(ctx, backlogs, q.PartitionBacklogSizeConcurrency(), q.BacklogSize, func(err error, bl *osqueue.QueueBacklog) {
+		log.ReportError(err, "error retrieving backlog size",
+			logger.WithErrorReportTags(map[string]string{
+				"backlog":   bl.BacklogID,
+				"partition": bl.ShadowPartitionID,
+			}),
+		)
+	})
+
+	return count, nil
+}
+
+func boundedPartitionBacklogSize(
+	ctx context.Context,
+	backlogs iter.Seq[*osqueue.QueueBacklog],
+	concurrency int64,
+	sizeFn func(context.Context, string) (int64, error),
+	onError func(error, *osqueue.QueueBacklog),
+) int64 {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	var count int64
+	wg := pool.New().WithMaxGoroutines(int(concurrency))
 	for bl := range backlogs {
-		bwg.Add(1)
-		backlogID := bl.BacklogID
-
-		go func() {
-			defer bwg.Done()
-
-			size, err := q.BacklogSize(ctx, backlogID)
-			if errors.Is(err, context.Canceled) {
+		bl := bl
+		wg.Go(func() {
+			size, err := sizeFn(ctx, bl.BacklogID)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return
 			}
 			if err != nil {
-				log.ReportError(err, "error retrieving backlog size",
-					logger.WithErrorReportTags(map[string]string{
-						"backlog":   bl.BacklogID,
-						"partition": bl.ShadowPartitionID,
-					}),
-				)
+				if onError != nil {
+					onError(err, bl)
+				}
 				return
 			}
 			atomic.AddInt64(&count, size)
-		}()
+		})
 	}
-	bwg.Wait()
+	wg.Wait()
 
-	return count, nil
+	return count
 }
 
 func (q *queue) BacklogByID(ctx context.Context, backlogID string) (*osqueue.QueueBacklog, error) {
@@ -524,6 +593,10 @@ func (q *queue) BacklogByID(ctx context.Context, backlogID string) (*osqueue.Que
 
 func (q *queue) BacklogSize(ctx context.Context, backlogID string) (int64, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "backlogSize"), redis_telemetry.ScopeQueue)
+
+	// We only want this specific call to last ~25ms, and if this times out so be it.
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
 
 	rc := q.RedisClient.Client()
 	cmd := rc.B().Zcard().Key(q.RedisClient.kg.BacklogSet(backlogID)).Build()

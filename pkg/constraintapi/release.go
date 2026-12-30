@@ -24,12 +24,19 @@ type releaseScriptResponse struct {
 	// FunctionID from the request state
 	FunctionID string `json:"f,omitempty"`
 
+	// AppID from the request state
+	AppID string `json:"ai,omitempty"`
+
 	// Metadata from the request state
 	Metadata *struct {
 		SourceService           int `json:"ss,omitempty"`
 		SourceLocation          int `json:"sl,omitempty"`
 		SourceRunProcessingMode int `json:"sm,omitempty"`
 	} `json:"m,omitempty"`
+
+	ConstraintUsage         flexibleConstraintUsageArray `json:"cu"`
+	StoredConstraints       []SerializedConstraintItem   `json:"sc"`
+	OperationIdempotencyHit int                          `json:"oih"`
 }
 
 // Release implements CapacityManager.
@@ -47,6 +54,8 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 		"source", req.Source,
 		"shard", r.shardName,
 	)
+
+	now := r.clock.Now()
 
 	keys := []string{
 		r.keyOperationIdempotency(req.AccountID, "rel", req.IdempotencyKey),
@@ -67,10 +76,12 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 
 	scopedKeyPrefix := fmt.Sprintf("{cs}:%s", accountScope(req.AccountID))
 
-	// Force-release semaphores when the scavenger is reclaiming an expired lease.
-	// Without this, manual-release semaphores would be permanently held after a crash.
+	// manual-release semaphores are decremented here only when the scavenger
+	// reclaims an expired lease or the caller asks for it.  the scavenger case
+	// covers a crashed executor.  the caller case covers a start item whose
+	// run has not started.
 	forceReleaseSemaphores := "0"
-	if req.Source.Location == CallerLocationLeaseScavenge {
+	if req.Source.Location == CallerLocationLeaseScavenge || req.ForceReleaseSemaphores {
 		forceReleaseSemaphores = "1"
 	}
 
@@ -78,6 +89,7 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 		scopedKeyPrefix,
 		req.AccountID,
 		req.LeaseID.String(),
+		now.UnixMilli(),
 		int(r.operationIdempotencyTTL.Seconds()),
 		enableDebugLogsVal,
 		forceReleaseSemaphores,
@@ -94,7 +106,7 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 		"args", args,
 	)
 
-	rawRes, internalErr := executeLuaScript(
+	rawRes, operationIdempotencyHit, internalErr := executeLuaScript(
 		ctx,
 		"release",
 		r.shardName,
@@ -113,10 +125,15 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 	if err != nil {
 		return nil, errs.Wrap(0, false, "invalid response structure: %w", err)
 	}
+	if operationIdempotencyHit {
+		parsedResponse.OperationIdempotencyHit = 1
+	}
 
 	res := &CapacityReleaseResponse{
-		AccountID:          req.AccountID,
-		internalDebugState: parsedResponse,
+		AccountID:               req.AccountID,
+		Usage:                   constraintUsageFromScript([]scriptConstraintUsage(parsedResponse.ConstraintUsage), constraintItemsFromSerialized(parsedResponse.StoredConstraints)),
+		OperationIdempotencyHit: parsedResponse.OperationIdempotencyHit != 0,
+		internalDebugState:      parsedResponse,
 	}
 
 	// Parse EnvID if present
@@ -135,6 +152,14 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 			return nil, errs.Wrap(0, false, "invalid function_id in response: %w", err)
 		}
 		res.FunctionID = functionID
+	}
+
+	if parsedResponse.AppID != "" {
+		appID, err := uuid.Parse(parsedResponse.AppID)
+		if err != nil {
+			return nil, errs.Wrap(0, false, "invalid app_id in response: %w", err)
+		}
+		res.AppID = appID
 	}
 
 	// Parse metadata if present
@@ -160,8 +185,13 @@ func (r *redisCapacityManager) Release(ctx context.Context, req *CapacityRelease
 	if len(r.lifecycles) > 0 {
 		for _, hook := range r.lifecycles {
 			err := hook.OnCapacityLeaseReleased(ctx, OnCapacityLeaseReleasedData{
-				AccountID: req.AccountID,
-				LeaseID:   req.LeaseID,
+				AccountID:               req.AccountID,
+				EnvID:                   res.EnvID,
+				AppID:                   res.AppID,
+				FunctionID:              res.FunctionID,
+				LeaseID:                 req.LeaseID,
+				Usage:                   res.Usage,
+				OperationIdempotencyHit: res.OperationIdempotencyHit,
 			})
 			if err != nil {
 				return nil, errs.Wrap(0, false, "release lifecycle failed: %w", err)

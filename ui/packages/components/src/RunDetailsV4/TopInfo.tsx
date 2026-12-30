@@ -23,12 +23,13 @@ import { usePrettyErrorBody, usePrettyJson } from '../hooks/usePrettyJson';
 import { IconCloudArrowDown } from '../icons/CloudArrowDown';
 import { getCronTriggerMetadata } from '../utils/cronTrigger';
 import { devServerURL, useDevServer } from '../utils/useDevServer';
+import { AIMetadataNudge, AISummaryAttrs, traceHasAIMetadata } from './AIMetadata';
 import { ErrorInfo } from './ErrorInfo';
 import { IO } from './IO';
 import { LinkedRuns } from './LinkedRuns';
 import { MetadataAttrs } from './MetadataAttrs';
 import { Tabs } from './Tabs';
-import { isScoreMetadata, type Trace } from './types';
+import { isAISummaryMetadata, isScoreMetadata, type Trace } from './types';
 
 type TopInfoProps = {
   slug?: string;
@@ -38,6 +39,7 @@ type TopInfoProps = {
   resultLoading?: boolean;
   trace?: Trace;
   isDurableEndpoint?: boolean;
+  readOnly?: boolean;
   defers?: RunDeferSummary[];
   siblingDefers?: RunDeferSummary[];
   deferredFrom?: RunDeferredFromSummary[];
@@ -99,6 +101,7 @@ export const TopInfo = ({
   resultLoading,
   trace,
   isDurableEndpoint,
+  readOnly,
   defers,
   siblingDefers,
   deferredFrom,
@@ -121,10 +124,13 @@ export const TopInfo = ({
     retry: 3,
   });
 
-  const metadataIsEnabled = true;
   const scoreMetadata = useMemo(() => collectScoreMetadata(trace), [trace]);
-  const nonScoreMetadata = trace?.metadata?.filter((md) => !isScoreMetadata(md)) ?? [];
-  const hasMetadataTab = metadataIsEnabled && nonScoreMetadata.length > 0;
+  const aiSummaryMetadata = trace?.metadata?.find(isAISummaryMetadata);
+  const nonScoreMetadata =
+    trace?.metadata?.filter((md) => !isScoreMetadata(md) && !isAISummaryMetadata(md)) ?? [];
+  const hasAIMetadata = useMemo(() => traceHasAIMetadata(trace), [trace]);
+  const showNudge = Boolean(trace?.endedAt) && !hasAIMetadata;
+  const hasMetadataTab = nonScoreMetadata.length > 0 || Boolean(aiSummaryMetadata) || showNudge;
 
   const prettyPayload = useMemo(() => {
     try {
@@ -191,7 +197,7 @@ export const TopInfo = ({
           )}
         </div>
 
-        {!isDurableEndpoint && (
+        {!isDurableEndpoint && !readOnly && (
           <>
             <Button
               kind="primary"
@@ -365,7 +371,18 @@ export const TopInfo = ({
                   {
                     label: 'Metadata',
                     id: 'metadata',
-                    node: <MetadataAttrs metadata={nonScoreMetadata} />,
+                    node: (
+                      <MetadataAttrs
+                        metadata={nonScoreMetadata}
+                        footer={
+                          aiSummaryMetadata ? (
+                            <AISummaryAttrs metadata={aiSummaryMetadata} />
+                          ) : showNudge ? (
+                            <AIMetadataNudge />
+                          ) : null
+                        }
+                      />
+                    ),
                   },
                 ]
               : []),

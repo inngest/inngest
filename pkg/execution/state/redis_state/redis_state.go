@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,7 +183,7 @@ func (c Config) SingleClusterManager(ctx context.Context, h rueidisconn.TTFBHand
 	return New(
 		ctx,
 		WithShardedClient(s),
-		WithPauseDeleter(NewPauseStore(u)),
+		WithPauseDeleter(NewPauseStore(u.Pauses())),
 	)
 }
 
@@ -335,6 +336,9 @@ func (m shardedMgr) New(ctx context.Context, input state.Input) (state.State, er
 		StateSize:      len(events) + len(stepsByt) + len(stepInputsByt),
 		StepCount:      len(input.Steps),
 	}
+	if !input.ScheduledAt.IsZero() {
+		metadata.ScheduledAt = input.ScheduledAt.UnixMilli()
+	}
 	if input.RunType != nil {
 		metadata.RunType = *input.RunType
 	}
@@ -474,10 +478,14 @@ func (m shardedMgr) UpdateMetadata(ctx context.Context, accountID uuid.UUID, run
 	if err != nil {
 		return err
 	}
-	if status != 0 {
-		return fmt.Errorf("unknown response updating metadata: %w", err)
+	switch status {
+	case 0:
+		return nil
+	case 1:
+		return state.ErrRunNotFound
+	default:
+		return fmt.Errorf("unknown response updating metadata: %d", status)
 	}
-	return nil
 }
 
 func (m shardedMgr) Exists(ctx context.Context, accountId uuid.UUID, runID ulid.ULID) (bool, error) {
@@ -549,9 +557,14 @@ func (m shardedMgr) Metadata(ctx context.Context, accountId uuid.UUID, runID uli
 }
 
 // deferMeta is the cjson-safe subset of statev2.Defer stored as the value of
-// each field in the defers-meta hash. Input lives in a separate defers-input
-// hash and is never decoded by Lua, sidestepping cjson's empty-object → array
-// and >2^53 integer precision bugs.
+// each field in the defers-meta hash. Values here are decoded and re-encoded by
+// Lua on every status transition (setDeferStatus.lua, and saveDefer.lua's
+// aggregate-cap Rejected path), so they are subject to cjson's empty-object →
+// array and >2^53 integer precision bugs.
+//
+// The two user-controlled blobs are therefore stored outside this struct, in
+// hashes Lua only ever writes verbatim or deletes wholesale: Input in
+// defers-input, and Meta in defers-control-meta.
 //
 // DO NOT add fields here without first verifying they are cjson-safe. Safe
 // field types are strings and small ints (status enums, bounded counts).
@@ -567,7 +580,7 @@ type deferMeta struct {
 }
 
 // LoadDefersMeta returns each defer's metadata without loading Input. Use this
-// from any path that only needs FnSlug / HashedID / ScheduleStatus
+// from any path that only needs FnSlug / HashedID / ScheduleStatus / Meta
 func (m shardedMgr) LoadDefersMeta(
 	ctx context.Context,
 	accountId uuid.UUID,
@@ -623,17 +636,36 @@ func (m shardedMgr) LoadDefersMeta(
 		hashedIDs = hashedIDs[:consts.MaxDefersPerRun]
 	}
 
+	// Control metadata lives in its own hash so Lua never runs it through
+	// cjson. Skipped when the run has no defers at all, keeping the no-defer
+	// path a single round trip.
+	control := map[string]string{}
+	if len(hashedIDs) > 0 {
+		control, err = r.Do(ctx, func(client rueidis.Client) rueidis.Completed {
+			return client.B().Hgetall().Key(
+				fnRunState.kg.DefersControlMeta(ctx, isSharded, fnID, runID),
+			).Build()
+		}).AsStrMap()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	metas := make(map[string]statev2.DeferMeta, len(hashedIDs))
 	for _, hashedID := range hashedIDs {
 		var meta deferMeta
 		if err := json.Unmarshal([]byte(rmap[hashedID]), &meta); err != nil {
 			return nil, err
 		}
-		metas[hashedID] = statev2.DeferMeta{
+		dm := statev2.DeferMeta{
 			FnSlug:         meta.FnSlug,
 			HashedID:       meta.HashedID,
 			ScheduleStatus: enums.DeferStatus(meta.ScheduleStatus),
 		}
+		if raw, ok := control[hashedID]; ok && len(raw) > 0 {
+			dm.Meta = json.RawMessage(raw)
+		}
+		metas[hashedID] = dm
 	}
 	return metas, nil
 }
@@ -677,6 +709,7 @@ func (m shardedMgr) LoadDefers(
 			FnSlug:         meta.FnSlug,
 			HashedID:       meta.HashedID,
 			ScheduleStatus: meta.ScheduleStatus,
+			Meta:           meta.Meta,
 		}
 		if raw, ok := inputs[hashedID]; ok && len(raw) > 0 {
 			d.Input = json.RawMessage(raw)
@@ -897,6 +930,22 @@ func (m shardedMgr) Load(ctx context.Context, accountId uuid.UUID, runID ulid.UL
 	return state.NewStateInstance(id, meta, events, actions, stack), nil
 }
 
+func (m shardedMgr) loadPending(ctx context.Context, accountId uuid.UUID, fnID uuid.UUID, runID ulid.ULID) ([]string, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "loadPending"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, accountId, runID)
+	id := state.Identifier{RunID: runID, WorkflowID: fnID, AccountID: accountId}
+
+	pending, err := r.Do(ctx, func(client rueidis.Client) rueidis.Completed {
+		return client.B().Smembers().Key(fnRunState.kg.Pending(ctx, isSharded, id)).Build()
+	}).AsStrSlice()
+	if err != nil {
+		return nil, fmt.Errorf("error loading pending: %w", err)
+	}
+	return pending, nil
+}
+
 func (m shardedMgr) stack(ctx context.Context, accountId uuid.UUID, runID ulid.ULID) ([]string, error) {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "stack"), redis_telemetry.ScopeFnRunState)
 
@@ -933,6 +982,7 @@ func (m shardedMgr) SaveDefer(ctx context.Context, accountId uuid.UUID, fnID uui
 		string(d.Input),
 		consts.MaxDefersPerRun,
 		consts.MaxDeferInputAggregateSize,
+		string(d.Meta),
 	})
 	if err != nil {
 		return err
@@ -945,6 +995,7 @@ func (m shardedMgr) SaveDefer(ctx context.Context, accountId uuid.UUID, fnID uui
 			fnRunState.kg.DefersMeta(ctx, isSharded, fnID, runID),
 			fnRunState.kg.DefersInput(ctx, isSharded, fnID, runID),
 			fnRunState.kg.RunMetadata(ctx, isSharded, runID),
+			fnRunState.kg.DefersControlMeta(ctx, isSharded, fnID, runID),
 		},
 		args,
 	).AsInt64()
@@ -1055,6 +1106,8 @@ func (m shardedMgr) SaveResponse(ctx context.Context, i state.Identifier, stepID
 		return false, fmt.Errorf("error saving response: %w (response: %v)", err, indexes)
 	}
 	switch indexes[0] {
+	case -3:
+		return false, state.ErrRunNotFound
 	case -1:
 		// This is a duplicate response, so we don't need to do anything.
 		return false, state.ErrDuplicateResponse
@@ -1073,6 +1126,325 @@ func (m shardedMgr) SaveResponse(ctx context.Context, i state.Identifier, stepID
 		return false, fmt.Errorf("unknown response saving response: %d", indexes[0])
 	}
 }
+
+// SaveInboxMessage saves a message step of an inbox and returns the inbox's
+// recorded wait if the message satisfies it.
+func (m shardedMgr) SaveInboxMessage(ctx context.Context, i state.Identifier, msg statev2.InboxMessage) (*statev2.InboxWake, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "SaveInboxMessage"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	keys := []string{
+		fnRunState.kg.Actions(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.RunMetadata(ctx, isSharded, i.RunID),
+		fnRunState.kg.Stack(ctx, isSharded, i.RunID),
+		fnRunState.kg.Pending(ctx, isSharded, i),
+		fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID),
+	}
+	args := []string{msg.StepID, string(msg.Value), msg.Inbox, strconv.Itoa(msg.MaxSteps), strconv.Itoa(msg.MaxStateSize)}
+
+	out, err := retriableScripts["saveInboxMessage"].Exec(
+		redis_telemetry.WithScriptName(ctx, "saveInboxMessage"),
+		r,
+		keys,
+		args,
+	).ToArray()
+	if err != nil || len(out) == 0 {
+		return nil, fmt.Errorf("error saving inbox message: %w", err)
+	}
+
+	status, err := out[0].AsInt64()
+	if err != nil {
+		return nil, fmt.Errorf("error reading inbox message status: %w", err)
+	}
+	switch status {
+	case -1:
+		return nil, state.ErrDuplicateResponse
+	case -3:
+		return nil, statev2.ErrInboxStepsFull
+	case -4:
+		return nil, statev2.ErrInboxStateFull
+	case -5:
+		return nil, state.ErrRunNotFound
+	case -6:
+		return nil, statev2.ErrInboxClosed
+	}
+
+	if len(out) < 3 {
+		return nil, nil
+	}
+
+	wake, err := inboxWakeFrom(out[1], out[2], msg.StepID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &wake, nil
+}
+
+func inboxWakeFrom(record rueidis.RedisMessage, pending rueidis.RedisMessage, messageStep string) (statev2.InboxWake, error) {
+	raw, err := record.ToString()
+	if err != nil {
+		return statev2.InboxWake{}, fmt.Errorf("error reading inbox wait: %w", err)
+	}
+
+	wake := statev2.InboxWake{MessageStep: messageStep}
+	if err := json.Unmarshal([]byte(raw), &wake.Wait); err != nil {
+		return statev2.InboxWake{}, fmt.Errorf("error decoding inbox wait: %w", err)
+	}
+
+	hasPending, err := pending.AsInt64()
+	if err != nil {
+		return statev2.InboxWake{}, fmt.Errorf("error reading inbox pending: %w", err)
+	}
+	wake.HasPending = hasPending == 1
+
+	return wake, nil
+}
+
+// RecordInboxWait records a wait and returns it if a message already saved
+// after its last seen step satisfies it.
+func (m shardedMgr) RecordInboxWait(ctx context.Context, i state.Identifier, wait statev2.InboxWait) (*statev2.InboxWake, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "RecordInboxWait"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	record, err := json.Marshal(wait)
+	if err != nil {
+		return nil, fmt.Errorf("error encoding inbox wait: %w", err)
+	}
+
+	keys := []string{
+		fnRunState.kg.Actions(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.Stack(ctx, isSharded, i.RunID),
+		fnRunState.kg.Pending(ctx, isSharded, i),
+		fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.RunMetadata(ctx, isSharded, i.RunID),
+	}
+	args := []string{wait.ID, string(record), wait.Inbox, wait.Seen}
+
+	out, err := retriableScripts["recordInboxWait"].Exec(
+		redis_telemetry.WithScriptName(ctx, "recordInboxWait"),
+		r,
+		keys,
+		args,
+	).ToArray()
+	if err != nil || len(out) == 0 {
+		return nil, fmt.Errorf("error recording inbox wait: %w", err)
+	}
+
+	found, err := out[0].AsInt64()
+	if err != nil {
+		return nil, fmt.Errorf("error reading inbox wait status: %w", err)
+	}
+	if found == 4 {
+		return &statev2.InboxWake{Wait: wait, Ended: true}, nil
+	}
+	if found == 3 && len(out) >= 2 {
+		hasPending, err := out[1].AsInt64()
+		if err != nil {
+			return nil, fmt.Errorf("error reading inbox wait pending: %w", err)
+		}
+
+		return &statev2.InboxWake{Wait: wait, HasPending: hasPending == 1}, nil
+	}
+	if found == 2 && len(out) >= 2 {
+		hasPending, err := out[1].AsInt64()
+		if err != nil {
+			return nil, fmt.Errorf("error reading inbox wait pending: %w", err)
+		}
+
+		return &statev2.InboxWake{Wait: wait, Closed: true, HasPending: hasPending == 1}, nil
+	}
+	if found != 1 || len(out) < 3 {
+		return nil, nil
+	}
+
+	messageStep, err := out[1].ToString()
+	if err != nil {
+		return nil, fmt.Errorf("error reading inbox wait message: %w", err)
+	}
+	hasPending, err := out[2].AsInt64()
+	if err != nil {
+		return nil, fmt.Errorf("error reading inbox wait pending: %w", err)
+	}
+
+	return &statev2.InboxWake{Wait: wait, MessageStep: messageStep, HasPending: hasPending == 1}, nil
+}
+
+// TimeoutInboxWait saves data under an inbox's recorded wait and returns the
+// wait, or returns nil if the inbox's wait is no longer that one.
+func (m shardedMgr) TimeoutInboxWait(ctx context.Context, i state.Identifier, inbox string, waitID string, data []byte) (*statev2.InboxWake, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "TimeoutInboxWait"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	keys := []string{
+		fnRunState.kg.Actions(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.RunMetadata(ctx, isSharded, i.RunID),
+		fnRunState.kg.Stack(ctx, isSharded, i.RunID),
+		fnRunState.kg.Pending(ctx, isSharded, i),
+		fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID),
+	}
+	args := []string{inbox, waitID, string(data)}
+
+	out, err := retriableScripts["timeoutInboxWait"].Exec(
+		redis_telemetry.WithScriptName(ctx, "timeoutInboxWait"),
+		r,
+		keys,
+		args,
+	).ToArray()
+	if err != nil || len(out) == 0 {
+		return nil, fmt.Errorf("error timing out inbox wait: %w", err)
+	}
+
+	found, err := out[0].AsInt64()
+	if err != nil {
+		return nil, fmt.Errorf("error reading inbox timeout status: %w", err)
+	}
+	if found != 1 || len(out) < 3 {
+		return nil, nil
+	}
+
+	wake, err := inboxWakeFrom(out[1], out[2], "")
+	if err != nil {
+		return nil, err
+	}
+	wake.TimedOut = true
+
+	return &wake, nil
+}
+
+// CloseInbox saves the result of a close op and ends the inbox's wait.
+func (m shardedMgr) CloseInbox(ctx context.Context, i state.Identifier, closing statev2.InboxClose) (*statev2.InboxWake, bool, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "CloseInbox"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	keys := []string{
+		fnRunState.kg.Actions(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.RunMetadata(ctx, isSharded, i.RunID),
+		fnRunState.kg.Stack(ctx, isSharded, i.RunID),
+		fnRunState.kg.Pending(ctx, isSharded, i),
+		fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID),
+	}
+	args := []string{closing.StepID, closing.Inbox}
+
+	out, err := retriableScripts["closeInbox"].Exec(
+		redis_telemetry.WithScriptName(ctx, "closeInbox"),
+		r,
+		keys,
+		args,
+	).ToArray()
+	if err != nil || len(out) == 0 {
+		return nil, false, fmt.Errorf("error closing inbox: %w", err)
+	}
+
+	pending, err := out[0].AsInt64()
+	if err != nil {
+		return nil, false, fmt.Errorf("error reading inbox close pending: %w", err)
+	}
+
+	if len(out) < 2 {
+		return nil, pending == 1, nil
+	}
+
+	wake, err := inboxWakeFrom(out[1], out[0], "")
+	if err != nil {
+		return nil, false, err
+	}
+	wake.Closed = true
+
+	return &wake, pending == 1, nil
+}
+
+// DeleteInboxWait removes the inbox's wait if it is the wait waitID.
+func (m shardedMgr) DeleteInboxWait(ctx context.Context, i state.Identifier, inbox string, waitID string) error {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "DeleteInboxWait"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	return retriableScripts["deleteInboxWait"].Exec(
+		redis_telemetry.WithScriptName(ctx, "deleteInboxWait"),
+		r,
+		[]string{fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID)},
+		[]string{inbox, waitID},
+	).Error()
+}
+
+// LoadInboxWaits returns the waits recorded for a run, and the inboxes that
+// were closed, each sorted by inbox.
+func (m shardedMgr) LoadInboxWaits(ctx context.Context, i state.Identifier) (statev2.InboxWaitSet, error) {
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "LoadInboxWaits"), redis_telemetry.ScopeFnRunState)
+
+	fnRunState := m.s.FunctionRunState()
+	r, isSharded := fnRunState.Client(ctx, i.AccountID, i.RunID)
+
+	recorded, err := r.Do(ctx, func(client rueidis.Client) rueidis.Completed {
+		return client.B().Hgetall().Key(fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID)).Build()
+	}).AsStrMap()
+	if err != nil {
+		return statev2.InboxWaitSet{}, fmt.Errorf("error loading inbox waits: %w", err)
+	}
+
+	set := statev2.InboxWaitSet{}
+	for field, record := range recorded {
+		// The mark that a read was answered is not a wait: it holds a step id
+		// rather than a record, and names the read in the field.
+		if inbox, waitID, marked := strings.Cut(field, inboxAnsweredInfix); marked {
+			set.Answered = append(set.Answered, statev2.InboxAnswer{
+				Inbox:       inbox,
+				WaitID:      waitID,
+				MessageStep: record,
+			})
+
+			continue
+		}
+
+		if inbox, closed := strings.CutSuffix(field, inboxClosedSuffix); closed {
+			set.Closed = append(set.Closed, inbox)
+
+			continue
+		}
+
+		var wait statev2.InboxWait
+		if err := json.Unmarshal([]byte(record), &wait); err != nil {
+			return statev2.InboxWaitSet{}, fmt.Errorf("error decoding inbox wait %s: %w", field, err)
+		}
+
+		set.Waits = append(set.Waits, wait)
+	}
+
+	sort.Slice(set.Waits, func(a, b int) bool { return set.Waits[a].Inbox < set.Waits[b].Inbox })
+	sort.Strings(set.Closed)
+	sort.Slice(set.Answered, func(a, b int) bool {
+		if set.Answered[a].Inbox != set.Answered[b].Inbox {
+			return set.Answered[a].Inbox < set.Answered[b].Inbox
+		}
+
+		return set.Answered[a].WaitID < set.Answered[b].WaitID
+	})
+
+	return set, nil
+}
+
+// inboxClosedSuffix ends the field that records an inbox as closed in the hash
+// of a run's inbox waits. The inbox's own wait is the field named by the inbox.
+// The closeInbox script writes it.
+const inboxClosedSuffix = ":closed"
+
+// inboxAnsweredInfix separates the inbox from the read in the field that marks
+// which message recordInboxWait answered a single read with, named
+// `<inbox>:answered:<waitID>`. It lets the same call sent again after a lost
+// response be answered with that message, and is removed with the wait once the
+// wake is queued. The inbox is the hash of a step id, so it holds no colon and
+// the first match splits the field.
+const inboxAnsweredInfix = ":answered:"
 
 func (m shardedMgr) SavePending(ctx context.Context, i state.Identifier, pending []string) error {
 	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "SavePending"), redis_telemetry.ScopeFnRunState)
@@ -1107,22 +1479,17 @@ func (m shardedMgr) SavePending(ctx context.Context, i state.Identifier, pending
 // lifecycle.  Now, state stores must account for deletion directly.  Note that if the
 // state store is queue-aware, it must delete queue items for the run also.  This may
 // not always be the case.
-func (m mgr) Delete(ctx context.Context, i state.Identifier) error {
+func (m mgr) Delete(ctx context.Context, i state.Identifier, opts ...state.DeleteOption) error {
+	o := state.ApplyDeleteOpts(opts)
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
-	err := m.shardedMgr.delete(ctx, callCtx, i)
-	if err != nil {
+	if err := m.shardedMgr.delete(ctx, callCtx, i); err != nil {
 		return err
 	}
-
-	if m.pauseDeleter != nil {
-		err = m.pauseDeleter.DeletePausesForRun(ctx, i.RunID, i.WorkspaceID)
-		if err != nil {
-			return err
-		}
+	if o.IsMigration || m.pauseDeleter == nil {
+		return nil
 	}
-
-	return nil
+	return m.pauseDeleter.DeletePausesForRun(ctx, i.RunID, i.WorkspaceID)
 }
 
 func (m shardedMgr) delete(ctx context.Context, callCtx context.Context, i state.Identifier) error {
@@ -1153,9 +1520,13 @@ func (m shardedMgr) delete(ctx context.Context, callCtx context.Context, i state
 		fnRunState.kg.Events(ctx, isSharded, i.WorkflowID, i.RunID),
 		fnRunState.kg.RunMetadata(ctx, isSharded, i.RunID),
 		fnRunState.kg.Actions(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.ActionInputs(ctx, isSharded, i),
 		fnRunState.kg.Stack(ctx, isSharded, i.RunID),
+		fnRunState.kg.Pending(ctx, isSharded, i),
 		fnRunState.kg.DefersMeta(ctx, isSharded, i.WorkflowID, i.RunID),
 		fnRunState.kg.DefersInput(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.DefersControlMeta(ctx, isSharded, i.WorkflowID, i.RunID),
+		fnRunState.kg.InboxWaits(ctx, isSharded, i.WorkflowID, i.RunID),
 	}
 
 	result := r.Do(callCtx, func(client rueidis.Client) rueidis.Completed {
@@ -1494,6 +1865,14 @@ func newRunMetadata(data map[string]string) (*runMetadata, error) {
 		m.StartedAt = v
 	}
 
+	if val, ok := data["schat"]; ok && val != "" {
+		v, err := strconv.ParseInt(strings.TrimSuffix(val, ".0"), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid scheduled at timestamp detected: %#v", val)
+		}
+		m.ScheduledAt = v
+	}
+
 	// The below fields are optional
 	if val, ok := data["debugger"]; ok {
 		if val == "true" || val == "1" {
@@ -1685,22 +2064,28 @@ type runMetadata struct {
 	DisableImmediateExecution bool           `json:"die,omitempty"`
 	SpanID                    string         `json:"sid"`
 	StartedAt                 int64          `json:"sat,omitempty"`
+	ScheduledAt               int64          `json:"schat,omitempty"`
 	HasAI                     bool           `json:"hasAI,omitempty"`
 }
 
 func (r runMetadata) Map() map[string]any {
 	return map[string]any{
-		"id":       r.Identifier,
-		"status":   int(r.Status), // Always store this as an int
-		"debugger": r.Debugger,
-		"runType":  r.RunType,
-		"version":  r.Version,
-		"rv":       r.RequestVersion,
-		"ctx":      r.Context,
-		"die":      r.DisableImmediateExecution,
-		"sid":      r.SpanID,
-		"sat":      r.StartedAt,
-		"hasAI":    r.HasAI,
+		"id":            r.Identifier,
+		"status":        int(r.Status), // Always store this as an int
+		"debugger":      r.Debugger,
+		"runType":       r.RunType,
+		"version":       r.Version,
+		"rv":            r.RequestVersion,
+		"ctx":           r.Context,
+		"die":           r.DisableImmediateExecution,
+		"sid":           r.SpanID,
+		"sat":           r.StartedAt,
+		"schat":         r.ScheduledAt,
+		"hasAI":         r.HasAI,
+		"state_size":    r.StateSize,
+		"event_size":    r.EventSize,
+		"step_count":    r.StepCount,
+		"metadata_size": r.MetadataSize,
 	}
 }
 

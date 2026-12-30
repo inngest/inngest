@@ -161,6 +161,7 @@ func MarshalV1(
 		Events:  evts,
 		Actions: map[string]any{},
 		Defers:  deferEntries,
+		Object:  ObjectFromContext(ctx),
 		Context: &SDKRequestContext{
 			UseAPI:       true,
 			FunctionID:   md.ID.FunctionID,
@@ -178,6 +179,7 @@ func MarshalV1(
 			Attempt:                   attempt,
 			MaxAttempts:               maxAttempts,
 			DisableImmediateExecution: md.Config.ForceStepPlan,
+			Capabilities:              []string{CapabilitySubscribe},
 		},
 		Version: md.Config.RequestVersion,
 		UseAPI:  true,

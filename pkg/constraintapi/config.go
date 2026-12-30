@@ -11,15 +11,19 @@ type Semaphore struct {
 	//   fnkey:<xxhash(fnID+expr)> — function concurrency with key expression
 	ID string `json:"id"`
 
-	// UsageValue is the xxhash of the evaluated expression result.
+	// EvaluatedKeyHash is the xxhash of the evaluated expression result.
 	// Empty for keyless semaphores (app:, fn:).
-	UsageValue string `json:"uv,omitempty"`
+	EvaluatedKeyHash string `json:"uv,omitempty"`
 
 	// Weight is the number of units to acquire (default 1).
 	Weight int64 `json:"w"`
 
 	// Release controls when the semaphore counter is decremented.
 	Release SemaphoreReleaseMode `json:"r"`
+}
+
+func (s Semaphore) Kind() SemaphoreKind {
+	return semaphoreKind(s.ID)
 }
 
 // AutoReleaseSemaphores returns only auto-release semaphores from a slice.
@@ -106,4 +110,17 @@ type ConcurrencyConfig struct {
 	// Up to two custom concurrency keys on user-defined scopes, optionally specifying a key. The key is required
 	// on env or account level scopes.
 	CustomConcurrencyKeys []CustomConcurrencyLimit `json:"cck,omitempty"`
+}
+
+// ManualReleaseSemaphores returns the semaphores in the slice that keep
+// their slot past the lease that acquired it.  only the start item of a run
+// with function concurrency carries one.
+func ManualReleaseSemaphores(sems []Semaphore) []Semaphore {
+	var result []Semaphore
+	for _, s := range sems {
+		if s.Release == SemaphoreReleaseManual {
+			result = append(result, s)
+		}
+	}
+	return result
 }

@@ -62,7 +62,7 @@ func TestFunctionRunList(t *testing.T) {
 		inngestClient,
 		inngestgo.FunctionOpts{
 			ID:      fmt.Sprintf("fn-run-err-%s", failedEventName),
-			Retries: inngestgo.IntPtr(0),
+			Retries: new(0),
 		},
 		inngestgo.EventTrigger(failedEventName, nil),
 		func(ctx context.Context, input inngestgo.Input[FnRunTestEvt]) (any, error) {
@@ -195,7 +195,7 @@ func TestFunctionRunList(t *testing.T) {
 			ts := start
 			for _, e := range edges {
 				endedAt := e.Node.EndedAt
-				assert.True(ct, endedAt.UnixMilli() >= ts.UnixMilli())
+				assert.GreaterOrEqual(ct, endedAt.UnixMilli(), ts.UnixMilli())
 				ts = endedAt
 			}
 		}, 10*time.Second, 2*time.Second)

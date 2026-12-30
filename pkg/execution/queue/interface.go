@@ -14,11 +14,74 @@ import (
 
 type DequeueOptionFn func(o *DequeueOptions)
 
-type DequeueOptions struct{}
+type DequeueOptions struct {
+	// CapacityLeased reports that the processed item held a Constraint API
+	// capacity lease which the processor releases after this mutation. Shards
+	// that wake parked partitions on capacity release should wait for
+	// CapacityReleaseNotifier.CapacityReleased instead of waking at dequeue.
+	CapacityLeased bool
+	// MatchItemLease requires the stored lease to match the item's live lease.
+	MatchItemLease bool
+}
 
-type RequeueOptions struct{}
+// DequeueCapacityLeased marks the dequeued item as holding a capacity lease
+// that will be released after the dequeue completes.
+func DequeueCapacityLeased() DequeueOptionFn {
+	return func(o *DequeueOptions) { o.CapacityLeased = true }
+}
+
+// DequeueMatchItemLease checks the item's live lease atomically with deletion.
+// A missing, replaced or expired lease leaves the item intact.
+func DequeueMatchItemLease() DequeueOptionFn {
+	return func(o *DequeueOptions) { o.MatchItemLease = true }
+}
+
+type RequeueOptions struct {
+	// CapacityLeased has the same meaning as DequeueOptions.CapacityLeased.
+	CapacityLeased bool
+	// MatchItemLease requires the stored lease to match the item's lease.
+	// A nil item lease requires no stored lease; expired matching leases are allowed.
+	MatchItemLease bool
+
+	// ExpiredCapacityLeasePartition restricts requeue to an expired refill
+	// reservation while holding this partition lease. Ineligible or stale
+	// snapshots are left unchanged. Only direct Redis shards support it.
+	ExpiredCapacityLeasePartition *ulid.ULID
+}
+
+// RequeueIfExpiredCapacityLease conditionally repairs a ready item without
+// overwriting a newer generation, capacity reservation, or live item lease.
+// It also requires key queues and capacity-lease repair to remain enabled. A failed item
+// condition is a no-op; lost partition ownership returns ErrPartitionLeaseMismatch.
+func RequeueIfExpiredCapacityLease(partitionLeaseID ulid.ULID) RequeueOptionFn {
+	return func(o *RequeueOptions) { o.ExpiredCapacityLeasePartition = &partitionLeaseID }
+}
+
+// RequeueCapacityLeased marks the requeued item as holding a capacity lease
+// that will be released after the requeue completes.
+func RequeueCapacityLeased() RequeueOptionFn {
+	return func(o *RequeueOptions) { o.CapacityLeased = true }
+}
+
+// RequeueMatchItemLease checks the item's observed lease atomically before
+// requeueing. Expired leases are allowed; a nil item lease requires no stored lease.
+func RequeueMatchItemLease() RequeueOptionFn {
+	return func(o *RequeueOptions) { o.MatchItemLease = true }
+}
 
 type RequeueOptionFn func(o *RequeueOptions)
+
+// CapacityReleaseNotifier is an optional QueueShard extension. The processor
+// calls CapacityReleased after the Constraint API has confirmed the release of
+// the capacity lease held by a processed item. A shard that wakes partitions
+// parked on a user constraint should emit that wakeup here: the item leaves
+// the queue (Dequeue/Requeue) before its capacity is released, so a wakeup
+// emitted at dequeue time can be consumed while the constraint is still full,
+// which parks the partition again for its full retry delay with no further
+// wakeup once the capacity does free.
+type CapacityReleaseNotifier interface {
+	CapacityReleased(ctx context.Context, item QueueItem)
+}
 
 type LeaseOptions struct {
 	Backlog         QueueBacklog
@@ -54,48 +117,16 @@ type PartitionLeaseOptions struct{}
 
 type PartitionLeaseOpt func(o *PartitionLeaseOptions)
 
-type QueueManager interface {
-	JobQueueReader
-	Queue
-
-	Dequeue(ctx context.Context, queueShard QueueShard, i QueueItem, opts ...DequeueOptionFn) error
-	Requeue(ctx context.Context, queueShard QueueShard, i QueueItem, at time.Time, opts ...RequeueOptionFn) error
-	RequeueByJobID(ctx context.Context, queueShard QueueShard, jobID string, at time.Time) error
-
-	// ResetAttemptsByJobID sets retries to zero given a single job ID.  This is important for
-	// checkpointing;  a single job becomes shared amongst many  steps.
-	ResetAttemptsByJobID(ctx context.Context, shard string, scope Scope, jobID string) error
-
-	// ItemsByPartition returns a queue item iterator for a function within a specific time range
-	ItemsByPartition(ctx context.Context, queueShard QueueShard, scope Scope, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
-	// ItemsByBacklog returns a queue item iterator for a backlog within a specific time range
-	ItemsByBacklog(ctx context.Context, queueShard QueueShard, backlogID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
-	// BacklogsByPartition returns an iterator for the partition's backlogs
-	BacklogsByPartition(ctx context.Context, queueShard QueueShard, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueBacklog], error)
-	// BacklogSize retrieves the number of items in the specified backlog
-	BacklogSize(ctx context.Context, queueShard QueueShard, backlogID string) (int64, error)
-	// BacklogByID retrieves a single backlog by its ID
-	BacklogByID(ctx context.Context, queueShard QueueShard, backlogID string) (*QueueBacklog, error)
-	// PartitionByID retrieves the partition by the partition ID
-	PartitionByID(ctx context.Context, queueShard QueueShard, scope Scope, partitionID string) (*PartitionInspectionResult, error)
-	// LoadQueueItem retrieves the queue item by the item ID.
-	LoadQueueItem(ctx context.Context, shardName string, itemID string) (*QueueItem, error)
-
-	// ItemExists checks if an item with jobID exists in the queue
-	ItemExists(ctx context.Context, queueShard QueueShard, scope Scope, jobID string) (bool, error)
-	// ItemsByRunID retrieves all queue items via runID
-	//
-	// NOTE
-	// The queue technically shouldn't know about runIDs, so we should make this more generic with certain type of indices in the future
-	ItemsByRunID(ctx context.Context, queueShard QueueShard, scope Scope, runID ulid.ULID) ([]*QueueItem, error)
-
-	// PartitionBacklogSize returns the point in time backlog size of the partition.
-	// This will sum the size of all backlogs in that partition
-	PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error)
-
-	// Total queue depth of all partitions including backlog and ready state items
-	TotalSystemQueueDepth(ctx context.Context, queueShard QueueShard) (int64, error)
-
+type KeyQueueProcessor interface {
+	ScanShadowPartitions(ctx context.Context, until time.Time, qspc chan ShadowPartitionChanMsg) error
+	ProcessShadowPartition(ctx context.Context, shadowPart *QueueShadowPartition, continuationCount uint) error
+	ProcessShadowPartitionBacklog(
+		ctx context.Context,
+		shadowPart *QueueShadowPartition,
+		backlog *QueueBacklog,
+		refillUntil time.Time,
+		constraints PartitionConstraintConfig,
+	) (*BacklogRefillResult, enums.QueueConstraint, error)
 	NormalizeBacklog(ctx context.Context, backlog *QueueBacklog, sp *QueueShadowPartition, latestConstraints PartitionConstraintConfig) error
 	NormalizeItem(
 		ctx context.Context,
@@ -104,27 +135,33 @@ type QueueManager interface {
 		sourceBacklog *QueueBacklog,
 		item QueueItem,
 	) (QueueItem, error)
-
-	ProcessItem(
-		ctx context.Context,
-		i ProcessItem,
-		f RunFunc,
-	) error
-	ProcessPartition(ctx context.Context, p *QueuePartition, continuationCount uint, randomOffset bool) error
-
-	ScanShadowPartitions(ctx context.Context, until time.Time, qspc chan ShadowPartitionChanMsg) error
-	ProcessShadowPartition(ctx context.Context, shadowPart *QueueShadowPartition, continuationCount uint) error
-
-	ProcessShadowPartitionBacklog(
+	BacklogRefillConstraintCheck(
 		ctx context.Context,
 		shadowPart *QueueShadowPartition,
 		backlog *QueueBacklog,
-		refillUntil time.Time,
 		constraints PartitionConstraintConfig,
-	) (*BacklogRefillResult, enums.QueueConstraint, error)
+		items []*QueueItem,
+		operationIdempotencyKey string,
+		now time.Time,
+		keyQueuesEnabled bool,
+	) (*BacklogRefillConstraintCheckResult, error)
 }
 
 type QueueProcessor interface {
+	KeyQueueProcessor
+
+	// Run is a blocking function which listens to the queue and executes the
+	// given function each time a new Item becomes available.
+	//
+	// If the error from RunFunc is of type QuitError, the Run function will
+	// always requeue the job as a retry and terminate.
+	//
+	// If the error from RunFunc is of type RetryableError, the job will be
+	// re-enqueued if Retryable() returns true. For all other errors, the
+	// job will automatically be retried.
+	Run(context.Context, RunFunc) error
+
+	Queue() Queue
 	Shard() QueueShard
 	Clock() clockwork.Clock
 	Semaphore() util.TrackingSemaphore
@@ -136,16 +173,6 @@ type QueueProcessor interface {
 	GetShadowContinuations() map[string]ShadowContinuation
 	ClearShadowContinuations()
 
-	BacklogRefillConstraintCheck(
-		ctx context.Context,
-		shadowPart *QueueShadowPartition,
-		backlog *QueueBacklog,
-		constraints PartitionConstraintConfig,
-		items []*QueueItem,
-		operationIdempotencyKey string,
-		now time.Time,
-	) (*BacklogRefillConstraintCheckResult, error)
-
 	ItemLeaseConstraintCheck(
 		ctx context.Context,
 		shadowPart *QueueShadowPartition,
@@ -154,6 +181,13 @@ type QueueProcessor interface {
 		item *QueueItem,
 		now time.Time,
 	) (ItemLeaseConstraintCheckResult, error)
+
+	ProcessItem(
+		ctx context.Context,
+		i ProcessItem,
+		f RunFunc,
+	) (ProcessItemResult, error)
+	ProcessPartition(ctx context.Context, p *QueuePartition, continuationCount uint, randomOffset bool, dispatch DispatchFunc) error
 }
 
 // SingletonOperations is the per-shard surface for singleton lock state.
@@ -284,12 +318,6 @@ type ShadowProcessingOperations interface {
 		options ...BacklogRefillOptionFn,
 	) (*BacklogRefillResult, error)
 	BacklogRequeue(ctx context.Context, backlog *QueueBacklog, sp *QueueShadowPartition, requeueAt time.Time) error
-	BacklogsByPartition(ctx context.Context, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueBacklog], error)
-	BacklogSize(ctx context.Context, backlogID string) (int64, error)
-	BacklogByID(ctx context.Context, backlogID string) (*QueueBacklog, error)
-
-	ItemsByBacklog(ctx context.Context, backlogID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
-
 	ShadowPartitionPeekNormalizeBacklogs(ctx context.Context, sp *QueueShadowPartition, limit int64) ([]*QueueBacklog, error)
 	BacklogNormalizePeek(ctx context.Context, b *QueueBacklog, limit int64) (*PeekResult[QueueItem], error)
 	PeekGlobalNormalizeAccounts(ctx context.Context, until time.Time, limit int64) ([]uuid.UUID, error)
@@ -297,6 +325,16 @@ type ShadowProcessingOperations interface {
 	ShadowPartitionPeek(ctx context.Context, sp *QueueShadowPartition, sequential bool, until time.Time, limit int64, opts ...PeekOpt) ([]*QueueBacklog, int, error)
 	PeekShadowPartitions(ctx context.Context, accountID *uuid.UUID, sequential bool, peekLimit int64, until time.Time) ([]*QueueShadowPartition, error)
 	BacklogPeek(ctx context.Context, b *QueueBacklog, from time.Time, until time.Time, limit int64, opts ...PeekOpt) (*BacklogPeekResult, error)
+}
+
+// BacklogOperations is the optional per-shard read surface for key-queue
+// backlogs. Queue shards without key-queue support need not implement it.
+type BacklogOperations interface {
+	PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error)
+	BacklogsByPartition(ctx context.Context, partitionID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueBacklog], error)
+	BacklogSize(ctx context.Context, backlogID string) (int64, error)
+	BacklogByID(ctx context.Context, backlogID string) (*QueueBacklog, error)
+	ItemsByBacklog(ctx context.Context, backlogID string, from time.Time, until time.Time, opts ...QueueIterOpt) (iter.Seq[*QueueItem], error)
 }
 
 // InsightsOperations is the per-shard surface for queue inspection and metrics.
@@ -307,7 +345,6 @@ type InsightsOperations interface {
 	// Total queue depth of all partitions including backlog and ready state items
 	TotalSystemQueueDepth(ctx context.Context) (int64, error)
 
-	PartitionBacklogSize(ctx context.Context, scope Scope, partitionID string) (int64, error)
 	OutstandingJobCount(ctx context.Context, scope Scope, runID ulid.ULID) (int, error)
 	RunningCount(ctx context.Context, scope Scope) (int64, error)
 	StatusCount(ctx context.Context, scope Scope, status string) (int64, error)

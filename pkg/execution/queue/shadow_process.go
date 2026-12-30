@@ -32,6 +32,30 @@ func (q *queueProcessor) ProcessShadowPartition(ctx context.Context, shadowPart 
 	metrics.ActiveShadowScannerCount(ctx, 1, metrics.CounterOpt{PkgName: pkgName, Tags: map[string]any{"queue_shard": shard.Name()}})
 	defer metrics.ActiveShadowScannerCount(ctx, -1, metrics.CounterOpt{PkgName: pkgName, Tags: map[string]any{"queue_shard": shard.Name()}})
 
+	if shadowPart.AccountID != nil {
+		accountExists, err := q.accountExists(ctx, *shadowPart.AccountID)
+		if err != nil {
+			metrics.IncrQueueDeletedAccountPartitionCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags: map[string]any{
+					"queue_shard": shard.Name(),
+					"action":      deletedAccountPartitionActionCheckError,
+				},
+			})
+			l.Warn("error checking account existence for shadow partition", "error", err, "account_id", shadowPart.AccountID.String(), "partition_id", shadowPart.PartitionID)
+		} else if !accountExists {
+			metrics.IncrQueueDeletedAccountPartitionCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags: map[string]any{
+					"queue_shard": shard.Name(),
+					"action":      deletedAccountPartitionActionFound,
+				},
+			})
+			q.removeShadowContinue(ctx, shadowPart, false)
+			return q.requeueDeletedAccountShadowPartition(ctx, shard, shadowPart)
+		}
+	}
+
 	// Check if shadow partition cannot be processed (paused/refill disabled, etc.)
 	if shadowPart.FunctionID != nil && shadowPart.AccountID != nil && shadowPart.EnvID != nil {
 		lockedUntil, err := shard.IsMigrationLocked(ctx, Scope{
@@ -307,6 +331,20 @@ func (q *queueProcessor) ProcessShadowPartition(ctx context.Context, shadowPart 
 		}
 	}
 
+	if !shadowPart.KeyQueueRefillAllowed(ctx, q.QueueOptions) {
+		// Keep normalization discovery running while refill is paused, but avoid
+		// spinning on continuations. Recheck soon so lifting the pause is prompt.
+		q.removeShadowContinue(ctx, shadowPart, false)
+		requeueAt := q.Clock().Now().Add(ShadowPartitionRefillDisabledRequeueExtension)
+		_, err := DurationWithTags(ctx, shard.Name(), durOpShadowPartitionRequeue, q.Clock().Now(), func(ctx context.Context) (any, error) {
+			return nil, shard.ShadowPartitionRequeue(ctx, shadowPart, &requeueAt)
+		}, map[string]any{"reason": "refill_paused"})
+		if err != nil && !errors.Is(err, ErrShadowPartitionNotFound) {
+			return fmt.Errorf("could not requeue refill-paused shadow partition: %w", err)
+		}
+		return nil
+	}
+
 	metrics.IncrQueueShadowPartitionProcessedCounter(ctx, metrics.CounterOpt{
 		PkgName: pkgName,
 		Tags: map[string]any{
@@ -438,6 +476,12 @@ func (q *queueProcessor) ProcessShadowPartitionBacklog(
 		return nil, enums.QueueConstraintNotLimited, nil
 	}
 
+	// Outdated backlogs must still be prepared for normalization during a pause.
+	// Check before peeking items or acquiring capacity, including on continuations.
+	if !shadowPart.KeyQueueRefillAllowed(ctx, q.QueueOptions) {
+		return nil, enums.QueueConstraintNotLimited, nil
+	}
+
 	refillLimit := int64(constraintapi.MaximumAmount)
 	if q.backlogRefillLimit > 0 && q.backlogRefillLimit < refillLimit {
 		refillLimit = q.backlogRefillLimit
@@ -472,8 +516,17 @@ func (q *queueProcessor) ProcessShadowPartitionBacklog(
 	now := q.Clock().Now()
 	operationIdempotencyKey := fmt.Sprintf("%s-%d", backlog.BacklogID, now.UnixMilli())
 
-	constraintCheckRes, err := q.BacklogRefillConstraintCheck(ctx, shadowPart, backlog, constraints, items, operationIdempotencyKey, now)
+	constraintCheckRes, err := q.BacklogRefillConstraintCheck(ctx, shadowPart, backlog, constraints, items, operationIdempotencyKey, now, enableKeyQueues)
 	if err != nil {
+		if errors.Is(err, constraintapi.ErrConstraintShardNotFound) {
+			for _, item := range items {
+				if dropErr := q.dropPermanentlyUnroutableItem(ctx, *item, err); dropErr != nil {
+					l.ReportError(errors.Join(err, dropErr), "could not drop permanently unroutable backlog item")
+					return nil, enums.QueueConstraintNotLimited, nil
+				}
+			}
+			return nil, enums.QueueConstraintNotLimited, nil
+		}
 		// Do not pass on error further, we want to prevent quitting the queue
 		l.ReportError(err, "could not check constraints for backlogRefill")
 		return nil, enums.QueueConstraintNotLimited, nil

@@ -5,12 +5,12 @@ import {
   FunctionTriggerTypes,
 } from '@/gql/graphql';
 import { useEnvironment } from '@/components/Environments/environment-context';
+import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import { useFunction } from '@/queries/functions';
 import { Header } from '@inngest/components/Header/Header';
 import { InvokeModal } from '@inngest/components/InvokeButton';
 import { Pill } from '@inngest/components/Pill';
-import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
-import { RiPauseCircleLine } from '@remixicon/react';
+import { RiHourglassLine, RiPauseCircleLine } from '@remixicon/react';
 import { createFileRoute, Outlet } from '@tanstack/react-router';
 import { useCallback, useState } from 'react';
 import { useMutation } from 'urql';
@@ -31,14 +31,13 @@ function FunctionComponent() {
   const [replayOpen, setReplayOpen] = useState(false);
 
   const functionSlug = decodeURIComponent(slug);
+  const isAIOverviewEnabled = useBooleanFlag('ai-overview-dashboard', false);
   const [{ data, error, fetching }] = useFunction({ functionSlug });
   const [, invokeFunction] = useMutation(InvokeFunctionOnboardingDocument);
   const env = useEnvironment();
 
-  const isBulkCancellationEnabled = useBooleanFlag('bulk-cancellation-ui');
-
   const fn = data?.workspace.workflow;
-  const { isArchived = false, isPaused } = fn ?? {};
+  const { isArchived = false, isPaused, isDraining } = fn ?? {};
 
   const doesFunctionAcceptPayload =
     fn?.triggers.some((trigger) => {
@@ -48,14 +47,17 @@ function FunctionComponent() {
   const invokeAction = useCallback(
     ({
       data,
+      meta,
       user,
     }: {
       data: Record<string, unknown>;
+      meta: { sessions: Record<string, string> } | null;
       user: Record<string, unknown> | null;
     }) => {
       invokeFunction({
         envID: env.id,
         data,
+        meta,
         user,
         functionSlug,
       });
@@ -99,9 +101,10 @@ function FunctionComponent() {
           onClose={() => setCancelOpen(false)}
         />
       )}
-      {replayOpen && (
+      {replayOpen && fn && (
         <NewReplayModal
           isOpen={replayOpen}
+          functionID={fn.id}
           functionSlug={functionSlug}
           onClose={() => setReplayOpen(false)}
         />
@@ -112,14 +115,27 @@ function FunctionComponent() {
           { text: fn?.name || 'Function' },
         ]}
         infoIcon={
-          isPaused && (
-            <Pill
-              kind="warning"
-              icon={<RiPauseCircleLine className="h-4 w-4" />}
-              iconSide="left"
-            >
-              Paused
-            </Pill>
+          (isPaused || isDraining) && (
+            <div className="flex items-center gap-2">
+              {isPaused && (
+                <Pill
+                  kind="warning"
+                  icon={<RiPauseCircleLine className="h-4 w-4" />}
+                  iconSide="left"
+                >
+                  Paused
+                </Pill>
+              )}
+              {isDraining && (
+                <Pill
+                  kind="warning"
+                  icon={<RiHourglassLine className="h-4 w-4" />}
+                  iconSide="left"
+                >
+                  Draining
+                </Pill>
+              )}
+            </div>
           )
         }
         loading={fetching}
@@ -151,14 +167,19 @@ function FunctionComponent() {
               slug,
             )}/replays`,
           },
-          ...(isBulkCancellationEnabled.isReady &&
-          isBulkCancellationEnabled.value
+          {
+            children: 'Cancellations',
+            href: `/env/${envSlug}/functions/${encodeURIComponent(
+              slug,
+            )}/cancellations`,
+          },
+          ...(isAIOverviewEnabled.value
             ? [
                 {
-                  children: 'Cancellations',
+                  children: 'AI Overview',
                   href: `/env/${envSlug}/functions/${encodeURIComponent(
                     slug,
-                  )}/cancellations`,
+                  )}/ai`,
                 },
               ]
             : []),

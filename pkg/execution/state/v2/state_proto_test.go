@@ -37,8 +37,8 @@ func TestConfigProtoRoundTrip(t *testing.T) {
 		Context:       map[string]any{"user": "test", "count": float64(42)},
 		Semaphores: []constraintapi.Semaphore{
 			{ID: "app:app-uuid", Weight: 1, Release: constraintapi.SemaphoreReleaseAuto},
-			{ID: "fn:fn-uuid", UsageValue: "uv1", Weight: 2, Release: constraintapi.SemaphoreReleaseManual},
-			{ID: "fnkey:hash123", UsageValue: "uv2", Weight: 3, Release: constraintapi.SemaphoreReleaseManual},
+			{ID: "fn:fn-uuid", EvaluatedKeyHash: "uv1", Weight: 2, Release: constraintapi.SemaphoreReleaseManual},
+			{ID: "fnkey:hash123", EvaluatedKeyHash: "uv2", Weight: 3, Release: constraintapi.SemaphoreReleaseManual},
 		},
 	})
 
@@ -74,7 +74,7 @@ func TestConfigProtoRoundTrip(t *testing.T) {
 	require.Equal(t, len(original.Semaphores), len(roundTripped.Semaphores))
 	for i := range original.Semaphores {
 		assert.Equal(t, original.Semaphores[i].ID, roundTripped.Semaphores[i].ID)
-		assert.Equal(t, original.Semaphores[i].UsageValue, roundTripped.Semaphores[i].UsageValue)
+		assert.Equal(t, original.Semaphores[i].EvaluatedKeyHash, roundTripped.Semaphores[i].EvaluatedKeyHash)
 		assert.Equal(t, original.Semaphores[i].Weight, roundTripped.Semaphores[i].Weight)
 		assert.Equal(t, original.Semaphores[i].Release, roundTripped.Semaphores[i].Release)
 	}
@@ -93,6 +93,31 @@ func TestConfigProtoRoundTrip_EmptySemaphores(t *testing.T) {
 	roundTripped, err := ConfigFromProto(pbCfg)
 	require.NoError(t, err)
 	assert.Nil(t, roundTripped.Semaphores)
+}
+
+func TestConfigProtoRoundTrip_ScheduledAt(t *testing.T) {
+	tests := []struct {
+		name        string
+		scheduledAt time.Time
+	}{
+		{name: "set", scheduledAt: time.Date(2026, 1, 15, 11, 0, 0, 0, time.UTC)},
+		// State written before scheduled_at existed has no proto field, and
+		// must read back as zero rather than the Unix epoch.
+		{name: "unset"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pbCfg, err := ConfigToProto(*InitConfig(&Config{ScheduledAt: tc.scheduledAt}))
+			require.NoError(t, err)
+			assert.Equal(t, tc.scheduledAt.IsZero(), pbCfg.ScheduledAt == nil)
+
+			roundTripped, err := ConfigFromProto(pbCfg)
+			require.NoError(t, err)
+			assert.True(t, tc.scheduledAt.Equal(roundTripped.ScheduledAt))
+			assert.Equal(t, tc.scheduledAt.IsZero(), roundTripped.ScheduledAt.IsZero())
+		})
+	}
 }
 
 func TestMetadataProtoRoundTrip(t *testing.T) {
@@ -186,7 +211,7 @@ func TestV1FromMetadata_IncludesSemaphores(t *testing.T) {
 			EventIDs:        []ulid.ULID{ulid.Make()},
 			Semaphores: []constraintapi.Semaphore{
 				{ID: "app:app-1", Weight: 1, Release: constraintapi.SemaphoreReleaseAuto},
-				{ID: "fn:fn-1", UsageValue: "uv", Weight: 2, Release: constraintapi.SemaphoreReleaseManual},
+				{ID: "fn:fn-1", EvaluatedKeyHash: "uv", Weight: 2, Release: constraintapi.SemaphoreReleaseManual},
 			},
 		}),
 	}
@@ -197,7 +222,7 @@ func TestV1FromMetadata_IncludesSemaphores(t *testing.T) {
 	assert.Equal(t, "app:app-1", v1.Semaphores[0].ID)
 	assert.Equal(t, constraintapi.SemaphoreReleaseAuto, v1.Semaphores[0].Release)
 	assert.Equal(t, "fn:fn-1", v1.Semaphores[1].ID)
-	assert.Equal(t, "uv", v1.Semaphores[1].UsageValue)
+	assert.Equal(t, "uv", v1.Semaphores[1].EvaluatedKeyHash)
 	assert.Equal(t, int64(2), v1.Semaphores[1].Weight)
 	assert.Equal(t, constraintapi.SemaphoreReleaseManual, v1.Semaphores[1].Release)
 }
@@ -221,4 +246,21 @@ func TestV1FromMetadata_NilSemaphores(t *testing.T) {
 
 	v1 := V1FromMetadata(md)
 	assert.Nil(t, v1.Semaphores)
+}
+
+func TestConfigAppNameRoundTrip(t *testing.T) {
+	for _, name := range []string{"my-app", ""} {
+		cfg := InitConfig(&Config{FunctionVersion: 1})
+		if name != "" {
+			cfg.SetAppName(name)
+		}
+		cfg.SetFunctionSlug("my-app-fn")
+
+		pbCfg, err := ConfigToProto(*cfg)
+		require.NoError(t, err)
+		roundTripped, err := ConfigFromProto(pbCfg)
+		require.NoError(t, err)
+		assert.Equal(t, name, roundTripped.AppName())
+		assert.Equal(t, "my-app-fn", roundTripped.FunctionSlug())
+	}
 }

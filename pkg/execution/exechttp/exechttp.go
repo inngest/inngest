@@ -70,6 +70,22 @@ func WithRealtimePublishing() ClientOpt {
 	}
 }
 
+// WithDevServerRealtimePublishing permits HTTP only to the configured dev
+// server callback. This is a client-level setting, never a request option.
+func WithDevServerRealtimePublishing(publishURL string) ClientOpt {
+	return func(e *ExtendedClient) {
+		e.publish = true
+		e.devServerPublishURL = publishURL
+	}
+}
+
+// WithResetTrace returns transport diagnostics with connection resets.
+func WithResetTrace() ClientOpt {
+	return func(e *ExtendedClient) {
+		e.resetTrace = true
+	}
+}
+
 type ClientOpt func(e *ExtendedClient)
 
 // Client returns a new HTTP client which fulfils the ClientExecutor interface, allowing us to
@@ -96,7 +112,9 @@ type ExtendedClient struct {
 	// publish is used to publish the request in real-time using Inngest's realtime APIs.  Note that
 	// this is false by default;  without this set, any SerializableRequest structs executed will not be
 	// streamed to the realtime publishing endpoint specified in each request.
-	publish bool
+	publish             bool
+	devServerPublishURL string
+	resetTrace          bool
 }
 
 // DoRequest performs the SerializableRequest with tracking, reading the response and handling
@@ -110,7 +128,11 @@ func (e ExtendedClient) DoRequest(ctx context.Context, r SerializableRequest) (*
 	}
 
 	tracking := &httpstat.Result{}
-	req = req.WithContext(httpstat.WithHTTPStat(req.Context(), tracking))
+	if e.resetTrace {
+		req = req.WithContext(httpstat.WithHTTPStatProgress(ctx, tracking))
+	} else {
+		req = req.WithContext(httpstat.WithHTTPStat(ctx, tracking))
+	}
 	resp, err := e.Do(req)
 	tracking.End(time.Now())
 
@@ -122,11 +144,13 @@ func (e ExtendedClient) DoRequest(ctx context.Context, r SerializableRequest) (*
 	}
 
 	if isUnreachable(resp, err) {
-		return nil, ErrUnableToReach
+		// keep the dial error so logs show if the request was refused, had no
+		// route, or got an EOF.
+		return nil, e.withResetTrace(tracking, fmt.Errorf("%w: %w", ErrUnableToReach, err), err)
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("error performing request: %w", err)
+		return nil, e.withResetTrace(tracking, fmt.Errorf("error performing request: %w", err), err)
 	}
 
 	if resp == nil {
@@ -135,7 +159,7 @@ func (e ExtendedClient) DoRequest(ctx context.Context, r SerializableRequest) (*
 
 	body, bodyEncoding, bodyCloser, err := decodeResponseBody(resp)
 	if err != nil {
-		return nil, err
+		return nil, e.withResetTrace(tracking, err, err)
 	}
 	if bodyEncoding != "" {
 		// Clear the Content-Encoding header after decompression so that
@@ -155,10 +179,11 @@ func (e ExtendedClient) DoRequest(ctx context.Context, r SerializableRequest) (*
 	body = io.LimitReader(body, consts.MaxSDKResponseBodySize+1)
 
 	if e.publish && r.Publish.ShouldPublish() {
-		rdr, err := realtime.TeeStreamReaderToAPI(body, r.Publish.PublishURL, realtime.TeeStreamOptions{
-			Channel: r.Publish.Channel,
-			Topic:   r.Publish.Topic,
-			Token:   r.Publish.Token,
+		rdr, err := realtime.TeeStreamReaderToAPIWithContext(ctx, body, r.Publish.PublishURL, realtime.TeeStreamOptions{
+			AllowedHTTPURL: e.devServerPublishURL,
+			Channel:        r.Publish.Channel,
+			Topic:          r.Publish.Topic,
+			Token:          r.Publish.Token,
 			Metadata: map[string]any{
 				"url":          req.URL,
 				"content-type": resp.Header.Get("content-type"),
@@ -189,10 +214,13 @@ func (e ExtendedClient) DoRequest(ctx context.Context, r SerializableRequest) (*
 	// Read 1 extra byte above the max so that we can check if the response is too large
 	byt, err := io.ReadAll(body)
 	if err != nil {
-		if bodyEncoding != "" {
-			return nil, fmt.Errorf("error decoding %s response body: %w", bodyEncoding, err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return nil, ErrUnexpectedEnd
+		if bodyEncoding != "" {
+			return nil, e.withResetTrace(tracking, fmt.Errorf("error decoding %s response body: %w", bodyEncoding, err), err)
+		}
+		return nil, e.withResetTrace(tracking, ErrUnexpectedEnd, err)
 	}
 
 	out := &Response{

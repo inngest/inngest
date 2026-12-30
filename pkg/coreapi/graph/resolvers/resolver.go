@@ -3,7 +3,10 @@ package resolvers
 // THIS CODE IS A STARTING POINT ONLY. IT WILL NOT BE UPDATED WITH SCHEMA CHANGES.
 
 import (
+	"database/sql"
+
 	"github.com/inngest/inngest/pkg/api"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/coreapi/generated"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/execution"
@@ -16,10 +19,23 @@ type Resolver struct {
 	Data          cqrs.Manager
 	HistoryReader history_reader.Reader
 	Runner        runner.Runner
-	Queue         queue.JobQueueReader
+	QueueReader   queue.RunQueueReader
 	EventHandler  api.EventHandler
 	Executor      execution.Executor
 	ServerKind    string
+
+	// DuckDB is the dual-write DuckDB connection Query.insights
+	// executes against — nil unless --duckdb dual-write started
+	// successfully, matching devserver.go's setupDualWrite. Unlike Data
+	// (which always has a working non-DuckDB implementation to fall back
+	// to), Query.insights has no fallback: a nil DuckDB means the
+	// field errors instead of resolving.
+	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle Query.insights
+	// and Query.session* execute against when --clickhouse dual-write is
+	// enabled — nil unless --clickhouse dual-write started successfully.
+	ClickHouse *chdriver.Handle
 
 	// LocalSigningKey is the key used to sign events for self-hosted services.
 	LocalSigningKey string
@@ -64,6 +80,10 @@ func (r *Resolver) EventsConnection() generated.EventsConnectionResolver {
 	return &eventsConnectionResolver{r}
 }
 
+func (r *Resolver) SessionRunsConnection() generated.SessionRunsConnectionResolver {
+	return &sessionRunsConnResolver{r}
+}
+
 func (r *Resolver) EventV2() generated.EventV2Resolver {
 	return &eventV2Resolver{r}
 }
@@ -89,6 +109,7 @@ type functionResolver struct{ *Resolver }
 type streamItemResolver struct{ *Resolver }
 type runsV2ConnResolver struct{ *Resolver }
 type eventsConnectionResolver struct{ *Resolver }
+type sessionRunsConnResolver struct{ *Resolver }
 type runDeferResolver struct{ *Resolver }
 type runDeferredFromResolver struct{ *Resolver }
 

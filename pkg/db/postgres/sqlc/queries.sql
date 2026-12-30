@@ -9,16 +9,26 @@ INSERT INTO apps (id, name, sdk_language, sdk_version, framework, metadata, stat
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 ON CONFLICT(id) DO UPDATE SET
     name = CASE WHEN excluded.name = '' THEN apps.name ELSE excluded.name END,
-    sdk_language = excluded.sdk_language,
-    sdk_version = excluded.sdk_version,
-    framework = excluded.framework,
-    metadata = excluded.metadata,
-    status = excluded.status,
-    error = excluded.error,
-    checksum = excluded.checksum,
+    -- Placeholder (name='') hitting an active named row must not blank the
+    -- registration. The checksum short-circuit then returns without writing
+    -- these columns back. An archived row takes the incoming values; error
+    -- and checksum below also drop so revival cannot short-circuit.
+    sdk_language = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.sdk_language ELSE excluded.sdk_language END,
+    sdk_version  = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.sdk_version ELSE excluded.sdk_version END,
+    framework    = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.framework ELSE excluded.framework END,
+    metadata     = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.metadata ELSE excluded.metadata END,
+    status       = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.status ELSE excluded.status END,
+    error = CASE
+      WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.error
+      ELSE excluded.error
+    END,
+    checksum = CASE
+      WHEN excluded.checksum = '' AND apps.archived_at IS NULL THEN apps.checksum
+      ELSE excluded.checksum
+    END,
     archived_at = NULL,
-    "method" = excluded.method,
-    app_version = excluded.app_version,
+    "method" = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.method ELSE excluded.method END,
+    app_version = CASE WHEN excluded.name = '' AND apps.name <> '' AND apps.archived_at IS NULL THEN apps.app_version ELSE excluded.app_version END,
     url = excluded.url
 RETURNING *;
 
@@ -51,7 +61,22 @@ RETURNING *;
 SELECT * FROM apps WHERE id = $1;
 
 -- name: GetApps :many
-SELECT * FROM apps WHERE archived_at IS NULL;
+SELECT * FROM apps
+WHERE (
+    (sqlc.arg('archived')::boolean AND archived_at IS NOT NULL)
+    OR (NOT sqlc.arg('archived')::boolean AND archived_at IS NULL)
+)
+AND (sqlc.arg('method')::text = '' OR "method" = sqlc.arg('method')::text)
+AND (sqlc.arg('cursor')::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR id > sqlc.arg('cursor')::uuid::text)
+ORDER BY id ASC
+LIMIT CASE WHEN sqlc.arg('limit_rows')::int > 0 THEN sqlc.arg('limit_rows')::int ELSE NULL END;
+
+-- name: GetAppFunctionCounts :many
+SELECT app_id, COUNT(*) AS function_count
+FROM functions
+WHERE archived_at IS NULL
+AND app_id = ANY((sqlc.arg('app_ids')::uuid[])::text[])
+GROUP BY app_id;
 
 -- name: GetAppByChecksum :one
 SELECT * FROM apps WHERE checksum = $1 AND archived_at IS NULL LIMIT 1;
@@ -102,6 +127,14 @@ JOIN apps ON apps.id = functions.app_id
 WHERE functions.archived_at IS NULL
 AND apps.archived_at IS NULL;
 
+-- name: GetFunctionsBySlugs :many
+SELECT functions.*
+FROM functions
+JOIN apps ON apps.id = functions.app_id
+WHERE functions.slug IN (SELECT UNNEST(sqlc.slice('slugs')::TEXT[]))
+AND functions.archived_at IS NULL
+AND apps.archived_at IS NULL;
+
 -- name: GetAppFunctions :many
 SELECT * FROM functions WHERE app_id = $1 AND archived_at IS NULL;
 
@@ -114,7 +147,10 @@ JOIN apps ON apps.id = functions.app_id
 WHERE (sqlc.arg('app_id')::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.app_id = sqlc.arg('app_id')::uuid::text)
   AND (sqlc.arg('app_name')::text = '' OR apps.name = sqlc.arg('app_name')::text)
   AND (sqlc.arg('cursor')::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.id > sqlc.arg('cursor')::uuid::text)
-  AND functions.archived_at IS NULL
+  AND (
+    (sqlc.arg('archived')::boolean AND functions.archived_at IS NOT NULL)
+    OR (NOT sqlc.arg('archived')::boolean AND functions.archived_at IS NULL)
+  )
   AND apps.archived_at IS NULL
 ORDER BY functions.id ASC
 LIMIT CASE WHEN sqlc.arg('limit_rows')::int > 0 THEN sqlc.arg('limit_rows')::int END;
@@ -203,84 +239,6 @@ SELECT sqlc.embed(function_runs),
 FROM function_runs
 LEFT JOIN function_finishes ON function_finishes.run_id = function_runs.run_id
 WHERE function_runs.event_id IN (SELECT UNNEST(sqlc.slice('event_ids')::BYTEA[]));
-
--- name: GetRuns :many
--- Mirrors the span-runs grouping the GraphQL runs list uses (GetSpanRuns): a
--- run is its executor.run root row plus extension rows sharing the root's
--- dynamic_span_id, and the latest row in that group carries the run's current
--- status. Child/step spans never decide run status.
-WITH run_roots AS (
-  SELECT
-    spans.run_id,
-    spans.dynamic_span_id,
-    spans.function_id,
-    spans.app_id,
-    spans.start_time AS root_start_time,
-    spans.end_time AS root_end_time,
-    CAST(spans.output AS TEXT) AS root_output,
-    COALESCE((spans.attributes#>>'{}')::json->>'_inngest.function.slug', '') AS function_slug,
-    COALESCE((spans.attributes#>>'{}')::json->>'_inngest.function.name', '') AS function_name,
-    COALESCE(apps.name, '') AS app_name,
-    COALESCE((spans.attributes#>>'{}')::json->>'_inngest.batch.id', '') AS batch_id,
-    COALESCE((spans.attributes#>>'{}')::json->>'_inngest.cron.schedule', '') AS cron_schedule
-  FROM spans
-  LEFT JOIN apps ON apps.id::text = spans.app_id AND apps.archived_at IS NULL
-  WHERE spans.name = sqlc.arg('name')
-    AND spans.debug_run_id IS NULL
-    AND spans.run_id > sqlc.arg('cursor_run_id')::TEXT
-    AND EXISTS (
-      SELECT 1
-      FROM jsonb_array_elements_text(NULLIF(spans.event_ids#>>'{}', '')::jsonb) AS eid(event_id)
-      WHERE eid.event_id = sqlc.arg('event_id')::TEXT
-    )
-  ORDER BY spans.run_id
-  LIMIT @limit_rows
-)
-SELECT
-  run_roots.run_id,
-  run_roots.function_id,
-  run_roots.app_id,
-  CAST(COALESCE((
-    SELECT MIN(group_spans.start_time)
-    FROM spans group_spans
-    WHERE group_spans.run_id = run_roots.run_id
-      AND group_spans.dynamic_span_id = run_roots.dynamic_span_id
-      AND group_spans.debug_run_id IS NULL
-  ), run_roots.root_start_time) AS TIMESTAMPTZ) AS start_time,
-  CAST(COALESCE((
-    SELECT MAX(group_spans.end_time)
-    FROM spans group_spans
-    WHERE group_spans.run_id = run_roots.run_id
-      AND group_spans.dynamic_span_id = run_roots.dynamic_span_id
-      AND group_spans.debug_run_id IS NULL
-  ), run_roots.root_end_time) AS TIMESTAMPTZ) AS end_time,
-  CAST(COALESCE((
-    SELECT status_spans.status
-    FROM spans status_spans
-    WHERE status_spans.run_id = run_roots.run_id
-      AND status_spans.dynamic_span_id = run_roots.dynamic_span_id
-      AND status_spans.debug_run_id IS NULL
-    ORDER BY status_spans.end_time DESC
-    LIMIT 1
-  ), '') AS TEXT) AS status,
-  COALESCE((
-    SELECT CAST(output_lookup.output AS TEXT)
-    FROM spans output_lookup
-    WHERE output_lookup.run_id = run_roots.run_id
-      AND output_lookup.output IS NOT NULL
-      AND output_lookup.debug_run_id IS NULL
-    ORDER BY
-      CASE WHEN COALESCE((output_lookup.attributes#>>'{}')::json->>'_inngest.is.function.output', '') IN ('true', '1') THEN 0 ELSE 1 END,
-      output_lookup.end_time DESC
-    LIMIT 1
-  ), run_roots.root_output, '') AS output,
-  run_roots.function_slug,
-  run_roots.function_name,
-  run_roots.app_name,
-  run_roots.batch_id,
-  run_roots.cron_schedule
-FROM run_roots
-ORDER BY run_roots.run_id;
 
 -- name: GetFunctionRunFinishesByRunIDs :many
 SELECT * FROM function_finishes WHERE run_id = ANY($1::BYTEA[]);
@@ -583,60 +541,11 @@ SELECT
     'input_span_id', CASE WHEN s.input IS NOT NULL THEN s.span_id ELSE NULL END
   ) ORDER BY s.start_time ASC, s.end_time ASC, s.span_id ASC) AS span_fragments
 FROM spans AS s
-JOIN spans AS m ON m.dynamic_span_id = s.dynamic_span_id
+JOIN spans AS m ON m.dynamic_span_id = s.dynamic_span_id AND m.run_id = s.run_id
 WHERE m.name = sqlc.arg('name')
   AND m.run_id IN (SELECT UNNEST(sqlc.slice('run_ids')::TEXT[]))
 GROUP BY s.run_id, s.trace_id, s.dynamic_span_id, s.parent_span_id
 ORDER BY s.run_id, span_start_time;
-
--- name: GetSpansByDebugRunID :many
-SELECT
-  trace_id,
-  run_id,
-  debug_session_id,
-  dynamic_span_id,
-  MIN(start_time) as start_time,
-  MAX(end_time) AS end_time,
-  parent_span_id,
-  json_agg(json_build_object(
-    'span_id', span_id,
-    'start_time', start_time,
-    'end_time', end_time,
-    'name', name,
-    'attributes', attributes,
-    'links', links,
-    'output_span_id', CASE WHEN output IS NOT NULL THEN span_id ELSE NULL END,
-    'input_span_id', CASE WHEN input IS NOT NULL THEN span_id ELSE NULL END
-  ) ORDER BY start_time ASC, end_time ASC, span_id ASC) AS span_fragments
-FROM spans
-WHERE debug_run_id = CAST($1 AS CHAR(26))
-GROUP BY trace_id, run_id, debug_session_id, dynamic_span_id, parent_span_id
-ORDER BY start_time;
-
--- name: GetSpansByDebugSessionID :many
-SELECT
-  trace_id,
-  run_id,
-  debug_run_id,
-  dynamic_span_id,
-  MIN(start_time) as start_time,
-  MAX(end_time) AS end_time,
-  parent_span_id,
-  json_agg(json_build_object(
-    'span_id', span_id,
-    'start_time', start_time,
-    'end_time', end_time,
-    'name', name,
-    'attributes', attributes,
-    'links', links,
-    'output_span_id', CASE WHEN output IS NOT NULL THEN span_id ELSE NULL END,
-    'input_span_id', CASE WHEN input IS NOT NULL THEN span_id ELSE NULL END
-  ) ORDER BY start_time ASC, end_time ASC, span_id ASC) AS span_fragments
-FROM spans
-WHERE debug_session_id = CAST($1 AS CHAR(26))
-GROUP BY trace_id, run_id, debug_run_id, dynamic_span_id, parent_span_id
-ORDER BY start_time;
-
 
 -- name: GetSpanOutput :many
 SELECT

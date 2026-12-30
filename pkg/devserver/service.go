@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/cli"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/connect/auth"
 	v0 "github.com/inngest/inngest/pkg/connect/rest/v0"
 	"github.com/inngest/inngest/pkg/constraintapi"
@@ -26,7 +27,6 @@ import (
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/cron"
 	"github.com/inngest/inngest/pkg/execution/history"
-	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/runner"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/inngest"
@@ -34,41 +34,60 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/pubsub"
 	"github.com/inngest/inngest/pkg/sdk"
-	"github.com/inngest/inngest/pkg/service"
+	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/inngest/inngest/pkg/update"
 	"github.com/inngest/inngest/pkg/util"
-	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/mattn/go-isatty"
 	"github.com/redis/rueidis"
 	"go.opentelemetry.io/otel/propagation"
+	"go.uber.org/fx"
 )
 
-func NewService(opts StartOpts, runner runner.Runner, data cqrs.Manager, pb pubsub.Publisher, stepLimitOverrides map[string]int, stateSizeLimitOverrides map[string]int, rc rueidis.Client, hw history.Driver, snso *SingleNodeServiceOpts) *devserver {
+type devserverParams struct {
+	fx.In
+
+	Opts       StartOpts
+	Log        logger.Logger
+	Runner     runner.Runner
+	CQRS       cqrs.Manager
+	Publisher  pubsub.Publisher
+	Limits     *limitOverrides
+	Clients    *redisClients
+	History    history.Driver
+	DualWrite  *dualWrite
+	State      state.Manager
+	Executor   execution.Executor
+	Semaphores constraintapi.SemaphoreManager
+	Croner     cron.CronManager
+}
+
+// newDevserver creates the service that syncs apps and handles events.  the
+// API task serves its HTTP routes.
+func newDevserver(p devserverParams) *devserver {
+	opts := p.Opts
 	// If the polling interval is 0, reset it to a sensible value to avoid
 	// hammering the SDKs and burning CPU.
 	if opts.PollInterval == 0 {
 		opts.PollInterval = DefaultPollInterval
 	}
 
-	// Fill in some defaults in they're not set
-	if snso != nil {
-		if snso.snapshotLock == nil {
-			snso.snapshotLock = &sync.Mutex{}
-		}
-	}
-
 	return &devserver{
-		Data:                    data,
-		Runner:                  runner,
 		Opts:                    opts,
+		Data:                    p.CQRS,
+		DuckDB:                  p.DualWrite.readDB,
+		ClickHouse:              p.DualWrite.clickHouse,
+		stepLimitOverrides:      p.Limits.steps,
+		stateSizeLimitOverrides: p.Limits.stateSize,
+		Runner:                  p.Runner,
+		State:                   p.State,
+		Executor:                p.Executor,
+		SemaphoreManager:        p.Semaphores,
+		publisher:               p.Publisher,
+		CronSyncer:              p.Croner,
+		redisClient:             p.Clients.unsharded,
+		historyWriter:           p.History,
 		handlerLock:             &sync.Mutex{},
-		publisher:               pb,
-		stepLimitOverrides:      stepLimitOverrides,
-		stateSizeLimitOverrides: stateSizeLimitOverrides,
-		redisClient:             rc,
-		historyWriter:           hw,
-		singleNodeServiceOpts:   snso,
-		log:                     logger.StdlibLogger(context.Background()),
+		log:                     p.Log,
 	}
 }
 
@@ -83,20 +102,28 @@ type devserver struct {
 
 	Data cqrs.Manager
 
+	// DuckDB is the dual-write DuckDB connection (see setupDualWrite in
+	// devserver.go) -- nil unless --duckdb dual-write started
+	// successfully. Used by devapi.Info to report the "duckdb-insights"
+	// feature flag.
+	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle (see
+	// setupClickHouseDualWrite in clickhouse.go) -- nil unless --clickhouse
+	// dual-write started successfully.
+	ClickHouse *chdriver.Handle
+
 	stepLimitOverrides      map[string]int
 	stateSizeLimitOverrides map[string]int
 
 	// Runner stores the Runner
 	Runner           runner.Runner
 	State            state.Manager
-	Queue            queue.Queue
 	Executor         execution.Executor
 	SemaphoreManager constraintapi.SemaphoreManager
 	publisher        pubsub.Publisher
 	CronSyncer       cron.CronSyncer
 	redisClient      rueidis.Client
-
-	Apiservice service.Service
 
 	historyWriter history.Driver
 
@@ -158,7 +185,9 @@ func (d *devserver) HasEventKeys() bool {
 	return len(d.Opts.EventKeys) > 0
 }
 
-func (d *devserver) Pre(ctx context.Context) error {
+// Run syncs apps, and prints the server URLs to a terminal, until ctx is
+// done.
+func (d *devserver) Run(ctx context.Context) error {
 	// Import Redis if we can and have persistence enabled
 	if d.HasRedisSnapshotsEnabled() {
 		_, _ = d.importRedisSnapshot(ctx)
@@ -169,10 +198,6 @@ func (d *devserver) Pre(ctx context.Context) error {
 		go d.runDiscovery(ctx)
 	}
 
-	return nil
-}
-
-func (d *devserver) Run(ctx context.Context) error {
 	// Start persisting Redis data if we have an interval present.
 	go d.startPersistenceRoutine(ctx)
 
@@ -234,6 +259,8 @@ func (d *devserver) Run(ctx context.Context) error {
 	return nil
 }
 
+// Stop exports a Redis snapshot when snapshots are enabled.  call it after
+// Run returns.
 func (d *devserver) Stop(ctx context.Context) error {
 	if d.HasRedisSnapshotsEnabled() {
 		return d.exportRedisSnapshot(ctx)
@@ -301,6 +328,12 @@ func (d *devserver) pollSDKs(ctx context.Context) {
 		sk = *d.Opts.SigningKey
 	}
 
+	// -u URLs must be pinged once even when --no-poll and the saved app has
+	// no error. The startup upsert used to force that ping by writing
+	// error=unreachable; a named row now keeps its stored error, so the
+	// first ping is tracked here instead of on the row.
+	pendingFirstSync := map[string]struct{}{}
+
 	// Initially, add every app started with the `-u` flag
 	for _, url := range d.Opts.URLs {
 		// URLs must contain a protocol. If not, add http since very few apps
@@ -313,6 +346,7 @@ func (d *devserver) pollSDKs(ctx context.Context) {
 		// stripped and localhost variants are unified before deriving the
 		// placeholder app ID.
 		url = util.NormalizeAppURL(url, false)
+		pendingFirstSync[url] = struct{}{}
 
 		// Create a new app which holds the error message.
 		params := cqrs.UpsertAppParams{
@@ -338,14 +372,18 @@ func (d *devserver) pollSDKs(ctx context.Context) {
 		urls := map[string]struct{}{}
 		if apps, err := d.Data.GetApps(ctx, consts.DevServerEnvID, nil); err == nil {
 			for _, app := range apps {
-				if app.Method == enums.AppMethodConnect.String() || app.Method == enums.AppMethodAPI.String() {
+				if app.Method == enums.AppMethodConnect.String() || app.Method == enums.AppMethodAPI.String() || app.Method == enums.AppMethodInngestServe.String() {
 					continue
 				}
 
 				// We've seen this URL.
 				urls[app.Url] = struct{}{}
 
-				if !d.Opts.Poll && len(app.Error.String) == 0 {
+				_, firstSync := pendingFirstSync[app.Url]
+				if firstSync {
+					delete(pendingFirstSync, app.Url)
+				}
+				if !shouldPollSDK(d.Opts.Poll, app.Error.String, firstSync) {
 					continue
 				}
 
@@ -384,6 +422,16 @@ func (d *devserver) pollSDKs(ctx context.Context) {
 		}
 		<-time.After(pollInterval)
 	}
+}
+
+// shouldPollSDK reports whether this iteration should ask the SDK to sync.
+// firstSync is the one startup ping for an explicit -u URL. After that,
+// --no-poll skips apps whose saved error is empty.
+func shouldPollSDK(poll bool, appError string, firstSync bool) bool {
+	if firstSync {
+		return true
+	}
+	return poll || len(appError) > 0
 }
 
 func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event.SeededID) (string, error) {

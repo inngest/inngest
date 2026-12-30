@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"runtime/debug"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/cqrs"
+	"github.com/inngest/inngest/pkg/domain"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution"
@@ -33,6 +35,7 @@ import (
 	"github.com/inngest/inngest/pkg/execution/driver"
 	"github.com/inngest/inngest/pkg/execution/exechttp"
 	"github.com/inngest/inngest/pkg/execution/executor/queueref"
+	"github.com/inngest/inngest/pkg/execution/objects"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/ratelimit"
@@ -56,7 +59,6 @@ import (
 	"github.com/inngest/inngest/pkg/util"
 	"github.com/inngest/inngest/pkg/util/gateway"
 	"github.com/inngest/inngest/pkg/util/strtimeout"
-	"github.com/inngest/inngestgo"
 	"github.com/jonboulle/clockwork"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
@@ -81,6 +83,21 @@ var (
 	ErrFunctionRateLimited        = fmt.Errorf("function rate-limited")
 	ErrFunctionSkipped            = fmt.Errorf("function skipped")
 	ErrFunctionSkippedIdempotency = fmt.Errorf("function skipped due to idempotency")
+	// ErrObjectEnded means a tick, a wake, or a subscription arrived for an
+	// object instance that no longer exists.  no run is created.
+	ErrObjectEnded   = fmt.Errorf("object instance ended")
+	ErrNoObjectStore = fmt.Errorf("object function scheduled without executor.WithObjectStore")
+	// errObjectSubscriptionRenewed means an expired run found its subscription
+	// in the index again.  a run that was in progress at the ttl subscribed
+	// again, so the subscription did not end and the run is cancelled.
+	errObjectSubscriptionRenewed = fmt.Errorf("object subscription subscribed again after its ttl")
+	// ErrNoObjectSemaphore means the function was synced before the keyed
+	// semaphore was injected.  no run is created.
+	ErrNoObjectSemaphore = fmt.Errorf("object function has no keyed semaphore, sync the app again")
+	// ErrObjectRerunFromStep rejects a rerun of an object function from a step.
+	// the original run saved its step results against an older object state,
+	// and a commit of those results writes over the current state.
+	ErrObjectRerunFromStep = fmt.Errorf("an object run cannot be rerun from a step, rerun the whole run instead")
 
 	ErrFunctionEnded   = fmt.Errorf("function already ended")
 	ErrNoCorrelationID = fmt.Errorf("no correlation ID found in event when trying to resume invoke parent")
@@ -106,7 +123,7 @@ func ScheduleStatus(err error) string {
 		return "rate_limited"
 	case errors.Is(err, ErrFunctionDebounced):
 		return "debounced"
-	case errors.Is(err, ErrFunctionSkipped):
+	case errors.Is(err, ErrFunctionSkipped), errors.Is(err, ErrObjectEnded):
 		return "skipped"
 	case errors.Is(err, queue.ErrQueueItemExists), errors.Is(err, ErrFunctionSkippedIdempotency), errors.Is(err, state.ErrIdentifierExists):
 		return "idempotency"
@@ -157,315 +174,6 @@ func NewExecutor(opts ...ExecutorOpt) (execution.Executor, error) {
 	return m, nil
 }
 
-// ExecutorOpt modifies the built-in executor on creation.
-type ExecutorOpt func(m execution.Executor) error
-
-func WithHTTPClient(c exechttp.RequestExecutor) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).httpClient = c
-		return nil
-	}
-}
-
-func WithCancellationChecker(c cancellation.Checker) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).cancellationChecker = c
-		return nil
-	}
-}
-
-// WithStateManager sets which state manager to use when creating an executor.
-func WithStateManager(sm sv2.RunService) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).smv2 = sm
-		return nil
-	}
-}
-
-// WithQueue sets which state manager to use when creating an executor.
-func WithQueue(q queue.Queue) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).queue = q
-		return nil
-	}
-}
-
-// WithPauseManager sets which pause manager to use when creating an executor.
-func WithPauseManager(pm pauses.Manager) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).pm = pm
-		return nil
-	}
-}
-
-// WithExpressionAggregator sets the expression aggregator singleton to use
-// for matching events using our aggregate evaluator.
-func WithExpressionAggregator(agg expragg.Aggregator) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).exprAggregator = agg
-		return nil
-	}
-}
-
-func WithFunctionLoader(l state.FunctionLoader) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).fl = l
-		return nil
-	}
-}
-
-func WithLogger(l logger.Logger) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).log = l
-		return nil
-	}
-}
-
-func WithFinalizer(f execution.FinalizePublisher) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).SetFinalizer(f)
-		return nil
-	}
-}
-
-func WithInvokeFailHandler(f execution.InvokeFailHandler) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).invokeFailHandler = f
-		return nil
-	}
-}
-
-func WithInvokeEventHandler(f execution.HandleInvokeEvent) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).handleInvokeEvent = f
-		return nil
-	}
-}
-
-func WithLifecycleListeners(l ...execution.LifecycleListener) ExecutorOpt {
-	return func(e execution.Executor) error {
-		for _, item := range l {
-			e.AddLifecycleListener(item)
-		}
-		return nil
-	}
-}
-
-func WithStepLimits(limit func(id sv2.ID) int) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).steplimit = limit
-		return nil
-	}
-}
-
-func WithStateSizeLimits(limit func(id sv2.ID) int) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).stateSizeLimit = limit
-		return nil
-	}
-}
-
-func WithRateLimiter(rl ratelimit.RateLimiter) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).rateLimiter = rl
-		return nil
-	}
-}
-
-func WithDebouncer(d debounce.Debouncer) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).debouncer = d
-		return nil
-	}
-}
-
-func WithSingletonManager(sn singleton.Singleton) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).singletonMgr = sn
-		return nil
-	}
-}
-
-func WithBatcher(b batch.BatchManager) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).batcher = b
-		return nil
-	}
-}
-
-func WithCapacityManager(cm constraintapi.CapacityManager) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).capacityManager = cm
-		return nil
-	}
-}
-
-// WithSemaphoreManager assigns a semaphore manager to the executor, used to release
-// from semaphores when functions end (for fn concurrency)
-func WithSemaphoreManager(sm constraintapi.SemaphoreManager) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).semaphoreManager = sm
-		return nil
-	}
-}
-
-func WithUseConstraintAPI(uca constraintapi.UseConstraintAPIFn) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).useConstraintAPI = uca
-		return nil
-	}
-}
-
-func WithEnableBatchingInstrumentation(ebi func(ctx context.Context, accountID, envID uuid.UUID) (enable bool)) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).enableBatchingInstrumentation = ebi
-		return nil
-	}
-}
-
-// WithEvaluatorFactory allows customizing of the expression evaluator factory function.
-func WithEvaluatorFactory(f func(ctx context.Context, expr string) (expressions.Evaluator, error)) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).evalFactory = f
-		return nil
-	}
-}
-
-func WithSigningKeyLoader(f func(ctx context.Context, envID uuid.UUID) ([]byte, error)) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).signingKeyLoader = f
-		return nil
-	}
-}
-
-// WithDriverV1 specifies the drivers available to use when executing steps
-// of a function.
-//
-// When invoking a step in a function, we find the registered driver with the step's URI
-// and use that driver to execute the step.
-func WithDriverV1(drivers ...driver.DriverV1) ExecutorOpt {
-	return func(exec execution.Executor) error {
-		e := exec.(*executor)
-		for _, d := range drivers {
-			if _, ok := e.driverv1[d.Name()]; ok {
-				return ErrRuntimeRegistered
-			}
-			e.driverv1[d.Name()] = d
-
-		}
-		return nil
-	}
-}
-
-func WithDriverV2(drivers ...driver.DriverV2) ExecutorOpt {
-	return func(exec execution.Executor) error {
-		e := exec.(*executor)
-		for _, d := range drivers {
-			if _, ok := e.driverv2[d.Name()]; ok {
-				return ErrRuntimeRegistered
-			}
-			e.driverv2[d.Name()] = d
-
-		}
-		return nil
-	}
-}
-
-// WithShardRegistry wires the executor up to the queue's shard registry.
-// Replaces the old WithAssignedQueueShard + WithShardSelector pair: the
-// registry exposes both the leased primary (Primary) and per-account
-// resolution (Resolve) so the executor doesn't need to track them
-// independently.
-func WithShardRegistry(shards queue.ShardRegistry) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).shards = shards
-		return nil
-	}
-}
-
-func WithTraceReader(m cqrs.TraceReader) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).traceReader = m
-		return nil
-	}
-}
-
-func WithTracerProvider(t tracing.TracerProvider) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).tracerProvider = t
-		return nil
-	}
-}
-
-// WithRealtimePublisher configures a new publisher in the executor.  This publishes
-// directly to the backing implementaiton.
-func WithRealtimePublisher(b realtime.Publisher) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).rtpub = b
-		return nil
-	}
-}
-
-// WithRealtimeAPIPublisher adds JWT configuration which allows publishing of data to the
-// realtime API, without connecting to the backing realtime service directly.
-func WithRealtimeConfig(config ExecutorRealtimeConfig) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).rtconfig = config
-		return nil
-	}
-}
-
-func WithClock(clock clockwork.Clock) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).clock = clock
-		return nil
-	}
-}
-
-type ExecutorRealtimeConfig struct {
-	Secret     []byte
-	PublishURL string
-}
-
-// AllowStepMetadata determines if step metadata should be enabled for the account
-type AllowStepMetadata func(ctx context.Context, acctID uuid.UUID) bool
-
-func (am AllowStepMetadata) Enabled(ctx context.Context, acctID uuid.UUID) bool {
-	if am == nil {
-		return false
-	}
-
-	return am(ctx, acctID)
-}
-
-func WithAllowStepMetadata(md AllowStepMetadata) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).allowStepMetadata = md
-		return nil
-	}
-}
-
-func WithFunctionBacklogSizeLimit(fbsl BacklogSizeLimitFn) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).functionBacklogSizeLimit = fbsl
-		return nil
-	}
-}
-
-type BacklogSizeLimit struct {
-	Limit   int
-	Enforce bool
-}
-
-type BacklogSizeLimitFn func(ctx context.Context, accountID, envID, fnID uuid.UUID) BacklogSizeLimit
-
-func WithConditionalTracer(tracer itrace.ConditionalTracer) ExecutorOpt {
-	return func(e execution.Executor) error {
-		e.(*executor).conditionalTracer = tracer
-		return nil
-	}
-}
-
 // executor represents a built-in executor for running workflows.
 type executor struct {
 	log logger.Logger
@@ -474,8 +182,14 @@ type executor struct {
 	// using trees.
 	exprAggregator expragg.Aggregator
 
-	pm   pauses.Manager
-	smv2 sv2.RunService
+	pm          pauses.Manager
+	smv2        sv2.RunService
+	objects     objects.Store
+	objectInbox objects.InboxStore
+	objectIndex objects.Index
+	// objectSubscriptionMaxTTL returns the longest ttl of a tenant's object
+	// subscriptions.
+	objectSubscriptionMaxTTL func(context.Context, domain.Tenant) time.Duration
 
 	rateLimiter  ratelimit.RateLimiter
 	queue        queue.Queue
@@ -488,13 +202,15 @@ type executor struct {
 	useConstraintAPI              constraintapi.UseConstraintAPIFn
 	enableBatchingInstrumentation func(ctx context.Context, accountID, envID uuid.UUID) (enable bool)
 
-	fl                  state.FunctionLoader
-	evalFactory         func(ctx context.Context, expr string) (expressions.Evaluator, error)
-	finishHandler       execution.FinalizePublisher
-	invokeFailHandler   execution.InvokeFailHandler
-	handleInvokeEvent   execution.HandleInvokeEvent
-	cancellationChecker cancellation.Checker
-	httpClient          exechttp.RequestExecutor
+	fl                        state.FunctionLoader
+	appNameLoader             AppNameLoader
+	evalFactory               func(ctx context.Context, expr string) (expressions.Evaluator, error)
+	finishHandler             execution.FinalizePublisher
+	invokeFailHandler         execution.InvokeFailHandler
+	handleInvokeEvent         execution.HandleInvokeEvent
+	cancellationChecker       cancellation.Checker
+	cancellationCheckDeadline time.Duration
+	httpClient                exechttp.RequestExecutor
 	// signingKeyLoader is used to load signing keys for an env.  This is required for the
 	// HTTPv2 driver.
 	signingKeyLoader func(ctx context.Context, envID uuid.UUID) ([]byte, error)
@@ -502,7 +218,9 @@ type executor struct {
 	driverv1 map[string]driver.DriverV1
 	driverv2 map[string]driver.DriverV2
 
-	lifecycles []execution.LifecycleListener
+	lifecycles     []execution.LifecycleListener
+	evtLifecycles  []execution.EventLifecycleListener
+	syncLifecycles []execution.SyncLifecycleListener
 
 	// rtpub represents teh realtime publisher used to broadcast notifications
 	// on run execution.
@@ -516,14 +234,16 @@ type executor struct {
 	stateSizeLimit func(sv2.ID) int
 
 	functionBacklogSizeLimit BacklogSizeLimitFn
+	accountExecutionCap      ExecutionCapFn
+
+	accountPlanMetricTagResolver AccountPlanMetricTagResolver
 
 	shards queue.ShardRegistry
 
 	traceReader    cqrs.TraceReader
 	tracerProvider tracing.TracerProvider
 
-	allowStepMetadata AllowStepMetadata
-	clock             clockwork.Clock
+	clock clockwork.Clock
 
 	conditionalTracer itrace.ConditionalTracer
 }
@@ -550,6 +270,39 @@ func (e *executor) AddLifecycleListener(l execution.LifecycleListener) {
 	e.lifecycles = append(e.lifecycles, l)
 }
 
+func (e *executor) AddEventLifecycleListener(l execution.EventLifecycleListener) {
+	e.evtLifecycles = append(e.evtLifecycles, l)
+}
+
+func (e *executor) runEventLifecycles(ctx context.Context, fn func(context.Context, execution.EventLifecycleListener)) {
+	ctx = context.WithoutCancel(ctx)
+	for _, l := range e.evtLifecycles {
+		l := l
+		service.Go(func() {
+			// Event lifecycle listeners are observability side effects
+			// (metrics, exporters); a panicking implementation must never
+			// crash scheduling or the service.
+			defer func() {
+				if r := recover(); r != nil {
+					e.log.Error(
+						"panic in event lifecycle listener",
+						"error", r,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
+			fn(ctx, l)
+		})
+	}
+}
+
+func (e *executor) RunFunctionMatchLifecycle(ctx context.Context, req execution.ScheduleRequest) {
+	reqSnapshot := cloneScheduleRequest(req)
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnFunctionMatch(ctx, reqSnapshot)
+	})
+}
+
 func (e *executor) RunFunctionFinishedLifecycle(
 	ctx context.Context,
 	md sv2.Metadata,
@@ -560,6 +313,46 @@ func (e *executor) RunFunctionFinishedLifecycle(
 	for _, l := range e.lifecycles {
 		go l.OnFunctionFinished(context.WithoutCancel(ctx), md, item, evts, resp)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+		sl.OnFunctionFinished(ctx, md, item, evts, resp, syncNow)
+	})
+}
+
+// RunStepRunFinishedLifecycle fans OnStepRunFinished out to every
+// registered SyncLifecycleListener. OnStepRunFinished has no async
+// LifecycleListener counterpart (see sync_lifecycle.go's doc comment on it),
+// so unlike RunFunctionFinishedLifecycle above, there's no e.lifecycles loop
+// here.
+func (e *executor) RunStepRunFinishedLifecycle(
+	ctx context.Context,
+	md sv2.Metadata,
+	item queue.Item,
+	edge inngest.Edge,
+	gen state.GeneratorOpcode,
+	now time.Time,
+) {
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepRunFinished", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepRunFinished(ctx, md, item, edge, gen, now)
+	})
+}
+
+// RunStepRunFailedLifecycle fans OnStepRunFailed out to every registered
+// SyncLifecycleListener. Like OnStepRunFinished, this has no async
+// LifecycleListener counterpart.
+func (e *executor) RunStepRunFailedLifecycle(
+	ctx context.Context,
+	md sv2.Metadata,
+	item queue.Item,
+	edge inngest.Edge,
+	gen state.GeneratorOpcode,
+	status enums.StepStatus,
+	attempt int,
+	now time.Time,
+) {
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepRunFailed", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepRunFailed(ctx, md, item, edge, gen, status, attempt, now)
+	})
 }
 
 func (e *executor) CloseLifecycleListeners(ctx context.Context) {
@@ -600,6 +393,38 @@ func idempotencyKey(req execution.ScheduleRequest, runID ulid.ULID) string {
 
 	// The idempotency key is always prefixed by the function ID.
 	return fmt.Sprintf("%s-%s", util.XXHash(req.Function.ID.String()), util.XXHash(key))
+}
+
+func rerunFromStepEdge(req execution.ScheduleRequest, memoizedSteps []state.MemoizedStep, result *reconstructResult) inngest.Edge {
+	if req.FromStep == nil || req.FromStep.StepID == "" {
+		return inngest.SourceEdge
+	}
+	if result == nil || result.fromStepID == "" {
+		panic("rerun from step reconstruction result is required")
+	}
+
+	edge := inngest.Edge{
+		Incoming: inngest.TriggerName,
+	}
+	if shouldTargetRerunFromStep(result) {
+		//
+		// Runnable steps should execute directly with any FromStep input override.
+		edge.IncomingGeneratorStep = result.fromStepID
+	}
+	if len(memoizedSteps) > 0 {
+		//
+		// Outgoing anchors the stack at the last reconstructed step.
+		edge.Outgoing = memoizedSteps[len(memoizedSteps)-1].ID
+	}
+	return edge
+}
+
+func shouldTargetRerunFromStep(result *reconstructResult) bool {
+	if result == nil || result.fromStepOp == nil {
+		return true
+	}
+
+	return *result.fromStepOp == enums.OpcodeStep || *result.fromStepOp == enums.OpcodeStepRun
 }
 
 func (e *executor) createCancellationPauses(ctx context.Context, l logger.Logger, idempontenceKey string, evtMap map[string]any, id sv2.ID, req execution.ScheduleRequest) error {
@@ -800,6 +625,42 @@ func (e *executor) checkBacklogSizeLimit(ctx context.Context, req execution.Sche
 	return enums.SkipReasonFunctionBacklogSizeLimitHit, nil
 }
 
+func isExecutorInvocation(evt event.Event) bool {
+	if evt.Name != event.InvokeFnName {
+		return false
+	}
+
+	md, err := evt.InngestMetadata()
+	if err != nil {
+		return false
+	}
+
+	return md.RunID() != nil &&
+		md.SourceAppID != "" &&
+		md.SourceFnID != ""
+}
+
+func (e *executor) checkExecutionCap(ctx context.Context, req execution.ScheduleRequest) enums.SkipReason {
+	if e.accountExecutionCap == nil {
+		return enums.SkipReasonNone
+	}
+
+	for _, tracked := range req.Events {
+		if isExecutorInvocation(tracked.GetEvent()) {
+			// One step invoke exempts the whole batch. Eligibility follows the event,
+			// including historical resends and function reruns using that input.
+			return enums.SkipReasonNone
+		}
+	}
+
+	decision := e.accountExecutionCap(ctx, req.AccountID)
+	if !decision.Exceeded || !decision.Enforce {
+		return enums.SkipReasonNone
+	}
+
+	return enums.SkipReasonAccountExecutionCapHit
+}
+
 // Schedule initializes a new function run, ensuring that the function will be
 // executed via our async execution engine as quickly as possible.
 //
@@ -809,7 +670,7 @@ func (e *executor) checkBacklogSizeLimit(ctx context.Context, req execution.Sche
 // metadata will be nil.  This will return the original run ID if runs were skipped due
 // to idemptoency.
 func (e *executor) Schedule(ctx context.Context, req execution.ScheduleRequest) (*ulid.ULID, *sv2.Metadata, error) {
-	ctx, span := e.conditionalTracer.NewSpan(ctx, "executor.Schedule", req.AccountID, req.WorkspaceID, req.Function.ID)
+	ctx, span := e.conditionalTracer.NewUserSpan(ctx, "executor.Schedule", req.AccountID, req.WorkspaceID, req.Function.ID)
 	defer span.End()
 
 	// Run IDs are created embedding the timestamp now, when the function is being scheduled.
@@ -828,6 +689,11 @@ func (e *executor) Schedule(ctx context.Context, req execution.ScheduleRequest) 
 
 	if len(req.Events) == 0 {
 		return nil, nil, fmt.Errorf("no events provided in schedule request")
+	}
+
+	var attemptedRunID ulid.ULID
+	if runID != nil {
+		attemptedRunID = *runID
 	}
 
 	l := e.log.With(
@@ -855,6 +721,8 @@ func (e *executor) Schedule(ctx context.Context, req execution.ScheduleRequest) 
 		requestTime = req.Events[0].GetReceivedAt()
 	}
 
+	callbackReq := cloneScheduleRequest(req)
+
 	// Check constraints and acquire lease
 	md, err := WithConstraints(
 		ctx,
@@ -871,12 +739,108 @@ func (e *executor) Schedule(ctx context.Context, req execution.ScheduleRequest) 
 					md  *sv2.Metadata
 					err error
 				)
-				runID, md, err = e.schedule(ctx, req, *runID, key, performChecks)
+				runID, md, err = e.schedule(ctx, req, *runID, key, performChecks, &callbackReq)
 				return md, err
 			}, util.WithBoundaries(2*time.Second))
 		})
 
+	switch {
+	case errors.Is(err, ErrFunctionRateLimited):
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnRateLimited(ctx, callbackReq)
+		})
+	case errors.Is(err, ErrFunctionSkippedIdempotency),
+		errors.Is(err, state.ErrIdentifierExists),
+		errors.Is(err, queue.ErrQueueItemExists):
+		skip := execution.IdempotencySkip{
+			AttemptedRunID: attemptedRunID,
+		}
+		if errors.Is(err, ErrFunctionSkippedIdempotency) {
+			skip.ExistingRunID = runID
+		}
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnFunctionSkippedIdempotency(ctx, callbackReq, skip)
+		})
+	case errors.Is(err, ErrObjectEnded):
+		// a tick or a wake on an ended instance fires no hook.
+	case errors.Is(err, ErrFunctionDebounced), errors.Is(err, ErrFunctionSkipped), err == nil:
+		// Handled by more specific lifecycle hooks inside schedule.
+	default:
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnFunctionScheduleFailed(ctx, callbackReq, err)
+		})
+	}
+
 	return runID, md, err
+}
+
+func cloneScheduleRequest(req execution.ScheduleRequest) execution.ScheduleRequest {
+	req.Context = maps.Clone(req.Context)
+	req.Events = slices.Clone(req.Events)
+	return req
+}
+
+func prepareStateAndTraceEventPayloads(trackedEvents []event.TrackedEvent, immutableEvents event.SerializedEvents) ([]json.RawMessage, event.SerializedEvents, string, error) {
+	if immutableEvents.Len() > 0 {
+		if immutableEvents.Len() != len(trackedEvents) {
+			return nil, event.SerializedEvents{}, "", fmt.Errorf("serialized event count does not match event count")
+		}
+		return nil, immutableEvents, immutableEvents.Input(), nil
+	}
+
+	// Legacy compatibility path. Remove after every ScheduleRequest caller provides
+	// SerializedEvents.
+	rawEvents := make([]json.RawMessage, len(trackedEvents))
+	for n, item := range trackedEvents {
+		byt, err := json.Marshal(item.GetEvent())
+		if err != nil {
+			return nil, event.SerializedEvents{}, "", fmt.Errorf("error marshalling event: %w", err)
+		}
+		rawEvents[n] = byt
+	}
+	bytEvts, err := json.Marshal(rawEvents)
+	if err != nil {
+		return nil, event.SerializedEvents{}, "", fmt.Errorf("error marshalling events: %w", err)
+	}
+
+	return rawEvents, event.SerializedEvents{}, string(bytEvts), nil
+}
+
+func rawEventPayloads(rawEvents []json.RawMessage, immutableEvents event.SerializedEvents) []json.RawMessage {
+	if len(rawEvents) > 0 {
+		// Raw messages are mutable by type but treated as immutable event payloads.
+		return rawEvents
+	}
+	if immutableEvents.Len() == 0 {
+		return rawEvents
+	}
+
+	// The shared immutable path materializes owned raw messages only for consumers
+	// that still require that representation.
+	return immutableEvents.RawMessages()
+}
+
+// prepareStateEventsForSyncListeners switches state creation to raw event
+// payloads when synchronous listeners are registered. Create consumes these
+// events first; successful scheduling then passes the same buffers to every
+// listener, preserving legacy behavior without a second materialization.
+func (e *executor) prepareStateEventsForSyncListeners(newState *sv2.CreateState) []json.RawMessage {
+	if len(e.syncLifecycles) == 0 {
+		return nil
+	}
+
+	return newState.MaterializeEvents()
+}
+
+func (e *executor) notifyFunctionScheduledSyncListeners(ctx context.Context, metadata sv2.Metadata, item queue.Item, events []json.RawMessage) {
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionScheduled", func(sl execution.SyncLifecycleListener) {
+		sl.OnFunctionScheduled(ctx, metadata, item, events)
+	})
+}
+
+func cloneMetadata(md sv2.Metadata) sv2.Metadata {
+	md.Config.Context = maps.Clone(md.Config.Context)
+	return md
 }
 
 func (e *executor) now() time.Time {
@@ -900,12 +864,24 @@ func (e *executor) schedule(
 	// performChecks determines whether constraint checks must be performed
 	// This may be false when the Constraint API was used to enforce constraints.
 	performChecks bool,
+	callbackReq *execution.ScheduleRequest,
 ) (*ulid.ULID, *sv2.Metadata, error) {
 	if req.AppID == uuid.Nil {
 		return nil, nil, fmt.Errorf("app ID is required to schedule a run")
 	}
+	if req.Function.Object != nil && e.objects == nil {
+		return nil, nil, ErrNoObjectStore
+	}
+	if req.Function.Object != nil && req.FromStep != nil {
+		return nil, nil, ErrObjectRerunFromStep
+	}
 
-	ctx, span := e.conditionalTracer.NewSpan(ctx, "executor.schedule", req.AccountID, req.WorkspaceID, req.Function.ID)
+	req = cloneScheduleRequest(req)
+	if callbackReq != nil {
+		*callbackReq = cloneScheduleRequest(req)
+	}
+
+	ctx, span := e.conditionalTracer.NewUserSpan(ctx, "executor.schedule", req.AccountID, req.WorkspaceID, req.Function.ID)
 	defer span.End()
 
 	l := e.log.With(
@@ -988,9 +964,13 @@ func (e *executor) schedule(
 
 	// NOTE: From this point, we are guaranteed to operate within user constraints.
 
-	if req.Function.Debounce != nil && !req.PreventDebounce {
-		ctx, span := e.conditionalTracer.NewSpan(ctx, "executor.Debounce", req.AccountID, req.WorkspaceID, req.Function.ID)
-		err := e.debouncer.Debounce(ctx, debounce.DebounceItem{
+	// A draining function must not open or extend a debounce.  Fall through so
+	// that the event is recorded as skipped below, like any other function.
+	draining := req.DrainedAt != nil && req.DrainedAt.Before(time.Now())
+
+	if req.Function.Debounce != nil && !req.PreventDebounce && !draining {
+		ctx, span := e.conditionalTracer.NewUserSpan(ctx, "executor.Debounce", req.AccountID, req.WorkspaceID, req.Function.ID)
+		item := debounce.DebounceItem{
 			AccountID:        req.AccountID,
 			WorkspaceID:      req.WorkspaceID,
 			AppID:            req.AppID,
@@ -1000,13 +980,20 @@ func (e *executor) schedule(
 			EventID:          req.Events[0].GetInternalID(),
 			Event:            req.Events[0].GetEvent(),
 			FunctionPausedAt: req.FunctionPausedAt,
-		}, req.Function)
+		}
+		debounceID, err := e.debouncer.Debounce(ctx, item, req.Function)
 		if err != nil {
 			span.RecordError(err)
 			span.End()
 			return nil, nil, err
 		}
 		span.End()
+
+		reqSnapshot := cloneScheduleRequest(req)
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnDebounced(ctx, reqSnapshot, item, debounceID)
+		})
+
 		return nil, nil, ErrFunctionDebounced
 	}
 
@@ -1023,9 +1010,8 @@ func (e *executor) schedule(
 
 	var eventName *string
 
-	evts := make([]json.RawMessage, len(req.Events))
 	sessions := meta.EventSessions{}
-	for n, item := range req.Events {
+	for _, item := range req.Events {
 		evt := item.GetEvent()
 		if eventName == nil {
 			name := evt.Name
@@ -1035,13 +1021,11 @@ func (e *executor) schedule(
 		for name, id := range evt.Meta.Sessions {
 			sessions = append(sessions, meta.EventSession{Key: name, ID: id})
 		}
+	}
 
-		// serialize this data to the span at the same time
-		byt, err := json.Marshal(evt)
-		if err != nil {
-			return nil, nil, fmt.Errorf("error marshalling event: %w", err)
-		}
-		evts[n] = byt
+	rawEvents, immutableEvents, traceInput, err := prepareStateAndTraceEventPayloads(req.Events, req.SerializedEvents)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var droppedSessions int
@@ -1061,9 +1045,26 @@ func (e *executor) schedule(
 	// function run spanID
 	spanID := run.NewSpanID(ctx)
 
+	at := e.now()
+	if req.BatchID == nil {
+		evtTs := time.UnixMilli(req.Events[0].GetEvent().Timestamp)
+		if evtTs.After(at) {
+			// Schedule functions in the future if there's a future
+			// event `ts` field.
+			at = evtTs
+		}
+	}
+	if req.At != nil {
+		at = *req.At
+	}
+
+	// Fudge the timestamp slightly so that scheduledAt >= queuedAt
+	scheduledAt := slices.MaxFunc([]time.Time{at, runID.Timestamp()}, time.Time.Compare)
+
 	cfg := sv2.Config{
 		FunctionVersion: req.Function.FunctionVersion,
 		SpanID:          spanID.String(),
+		ScheduledAt:     scheduledAt,
 		EventIDs:        eventIDs,
 		Idempotency:     key,
 		ReplayID:        req.ReplayID,
@@ -1094,6 +1095,9 @@ func (e *executor) schedule(
 
 	// FunctionSlug is not stored in V1 format, so needs to be stored in Context
 	config.SetFunctionSlug(req.Function.GetSlug())
+	// Nor is the app name, which spans created after scheduling (IE the
+	// duckdb dual-write's) have no other way to get.
+	config.SetAppName(e.resolveAppName(ctx, req))
 	config.SetDebounceFlag(req.PreventDebounce)
 	config.SetEventIDMapping(req.Events)
 
@@ -1108,6 +1112,13 @@ func (e *executor) schedule(
 	itrace.UserTracer().Propagator().Inject(ctx, propagation.MapCarrier(carrier.Context))
 	config.SetFunctionTrace(carrier)
 
+	// Event lifecycles that run after scheduling should observe the fully
+	// enriched request context, not just the caller-provided fields.
+	reqSnapshot := cloneScheduleRequest(req)
+	if callbackReq != nil {
+		*callbackReq = reqSnapshot
+	}
+
 	metadata := sv2.Metadata{
 		ID: sv2.ID{
 			RunID:      runID,
@@ -1121,13 +1132,6 @@ func (e *executor) schedule(
 		Config: config,
 	}
 
-	bytEvts, err := json.Marshal(evts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("error marshalling events: %w", err)
-	}
-
-	strEvts := string(bytEvts)
-
 	var (
 		runSpanRef       *tracing.DroppableSpan
 		discoverySpanRef *tracing.DroppableSpan
@@ -1139,7 +1143,7 @@ func (e *executor) schedule(
 	// Some scenarios are happy path (e.g.  queue idempotency) and some are sad
 	// path (e.g. Executor borked)
 	sendSpans := func() {
-		_, span := e.conditionalTracer.NewSpan(ctx, "executor.schedule.send_spans", req.AccountID, req.WorkspaceID, req.Function.ID)
+		_, span := e.conditionalTracer.NewUserSpan(ctx, "executor.schedule.send_spans", req.AccountID, req.WorkspaceID, req.Function.ID)
 		defer span.End()
 
 		if runSpanRef != nil {
@@ -1187,6 +1191,27 @@ func (e *executor) schedule(
 		metadata.Config.Semaphores = e.evaluateFnConcurrency(ctx, req.AccountID, req.Function.ID, req.Function.Concurrency.Fn, evtMap)
 	}
 
+	// an object run names its instance by the key in the first event.  the
+	// keyed semaphore gets the same key, so the semaphore bucket and the
+	// store record agree for a trigger, a tick, a wake, and a subscription
+	// alike.  nothing about the object is stored on the run.
+	var objectInput objects.Input
+	if req.Function.Object != nil {
+		objectInput, err = objects.InputFromEvent(ctx, *req.Function.Object, evtMap)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err = setObjectSemaphoreKey(metadata.Config.Semaphores, req.Function, objectInput.Scope, objectInput.Key); err != nil {
+			return nil, nil, err
+		}
+		// this runs before the skip checks.  a skipped tick is run again one
+		// tick interval later, and without this order a tick of an ended
+		// instance is skipped and run again for as long as the skip lasts.
+		if err = e.checkObjectInstance(ctx, req, objectInput); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	//
 	// Create throttle information prior to creating state.  This is used in the queue.
 	//
@@ -1196,16 +1221,35 @@ func (e *executor) schedule(
 	var skipReason enums.SkipReason
 	var singletonSkipRunID *ulid.ULID
 
+	skipReason = e.checkExecutionCap(ctx, req)
+
+	// A draining function skips every new run.  Decide that before handling
+	// singletons: in cancel mode that releases the lock and cancels the current
+	// run, which would then be left without a replacement.
+	if skipReason == enums.SkipReasonNone && draining {
+		skipReason = enums.SkipReasonFunctionDrained
+	}
+
 	//
 	// Create singleton information and try to handle it prior to creating state.
 	//
 	var singletonConfig *queue.Singleton
 	data := req.Events[0].GetEvent().Map()
 
-	if req.Function.Singleton != nil {
+	if skipReason == enums.SkipReasonNone && req.Function.Singleton != nil {
 		singletonKey, err := singleton.SingletonKey(ctx, req.Function.ID, *req.Function.Singleton, data)
 		switch {
 		case err == nil:
+			// A scheduling retry may already own the singleton lock. Do not release
+			// or cancel that run before Create applies state idempotency below.
+			// Keep scheduling so a retry can still enqueue a previously created run.
+			var existing *sv2.IdempotencyEntry
+			if req.Function.Singleton.Mode == enums.SingletonModeCancel {
+				existing, err = e.smv2.LookupIdempotency(ctx, metadata.ID, key)
+				if err != nil {
+					return nil, nil, fmt.Errorf("error checking singleton scheduling idempotency: %w", err)
+				}
+			}
 			// Attempt to early handle function singletons when in skip mode. Function runs may still
 			// fail to enqueue later when attempting to atomically acquire the function mutex.
 			//
@@ -1214,11 +1258,14 @@ func (e *executor) schedule(
 			// the lock becomes available to any competing run. If a faster run acquires it before
 			// this one tries to, it will fail to acquire the lock and be skipped; Effectively
 			// behaving as if the singleton mode were set to skip.
-			singletonRunID, err := e.singletonMgr.HandleSingleton(ctx, queue.Scope{
-				AccountID:  req.AccountID,
-				EnvID:      req.WorkspaceID,
-				FunctionID: req.Function.ID,
-			}, singletonKey, *req.Function.Singleton)
+			var singletonRunID *ulid.ULID
+			if existing == nil {
+				singletonRunID, err = e.singletonMgr.HandleSingleton(ctx, queue.Scope{
+					AccountID:  req.AccountID,
+					EnvID:      req.WorkspaceID,
+					FunctionID: req.Function.ID,
+				}, singletonKey, *req.Function.Singleton)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1242,6 +1289,10 @@ func (e *executor) schedule(
 					if err != nil {
 						l.ReportError(err, "error canceling singleton run")
 					}
+					e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+						l.OnSingletonCancelled(ctx, reqSnapshot, runID)
+					})
+
 				default:
 					// Mark as singleton skip - will be handled after span creation
 					skipReason = enums.SkipReasonSingleton
@@ -1264,23 +1315,28 @@ func (e *executor) schedule(
 	//
 
 	newState := sv2.CreateState{
-		Events:   evts,
-		Metadata: metadata,
-		Steps:    []state.MemoizedStep{},
+		Events:           rawEvents,
+		SerializedEvents: immutableEvents,
+		Metadata:         metadata,
+		Steps:            []state.MemoizedStep{},
 	}
+	var reconstructed *reconstructResult
 
 	if req.OriginalRunID != nil && req.FromStep != nil && req.FromStep.StepID != "" {
-		if err := reconstruct(ctx, e.traceReader, req, &newState); err != nil {
+		newState.MaterializeEvents()
+		reconstructed, err = reconstruct(ctx, e.traceReader, req, &newState)
+		if err != nil {
 			return nil, nil, fmt.Errorf("error reconstructing input state: %w", err)
 		}
 	}
+	var listenerEvents []json.RawMessage
 
 	stv1ID := sv2.V1FromMetadata(metadata)
 
 	// Check if the function should be skipped (paused, draining, backlog limit)
 	// Only check if not already marked as skipped (e.g., by singleton)
 	if skipReason == enums.SkipReasonNone {
-		_, span := e.conditionalTracer.NewSpan(ctx, "executor.schedule.skipped", req.AccountID, req.WorkspaceID, req.Function.ID)
+		_, span := e.conditionalTracer.NewUserSpan(ctx, "executor.schedule.skipped", req.AccountID, req.WorkspaceID, req.Function.ID)
 		skipReason = e.skipped(ctx, req)
 		span.End()
 	}
@@ -1288,7 +1344,9 @@ func (e *executor) schedule(
 	// Create run state if not skipped
 	var stateCreated bool
 	if skipReason == enums.SkipReasonNone {
-		ctx, span := e.conditionalTracer.NewSpan(ctx, "executor.CreateState", req.AccountID, req.WorkspaceID, req.Function.ID)
+		listenerEvents = e.prepareStateEventsForSyncListeners(&newState)
+
+		ctx, span := e.conditionalTracer.NewUserSpan(ctx, "executor.CreateState", req.AccountID, req.WorkspaceID, req.Function.ID)
 		st, err := e.smv2.Create(ctx, newState)
 		span.End()
 
@@ -1334,22 +1392,6 @@ func (e *executor) schedule(
 		}
 	}
 
-	at := e.now()
-	if req.BatchID == nil {
-		evtTs := time.UnixMilli(req.Events[0].GetEvent().Timestamp)
-		if evtTs.After(at) {
-			// Schedule functions in the future if there's a future
-			// event `ts` field.
-			at = evtTs
-		}
-	}
-	if req.At != nil {
-		at = *req.At
-	}
-
-	// Fudge the timestamp slightly so that scheduledAt >= queuedAt
-	scheduledAt := slices.MaxFunc([]time.Time{at, runID.Timestamp()}, time.Time.Compare)
-
 	runTimestamp := runID.Timestamp()
 	var scheduleTypePtr *enums.ScheduleType
 	if req.ScheduleType != enums.ScheduleTypeUnknown {
@@ -1364,7 +1406,7 @@ func (e *executor) schedule(
 		Attributes: meta.NewAttrSet(
 			meta.Attr(meta.Attrs.DebugSessionID, req.DebugSessionID),
 			meta.Attr(meta.Attrs.DebugRunID, req.DebugRunID),
-			meta.Attr(meta.Attrs.EventsInput, &strEvts),
+			meta.Attr(meta.Attrs.EventsInput, &traceInput),
 			meta.Attr(meta.Attrs.TriggeringEventName, eventName),
 			meta.Attr(meta.Attrs.QueuedAt, &runTimestamp),
 			meta.Attr(meta.Attrs.ScheduledAt, &scheduledAt),
@@ -1375,6 +1417,9 @@ func (e *executor) schedule(
 			meta.Attr(meta.Attrs.FunctionSlug, &functionSlug),
 		),
 		Seed: []byte(metadata.ID.RunID[:]),
+	}
+	if keys := customConcurrencyTraceKeys(ctx, &req.Function, metadata.Config.CustomConcurrencyKeys, concurrencyTraceEventInput{decoded: evtMap}); len(keys) > 0 {
+		meta.AddAttr(runSpanOpts.Attributes, meta.Attrs.CustomConcurrencyKeys, &keys)
 	}
 	if len(sessions) > 0 {
 		meta.AddAttr(runSpanOpts.Attributes, meta.Attrs.Sessions, &sessions)
@@ -1440,7 +1485,7 @@ func (e *executor) schedule(
 	// If the function is being skipped, send spans and handle skip.
 	if skipReason != enums.SkipReasonNone {
 		sendSpans()
-		return e.handleFunctionSkipped(ctx, req, metadata, evts, skipReason)
+		return e.handleFunctionSkipped(ctx, reqSnapshot, metadata, rawEventPayloads(rawEvents, immutableEvents), skipReason)
 	}
 
 	if req.BatchID == nil {
@@ -1479,7 +1524,10 @@ func (e *executor) schedule(
 		Attempt:               0,
 		MaxAttempts:           &maxAttempts,
 		Payload: queue.PayloadEdge{
-			Edge: inngest.SourceEdge,
+			//
+			// Reconstruction already populated state before FromStep, so the
+			// first queue item should start at FromStep.
+			Edge: rerunFromStepEdge(req, newState.Steps, reconstructed),
 		},
 		Throttle:  throttle,
 		Metadata:  map[string]any{},
@@ -1528,12 +1576,34 @@ func (e *executor) schedule(
 		for _, e := range e.lifecycles {
 			go e.OnFunctionScheduled(context.WithoutCancel(ctx), metadata, item, req.Events)
 		}
+		e.notifyFunctionScheduledSyncListeners(ctx, metadata, item, listenerEvents)
+		metadataSnapshot := cloneMetadata(metadata)
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnFunctionScheduled(ctx, metadataSnapshot, reqSnapshot.Events)
+		})
 		return &metadata.ID.RunID, &metadata, nil
 	}
 
 	// Schedule for async functons (the default)
-	_, queueSpan := e.conditionalTracer.NewSpan(ctx, "executor.schedule.queue_enqueue", req.AccountID, req.WorkspaceID, req.Function.ID)
-	err = e.queue.Enqueue(ctx, item, at, queue.EnqueueOpts{})
+	_, queueSpan := e.conditionalTracer.NewUserSpan(ctx, "executor.schedule.queue_enqueue", req.AccountID, req.WorkspaceID, req.Function.ID)
+	enqueueOpts := queue.EnqueueOpts{}
+	var enqueueListeners []execution.EnqueueLifecycleListener
+	if req.FastPath.Enabled {
+		for _, listener := range e.lifecycles {
+			if listener, ok := listener.(execution.EnqueueLifecycleListener); ok {
+				enqueueListeners = append(enqueueListeners, listener)
+			}
+		}
+	}
+	if len(enqueueListeners) > 0 {
+		metadataSnapshot := cloneMetadata(metadata)
+		enqueueOpts.OnEnqueued = func(enqueued queue.QueueItem, shard string) {
+			for _, listener := range enqueueListeners {
+				go listener.OnFunctionEnqueued(context.WithoutCancel(ctx), reqSnapshot, metadataSnapshot, enqueued, shard)
+			}
+		}
+	}
+	err = e.queue.Enqueue(ctx, item, at, enqueueOpts)
 	queueSpan.End()
 
 	switch {
@@ -1562,7 +1632,7 @@ func (e *executor) schedule(
 			}
 
 			if !keepState {
-				if deleteErr := e.smv2.Delete(ctx, sv2.IDFromV1(stv1ID)); deleteErr != nil {
+				if deleteErr := e.smv2.Delete(context.Background(), sv2.IDFromV1(stv1ID)); deleteErr != nil {
 					l.Error("error deleting run state after queue duplicate, this has likely leaked state", deleteErr,
 						"run_id", metadata.ID.RunID.String(),
 						"account_id", req.AccountID.String(),
@@ -1618,11 +1688,21 @@ func (e *executor) schedule(
 		return &metadata.ID.RunID, nil, state.ErrIdentifierExists
 
 	case errors.Is(err, queue.ErrQueueItemSingletonExists):
-		deleteErr := e.smv2.Delete(ctx, sv2.IDFromV1(stv1ID))
+		deleteErr := e.smv2.Delete(context.Background(), sv2.IDFromV1(stv1ID))
 		if deleteErr != nil {
 			l.ReportError(deleteErr, "error deleting function state, this has likely leaked state")
 		}
-		return nil, nil, ErrFunctionSkipped
+		return e.handleFunctionSkipped(ctx, reqSnapshot, metadata, rawEventPayloads(rawEvents, immutableEvents), enums.SkipReasonSingleton)
+
+	case errors.Is(err, queue.ErrQueueShardNotFound), errors.Is(err, queue.ErrQueueShardUnavailable):
+		// the run state stays.  the caller decides if the run is retried or
+		// dropped, so only the caller can delete the state.
+		return nil, nil, &ScheduleQueueRoutingError{
+			ID:              sv2.IDFromV1(stv1ID),
+			StateExisted:    !stateCreated,
+			EventInternalID: firstEventInternalID(req.Events),
+			Err:             fmt.Errorf("error enqueueing source edge '%v': %w", queueKey, err),
+		}
 
 	default:
 		return nil, nil, fmt.Errorf("error enqueueing source edge '%v': %w", queueKey, err)
@@ -1632,6 +1712,11 @@ func (e *executor) schedule(
 	for _, e := range e.lifecycles {
 		go e.OnFunctionScheduled(context.WithoutCancel(ctx), metadata, item, req.Events)
 	}
+	e.notifyFunctionScheduledSyncListeners(ctx, metadata, item, listenerEvents)
+	metadataSnapshot := cloneMetadata(metadata)
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnFunctionScheduled(ctx, metadataSnapshot, reqSnapshot.Events)
+	})
 
 	return &metadata.ID.RunID, &metadata, nil
 }
@@ -1692,23 +1777,48 @@ func (e *executor) updateInvokeSpanWithInvokedRunID(ctx context.Context, l logge
 }
 
 func (e *executor) handleFunctionSkipped(ctx context.Context, req execution.ScheduleRequest, metadata sv2.Metadata, evts []json.RawMessage, reason enums.SkipReason) (*ulid.ULID, *sv2.Metadata, error) {
+	reqSnapshot := cloneScheduleRequest(req)
+	metadataSnapshot := cloneMetadata(metadata)
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnFunctionSkipped(ctx, reqSnapshot, metadataSnapshot, reason)
+	})
+
+	skip := execution.SkipState{
+		Reason: reason,
+		Events: evts,
+	}
+	if len(req.Events) > 0 {
+		skip.CronSchedule = req.Events[0].GetEvent().CronSchedule()
+	}
 	for _, e := range e.lifecycles {
 		service.Go(
 			func() {
-				e.OnFunctionSkipped(context.WithoutCancel(ctx), metadata, execution.SkipState{
-					CronSchedule: req.Events[0].GetEvent().CronSchedule(),
-					Reason:       reason,
-					Events:       evts,
-				})
+				e.OnFunctionSkipped(context.WithoutCancel(ctx), metadata, skip)
 			})
 	}
-	return nil, nil, ErrFunctionSkipped
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionSkipped", func(sl execution.SyncLifecycleListener) {
+		sl.OnFunctionSkipped(ctx, metadata, skip, syncNow)
+	})
+	return nil, nil, SkippedError{Reason: reason}
+}
+
+type SkippedError struct {
+	Reason enums.SkipReason
+}
+
+func (e SkippedError) Error() string {
+	return "function skipped: " + e.Reason.String()
+}
+
+func (e SkippedError) Is(target error) bool {
+	return target == ErrFunctionSkipped
 }
 
 // Execute loads a workflow and the current run state, then executes the
 // function's step via the necessary driver.
 func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.Item, edge inngest.Edge) (*state.DriverResponse, error) {
-	conditionalTraceCtx, conditionalSpan := e.conditionalTracer.NewSpan(ctx, "executor.Execute", id.AccountID, id.WorkspaceID, id.WorkflowID)
+	conditionalTraceCtx, conditionalSpan := e.conditionalTracer.NewUserSpan(ctx, "executor.Execute", id.AccountID, id.WorkspaceID, id.WorkflowID)
 	defer conditionalSpan.End()
 
 	jobID := queue.JobIDFromContext(ctx)
@@ -1723,9 +1833,9 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		Attempt:     item.Attempt,
 		MaxAttempts: item.MaxAttempts,
 		QueueKind:   item.Kind,
-		RequestID:   inngestgo.Ptr(requestID),
-		GroupID:     inngestgo.Ptr(item.GroupID),
-		JobID:       inngestgo.Ptr(jobID),
+		RequestID:   new(requestID),
+		GroupID:     new(item.GroupID),
+		JobID:       new(jobID),
 	})
 
 	if e.fl == nil {
@@ -1755,14 +1865,26 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 	// for `tools.sleep` within generator functions.
 	//
 	// This also marks the sleep item as completed.
-	isSleepResume := item.Kind == queue.KindSleep && item.Attempt == 0
+	isSleep := item.Kind == queue.KindSleep
+	// New sleep items don't store span refs; reconstruct deterministically and rehydrate
+	// item.Metadata so downstream reads find them. Even on retries.
+	var sleepStepRef *meta.SpanReference
+	if isSleep {
+		sleepStepRef = tracing.SleepStepSpanRefResolve(&item, id.RunID)
+	}
+
+	// Saving the sleep completion is idempotent and must be retried if the first
+	// attempt fails. Otherwise a retry can re-emit the same sleep, have its queue
+	// item deduplicated against the item currently executing, and leave the run
+	// with no queued work once that item is removed.
+	isSleepResume := isSleep
 	if isSleepResume {
 		err := e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
 			EndTime:    e.now(),
 			Debug:      &tracing.SpanDebugData{Location: "executor.SleepResume"},
 			QueueItem:  &item,
 			Status:     enums.StepStatusCompleted,
-			TargetSpan: tracing.SpanRefFromQueueItem(&item),
+			TargetSpan: sleepStepRef,
 		})
 		if err != nil {
 			l.Debug("error updating sleep resume span", "error", err)
@@ -1777,7 +1899,7 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 				AccountID: id.AccountID,
 			},
 		}, edge.Outgoing, []byte("null"))
-		if !errors.Is(err, state.ErrDuplicateResponse) && err != nil {
+		if !errors.Is(err, state.ErrDuplicateResponse) && !errors.Is(err, state.ErrIdempotentResponse) && err != nil {
 			return nil, err
 		}
 		if !shouldEnqueueDiscovery(hasPendingSteps, item.ParallelMode) {
@@ -1785,13 +1907,9 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 			// we're now done with this execution.
 			return nil, nil
 		}
-		// After the sleep, we start a new step.  This means we also want to start a new
-		// group ID, ensuring that we correlate the next step _after_ this sleep (to be
-		// scheduled in this executor run)
-		ctx = state.WithGroupID(ctx, uuid.New().String())
 	}
 
-	_, span := e.conditionalTracer.NewSpan(conditionalTraceCtx, "executor.LoadMetadata", id.AccountID, id.WorkspaceID, id.WorkflowID)
+	_, span := e.conditionalTracer.NewUserSpan(conditionalTraceCtx, "executor.LoadMetadata", id.AccountID, id.WorkspaceID, id.WorkflowID)
 	md, err := e.smv2.LoadMetadata(ctx, sv2.ID{
 		RunID:      id.RunID,
 		FunctionID: id.WorkflowID,
@@ -1813,7 +1931,7 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		}
 	}
 
-	_, span = e.conditionalTracer.NewSpan(conditionalTraceCtx, "executor.LoadFunction", id.AccountID, id.WorkspaceID, id.WorkflowID)
+	_, span = e.conditionalTracer.NewUserSpan(conditionalTraceCtx, "executor.LoadFunction", id.AccountID, id.WorkspaceID, id.WorkflowID)
 	ef, err := e.fl.LoadFunction(ctx, md.ID.Tenant.EnvID, md.ID.FunctionID)
 	span.End()
 	if err != nil {
@@ -1836,7 +1954,7 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		}
 	}
 
-	_, span = e.conditionalTracer.NewSpan(conditionalTraceCtx, "executor.LoadEvents", id.AccountID, id.WorkspaceID, id.WorkflowID)
+	_, span = e.conditionalTracer.NewUserSpan(conditionalTraceCtx, "executor.LoadEvents", id.AccountID, id.WorkspaceID, id.WorkflowID)
 	events, err := e.smv2.LoadEvents(ctx, md.ID)
 	span.End()
 	if err != nil {
@@ -1933,19 +2051,45 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 			md.Config.RequestVersion = consts.RequestVersionUnknown
 		}
 
-		// Only just starting:  run lifecycles on first attempt.
-		if item.Attempt == 0 {
+		// the run has its function concurrency slot from the moment
+		// StartedAt is in run metadata, and Finalize releases it.  a start
+		// item that took a slot writes StartedAt on every attempt, and then
+		// tells the queue to leave the slot taken when the item exits.
+		takesSlot := takesFnConcurrencySlot(item)
+
+		if item.Attempt == 0 || takesSlot {
 			// Set the start time and spanID in metadata for subsequent runs
 			// This should be an one time operation and is never updated after,
 			// which is enforced on the Lua script.
-			if err := e.smv2.UpdateMetadata(ctx, md.ID, sv2.MutableConfig{
+			err := e.smv2.UpdateMetadata(ctx, md.ID, sv2.MutableConfig{
 				StartedAt:      md.Config.StartedAt,
 				ForceStepPlan:  md.Config.ForceStepPlan,
 				RequestVersion: md.Config.RequestVersion,
-			}); err != nil {
+			})
+			switch {
+			case sv2.IsRunNotFound(err):
+				// the run is gone, and the queue gives the slot back.
+			case err != nil && takesSlot:
+				// we need the metadata update to succeed for fn-level concurrency/
+				// manual semaphores, as releasing these uses the `StartedAt` field.
+				//
+				// in this case, we're not calling
+				//   item.RunInfo.CapacityLease.KeepManualSemaphores()
+				// so function-level semaphores aren't going to be claimed by
+				// the run when we return the error.
+				return nil, fmt.Errorf("error writing run start to metadata: %w", err)
+			case err != nil:
 				l.ReportError(err, "error updating metadata on function start")
+			case takesSlot:
+				// this ensures that fn run semaphores are kept locked
+				// while the run ends.  without this, the queue and constraint api is
+				// going to release the semaphore when the queue item finishes
+				item.RunInfo.CapacityLease.KeepManualSemaphores()
 			}
+		}
 
+		// Only just starting:  run lifecycles on first attempt.
+		if item.Attempt == 0 {
 			// Set some run span details to be explicit that this has been
 			// kicked off
 			if err := e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
@@ -1964,6 +2108,9 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 			for _, e := range e.lifecycles {
 				go e.OnFunctionStarted(context.WithoutCancel(ctx), md, item, events)
 			}
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionStarted", func(sl execution.SyncLifecycleListener) {
+				sl.OnFunctionStarted(ctx, md, item, events)
+			})
 		}
 	}
 
@@ -1989,7 +2136,15 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 	runningStatus := enums.StepStatusRunning
 	meta.AddAttr(execAttrs, meta.Attrs.DynamicStatus, &runningStatus)
 	tracing.AddQueueTimestampAttrs(execAttrs, item)
+	var firstEvent json.RawMessage
+	if len(events) > 0 {
+		firstEvent = events[0]
+	}
+	if keys := customConcurrencyTraceKeys(ctx, ef.Function, item.GetConcurrencyKeys(), concurrencyTraceEventInput{raw: firstEvent}); len(keys) > 0 {
+		meta.AddAttr(execAttrs, meta.Attrs.CustomConcurrencyKeys, &keys)
+	}
 
+	instance.reqStart = e.now()
 	instance.execSpan, err = e.tracerProvider.CreateSpan(
 		ctx,
 		meta.SpanNameExecution,
@@ -1999,7 +2154,7 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 			Metadata:   &md,
 			QueueItem:  &item,
 			Attributes: execAttrs,
-			StartTime:  e.now(),
+			StartTime:  instance.reqStart,
 		},
 	)
 	if err != nil {
@@ -2008,7 +2163,7 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 	}
 
 	return util.CritT(ctx, "run step", func(ctx context.Context) (*state.DriverResponse, error) {
-		_, span = e.conditionalTracer.NewSpan(conditionalTraceCtx, "executor.run", id.AccountID, id.WorkspaceID, id.WorkflowID)
+		_, span = e.conditionalTracer.NewUserSpan(conditionalTraceCtx, "executor.run", id.AccountID, id.WorkspaceID, id.WorkflowID)
 		// Track how long it took us from the queue item job starting -> calling run.
 		instance.trackLatencyHistogram(ctx, "queue_to_run_start", nil)
 		resp, err := e.run(ctx, &instance)
@@ -2021,6 +2176,46 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 				"error": err == nil,
 			})
 		}()
+
+		// a run that was finalized as cancelled before any request has no
+		// step to report.  the execution span closes here and the queue
+		// drops the item.
+		if resp == nil && errors.Is(err, state.ErrFunctionCancelled) {
+			_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
+				Debug:      &tracing.SpanDebugData{Location: "executor.ExecutePost"},
+				Metadata:   &md,
+				QueueItem:  &item,
+				TargetSpan: instance.execSpan,
+				EndTime:    e.now(),
+				Status:     enums.StepStatusCancelled,
+			})
+			return nil, err
+		}
+
+		// a nil response means the request never reached the SDK.  the
+		// attribute helpers below read the response, so this returns before
+		// them and the queue decides on a retry from the error alone.
+		if resp == nil && err != nil {
+			_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
+				Debug:      &tracing.SpanDebugData{Location: "executor.ExecutePost"},
+				Metadata:   &md,
+				QueueItem:  &item,
+				TargetSpan: instance.execSpan,
+				EndTime:    e.now(),
+				Status:     enums.StepStatusFailed,
+			})
+			for _, e := range e.lifecycles {
+				// OnStepFinished handles step success and step errors/failures.  It is
+				// currently the responsibility of the lifecycle manager to handle the differing
+				// step statuses when a step finishes.
+				go e.OnStepFinished(context.WithoutCancel(ctx), md, item, edge, resp, err)
+			}
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepFinished", func(sl execution.SyncLifecycleListener) {
+				sl.OnStepFinished(ctx, md, item, edge, resp, err, instance.reqStart, syncNow)
+			})
+			return nil, err
+		}
 
 		responseAttrs := tracing.ExecutionDriverResponseAttrs(resp)
 
@@ -2054,48 +2249,39 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		// Now we have a response, update the run instance.  We need to do this as request
 		// offloads must mutate the response directly.
 		instance.resp = resp
-		if resp == nil && err != nil {
-			for _, e := range e.lifecycles {
-				// OnStepFinished handles step success and step errors/failures.  It is
-				// currently the responsibility of the lifecycle manager to handle the differing
-				// step statuses when a step finishes.
-				go e.OnStepFinished(context.WithoutCancel(ctx), md, item, edge, resp, err)
+
+		// Extract HTTP timing metadata from httpstat if available.
+		// This captures the detailed connection timing breakdown (DNS, TCP, TLS, TTFB, transfer)
+		// from the HTTP request to the user's SDK function.
+		if resp.HTTPStat != nil {
+			httpTimingMd := extractors.ExtractHTTPTimingMetadata(resp.HTTPStat)
+			_, err := e.createMetadataSpanOnParent(
+				ctx,
+				&instance,
+				"executor.httpTiming",
+				httpTimingMd,
+				enums.MetadataScopeRequest,
+				instance.execSpan,
+				nil,
+			)
+			if err != nil {
+				l.Warn("error creating HTTP timing metadata span", "error", err)
 			}
-			return nil, err
 		}
 
-		if e.allowStepMetadata.Enabled(ctx, instance.Metadata().ID.Tenant.AccountID) {
-			// Extract HTTP timing metadata from httpstat if available.
-			// This captures the detailed connection timing breakdown (DNS, TCP, TLS, TTFB, transfer)
-			// from the HTTP request to the user's SDK function.
-			if resp.HTTPStat != nil {
-				httpTimingMd := extractors.ExtractHTTPTimingMetadata(resp.HTTPStat)
-				_, err := e.createMetadataSpanOnParent(
-					ctx,
-					&instance,
-					"executor.httpTiming",
-					httpTimingMd,
-					enums.MetadataScopeRequest,
-					instance.execSpan,
-				)
-				if err != nil {
-					l.Warn("error creating HTTP timing metadata span", "error", err)
-				}
-			}
-
-			// Attach timing breakdown metadata (queue delay, system latency, network total)
-			if timingMd := extractors.BuildTimingMetadata(instance.item.RunInfo, resp.HTTPStat); timingMd != nil {
-				_, err := e.createMetadataSpanOnParent(
-					ctx,
-					&instance,
-					"executor.timing",
-					timingMd,
-					enums.MetadataScopeRequest,
-					instance.execSpan,
-				)
-				if err != nil {
-					l.Warn("error creating timing metadata span", "error", err)
-				}
+		// Attach timing breakdown metadata (queue delay, system latency, network total)
+		if timingMd := extractors.BuildTimingMetadata(instance.item.RunInfo, resp.HTTPStat); timingMd != nil {
+			_, err := e.createMetadataSpanOnParent(
+				ctx,
+				&instance,
+				"executor.timing",
+				timingMd,
+				enums.MetadataScopeRequest,
+				instance.execSpan,
+				nil,
+			)
+			if err != nil {
+				l.Warn("error creating timing metadata span", "error", err)
 			}
 		}
 
@@ -2147,12 +2333,22 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 	for _, e := range e.lifecycles {
 		go e.OnStepFinished(context.WithoutCancel(ctx), i.md, i.item, i.edge, i.resp, nil)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepFinished", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepFinished(ctx, i.md, i.item, i.edge, i.resp, nil, i.reqStart, syncNow)
+	})
 
-	if i.resp.Err == nil && i.resp.IsOpResponse() {
-		// Handle generator op responses then return.
-		if serr := e.HandleGeneratorResponse(ctx, i, i.resp); serr != nil {
+	if i.resp.Err == nil {
+		// an object response is checked before any opcode is handled.  a bad one
+		// fails the run below, with the message as the run output.
+		serr := validateObjectResponse(i.f, i.resp)
+		if serr == nil && i.resp.IsOpResponse() {
+			// Handle generator op responses then return.
+			serr = e.HandleGeneratorResponse(ctx, i, i.resp)
+		}
+		if serr != nil {
 			// If this is an error compiling async expressions, fail the function.
-			shouldFailEarly := errors.Is(serr, &expressions.CompileError{}) || errors.Is(serr, state.ErrStateOverflowed) || errors.Is(serr, state.ErrFunctionOverflowed) || errors.Is(serr, state.ErrSignalConflict)
+			shouldFailEarly := errors.Is(serr, &expressions.CompileError{}) || errors.Is(serr, state.ErrStateOverflowed) || errors.Is(serr, state.ErrFunctionOverflowed) || errors.Is(serr, state.ErrSignalConflict) || errors.Is(serr, state.ErrTimeoutTooLong) || errors.Is(serr, state.ErrObjectInvalid)
 
 			if shouldFailEarly {
 				var gracefulErr *state.WrappedStandardError
@@ -2194,6 +2390,10 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 				for _, e := range e.lifecycles {
 					go e.OnFunctionFinished(context.WithoutCancel(ctx), i.md, i.item, i.events, *i.resp)
 				}
+				syncNow := e.now()
+				execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+					sl.OnFunctionFinished(ctx, i.md, i.item, i.events, *i.resp, syncNow)
+				})
 
 				return nil
 			}
@@ -2216,11 +2416,18 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 			e.emitNonStepSpan(ctx, i, nil, nil, enums.StepStatusErrored)
 			// Retries are a native aspect of the queue;  returning errors always
 			// retries steps if possible.
+			//
+			// Increment once, regardless of how many legacy/sync listeners are
+			// registered -- this must not vary with listener count.
+			i.IncrementAttempt()
 			for _, e := range e.lifecycles {
 				// Run the lifecycle method for this retry, which is baked into the queue.
-				i.IncrementAttempt()
 				go e.OnStepScheduled(context.WithoutCancel(ctx), i.md, i.item, &i.resp.Step.Name)
 			}
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepScheduled", func(sl execution.SyncLifecycleListener) {
+				sl.OnStepScheduled(ctx, i.md, i.item, &i.resp.Step.Name, syncNow)
+			})
 			return nil
 		}
 
@@ -2256,6 +2463,10 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 		for _, e := range e.lifecycles {
 			go e.OnFunctionFinished(context.WithoutCancel(ctx), i.md, i.item, i.events, *i.resp)
 		}
+		syncNow := e.now()
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+			sl.OnFunctionFinished(ctx, i.md, i.item, i.events, *i.resp, syncNow)
+		})
 
 		return nil
 	}
@@ -2288,6 +2499,10 @@ func (e *executor) HandleResponse(ctx context.Context, i *runInstance) error {
 		for _, e := range e.lifecycles {
 			go e.OnFunctionFinished(context.WithoutCancel(ctx), i.md, i.item, i.events, *i.resp)
 		}
+		syncNow := e.now()
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+			sl.OnFunctionFinished(ctx, i.md, i.item, i.events, *i.resp, syncNow)
+		})
 	}
 
 	return nil
@@ -2346,8 +2561,7 @@ func correlationID(event event.Event) *string {
 }
 
 func (e *executor) checkCancellation(ctx context.Context, md sv2.Metadata, evts []json.RawMessage) (bool, error) {
-	// If no cancellation checker was provided, assume run should not be cancelled
-	if e.cancellationChecker == nil {
+	if e.cancellationChecker == nil || len(evts) == 0 {
 		return false, nil
 	}
 
@@ -2365,6 +2579,9 @@ func (e *executor) checkCancellation(ctx context.Context, md sv2.Metadata, evts 
 
 	// Wait for result to be available within deadline and return, or continue processing asynchronously
 	deadline := 100 * time.Millisecond
+	if e.cancellationCheckDeadline > 0 {
+		deadline = e.cancellationCheckDeadline
+	}
 
 	// Create buffered channel to allow sending even without receiver
 	// but block receive until message is ready
@@ -2440,12 +2657,39 @@ func (e *executor) run(ctx context.Context, i *runInstance) (*state.DriverRespon
 		}
 	}
 
+	// an object run whose return already took effect gets a replay in place
+	// of a request.  no step starts and the SDK is not called.  a tick or
+	// a wake whose instance ended before the run started is cancelled, and
+	// so is an expired run whose subscription was subscribed again.
+	object, replay, err := e.objectRequest(ctx, i)
+	if errors.Is(err, ErrObjectEnded) {
+		return nil, e.cancelObjectRun(ctx, i, "object-ended")
+	}
+	if errors.Is(err, errObjectSubscriptionRenewed) {
+		return nil, e.cancelObjectRun(ctx, i, "object-subscription-renewed")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if replay != nil {
+		return replay, nil
+	}
+	if object != nil {
+		ctx = driver.WithObject(ctx, object)
+	}
+
 	for _, e := range e.lifecycles {
 		go e.OnStepStarted(context.WithoutCancel(ctx), i.md, i.item, i.edge, endpoint.String())
 	}
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepStarted", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepStarted(ctx, i.md, i.item, i.edge, endpoint.String())
+	})
 
 	switch d := e.fnDriver(ctx, i.f).(type) {
 	case driver.DriverV2:
+		if object != nil {
+			return nil, queue.NeverRetryError(fmt.Errorf("object function %s runs on a sync endpoint, which does not carry object state", i.f.Slug))
+		}
 		return e.executeDriverV2(ctx, i, d, endpoint.String())
 	case driver.DriverV1:
 		{
@@ -2690,6 +2934,8 @@ func (e *executor) handlePausesAllNaively(ctx context.Context, iter state.PauseI
 	evtID := evt.GetInternalID()
 	evtTime := evt.GetReceivedAt()
 
+	ctx, arrivals := withInboxArrivals(ctx)
+
 	// Schedule up to PauseHandleConcurrency pauses at once.
 	sem := semaphore.NewWeighted(int64(PauseHandleConcurrency))
 
@@ -2768,8 +3014,12 @@ func (e *executor) handlePausesAllNaively(ctx context.Context, iter state.PauseI
 
 	wg.Wait()
 
-	if iter.Error() != context.Canceled {
-		goerr = errors.Join(goerr, fmt.Errorf("pause iteration error: %w", iter.Error()))
+	if err := e.saveInboxMessages(ctx, evt, arrivals); err != nil {
+		goerr = errors.Join(goerr, err)
+	}
+
+	if err := iter.Error(); err != nil && err != context.Canceled {
+		goerr = errors.Join(goerr, fmt.Errorf("pause iteration error: %w", err))
 	}
 
 	return res, goerr
@@ -2807,6 +3057,8 @@ func (e *executor) handleAggregatePauses(ctx context.Context, evt event.TrackedE
 		wg    sync.WaitGroup
 	)
 
+	ctx, arrivals := withInboxArrivals(ctx)
+
 	for _, i := range evals {
 		// Copy pause into function
 		pause := *i
@@ -2836,6 +3088,10 @@ func (e *executor) handleAggregatePauses(ctx context.Context, evt event.TrackedE
 		}()
 	}
 	wg.Wait()
+
+	if err := e.saveInboxMessages(ctx, evt, arrivals); err != nil {
+		goerr = errors.Join(goerr, err)
+	}
 
 	return res, goerr
 }
@@ -2891,6 +3147,16 @@ func (e *executor) handlePause(
 			return nil
 		}
 
+		// A source of an inbox is not consumed. The event is collected, and
+		// saved as a message once every matching pause has been handled.
+		if pause.Subscribe != nil {
+			if arrivals := inboxArrivalsFrom(ctx); arrivals != nil {
+				arrivals.add(pause)
+			}
+
+			return nil
+		}
+
 		// Ensure that we store the group ID for this pause, letting us properly track cancellation
 		// or continuation history
 		ctx = state.WithGroupID(ctx, pause.GroupID)
@@ -2932,17 +3198,9 @@ func (e *executor) handlePause(
 				return fmt.Errorf("error cancelling function: %w", err)
 			}
 
-			// Ensure we consume this pause, as this isn't handled by the higher-level cancel function.
-			// NOTE: cleanup closure is ignored here since there's already another one that will be called
-			_, _, err = e.pm.ConsumePause(context.Background(), e.smv2, *pause, state.ConsumePauseOpts{
-				Data: nil,
-			})
-			if err == nil || err == state.ErrPauseLeased || err == state.ErrPauseNotFound {
-				atomic.AddInt32(&res[1], 1)
-				cleanup(ctx)
-				return nil
-			}
-			return fmt.Errorf("error consuming pause after cancel: %w", err)
+			atomic.AddInt32(&res[1], 1)
+			cleanup(ctx)
+			return nil
 		}
 
 		resumeData := pause.GetResumeData(evt.GetEvent())
@@ -2981,14 +3239,12 @@ func (e *executor) HandleInvokeFinish(ctx context.Context, evt event.TrackedEven
 
 	var (
 		evtID = evt.GetInternalID()
-		wsID  = evt.GetWorkspaceID()
 		l     = e.log.With("event_id", evtID.String())
 
 		eventName string
 	)
 
-	// find the pause with correlationID
-	pause, err := e.pm.PauseByInvokeCorrelationID(ctx, wsID, correlationID)
+	pause, err := e.invokePause(ctx, evt, correlationID)
 	if err != nil {
 		return err
 	}
@@ -3054,6 +3310,13 @@ func (e *executor) Cancel(ctx context.Context, id sv2.ID, r execution.CancelRequ
 			for _, e := range e.lifecycles {
 				go e.OnFunctionCancelled(context.WithoutCancel(ctx), md, r, []json.RawMessage{})
 			}
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionCancelled", func(sl execution.SyncLifecycleListener) {
+				sl.OnFunctionCancelled(ctx, md, r, []json.RawMessage{}, syncNow)
+			})
+			e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+				l.OnRunCancelled(ctx, id, r)
+			})
 		}
 		return nil
 	}
@@ -3080,6 +3343,13 @@ func (e *executor) Cancel(ctx context.Context, id sv2.ID, r execution.CancelRequ
 				// Emit cancellation lifecycles so history and traces can mark this run cancelled even though event payloads are gone.
 				go e.OnFunctionCancelled(context.WithoutCancel(ctx), md, r, []json.RawMessage{})
 			}
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionCancelled", func(sl execution.SyncLifecycleListener) {
+				sl.OnFunctionCancelled(ctx, md, r, []json.RawMessage{}, syncNow)
+			})
+			e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+				l.OnRunCancelled(ctx, id, r)
+			})
 		}
 		return nil
 	}
@@ -3113,6 +3383,13 @@ func (e *executor) Cancel(ctx context.Context, id sv2.ID, r execution.CancelRequ
 	for _, e := range e.lifecycles {
 		go e.OnFunctionCancelled(context.WithoutCancel(ctx), md, r, evts)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionCancelled", func(sl execution.SyncLifecycleListener) {
+		sl.OnFunctionCancelled(ctx, md, r, evts, syncNow)
+	})
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnRunCancelled(ctx, id, r)
+	})
 
 	return nil
 }
@@ -3127,6 +3404,11 @@ func (e *executor) Cancel(ctx context.Context, id sv2.ID, r execution.CancelRequ
 // the timeout without loading and leasing pauses, relying on state store atomicity to instead
 // resume and cancel a pause.
 func (e *executor) ResumePauseTimeout(ctx context.Context, pause state.Pause, r execution.ResumeRequest) error {
+	// The timer of an inbox read times the read out, not a pause.
+	if pause.Subscribe != nil {
+		return e.timeoutInboxRead(ctx, pause)
+	}
+
 	// (tonyhb): this could be refactored to not require a pause, and instead only require the fields
 	// necessary for timeouts.  This will save space in the queue.  This requires a refactor of the
 	// trace lifecycles, which also require pauses.
@@ -3164,9 +3446,10 @@ func (e *executor) ResumePauseTimeout(ctx context.Context, pause state.Pause, r 
 		return err
 	}
 
+	now := e.now()
 	pauseSpan := tracing.SpanRefFromPause(&pause)
 	_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
-		EndTime:    e.now(),
+		EndTime:    now,
 		Debug:      &tracing.SpanDebugData{Location: "executor.ResumePauseTimeout"},
 		Status:     enums.StepStatusTimedOut,
 		TargetSpan: pauseSpan,
@@ -3179,7 +3462,12 @@ func (e *executor) ResumePauseTimeout(ctx context.Context, pause state.Pause, r 
 		}
 		// If there are no parallel steps ongoing, we must enqueue the next SDK ping to continue on with
 		// execution.
-		jobID := fmt.Sprintf("%s-%s-timeout", md.IdempotencyKey(), pause.DataKey)
+		var jobID string
+		if pause.ParallelCoalesceKey != "" && pause.ParallelMode != enums.ParallelModeRace {
+			jobID = fmt.Sprintf("%s-%s-discover", md.ID.RunID, pause.ParallelCoalesceKey)
+		} else {
+			jobID = fmt.Sprintf("%s-%s-timeout", md.IdempotencyKey(), pause.DataKey)
+		}
 		nextItem := queue.Item{
 			JobID: &jobID,
 			// Add a new group ID for the child;  this will be a new step.
@@ -3221,6 +3509,13 @@ func (e *executor) ResumePauseTimeout(ctx context.Context, pause state.Pause, r 
 		err = e.queue.Enqueue(ctx, nextItem, e.now(), queue.EnqueueOpts{})
 		if err != nil {
 			if errors.Is(err, queue.ErrQueueItemExists) {
+				if pause.ParallelCoalesceKey != "" && pause.ParallelMode != enums.ParallelModeRace {
+					e.log.Debug("discovery enqueue after pause timeout deduped via coalesce key",
+						"run_id", md.ID.RunID.String(),
+						"job_id", jobID,
+						"coalesce_key", pause.ParallelCoalesceKey,
+					)
+				}
 				nextStepSpan.Drop()
 			} else {
 				_ = nextStepSpan.Send()
@@ -3232,21 +3527,34 @@ func (e *executor) ResumePauseTimeout(ctx context.Context, pause state.Pause, r 
 		_ = nextStepSpan.Send()
 	}
 
+	code := pause.GetOpcode()
 	// Only run lifecycles if we consumed the pause and enqueued next step.
-	switch pause.GetOpcode() {
+	switch code {
 	case enums.OpcodeInvokeFunction:
 		for _, e := range e.lifecycles {
 			go e.OnInvokeFunctionResumed(context.WithoutCancel(ctx), md, pause, r)
 		}
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnInvokeFunctionResumed", func(sl execution.SyncLifecycleListener) {
+			sl.OnInvokeFunctionResumed(ctx, md, pause, r, now)
+		})
 	case enums.OpcodeWaitForSignal:
 		for _, e := range e.lifecycles {
 			go e.OnWaitForSignalResumed(context.WithoutCancel(ctx), md, pause, r)
 		}
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForSignalResumed", func(sl execution.SyncLifecycleListener) {
+			sl.OnWaitForSignalResumed(ctx, md, pause, r, now)
+		})
 	case enums.OpcodeWaitForEvent:
 		for _, e := range e.lifecycles {
 			go e.OnWaitForEventResumed(context.WithoutCancel(ctx), md, pause, r)
 		}
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForEventResumed", func(sl execution.SyncLifecycleListener) {
+			sl.OnWaitForEventResumed(ctx, md, pause, r, now)
+		})
 	}
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnRunResumed(ctx, id, r, code)
+	})
 
 	// And delete the OG pause.
 	if err := e.pm.Delete(ctx, pauses.PauseIndex(pause), pause); err != nil {
@@ -3277,7 +3585,7 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 		Identifier:  sv2id,
 		Attempt:     0,
 		MaxAttempts: pause.MaxAttempts,
-		GroupID:     inngestgo.Ptr(pause.GroupID),
+		GroupID:     new(pause.GroupID),
 	})
 
 	md, err := e.smv2.LoadMetadata(ctx, sv2id)
@@ -3322,13 +3630,28 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			"consumed", consumeResult,
 		)
 
+		// If the pause was not consumed, another handler consumed it first.
+		// There is nothing left for us to discover, and enqueueing a
+		// discovery item here would plan the still-pending step against
+		// incomplete state. When that step completes, its own discovery is
+		// dropped as a duplicate and nothing is left to drive the run
+		// forward, leaving it Running forever.
+		//
+		// ResumePauseTimeout handles the same condition by returning before
+		// it enqueues anything; the event path receives it as a result value
+		// instead of an error, so it has to be checked here.
+		if !consumeResult.DidConsume {
+			return nil
+		}
+
 		status := enums.StepStatusCompleted
 		if r.IsTimeout {
 			status = enums.StepStatusTimedOut
 		}
+		now := e.now()
 		pauseSpan := tracing.SpanRefFromPause(&pause)
 		_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
-			EndTime:    e.now(),
+			EndTime:    now,
 			Debug:      &tracing.SpanDebugData{Location: "executor.Resume"},
 			Status:     status,
 			TargetSpan: pauseSpan,
@@ -3346,8 +3669,14 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			// running the job may occur prior to saving state data.
 			//
 			// NOTE: This has an "-event" prefix so that it does not conflict
-			// with the timeout job ID.
-			jobID := fmt.Sprintf("%s-%s-event", md.IdempotencyKey(), pause.DataKey)
+			// with the timeout job ID. When a coalesce key is present, both
+			// paths share the same "-discover" job ID so ErrQueueItemExists deduplicates.
+			var jobID string
+			if pause.ParallelCoalesceKey != "" && pause.ParallelMode != enums.ParallelModeRace {
+				jobID = fmt.Sprintf("%s-%s-discover", md.ID.RunID, pause.ParallelCoalesceKey)
+			} else {
+				jobID = fmt.Sprintf("%s-%s-event", md.IdempotencyKey(), pause.DataKey)
+			}
 			nextItem := queue.Item{
 				JobID: &jobID,
 				// Add a new group ID for the child;  this will be a new step.
@@ -3384,36 +3713,56 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			}
 
 			err = e.queue.Enqueue(ctx, nextItem, e.now(), queue.EnqueueOpts{})
-			// if we did not consume the pause, it implies another handler raced to consume
-			// the pause first. Drop the span and exit and let the other handler write spans.
-			if !consumeResult.DidConsume {
-				nextStepSpan.Drop()
-				return nil
-			}
 
-			if err != nil && !errors.Is(err, queue.ErrQueueItemExists) {
-				nextStepSpan.Drop()
-				return fmt.Errorf("error enqueueing after pause: %w", err)
+			if err != nil {
+				if errors.Is(err, queue.ErrQueueItemExists) {
+					if pause.ParallelCoalesceKey != "" && pause.ParallelMode != enums.ParallelModeRace {
+						e.log.Debug("discovery enqueue after pause resume deduped via coalesce key",
+							"run_id", md.ID.RunID.String(),
+							"job_id", jobID,
+							"coalesce_key", pause.ParallelCoalesceKey,
+							"parallel_mode", pause.ParallelMode,
+						)
+					}
+					// Another handler enqueued the discovery item; let it emit the span.
+					nextStepSpan.Drop()
+				} else {
+					nextStepSpan.Drop()
+					return fmt.Errorf("error enqueueing after pause: %w", err)
+				}
+			} else {
+				_ = nextStepSpan.Send()
 			}
-			// on successful enqueue, send the span
-			_ = nextStepSpan.Send()
 		}
 
+		code := pause.GetOpcode()
 		// Only run lifecycles if we consumed the pause and enqueued next step.
-		switch pause.GetOpcode() {
+		switch code {
 		case enums.OpcodeInvokeFunction:
 			for _, e := range e.lifecycles {
 				go e.OnInvokeFunctionResumed(context.WithoutCancel(ctx), md, pause, r)
 			}
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnInvokeFunctionResumed", func(sl execution.SyncLifecycleListener) {
+				sl.OnInvokeFunctionResumed(ctx, md, pause, r, now)
+			})
 		case enums.OpcodeWaitForSignal:
 			for _, e := range e.lifecycles {
 				go e.OnWaitForSignalResumed(context.WithoutCancel(ctx), md, pause, r)
 			}
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForSignalResumed", func(sl execution.SyncLifecycleListener) {
+				sl.OnWaitForSignalResumed(ctx, md, pause, r, now)
+			})
 		case enums.OpcodeWaitForEvent:
 			for _, e := range e.lifecycles {
 				go e.OnWaitForEventResumed(context.WithoutCancel(ctx), md, pause, r)
 			}
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForEventResumed", func(sl execution.SyncLifecycleListener) {
+				sl.OnWaitForEventResumed(ctx, md, pause, r, now)
+			})
 		}
+		e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+			l.OnRunResumed(ctx, sv2id, r, code)
+		})
 
 		// The timeout job is running on the queue and will Dequeue() itself. No need to continue.
 		if r.IsTimeout {
@@ -3421,26 +3770,30 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 		}
 
 		// And dequeue the timeout job to remove unneeded work from the queue, etc.
-		if q, ok := e.queue.(queue.QueueManager); ok {
-			// timeout jobs are enqueued to the workflow partition (see handleGeneratorWaitForEvent)
-			// this is _not_ a system partition and lives on the account shard, which we need to retrieve
-			shard, err := e.shards.Resolve(ctx, md.ID.Tenant.AccountID, nil)
-			if err != nil {
-				return fmt.Errorf("could not find shard for pause timeout item for account %q: %w", md.ID.Tenant.AccountID, err)
-			}
-
+		if e.shards != nil {
+			// Resolve the account shard in the queue consumer, which may run in a
+			// proxy with newer routing information than this pause worker.
 			jobID := fmt.Sprintf("%s-%s", md.IdempotencyKey(), pause.DataKey)
-			err = q.Dequeue(ctx, shard, queue.QueueItem{
+			item := queue.QueueItem{
 				ID:         queue.HashID(ctx, jobID),
 				FunctionID: md.ID.FunctionID,
 				Data: queue.Item{
 					Kind:       queue.KindPause,
 					Identifier: sv2.V1FromMetadata(md),
 				},
-			})
+			}
+			err = e.queue.Dequeue(ctx, "", item)
+			if errors.Is(err, queue.ErrQueueShardNotFound) {
+				// Older queue proxies require an explicit shard name during rollout.
+				shard, resolveErr := e.shards.Resolve(ctx, queue.ScopeFromQueueItem(item), nil)
+				if resolveErr != nil {
+					return fmt.Errorf("could not find shard for pause timeout item for account %q: %w", md.ID.Tenant.AccountID, resolveErr)
+				}
+				err = e.queue.Dequeue(ctx, shard.Name(), item)
+			}
 			if err != nil {
 				if errors.Is(err, queue.ErrQueueItemNotFound) {
-					logger.StdlibLogger(ctx).Warn("missing pause timeout item", "shard", shard.Name, "pause", pause)
+					logger.StdlibLogger(ctx).Warn("missing pause timeout item", "pause_id", pause.ID, "run_id", md.ID.RunID, "job_id", item.ID)
 				} else {
 					logger.StdlibLogger(ctx).Error("error dequeueing consumed pause job when resuming", "error", err)
 				}
@@ -3458,6 +3811,10 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 }
 
 func (e *executor) HandleGeneratorResponse(ctx context.Context, i *runInstance, resp *state.DriverResponse) error {
+	if hasObjectReturn(resp.Generator) {
+		return e.handleObjectReturnResponse(ctx, i, resp)
+	}
+
 	nonLazy := nonLazyOpCount(resp.Generator)
 
 	{
@@ -3497,7 +3854,7 @@ func (e *executor) HandleGeneratorResponse(ctx context.Context, i *runInstance, 
 			update.HasAI = true
 		}
 		if update != nil {
-			if err := e.smv2.UpdateMetadata(ctx, i.md.ID, *update); err != nil {
+			if err := e.smv2.UpdateMetadata(ctx, i.md.ID, *update); err != nil && !sv2.IsRunNotFound(err) {
 				return fmt.Errorf("error updating function metadata: %w", err)
 			}
 		}
@@ -3517,18 +3874,31 @@ func (e *executor) HandleGeneratorResponse(ctx context.Context, i *runInstance, 
 
 	groups := opGroups(resp.Generator)
 
-	// Save pending step IDs so that SaveStep can atomically track which
-	// parallel branches are still outstanding.  When the last branch
-	// completes, SaveStep returns hasPendingSteps=false and a single
-	// discovery step is enqueued.
+	// One handling timestamp for the whole response: handlers run
+	// concurrently below, so per-handler clocks would give parallel opcodes
+	// distinct span queue times and a nondeterministic trace order.
+	handledAt := e.now()
+	groups.PriorityGroup.HandledAt = handledAt
+	groups.OtherGroup.HandledAt = handledAt
+
+	nonLazyIDs := groups.NonLazyIDs()
+
+	// When scheduling multiple parallel steps, compute a stable coalesceKey
+	// shared by all queue items in this batch.  Every concurrent fan-in
+	// completion will derive the same discovery JobID from this key, so the
+	// queue's idempotency check ensures only one discovery step is enqueued.
 	//
-	// Previously this was gated on ShouldCoalesceParallelism (RequestVersion
-	// >= 2), which left the pending set empty for older SDKs.  With an empty
-	// pending set every step completion saw hasPendingSteps=false and
-	// enqueued its own discovery step, causing the final sequential step
-	// after a parallel group to execute more than once.
-	if hasPlanOp(resp.Generator) {
-		if err := e.smv2.SavePending(ctx, i.md.ID, groups.NonLazyIDs()); err != nil {
+	// Coalesce key and SavePending must agree.  Without SavePending populating
+	// pending_steps, every completion sees hasPendingSteps=false and races to
+	// enqueue discovery on the same coalesced JobID; one wins and the rest are
+	// silently deduped while their SaveSteps are still in flight, so the
+	// surviving discovery executes against incomplete state and the run wedges.
+	if hasPlanOp(resp.Generator) && len(nonLazyIDs) > 1 && i.md.ShouldCoalesceParallelism(resp) {
+		ck := computeParallelCoalesceKey(i.md.ID.RunID.String(), nonLazyIDs)
+		groups.PriorityGroup.ParallelCoalesceKey = ck
+		groups.OtherGroup.ParallelCoalesceKey = ck
+
+		if err := e.smv2.SavePending(ctx, i.md.ID, nonLazyIDs); err != nil {
 			return fmt.Errorf("error saving pending steps: %w", err)
 		}
 	}
@@ -3553,10 +3923,11 @@ func (e *executor) handleGeneratorGroup(ctx context.Context, i *runInstance, gro
 			continue
 		}
 		copied := *op
+		runInstanceCopy := *i
 		if group.ShouldStartHistoryGroup {
 			// Give each opcode its own group ID, since we want to track each
 			// parallel step individually.
-			i.item.GroupID = uuid.New().String()
+			runInstanceCopy.item.GroupID = uuid.New().String()
 		}
 		eg.Go(func() error {
 			defer func() {
@@ -3568,11 +3939,18 @@ func (e *executor) handleGeneratorGroup(ctx context.Context, i *runInstance, gro
 					)
 				}
 			}()
-			return e.HandleGenerator(ctx, i, copied)
+			return e.handleGeneratorOp(ctx, &runInstanceCopy, copied, group)
 		})
 	}
 	if err := eg.Wait(); err != nil {
 		if errors.Is(err, state.ErrStateOverflowed) {
+			return err
+		}
+		// NoRetry/RetryAt are the SDK's preferences for the step, eg. the Go SDK
+		// sets NoRetry for every OpcodeStepFailed.  They must not hide system
+		// failures (eg. enqueueing the next discovery step) that always retry,
+		// as NeverRetryError would mask the retry marker and strand the run.
+		if queue.IsAlwaysRetryable(err) {
 			return err
 		}
 		if resp.NoRetry {
@@ -3588,6 +3966,21 @@ func (e *executor) handleGeneratorGroup(ctx context.Context, i *runInstance, gro
 }
 
 func (e *executor) HandleGenerator(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode) error {
+	return e.handleGeneratorOp(ctx, runCtx, gen, OpcodeGroup{})
+}
+
+// opcodeHandledAt returns the time async-opcode handlers stamp as their step
+// span's queue time: the group's shared handling time when the opcode arrived
+// in an SDK response (keeping parallel opcodes' trace order deterministic),
+// else the handler's own clock (e.g. opcodes fed via the checkpoint API).
+func (e *executor) opcodeHandledAt(group OpcodeGroup) time.Time {
+	if !group.HandledAt.IsZero() {
+		return group.HandledAt
+	}
+	return e.now()
+}
+
+func (e *executor) handleGeneratorOp(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, group OpcodeGroup) error {
 	// Grab the edge that triggered this step execution.
 	lifecycleItem := runCtx.LifecycleItem()
 	edge, ok := lifecycleItem.Payload.(queue.PayloadEdge)
@@ -3614,21 +4007,31 @@ func (e *executor) HandleGenerator(ctx context.Context, runCtx execution.RunCont
 	case enums.OpcodeStepError:
 		return e.handleStepError(ctx, runCtx, gen, edge)
 	case enums.OpcodeStepPlanned:
-		return e.handleGeneratorStepPlanned(ctx, runCtx, gen, edge)
+		return e.handleGeneratorStepPlanned(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeSleep:
-		return e.handleGeneratorSleep(ctx, runCtx, gen, edge)
+		return e.handleGeneratorSleep(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeWaitForEvent:
-		return e.handleGeneratorWaitForEvent(ctx, runCtx, gen, edge)
+		return e.handleGeneratorWaitForEvent(ctx, runCtx, gen, edge, group)
+	case enums.OpcodeSubscribe:
+		return e.handleGeneratorSubscribe(ctx, runCtx, gen, edge)
+	case enums.OpcodeSubscribeWait:
+		return e.handleGeneratorSubscribeWait(ctx, runCtx, gen, edge, group)
+	case enums.OpcodeSubscribeRead:
+		return e.handleGeneratorSubscribeRead(ctx, runCtx, gen, edge)
+	case enums.OpcodeSubscribeClose:
+		return e.handleGeneratorSubscribeClose(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeInvokeFunction:
-		return e.handleGeneratorInvokeFunction(ctx, runCtx, gen, edge)
+		return e.handleGeneratorInvokeFunction(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeAIGateway:
-		return e.handleGeneratorAIGateway(ctx, runCtx, gen, edge)
+		return e.handleGeneratorAIGateway(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeGateway:
-		return e.handleGeneratorGateway(ctx, runCtx, gen, edge)
+		return e.handleGeneratorGateway(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeWaitForSignal:
-		return e.handleGeneratorWaitForSignal(ctx, runCtx, gen, edge)
+		return e.handleGeneratorWaitForSignal(ctx, runCtx, gen, edge, group)
 	case enums.OpcodeRunComplete:
 		return e.handleGeneratorFunctionFinished(ctx, runCtx, gen, edge)
+	case enums.OpcodeObjectReturn:
+		return e.handleGeneratorObjectReturn(ctx, runCtx, gen, edge)
 	case enums.OpcodeSyncRunComplete:
 		// This is an API-based function executed synchronously that had
 		// an async conversion.  The result must always be in the shape of
@@ -3700,10 +4103,11 @@ func (e *executor) restartDiscovery(ctx context.Context, i *runInstance) error {
 		queue.PayloadEdge{Edge: i.edge},
 		groupID,
 		false,
+		i.LifecycleItem().ParallelCoalesceKey,
 	)
 }
 
-func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, groupID string, hasPendingSteps bool) error {
+func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, groupID string, hasPendingSteps bool, coalesceKey *string) error {
 	// Enqueue the next discovery step to continue execution.
 	nextEdge := inngest.Edge{
 		Outgoing: gen.ID,             // Going from the current step
@@ -3711,7 +4115,14 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 	}
 
 	now := e.now()
-	jobID := fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID)
+	var jobID string
+	// Race mode fires discovery after every completion, not just the last — skip
+	// coalescing so each branch schedules its own independent discovery step.
+	if coalesceKey != nil && *coalesceKey != "" && gen.ParallelMode() != enums.ParallelModeRace {
+		jobID = fmt.Sprintf("%s-%s-discover", runCtx.Metadata().ID.RunID, *coalesceKey)
+	} else {
+		jobID = fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID)
+	}
 
 	nextItem := queue.Item{
 		JobID:                 &jobID,
@@ -3758,12 +4169,21 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 			span.Drop()
 
 			if errors.Is(err, queue.ErrQueueItemExists) {
+				if coalesceKey != nil && gen.ParallelMode() != enums.ParallelModeRace {
+					e.log.Debug("discovery enqueue deduped via coalesce key",
+						"run_id", runCtx.Metadata().ID.RunID.String(),
+						"job_id", jobID,
+						"coalesce_key", *coalesceKey,
+						"parallel_mode", gen.ParallelMode(),
+					)
+					metrics.IncrDiscoveryCoalesceDedupCount(ctx, metrics.CounterOpt{PkgName: pkgName})
+				}
 				return nil
 			}
 
 			logger.StdlibLogger(ctx).Error("error scheduling step queue item", "error", err)
 
-			return err
+			return retryableEnqueueError(err)
 		}
 
 		_ = span.Send()
@@ -3775,8 +4195,25 @@ func (e *executor) maybeEnqueueDiscoveryStep(ctx context.Context, runCtx executi
 		var stepName *string = nil
 		go l.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, stepName)
 	}
+	syncNow := e.now()
+	var stepName *string = nil
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepScheduled", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, stepName, syncNow)
+	})
 
 	return nil
+}
+
+// retryableEnqueueError marks a failure to enqueue a run's next discovery item
+// as always retryable.  The step's output is already saved by this point, so
+// the failure is ours (eg. a canceled context while selecting a queue shard)
+// and must not consume the function's retry budget.  If it did, functions w/
+// low retry counts permanently fail the edge job and the run is left Running
+// w/ nothing in the queue.  Retrying is safe as discovery job IDs are
+// deterministic, so a retry after a partially successful enqueue dedupes via
+// ErrQueueItemExists.
+func retryableEnqueueError(err error) error {
+	return queue.AlwaysRetryError(fmt.Errorf("error enqueueing discovery step: %w", err))
 }
 
 // sanitizeLogValue strips CR/LF from a user-supplied string before logging
@@ -3805,11 +4242,12 @@ func (e *executor) handleGeneratorDiscoveryRequest(ctx context.Context, runCtx e
 		edge,
 		groupID,
 		false,
+		runCtx.LifecycleItem().ParallelCoalesceKey,
 	)
 }
 
 func (e *executor) handleGeneratorDeferAdd(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
-	if err := defers.SaveFromOp(ctx, e.smv2, e.tracerProvider, e.log, runCtx.Metadata(), gen); err != nil {
+	if err := defers.SaveFromOp(ctx, e.smv2, e.tracerProvider, e.syncLifecycles, e.log, runCtx.Metadata(), gen); err != nil {
 		return err
 	}
 	return e.enqueueLazyOpFallback(ctx, runCtx, gen, edge, "DeferAdd")
@@ -3822,7 +4260,7 @@ func (e *executor) handleGeneratorDeferAbort(ctx context.Context, runCtx executi
 	// cancelled tombstone when the defer is absent) because emitting an
 	// DeferAdd and DeferAbort for the same hashed ID in a single response is
 	// an SDK bug, and the cost of handling it isn't worth the complexity.
-	if err := defers.AbortFromOp(ctx, e.smv2, e.tracerProvider, e.log, runCtx.Metadata(), gen); err != nil {
+	if err := defers.AbortFromOp(ctx, e.smv2, e.tracerProvider, e.syncLifecycles, e.log, runCtx.Metadata(), gen); err != nil {
 		return err
 	}
 	return e.enqueueLazyOpFallback(ctx, runCtx, gen, edge, "DeferAbort")
@@ -3861,20 +4299,53 @@ func (e *executor) enqueueLazyOpFallback(
 		edge,
 		groupID,
 		hasPendingSteps,
+		runCtx.LifecycleItem().ParallelCoalesceKey,
 	)
 }
 
 // handleGeneratorStep handles OpcodeStep and OpcodeStepRun, both indicating that a function step
 // has finished
 func (e *executor) handleGeneratorStep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
-	// Save the response to the state store.
-	output, err := gen.Output()
+	ctx, hasPendingSteps, err := e.saveGeneratorStep(ctx, runCtx, gen, edge)
 	if err != nil {
 		return err
 	}
 
+	// Once step output has been saved, we can release the held capacity.
+	// This allows us to continue work in the queue on other items even before
+	// the next step is enqueued and accounting is handled.
+	if err := runCtx.ReleaseCapacityLease(); err != nil {
+		logger.StdlibLogger(ctx).ReportError(err, "could not release capacity lease early")
+	}
+
+	// Update the group ID in context;  we've already saved this step's success and we're now
+	// running the step again, needing a new history group
+	groupID := uuid.New().String()
+
+	// Re-enqueue the exact same edge to run now.
+	return e.maybeEnqueueDiscoveryStep(
+		state.WithGroupID(ctx, groupID),
+		runCtx,
+		gen,
+		edge,
+		groupID,
+		hasPendingSteps,
+		runCtx.LifecycleItem().ParallelCoalesceKey,
+	)
+}
+
+// saveGeneratorStep saves the output of a finished step and notifies the step
+// finished listeners.  it enqueues nothing.  it returns the context to use
+// for later work and whether steps are still pending.
+func (e *executor) saveGeneratorStep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) (context.Context, bool, error) {
+	// Save the response to the state store.
+	output, err := gen.Output()
+	if err != nil {
+		return ctx, false, err
+	}
+
 	if err := e.validateStateSize(len(output), *runCtx.Metadata()); err != nil {
-		return err
+		return ctx, false, err
 	}
 
 	// Calculate step duration in milliseconds
@@ -3905,47 +4376,49 @@ func (e *executor) handleGeneratorStep(ctx context.Context, runCtx execution.Run
 		err = nil
 	}
 	if err != nil {
-		return err
+		return ctx, false, err
 	}
 
-	// Once step output has been saved, we can release the held capacity.
-	// This allows us to continue work in the queue on other items even before
-	// the next step is enqueued and accounting is handled.
-	if err := runCtx.ReleaseCapacityLease(); err != nil {
-		logger.StdlibLogger(ctx).ReportError(err, "could not release capacity lease early")
-	}
-
-	// Update the group ID in context;  we've already saved this step's success and we're now
-	// running the step again, needing a new history group
-	groupID := uuid.New().String()
-
-	// Re-enqueue the exact same edge to run now.
-	return e.maybeEnqueueDiscoveryStep(
-		state.WithGroupID(ctx, groupID),
-		runCtx,
-		gen,
-		edge,
-		groupID,
-		hasPendingSteps,
-	)
-
-	// NOTE: Default topics are not yet implemented and are a V2 realtime feature.
-	//
-	// if e.rtpub != nil {
-	// 	e.rtpub.Publish(ctx, realtime.Message{
-	// 		Kind:       streamingtypes.MessageKindStep,
-	// 		Data:       gen.Data,
-	// 		Topic:      gen.UserDefinedName(),
-	// 		EnvID:      i.md.ID.Tenant.EnvID,
-	// 		FnID:       i.md.ID.FunctionID,
-	// 		FnSlug:     i.f.GetSlug(),
-	// 		Channel:    i.md.ID.RunID.String(),
-	// 		CreatedAt:  e.now(),
-	// 		RunID:      i.md.ID.RunID,
-	// 	})
-	// }
+	// Notify sync listeners only once the step's output is durably
+	// persisted -- a SaveStep failure above returns before this point, so a
+	// listener (e.g. dual-write) never records a step as finished when it
+	// never actually committed.
+	e.RunStepRunFinishedLifecycle(ctx, *runCtx.Metadata(), runCtx.LifecycleItem(), edge.Edge, gen, e.now())
+	return ctx, hasPendingSteps, nil
 }
 
+// hasObjectReturn returns whether ops holds an ObjectReturn.
+func hasObjectReturn(ops []*state.GeneratorOpcode) bool {
+	for _, op := range ops {
+		if op != nil && op.Op == enums.OpcodeObjectReturn {
+			return true
+		}
+	}
+	return false
+}
+
+// handleObjectReturnResponse handles a response that holds an ObjectReturn.  the
+// run ends with the ObjectReturn, so no discovery item is enqueued.  every step
+// output is saved first, so a retry after a failed commit memoizes the steps.
+func (e *executor) handleObjectReturnResponse(ctx context.Context, i *runInstance, resp *state.DriverResponse) error {
+	edge, ok := i.LifecycleItem().Payload.(queue.PayloadEdge)
+	if !ok {
+		return fmt.Errorf("unknown queue item type handling generator: %T", i.LifecycleItem().Payload)
+	}
+	var ret *state.GeneratorOpcode
+	for _, op := range resp.Generator {
+		switch {
+		case op == nil:
+		case op.Op == enums.OpcodeObjectReturn:
+			ret = op
+		default:
+			if _, _, err := e.saveGeneratorStep(ctx, i, *op, edge); err != nil {
+				return err
+			}
+		}
+	}
+	return e.handleGeneratorOp(ctx, i, *ret, OpcodeGroup{})
+}
 func (e *executor) handleStepError(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
 	// With the introduction of the StepError opcode, step errors are handled gracefully, and we can
 	// finally distinguish between application level errors (this function) and network errors/other
@@ -3973,6 +4446,7 @@ func (e *executor) handleStepError(ctx context.Context, runCtx execution.RunCont
 	// State stored for each step MUST always be wrapped with either "error" or "data".
 	if IsStepRetryable(&gen, runCtx) {
 		e.emitStepSpan(ctx, runCtx, &gen, nil, nil)
+		e.RunStepRunFailedLifecycle(ctx, *runCtx.Metadata(), runCtx.LifecycleItem(), edge.Edge, gen, enums.StepStatusErrored, runCtx.AttemptCount(), e.now())
 
 		// Return an error to trigger standard queue retries.
 		runCtx.IncrementAttempt()
@@ -3980,6 +4454,11 @@ func (e *executor) handleStepError(ctx context.Context, runCtx execution.RunCont
 			lifecycleItem := runCtx.LifecycleItem()
 			go l.OnStepScheduled(ctx, *runCtx.Metadata(), lifecycleItem, &gen.Name)
 		}
+		syncNow := e.now()
+		lifecycleItem := runCtx.LifecycleItem()
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepScheduled", func(sl execution.SyncLifecycleListener) {
+			sl.OnStepScheduled(ctx, *runCtx.Metadata(), lifecycleItem, &gen.Name, syncNow)
+		})
 
 		return ErrHandledStepError
 	}
@@ -4008,9 +4487,15 @@ func (e *executor) handleStepFailed(ctx context.Context, runCtx execution.RunCon
 	}
 
 	hasPendingSteps, err := e.smv2.SaveStep(ctx, runCtx.Metadata().ID, gen.ID, []byte(output))
-	if err != nil {
+	if err != nil && !errors.Is(err, state.ErrIdempotentResponse) {
 		return err
 	}
+
+	// Notify sync listeners only once the step's failure is durably
+	// persisted -- a SaveStep failure above returns before this point, so a
+	// listener (e.g. dual-write) never records a step as failed when it
+	// never actually committed.
+	e.RunStepRunFailedLifecycle(ctx, *runCtx.Metadata(), runCtx.LifecycleItem(), edge.Edge, gen, enums.StepStatusFailed, runCtx.AttemptCount(), e.now())
 
 	// Once step output has been saved, we can release the held capacity.
 	// This allows us to continue work in the queue on other items even before
@@ -4076,6 +4561,11 @@ func (e *executor) handleStepFailed(ctx context.Context, runCtx execution.RunCon
 			span.Drop()
 			return nil
 		}
+		if err != nil {
+			span.Drop()
+			logger.StdlibLogger(ctx).Error("error scheduling step failure queue item", "error", err)
+			return retryableEnqueueError(err)
+		}
 
 		_ = span.Send()
 	}
@@ -4083,6 +4573,10 @@ func (e *executor) handleStepFailed(ctx context.Context, runCtx execution.RunCon
 	for _, l := range e.lifecycles {
 		go l.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, nil)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepScheduled", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, nil, syncNow)
+	})
 
 	return nil
 }
@@ -4118,6 +4612,10 @@ func (e *executor) handleGeneratorFunctionFinished(ctx context.Context, runCtx e
 				*resp,
 			)
 		}
+		syncNow := e.now()
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+			sl.OnFunctionFinished(ctx, *md, runCtx.LifecycleItem(), evts, *resp, syncNow)
+		})
 	}
 
 	return err
@@ -4163,12 +4661,16 @@ func (e *executor) handleGeneratorSyncFunctionFinished(ctx context.Context, runC
 				*resp,
 			)
 		}
+		syncNow := e.now()
+		execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnFunctionFinished", func(sl execution.SyncLifecycleListener) {
+			sl.OnFunctionFinished(ctx, *md, runCtx.LifecycleItem(), evts, *resp, syncNow)
+		})
 	}
 
 	return err
 }
 
-func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	nextEdge := inngest.Edge{
 		// Planned generator IDs are the same as the actual OpcodeStep IDs.
 		// We can't set edge.Edge.Outgoing here because the step hasn't yet ran.
@@ -4204,6 +4706,7 @@ func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execut
 		Identifier:            sv2.V1FromMetadata(*runCtx.Metadata()),
 		PriorityFactor:        runCtx.PriorityFactor(),
 		CustomConcurrencyKeys: runCtx.ConcurrencyKeys(),
+		Semaphores:            stepSemaphores(*runCtx.Metadata()),
 		Attempt:               0,
 		MaxAttempts:           runCtx.MaxAttempts(),
 		Payload: queue.PayloadEdge{
@@ -4211,6 +4714,10 @@ func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execut
 		},
 		Metadata:     make(map[string]any),
 		ParallelMode: gen.ParallelMode(),
+	}
+	if group.ParallelCoalesceKey != "" {
+		ck := group.ParallelCoalesceKey
+		nextItem.ParallelCoalesceKey = &ck
 	}
 
 	md := runCtx.Metadata()
@@ -4234,7 +4741,15 @@ func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execut
 	}
 
 	attrs := tracing.GeneratorAttrs(&gen)
-	tracing.AddQueueTimestampAttrs(attrs, runCtx.LifecycleItem())
+	// The planned step is queued the moment this opcode is handled (its own
+	// queue item's EnqueuedAt is only stamped at Enqueue, below). The queued
+	// segment still covers any wait for a concurrency slot: handling time →
+	// execution start. See OpcodeGroup.HandledAt, which avoids a stale
+	// queuedAt inherited from the request.
+	{
+		handledAt := e.opcodeHandledAt(group)
+		tracing.AddTimingAttrs(attrs, handledAt, handledAt, time.Time{}, time.Time{})
+	}
 
 	span, err := e.tracerProvider.CreateDroppableSpan(
 		ctx,
@@ -4266,12 +4781,16 @@ func (e *executor) handleGeneratorStepPlanned(ctx context.Context, runCtx execut
 	for _, l := range e.lifecycles {
 		go l.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, &gen.Name)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepScheduled", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, &gen.Name, syncNow)
+	})
 	return err
 }
 
 // handleSleep handles the sleep opcode, ensuring that we enqueue the function to rerun
 // at the correct time.
-func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	dur, err := gen.SleepDuration()
 	if err != nil {
 		return err
@@ -4289,7 +4808,8 @@ func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.Ru
 	groupID := uuid.New().String()
 	ctx = state.WithGroupID(ctx, groupID)
 
-	jobID := queue.HashID(ctx, fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID))
+	// Include the run so a reused event key cannot collide with an older sleep.
+	jobID := queue.HashID(ctx, fmt.Sprintf("%s-%s-%s", runCtx.Metadata().IdempotencyKey(), runCtx.Metadata().ID.RunID, gen.ID))
 	nextItem := queue.Item{
 		JobID:       &jobID,
 		WorkspaceID: runCtx.Metadata().ID.Tenant.EnvID,
@@ -4305,29 +4825,36 @@ func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.Ru
 		Attempt:               0,
 		MaxAttempts:           runCtx.MaxAttempts(),
 		Payload:               queue.PayloadEdge{Edge: nextEdge},
-		Metadata:              make(map[string]any),
 		ParallelMode:          gen.ParallelMode(),
 	}
 
 	lifecycleItem := runCtx.LifecycleItem()
 	metadata := runCtx.Metadata()
 	attrs := tracing.GeneratorAttrs(&gen)
-	tracing.AddQueueTimestampAttrs(attrs, runCtx.LifecycleItem())
-	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusSleeping))
+	// The sleep begins the moment this opcode is handled — not when the
+	// reporting request was enqueued. See OpcodeGroup.HandledAt, which avoids
+	// a stale queuedAt inherited from the request.
+	{
+		handledAt := e.opcodeHandledAt(group)
+		tracing.AddTimingAttrs(attrs, handledAt, handledAt, time.Time{}, time.Time{})
+	}
+	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusSleeping))
 
 	// Create a new span that we'll use to record the sleep as complete.
 	// This is going to be attached to the same parent (the discovery step that started this sleep).
+	sleepStepSpanID := tracing.DeterministicSpanConfig(tracing.SleepStepDynamicSeed(gen.ID)).SpanID
+	discoverySpanID := tracing.DeterministicSpanConfig(tracing.SleepDiscoveryDynamicSeed(gen.ID)).SpanID
 	span, err := e.tracerProvider.CreateDroppableSpan(
 		ctx,
 		meta.SpanNameStep,
 		&tracing.CreateSpanOptions{
-			Carriers:    []map[string]any{nextItem.Metadata},
-			FollowsFrom: tracing.SpanRefFromQueueItem(&lifecycleItem),
-			Debug:       &tracing.SpanDebugData{Location: "executor.handleGeneratorSleep"},
-			Metadata:    metadata,
-			QueueItem:   &nextItem,
-			Parent:      runCtx.RootSpan(),
-			Attributes:  attrs,
+			FollowsFrom:           tracing.SpanRefFromQueueItem(&lifecycleItem),
+			Debug:                 &tracing.SpanDebugData{Location: "executor.handleGeneratorSleep"},
+			Metadata:              metadata,
+			QueueItem:             &nextItem,
+			Parent:                runCtx.RootSpan(),
+			Attributes:            attrs,
+			DynamicSpanIDOverride: sleepStepSpanID.String(),
 		},
 	)
 	if err != nil {
@@ -4340,8 +4867,9 @@ func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.Ru
 	//
 	// Doing that here allows us to make this deterministic.  In the future, if we had deterministic
 	// span IDs we could remove this.
+	// TODO: dsids are now deterministic, this pre-creation can move to resume time.
 	{
-		discoveryRef, err := e.tracerProvider.CreateSpan(
+		_, err := e.tracerProvider.CreateSpan(
 			ctx,
 			meta.SpanNameStepDiscovery,
 			&tracing.CreateSpanOptions{
@@ -4349,17 +4877,15 @@ func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.Ru
 				Metadata:    metadata,
 				FollowsFrom: tracing.SpanRefFromQueueItem(&lifecycleItem),
 				// Always from the root span.
-				Parent:    tracing.RunSpanRefFromMetadata(metadata),
-				QueueItem: &nextItem,
-				StartTime: until,
+				Parent:                tracing.RunSpanRefFromMetadata(metadata),
+				QueueItem:             &nextItem,
+				StartTime:             until,
+				DynamicSpanIDOverride: discoverySpanID.String(),
 			},
 		)
 		if err != nil {
 			e.log.Debug("error creating span discovery step after sleep", "error", err)
 		}
-		// Plumb this into the queue item manually, unfortunately.
-		byt, _ := json.Marshal(discoveryRef)
-		nextItem.Metadata["discovery"] = string(byt)
 	}
 
 	err = e.queue.Enqueue(ctx, nextItem, until, queue.EnqueueOpts{
@@ -4375,11 +4901,15 @@ func (e *executor) handleGeneratorSleep(ctx context.Context, runCtx execution.Ru
 	for _, e := range e.lifecycles {
 		go e.OnSleep(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, gen, until)
 	}
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnSleep", func(sl execution.SyncLifecycleListener) {
+		sl.OnSleep(ctx, *runCtx.Metadata(), lifecycleItem, gen, until, syncNow)
+	})
 
 	return err
 }
 
-func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	start := e.now()
 	gen.Timing.A = start.UnixNano()
 
@@ -4403,6 +4933,9 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 	e.addRequestPublishOpts(ctx, lifecycleItem, &req)
 
 	var output []byte
+	// gatewayErr carries the terminal (non-retry) failure, if any, through to
+	// the single post-SaveStep listener dispatch below -- nil means success.
+	var gatewayErr *state.UserError
 
 	resp, err := runCtx.HTTPClient().DoRequest(ctx, req)
 	gen.Timing.B = e.now().Sub(start).Nanoseconds()
@@ -4427,6 +4960,11 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 			for _, e := range e.lifecycles {
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
+			})
 
 			// This will retry, as it hits the queue directly.
 			return fmt.Errorf("error making inference request: %w", err)
@@ -4436,11 +4974,7 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 		output, _ = json.Marshal(map[string]json.RawMessage{
 			execution.StateErrorKey: userLandErrByt,
 		})
-
-		lifecycleItem := runCtx.LifecycleItem()
-		for _, e := range e.lifecycles {
-			go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
-		}
+		gatewayErr = &userLandErr
 	} else {
 		headers := make(map[string]string)
 		for k, v := range resp.Header {
@@ -4460,16 +4994,8 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 		}
 
 		runCtx.UpdateOpcodeOutput(&gen, output)
-		lifecycleItem := runCtx.LifecycleItem()
 
 		e.emitStepSpan(ctx, runCtx, &gen, nil, tracing.GatewayResponseAttrs(resp, nil, gen, nil))
-
-		for _, e := range e.lifecycles {
-			// OnStepFinished handles step success and step errors/failures.  It is
-			// currently the responsibility of the lifecycle manager to handle the differing
-			// step statuses when a step finishes.
-			go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, nil)
-		}
 	}
 
 	// Persist the cumulative metadata size delta alongside the step output.
@@ -4482,89 +5008,38 @@ func (e *executor) handleGeneratorGateway(ctx context.Context, runCtx execution.
 
 	// Save the output as the step result.
 	hasPendingSteps, err := e.smv2.SaveStep(ctx, runCtx.Metadata().ID, gen.ID, output)
-	if err != nil {
+	if err != nil && !errors.Is(err, state.ErrIdempotentResponse) {
 		return err
 	}
 
+	// Notify sync/legacy listeners of the terminal (non-retry) outcome --
+	// success or a persisted final error -- only once SaveStep has
+	// succeeded above, so a listener never records an outcome that never
+	// actually committed. The retry branch above dispatches immediately
+	// instead, since it returns before ever reaching SaveStep in this call.
+	lifecycleItem = runCtx.LifecycleItem()
+	for _, l := range e.lifecycles {
+		// OnStepFinished handles step success and step errors/failures.  It is
+		// currently the responsibility of the lifecycle manager to handle the differing
+		// step statuses when a step finishes.
+		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
+	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
+	})
+
 	groupID := uuid.New().String()
 	ctx = state.WithGroupID(ctx, groupID)
-
-	// Enqueue the next step
-	nextEdge := inngest.Edge{
-		Outgoing: gen.ID,             // Going from the current step
-		Incoming: edge.Edge.Incoming, // And re-calling the incoming function in a loop
-	}
-	jobID := fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID)
-	now := e.now()
-	nextItem := queue.Item{
-		JobID:                 &jobID,
-		WorkspaceID:           runCtx.Metadata().ID.Tenant.EnvID,
-		GroupID:               groupID,
-		Kind:                  queue.KindEdge,
-		Identifier:            sv2.V1FromMetadata(*runCtx.Metadata()),
-		PriorityFactor:        runCtx.PriorityFactor(),
-		CustomConcurrencyKeys: runCtx.ConcurrencyKeys(),
-		Semaphores:            stepSemaphores(*runCtx.Metadata()),
-		Attempt:               0,
-		MaxAttempts:           runCtx.MaxAttempts(),
-		Payload:               queue.PayloadEdge{Edge: nextEdge},
-		Metadata:              make(map[string]any),
-		ParallelMode:          gen.ParallelMode(),
-	}
-
-	if shouldEnqueueDiscovery(hasPendingSteps, gen.ParallelMode()) {
-		if err := e.maybeResetForceStepPlan(ctx, runCtx.Metadata()); err != nil {
-			return fmt.Errorf("error resetting force step plan: %w", err)
-		}
-		lifecycleItem := runCtx.LifecycleItem()
-		metadata := runCtx.Metadata()
-		span, err := e.tracerProvider.CreateDroppableSpan(
-			ctx,
-			meta.SpanNameStepDiscovery,
-
-			&tracing.CreateSpanOptions{
-				Carriers:    []map[string]any{nextItem.Metadata},
-				FollowsFrom: tracing.SpanRefFromQueueItem(&lifecycleItem),
-				Debug:       &tracing.SpanDebugData{Location: "executor.handleGeneratorGateway"},
-				Metadata:    metadata,
-				Parent:      tracing.RunSpanRefFromMetadata(metadata),
-				QueueItem:   &nextItem,
-			},
-		)
-		if err != nil {
-			e.log.Debug("error creating span for next step after Gateway", "error", err)
-		}
-
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
-		if err != nil {
-			if span != nil {
-				span.Drop()
-			}
-
-			if errors.Is(err, queue.ErrQueueItemExists) {
-				return nil
-			}
-
-			logger.StdlibLogger(ctx).Error("error scheduling Gateway step queue item", "error", err)
-			return err
-		}
-
-		if span != nil {
-			_ = span.Send()
-		}
-	}
-
-	for _, l := range e.lifecycles {
-		// We can't specify step name here since that will result in the
-		// "followup discovery step" having the same name as its predecessor.
-		var stepName *string = nil
-		go l.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, stepName)
-	}
-
-	return err
+	return e.maybeEnqueueDiscoveryStep(ctx, runCtx, gen, edge, groupID, hasPendingSteps, &group.ParallelCoalesceKey)
 }
 
-func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	start := e.now()
 	gen.Timing.A = start.UnixNano()
 
@@ -4595,6 +5070,10 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 	resp, err := runCtx.HTTPClient().DoRequest(ctx, req)
 	gen.Timing.B = e.now().Sub(start).Nanoseconds()
 	failure := err != nil || (resp != nil && resp.StatusCode > 299)
+
+	// gatewayErr carries the terminal (non-retry) failure, if any, through to
+	// the single post-SaveStep listener dispatch below -- nil means success.
+	var gatewayErr *state.UserError
 
 	// Update the driver response appropriately for the trace lifecycles.
 	if resp == nil {
@@ -4656,6 +5135,11 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 				// step statuses when a step finishes.
 				go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
 			}
+			attempt := runCtx.AttemptCount()
+			syncNow := e.now()
+			execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
+				sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr, enums.StepStatusErrored, attempt, syncNow)
+			})
 
 			// This will retry, as it hits the queue directly.
 			return fmt.Errorf("error making inference request: %w", err)
@@ -4670,14 +5154,7 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 		resp.Body, _ = json.Marshal(map[string]json.RawMessage{
 			execution.StateErrorKey: userLandErrByt,
 		})
-
-		lifecycleItem := runCtx.LifecycleItem()
-		for _, e := range e.lifecycles {
-			// OnStepFinished handles step success and step errors/failures.  It is
-			// currently the responsibility of the lifecycle manager to handle the differing
-			// step statuses when a step finishes.
-			go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, &userLandErr)
-		}
+		gatewayErr = &userLandErr
 	} else {
 		rawBody := resp.Body
 
@@ -4702,13 +5179,6 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 			&gen,
 			md,
 			tracing.GatewayResponseAttrs(resp, nil, gen, rawBody))
-
-		for _, e := range e.lifecycles {
-			// OnStepFinished handles step success and step errors/failures.  It is
-			// currently the responsibility of the lifecycle manager to handle the differing
-			// step statuses when a step finishes.
-			go e.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, nil)
-		}
 	}
 
 	// Persist the cumulative metadata size delta alongside the step output.
@@ -4721,9 +5191,31 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 
 	// Save the output as the step result.
 	hasPendingSteps, err := e.smv2.SaveStep(ctx, runCtx.Metadata().ID, gen.ID, resp.Body)
-	if err != nil {
+	if err != nil && !errors.Is(err, state.ErrIdempotentResponse) {
 		return err
 	}
+
+	// Notify sync/legacy listeners of the terminal (non-retry) outcome --
+	// success or a persisted final error -- only once SaveStep has
+	// succeeded above, so a listener never records an outcome that never
+	// actually committed. The retry branch above dispatches immediately
+	// instead, since it returns before ever reaching SaveStep in this call.
+	lifecycleItem = runCtx.LifecycleItem()
+	for _, l := range e.lifecycles {
+		// OnStepFinished handles step success and step errors/failures.  It is
+		// currently the responsibility of the lifecycle manager to handle the differing
+		// step statuses when a step finishes.
+		go l.OnStepGatewayRequestFinished(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr)
+	}
+	status := enums.StepStatusCompleted
+	if gatewayErr != nil {
+		status = enums.StepStatusFailed
+	}
+	attempt := runCtx.AttemptCount()
+	syncNow := e.now()
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnStepGatewayRequestFinished", func(sl execution.SyncLifecycleListener) {
+		sl.OnStepGatewayRequestFinished(ctx, *runCtx.Metadata(), lifecycleItem, edge.Edge, gen, nil, gatewayErr, status, attempt, syncNow)
+	})
 
 	// XXX: If auto-call is supported and a tool is provided, auto-call invokes
 	// before scheduling the next step.  This can only happen if the tool is an
@@ -4732,82 +5224,10 @@ func (e *executor) handleGeneratorAIGateway(ctx context.Context, runCtx executio
 	// XXX: Remove once deprecated from history.
 	groupID := uuid.New().String()
 	ctx = state.WithGroupID(ctx, groupID)
-
-	// Enqueue the next step
-	nextEdge := inngest.Edge{
-		Outgoing: gen.ID,             // Going from the current step
-		Incoming: edge.Edge.Incoming, // And re-calling the incoming function in a loop
-	}
-	jobID := fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID)
-	now := e.now()
-	nextItem := queue.Item{
-		JobID:                 &jobID,
-		WorkspaceID:           runCtx.Metadata().ID.Tenant.EnvID,
-		GroupID:               groupID,
-		Kind:                  queue.KindEdge,
-		Identifier:            sv2.V1FromMetadata(*runCtx.Metadata()), // Convert from v2 metadata
-		PriorityFactor:        runCtx.PriorityFactor(),
-		CustomConcurrencyKeys: runCtx.ConcurrencyKeys(),
-		Semaphores:            stepSemaphores(*runCtx.Metadata()),
-		Attempt:               0,
-		MaxAttempts:           runCtx.MaxAttempts(),
-		Payload:               queue.PayloadEdge{Edge: nextEdge},
-		Metadata:              make(map[string]any),
-		ParallelMode:          gen.ParallelMode(),
-	}
-
-	if shouldEnqueueDiscovery(hasPendingSteps, runCtx.ParallelMode()) {
-		if err := e.maybeResetForceStepPlan(ctx, runCtx.Metadata()); err != nil {
-			return fmt.Errorf("error resetting force step plan: %w", err)
-		}
-		lifecycleItem := runCtx.LifecycleItem()
-		metadata := runCtx.Metadata()
-		span, err := e.tracerProvider.CreateDroppableSpan(
-			ctx,
-			meta.SpanNameStepDiscovery,
-			&tracing.CreateSpanOptions{
-				Carriers:    []map[string]any{nextItem.Metadata},
-				FollowsFrom: tracing.SpanRefFromQueueItem(&lifecycleItem),
-				Debug:       &tracing.SpanDebugData{Location: "executor.handleGeneratorAIGateway"},
-				Metadata:    metadata,
-				Parent:      tracing.RunSpanRefFromMetadata(metadata),
-				QueueItem:   &nextItem,
-			},
-		)
-		if err != nil {
-			e.log.Debug("error creating span for next step after AI Gateway", "error", err)
-		}
-
-		err = e.queue.Enqueue(ctx, nextItem, now, queue.EnqueueOpts{})
-		if err != nil {
-			if span != nil {
-				span.Drop()
-			}
-
-			if errors.Is(err, queue.ErrQueueItemExists) {
-				return nil
-			}
-
-			logger.StdlibLogger(ctx).Error("error scheduling AI Gateway step queue item", "error", err)
-			return err
-		}
-
-		if span != nil {
-			_ = span.Send()
-		}
-	}
-
-	for _, l := range e.lifecycles {
-		// We can't specify step name here since that will result in the
-		// "followup discovery step" having the same name as its predecessor.
-		var stepName *string = nil
-		go l.OnStepScheduled(ctx, *runCtx.Metadata(), nextItem, stepName)
-	}
-
-	return err
+	return e.maybeEnqueueDiscoveryStep(ctx, runCtx, gen, edge, groupID, hasPendingSteps, &group.ParallelCoalesceKey)
 }
 
-func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	opts, err := gen.SignalOpts()
 	if err != nil {
 		return fmt.Errorf("unable to parse signal opts: %w", err)
@@ -4854,8 +5274,15 @@ func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx exec
 		Metadata: map[string]any{
 			consts.OtelPropagationKey: carrier,
 		},
-		ParallelMode: gen.ParallelMode(),
-		CreatedAt:    now,
+		ParallelMode:        gen.ParallelMode(),
+		ParallelCoalesceKey: group.ParallelCoalesceKey,
+		CreatedAt:           now,
+	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// Enqueue a job that will timeout the pause.
@@ -4879,8 +5306,14 @@ func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx exec
 
 	lifecycleItem := runCtx.LifecycleItem()
 	attrs := tracing.GeneratorAttrs(&gen)
-	tracing.AddQueueTimestampAttrs(attrs, lifecycleItem)
-	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusWaiting))
+	// The wait begins the moment this opcode is handled — not when the
+	// reporting request was enqueued. See OpcodeGroup.HandledAt, which avoids
+	// a stale queuedAt inherited from the request.
+	{
+		handledAt := e.opcodeHandledAt(group)
+		tracing.AddTimingAttrs(attrs, handledAt, handledAt, time.Time{}, time.Time{})
+	}
+	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusWaiting))
 
 	span, err := e.tracerProvider.CreateDroppableSpan(
 		ctx,
@@ -4979,11 +5412,20 @@ func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx exec
 			pause,
 		)
 	}
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForSignal", func(sl execution.SyncLifecycleListener) {
+		sl.OnWaitForSignal(
+			ctx,
+			*runCtx.Metadata(),
+			lifecycleItem,
+			gen,
+			pause,
+		)
+	})
 
 	return err
 }
 
-func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	if e.handleInvokeEvent == nil {
 		return fmt.Errorf("no handleSendingEvent function specified")
 	}
@@ -5034,6 +5476,24 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 		SourceFnVersion: runCtx.Metadata().Config.FunctionVersion,
 	})
 
+	// Merge the invocation payload's two session layers before the event is
+	// published. The merge reports the pre-merge state of both layers for
+	// adoption metrics.
+	sessionsMetrics := evt.Event.Meta.ResolveSessions()
+	metrics.IncrEventSessionsResolvedCounter(
+		ctx,
+		"invoke_executor",
+		sessionsMetrics.Manual,
+		sessionsMetrics.Propagated,
+		sessionsMetrics.Nulling,
+		metrics.CounterOpt{PkgName: pkgName},
+	)
+
+	// Validate the sessions after the merge
+	if err := evt.Event.Meta.Sessions.Validate(); err != nil {
+		return execError{err: fmt.Errorf("invalid step.invoke sessions: %w", err), final: true}
+	}
+
 	pause := state.Pause{
 		ID:                  pauseID,
 		WorkspaceID:         runCtx.Metadata().ID.Tenant.EnvID,
@@ -5054,8 +5514,15 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 		Metadata: map[string]any{
 			consts.OtelPropagationKey: carrier,
 		},
-		ParallelMode: gen.ParallelMode(),
-		CreatedAt:    now,
+		ParallelMode:        gen.ParallelMode(),
+		ParallelCoalesceKey: group.ParallelCoalesceKey,
+		CreatedAt:           now,
+	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// Enqueue a job that will timeout the pause.
@@ -5079,10 +5546,16 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 		ParallelMode: gen.ParallelMode(),
 	}
 	attrs := tracing.GeneratorAttrs(&gen)
-	tracing.AddQueueTimestampAttrs(attrs, runCtx.LifecycleItem())
+	// The invoke is queued the moment this opcode is handled. Do NOT stamp
+	// the reporting request's queue times here: with checkpointing that
+	// request predates sibling steps executed within it, and the trace UI
+	// sorts run children by queuedAt — a stale stamp prepends the invoke span
+	// with a phantom queued segment.
+	handledAt := e.opcodeHandledAt(group)
+	tracing.AddTimingAttrs(attrs, handledAt, handledAt, time.Time{}, time.Time{})
 	// Always correlate the triggering event ID with the invoked step.
 	meta.AddAttr(attrs, meta.Attrs.StepInvokeTriggerEventID, &evt.ID)
-	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusInvoking))
+	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusInvoking))
 
 	lifecycleItem := runCtx.LifecycleItem()
 	span, err := e.tracerProvider.CreateDroppableSpan(
@@ -5163,11 +5636,48 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 	for _, e := range e.lifecycles {
 		go e.OnInvokeFunction(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, gen, evt.Event)
 	}
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnInvokeFunction", func(sl execution.SyncLifecycleListener) {
+		sl.OnInvokeFunction(ctx, *runCtx.Metadata(), lifecycleItem, gen, evt.Event)
+	})
 
 	return err
 }
 
-func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge) error {
+// interpolateTriggerEvent replaces `event.` references in an expression with the
+// run's trigger event data, as values. Matching is faster with values, because
+// the expression can then go into aggregate trees. An expression without an
+// `event.` reference, or none at all, is returned as it was.
+func (e *executor) interpolateTriggerEvent(ctx context.Context, runCtx execution.RunContext, expr *string) (*string, error) {
+	if expr == nil || !strings.Contains(*expr, "event.") {
+		return expr, nil
+	}
+
+	evt := event.Event{}
+	if err := json.Unmarshal(runCtx.Events()[0], &evt); err != nil {
+		logger.StdlibLogger(ctx).Error("error unmarshalling trigger event", "error", err)
+	}
+
+	interpolated, err := expressions.Interpolate(ctx, *expr, map[string]any{
+		"event": evt.Map(),
+	})
+	if err != nil {
+		var compileError *expressions.CompileError
+		if errors.As(err, &compileError) {
+			return nil, state.WrapInStandardError(
+				compileError,
+				"CompileError",
+				"Could not compile expression",
+				compileError.Message(),
+			)
+		}
+
+		return nil, err
+	}
+
+	return &interpolated, nil
+}
+
+func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execution.RunContext, gen state.GeneratorOpcode, edge queue.PayloadEdge, group OpcodeGroup) error {
 	opts, err := gen.WaitForEventOpts()
 	if err != nil {
 		return fmt.Errorf("unable to parse wait for event opts: %w", err)
@@ -5207,39 +5717,16 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 
 	pauseID := inngest.DeterministicSha1UUID(runCtx.Metadata().ID.RunID.String() + gen.ID)
 
-	expr := opts.If
-	if expr != nil && strings.Contains(*expr, "event.") {
-		// Remove `event` data from the expression and replace with actual event
-		// data as values, now that we have the event.
-		//
-		// This improves performance in matching, as we can then use the values within
-		// aggregate trees.
-		evt := event.Event{}
-		if err := json.Unmarshal(runCtx.Events()[0], &evt); err != nil {
-			logger.StdlibLogger(ctx).Error("error unmarshalling trigger event in waitForEvent op", "error", err)
+	expr, err := e.interpolateTriggerEvent(ctx, runCtx, opts.If)
+	if err != nil {
+		return fmt.Errorf("error interpolating wait for event expression: %w", err)
+	}
+	if expr != nil && opts.If != nil && *expr != *opts.If {
+		// Update the generator to use the interpolated data, ensuring history
+		// is updated. Only `if` changes, so the SDK's other opts survive.
+		if err := gen.SetOpt("if", *expr); err != nil {
+			return fmt.Errorf("error updating wait for event opts: %w", err)
 		}
-
-		interpolated, err := expressions.Interpolate(ctx, *opts.If, map[string]any{
-			"event": evt.Map(),
-		})
-		if err != nil {
-			var compileError *expressions.CompileError
-			if errors.As(err, &compileError) {
-				return fmt.Errorf("error interpolating wait for event expression: %w", state.WrapInStandardError(
-					compileError,
-					"CompileError",
-					"Could not compile expression",
-					compileError.Message(),
-				))
-			}
-
-			return fmt.Errorf("error interpolating wait for event expression: %w", err)
-		}
-		expr = &interpolated
-
-		// Update the generator to use the interpolated data, ensuring history is updated.
-		opts.If = expr
-		gen.Opts = opts
 	}
 
 	opcode := gen.Op.String()
@@ -5276,8 +5763,15 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 		Metadata: map[string]any{
 			consts.OtelPropagationKey: carrier,
 		},
-		ParallelMode: gen.ParallelMode(),
-		CreatedAt:    now,
+		ParallelMode:        gen.ParallelMode(),
+		ParallelCoalesceKey: group.ParallelCoalesceKey,
+		CreatedAt:           now,
+	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// SDK-based event coordination is called both when an event is received
@@ -5304,8 +5798,14 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 		ParallelMode: gen.ParallelMode(),
 	}
 	attrs := tracing.GeneratorAttrs(&gen)
-	tracing.AddQueueTimestampAttrs(attrs, runCtx.LifecycleItem())
-	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusWaiting))
+	// The wait begins the moment this opcode is handled — not when the
+	// reporting request was enqueued. See OpcodeGroup.HandledAt, which avoids
+	// a stale queuedAt inherited from the request.
+	{
+		handledAt := e.opcodeHandledAt(group)
+		tracing.AddTimingAttrs(attrs, handledAt, handledAt, time.Time{}, time.Time{})
+	}
+	meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusWaiting))
 
 	lifecycleItem := runCtx.LifecycleItem()
 	span, err := e.tracerProvider.CreateDroppableSpan(
@@ -5365,6 +5865,9 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 	for _, e := range e.lifecycles {
 		go e.OnWaitForEvent(context.WithoutCancel(ctx), *runCtx.Metadata(), lifecycleItem, gen, pause)
 	}
+	execution.SafelyInvokeSyncListeners(ctx, e.log, e.syncLifecycles, "OnWaitForEvent", func(sl execution.SyncLifecycleListener) {
+		sl.OnWaitForEvent(ctx, *runCtx.Metadata(), lifecycleItem, gen, pause)
+	})
 
 	return err
 }
@@ -5389,6 +5892,15 @@ func (e *executor) AppendAndScheduleBatch(ctx context.Context, fn inngest.Functi
 		return err
 	}
 
+	batchID, err := parseBatchID(result.BatchID)
+	if err != nil {
+		return err
+	}
+
+	e.runEventLifecycles(ctx, func(ctx context.Context, l execution.EventLifecycleListener) {
+		l.OnBatched(ctx, bi, batchID, result)
+	})
+
 	if opts == nil {
 		opts = &execution.BatchExecOpts{}
 	}
@@ -5405,7 +5917,7 @@ func (e *executor) AppendAndScheduleBatch(ctx context.Context, fn inngest.Functi
 
 		if err := e.batcher.ScheduleExecution(ctx, batch.ScheduleBatchOpts{
 			ScheduleBatchPayload: batch.ScheduleBatchPayload{
-				BatchID:         ulid.MustParse(result.BatchID),
+				BatchID:         batchID,
 				AccountID:       bi.AccountID,
 				WorkspaceID:     bi.WorkspaceID,
 				AppID:           bi.AppID,
@@ -5427,7 +5939,6 @@ func (e *executor) AppendAndScheduleBatch(ctx context.Context, fn inngest.Functi
 		})
 	case enums.BatchFull, enums.BatchMaxSize:
 		// start execution immediately
-		batchID := ulid.MustParse(result.BatchID)
 		if err := e.RetrieveAndScheduleBatch(ctx, fn, batch.ScheduleBatchPayload{
 			BatchID:         batchID,
 			BatchPointer:    result.BatchPointerKey,
@@ -5449,10 +5960,21 @@ func (e *executor) AppendAndScheduleBatch(ctx context.Context, fn inngest.Functi
 	return nil
 }
 
+func parseBatchID(raw string) (ulid.ULID, error) {
+	if raw == "" {
+		return ulid.ULID{}, fmt.Errorf("batch append returned empty batch ID")
+	}
+	batchID, err := ulid.Parse(raw)
+	if err != nil {
+		return ulid.ULID{}, fmt.Errorf("invalid batch ID %q: %w", raw, err)
+	}
+	return batchID, nil
+}
+
 // RetrieveAndScheduleBatch retrieves all items from a started batch and schedules a function run
 func (e *executor) RetrieveAndScheduleBatch(ctx context.Context, fn inngest.Function, payload batch.ScheduleBatchPayload, opts *execution.BatchExecOpts) error {
 	enableInstrumentation := e.enableBatchingInstrumentation != nil && e.enableBatchingInstrumentation(ctx, payload.AccountID, payload.WorkspaceID)
-	evtList, err := e.batcher.RetrieveItems(ctx, payload.FunctionID, payload.BatchID)
+	evtList, err := e.batcher.RetrieveItems(ctx, payload.AccountID, payload.FunctionID, payload.BatchID)
 
 	l := logger.StdlibLogger(ctx).With("accountID", payload.AccountID, "workspace_id", payload.WorkspaceID, "batchID", payload.BatchID)
 	if enableInstrumentation {
@@ -5536,7 +6058,7 @@ func (e *executor) RetrieveAndScheduleBatch(ctx context.Context, fn inngest.Func
 		errors.Is(err, state.ErrIdentifierExists)
 	if shouldDeleteBatch {
 		// TODO: check if all errors can be blindly returned
-		if err := e.batcher.DeleteKeys(ctx, payload.FunctionID, payload.BatchID); err != nil {
+		if _, err := e.batcher.DeleteKeys(ctx, payload.AccountID, payload.FunctionID, payload.BatchID); err != nil {
 			return err
 		}
 	}
@@ -5831,13 +6353,17 @@ func (e *executor) createMetadataSpan(ctx context.Context, runCtx execution.RunC
 	var parent *meta.SpanReference
 
 	runMD := runCtx.Metadata()
+	var attrs *meta.SerializableAttrs
 
 	switch scope {
 	case enums.MetadataScopeRun:
 		parent = tracing.RunSpanRefFromMetadata(runMD)
 	case enums.MetadataScopeStep, enums.MetadataScopeStepAttempt:
+		attrs = tracing.GeneratorAttrs(op)
+		attempt := runCtx.AttemptCount()
+		meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
 		if op.Op == enums.OpcodeStepError && IsStepRetryable(op, runCtx) {
-			parent = tracing.RetryStepSpanRefFromMetadataAndStepID(runMD, op.ID, runCtx.AttemptCount())
+			parent = tracing.RetryStepSpanRefFromMetadataAndStepID(runMD, op.ID, attempt)
 		} else {
 			parent = tracing.FinalizedStepSpanRefFromMetadataAndStepID(runMD, op.ID)
 		}
@@ -5847,10 +6373,30 @@ func (e *executor) createMetadataSpan(ctx context.Context, runCtx execution.RunC
 		return nil, fmt.Errorf("unknown metadata scope: %s", sanitizeLogValue(scope.String()))
 	}
 
-	return e.createMetadataSpanOnParent(ctx, runCtx, location, md, scope, parent)
+	return e.createMetadataSpanOnParent(ctx, runCtx, location, md, scope, parent, attrs)
 }
 
-func (e *executor) createMetadataSpanOnParent(ctx context.Context, runCtx execution.RunContext, location string, md metadata.Structured, scope metadata.Scope, parent *meta.SpanReference) (*meta.SpanReference, error) {
+// createMetadataSpanOnParent creates the metadata span itself. stepID and
+// stepAttempt (both optional -- empty/nil for run-scoped metadata) identify
+// the step this metadata belongs to for dual-write's inngest.run_metadata
+// table (see execution.MetadataEntry), independently of parent, which
+// identifies the span this metadata is attached to (a step's finalized span,
+// its retry span, or a request's execution span) -- the two usually
+// coincide but aren't the same concept: a request-scoped metadata span's
+// parent is the execution span, not the step span, yet it still belongs to
+// a specific step.
+func (e *executor) createMetadataSpanOnParent(ctx context.Context, runCtx execution.RunContext, location string, md metadata.Structured, scope metadata.Scope, parent *meta.SpanReference, attrs *meta.SerializableAttrs) (*meta.SpanReference, error) {
+	opts := []tracing.MetadataSpanAttrOpts{
+		tracing.WithMetadataSyncListeners(e.syncLifecycles...),
+		func(cfg *tracing.MetadataSpanConfig) {
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepID)
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepAttempt)
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepUserlandID)
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepUserlandIndex)
+			meta.CopyFrom(cfg.Attrs, attrs, meta.Attrs.StepType)
+		},
+	}
+
 	ref, err := tracing.CreateMetadataSpan(
 		ctx,
 		e.tracerProvider,
@@ -5860,6 +6406,7 @@ func (e *executor) createMetadataSpanOnParent(ctx context.Context, runCtx execut
 		runCtx.Metadata(),
 		md,
 		scope,
+		opts...,
 	)
 	if err != nil {
 		if errors.Is(err, metadata.ErrMetadataSpanTooLarge) {
@@ -5886,6 +6433,19 @@ func (e *executor) createMetadataSpanOnParent(ctx context.Context, runCtx execut
 
 func (e *executor) handleGeneratorMetadata(ctx context.Context, runCtx execution.RunContext, gen *state.GeneratorOpcode, extra ...metadata.Structured) {
 	for _, md := range gen.Metadata {
+		// gen.Metadata is SDK-supplied, so it gets the same reserved-kind and
+		// score value checks as checkpoints and the metadata API. extra is
+		// server-generated and may use kinds SDKs cannot set.
+		if err := md.ValidateAllowed(); err != nil {
+			e.log.Warn("invalid metadata in generator opcode",
+				"error", err,
+				"run_id", runCtx.Metadata().ID.RunID,
+				"step_id", sanitizeLogValue(gen.ID),
+				"metadata_kind", sanitizeLogValue(md.Kind().String()),
+			)
+			continue
+		}
+
 		if _, err := e.createMetadataSpan(ctx, runCtx, "executor.handleGeneratorMetadata", md, md.Scope, gen); err != nil {
 			e.log.Warn("error creating metadata span from generator metadata", "error", err, "run_id", runCtx.Metadata().ID.RunID, "step_id", sanitizeLogValue(gen.ID))
 		}
@@ -5893,8 +6453,11 @@ func (e *executor) handleGeneratorMetadata(ctx context.Context, runCtx execution
 
 	for _, ex := range extra {
 		// TODO: maybe make all metadata have a Scope() method?
-		// For now, we hardcode extra metadata to be step attempt-scoped, as that's the only place we use it and it makes the most sense for it to be tied to the specific attempt that emitted it.
-		if _, err := e.createMetadataSpan(ctx, runCtx, "executor.handleGeneratorMetadata.extra", ex, enums.MetadataScopeStepAttempt, gen); err != nil {
+		// For now, extra metadata is always step scoped. step_attempt is
+		// legacy (see enums.MetadataScopeStepAttempt), and the attempt that
+		// emitted it is still on the span (createMetadataSpan parents a
+		// retryable error's metadata on its retry span).
+		if _, err := e.createMetadataSpan(ctx, runCtx, "executor.handleGeneratorMetadata.extra", ex, enums.MetadataScopeStep, gen); err != nil {
 			e.log.Warn("error creating metadata span from generator extra metadata", "error", err, "run_id", runCtx.Metadata().ID.RunID, "step_id", sanitizeLogValue(gen.ID))
 		}
 	}
@@ -5904,6 +6467,12 @@ func (e *executor) opcodeTiming(ctx context.Context, runCtx execution.RunContext
 	item := runCtx.LifecycleItem()
 	queuedAt = item.EnqueuedAt
 	scheduledAt = slices.MaxFunc([]time.Time{item.At, queuedAt}, time.Time.Compare)
+
+	// A sleep item is enqueued when the sleep begins, but steps run while
+	// resuming it can only be queued once the sleep has ended.
+	if item.Kind == queue.KindSleep {
+		queuedAt = scheduledAt
+	}
 
 	if gen != nil {
 		startedAt = gen.Timing.Start()
@@ -5926,31 +6495,33 @@ func (e *executor) emitStepSpan(ctx context.Context, runCtx execution.RunContext
 	lifecycleItem := runCtx.LifecycleItem()
 	attrs := tracing.GeneratorAttrs(gen)
 	tracing.AddMetadataTenantAttrs(attrs, md.ID)
+	attempt := runCtx.AttemptCount()
+	meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
 
 	seed := tracing.FinalizedStepDynamicSeed(gen.ID)
 	switch gen.Op {
 	case enums.OpcodeStepError:
 		if IsStepRetryable(gen, runCtx) {
-			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusErrored))
-			seed = tracing.RetryStepDynamicSeed(gen.ID, runCtx.AttemptCount())
+			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusErrored))
+			seed = tracing.RetryStepDynamicSeed(gen.ID, attempt)
 		} else {
-			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusFailed))
+			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusFailed))
 		}
 	case enums.OpcodeStepFailed:
-		meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusFailed))
+		meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusFailed))
 	case enums.OpcodeGateway, enums.OpcodeAIGateway:
 		if gen.Error != nil {
 			if IsStepRetryable(gen, runCtx) {
-				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusErrored))
+				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusErrored))
 			} else {
-				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusFailed))
+				meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusFailed))
 			}
 		} else {
-			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusCompleted))
+			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusCompleted))
 		}
 	default:
 		// TODO: handle other generator ops that should emit step spans with appropriate status
-		meta.AddAttr(attrs, meta.Attrs.DynamicStatus, inngestgo.Ptr(enums.StepStatusCompleted))
+		meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusCompleted))
 	}
 
 	attrs = attrs.Merge(extraAttrs)
@@ -5976,21 +6547,19 @@ func (e *executor) emitStepSpan(ctx context.Context, runCtx execution.RunContext
 		logger.StdlibLogger(ctx).Warn("error creating step span", "error", err)
 	}
 
-	if e.allowStepMetadata.Enabled(ctx, runCtx.Metadata().ID.Tenant.AccountID) {
-		e.handleGeneratorMetadata(ctx, runCtx, gen, extraMetadata...)
+	e.handleGeneratorMetadata(ctx, runCtx, gen, extraMetadata...)
 
-		// Extract experiment metadata from opcode opts. The SDK spreads
-		// group.experiment() variant context (experimentName, variant,
-		// selectionStrategy) onto variant sub-steps' opts; landing the
-		// same data as a step-scoped metadata span means ClickHouse
-		// can aggregate variant output metrics in a single-row query.
-		//
-		// Performing this emission server-side (rather than via an SDK
-		// addMetadata() call) means clients receive experiment data
-		// without needing to upgrade their SDK, and keeps the metadata
-		// contract consistent across SDK languages.
-		e.emitExperimentMetadataFromOpts(ctx, runCtx, gen)
-	}
+	// Extract experiment metadata from opcode opts. The SDK spreads
+	// group.experiment() variant context (experimentName, variant,
+	// selectionStrategy) onto variant sub-steps' opts; landing the
+	// same data as a step-scoped metadata span means ClickHouse
+	// can aggregate variant output metrics in a single-row query.
+	//
+	// Performing this emission server-side (rather than via an SDK
+	// addMetadata() call) means clients receive experiment data
+	// without needing to upgrade their SDK, and keeps the metadata
+	// contract consistent across SDK languages.
+	e.emitExperimentMetadataFromOpts(ctx, runCtx, gen)
 }
 
 func (e *executor) emitNonStepSpan(ctx context.Context, runCtx execution.RunContext, gen *state.GeneratorOpcode, result *apiresult.APIResult, status enums.StepStatus) {
@@ -6041,7 +6610,8 @@ func hasPlanOp(ops []*state.GeneratorOpcode) bool {
 			enums.OpcodeSleep,
 			enums.OpcodeStepPlanned,
 			enums.OpcodeWaitForEvent,
-			enums.OpcodeWaitForSignal:
+			enums.OpcodeWaitForSignal,
+			enums.OpcodeSubscribeWait:
 			return true
 		}
 	}
@@ -6171,4 +6741,19 @@ func normalizeRunSessions(pairs meta.EventSessions) (meta.EventSessions, int) {
 	}
 
 	return pairs, dropped
+}
+
+// resolveAppName returns the request's app name, or the one appNameLoader
+// resolves from its app ID if the request doesn't carry one. A failed lookup
+// just leaves the name empty.
+func (e *executor) resolveAppName(ctx context.Context, req execution.ScheduleRequest) string {
+	if req.AppName != "" || e.appNameLoader == nil || req.AppID == uuid.Nil {
+		return req.AppName
+	}
+	name, err := e.appNameLoader(ctx, req.AppID)
+	if err != nil {
+		e.log.Warn("could not resolve app name for run", "app_id", req.AppID, "error", err)
+		return ""
+	}
+	return name
 }

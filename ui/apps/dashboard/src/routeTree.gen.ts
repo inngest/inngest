@@ -9,158 +9,121 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as AuthedRouteImport } from './routes/_authed'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as SupportIndexRouteImport } from './routes/support/index'
-import { Route as ApiSupportTicketsRouteImport } from './routes/api/support-tickets'
-import { Route as ApiSentryRouteImport } from './routes/api/sentry'
-import { Route as ApiInngestRouteImport } from './routes/api/inngest'
-import { Route as ApiCspReportRouteImport } from './routes/api/csp-report'
-import { Route as ApiChatRouteImport } from './routes/api/chat'
-import { Route as authUserSetupRouteImport } from './routes/(auth)/user-setup'
-import { Route as authSwitchOrganizationRouteImport } from './routes/(auth)/switch-organization'
-import { Route as authSignOutRouteImport } from './routes/(auth)/sign-out'
-import { Route as authOrganizationSetupRouteImport } from './routes/(auth)/organization-setup'
+import { Route as AuthedRouteImport } from './routes/_authed'
 import { Route as authAgentDeepLinkRouteImport } from './routes/(auth)/agent-deep-link'
-import { Route as AuthedSettingsRouteRouteImport } from './routes/_authed/settings/route'
-import { Route as AuthedIntentRouteRouteImport } from './routes/_authed/intent/route'
+import { Route as authOrganizationSetupRouteImport } from './routes/(auth)/organization-setup'
+import { Route as authSignOutRouteImport } from './routes/(auth)/sign-out'
+import { Route as authSwitchOrganizationRouteImport } from './routes/(auth)/switch-organization'
+import { Route as authUserSetupRouteImport } from './routes/(auth)/user-setup'
 import { Route as AuthedBillingRouteRouteImport } from './routes/_authed/billing/route'
-import { Route as SupportImpersonationIndexRouteImport } from './routes/support/impersonation/index'
-import { Route as AuthedEnvIndexRouteImport } from './routes/_authed/env/index'
-import { Route as AuthedCreateEnvironmentIndexRouteImport } from './routes/_authed/create-environment/index'
-import { Route as AuthedBillingIndexRouteImport } from './routes/_authed/billing/index'
-import { Route as ApiRealtimeTokenRouteImport } from './routes/api/realtime/token'
-import { Route as authSignUpSplatRouteImport } from './routes/(auth)/sign-up.$'
-import { Route as authSignInSplatRouteImport } from './routes/(auth)/sign-in.$'
+import { Route as AuthedIntentRouteRouteImport } from './routes/_authed/intent/route'
+import { Route as AuthedSettingsRouteRouteImport } from './routes/_authed/settings/route'
+import { Route as AuthedVerifyRouteImport } from './routes/_authed/verify'
+import { Route as ApiChatRouteImport } from './routes/api/chat'
+import { Route as ApiChatValidateRouteImport } from './routes/api/chat-validate'
+import { Route as ApiCspReportRouteImport } from './routes/api/csp-report'
+import { Route as ApiInngestRouteImport } from './routes/api/inngest'
+import { Route as ApiSentryRouteImport } from './routes/api/sentry'
+import { Route as SupportIndexRouteImport } from './routes/support/index'
 import { Route as authOrganizationListSplatRouteImport } from './routes/(auth)/organization-list.$'
+import { Route as authSignInSplatRouteImport } from './routes/(auth)/sign-in.$'
+import { Route as authSignUpSplatRouteImport } from './routes/(auth)/sign-up.$'
+import { Route as AuthedBillingIndexRouteImport } from './routes/_authed/billing/index'
+import { Route as AuthedCreateEnvironmentIndexRouteImport } from './routes/_authed/create-environment/index'
+import { Route as AuthedEnvIndexRouteImport } from './routes/_authed/env/index'
 import { Route as AuthedEnvEnvSlugRouteRouteImport } from './routes/_authed/env/$envSlug/route'
-import { Route as AuthedSettingsIntegrationsIndexRouteImport } from './routes/_authed/settings/integrations/index'
-import { Route as AuthedSettingsApiKeysIndexRouteImport } from './routes/_authed/settings/api-keys/index'
-import { Route as AuthedIntentSetupAwsMarketplaceIndexRouteImport } from './routes/_authed/intent/setup-aws-marketplace/index'
-import { Route as AuthedIntentCreateWebhookIndexRouteImport } from './routes/_authed/intent/create-webhook/index'
-import { Route as AuthedIntegrationsVercelIndexRouteImport } from './routes/_authed/integrations/vercel/index'
-import { Route as AuthedEnvEnvSlugIndexRouteImport } from './routes/_authed/env/$envSlug/index'
-import { Route as AuthedBillingUsageIndexRouteImport } from './routes/_authed/billing/usage/index'
-import { Route as AuthedBillingPlansIndexRouteImport } from './routes/_authed/billing/plans/index'
+import { Route as ApiRealtimeTokenRouteImport } from './routes/api/realtime/token'
+import { Route as SupportImpersonationIndexRouteImport } from './routes/support/impersonation/index'
 import { Route as AuthedBillingPaymentsIndexRouteImport } from './routes/_authed/billing/payments/index'
-import { Route as AuthedSettingsUserSplatRouteImport } from './routes/_authed/settings/user/$'
-import { Route as AuthedSettingsOrganizationSplatRouteImport } from './routes/_authed/settings/organization/$'
-import { Route as AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/route'
-import { Route as AuthedEnvEnvSlugOnboardingRouteRouteImport } from './routes/_authed/env/$envSlug/onboarding/route'
-import { Route as AuthedEnvEnvSlugManageRouteRouteImport } from './routes/_authed/env/$envSlug/manage/route'
+import { Route as AuthedBillingPlansIndexRouteImport } from './routes/_authed/billing/plans/index'
+import { Route as AuthedBillingUsageIndexRouteImport } from './routes/_authed/billing/usage/index'
+import { Route as AuthedEnvEnvSlugIndexRouteImport } from './routes/_authed/env/$envSlug/index'
 import { Route as AuthedEnvEnvSlugAppsRouteRouteImport } from './routes/_authed/env/$envSlug/apps/route'
-import { Route as AuthedSettingsIntegrationsVercelIndexRouteImport } from './routes/_authed/settings/integrations/vercel/index'
-import { Route as AuthedSettingsIntegrationsSupabaseIndexRouteImport } from './routes/_authed/settings/integrations/supabase/index'
-import { Route as AuthedSettingsIntegrationsPrometheusIndexRouteImport } from './routes/_authed/settings/integrations/prometheus/index'
-import { Route as AuthedSettingsIntegrationsNeonIndexRouteImport } from './routes/_authed/settings/integrations/neon/index'
-import { Route as AuthedSettingsIntegrationsDatadogIndexRouteImport } from './routes/_authed/settings/integrations/datadog/index'
-import { Route as AuthedIntegrationsVercelCallbackIndexRouteImport } from './routes/_authed/integrations/vercel/callback/index'
-import { Route as AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/index'
-import { Route as AuthedEnvEnvSlugScoresIndexRouteImport } from './routes/_authed/env/$envSlug/scores/index'
-import { Route as AuthedEnvEnvSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/runs/index'
-import { Route as AuthedEnvEnvSlugMetricsIndexRouteImport } from './routes/_authed/env/$envSlug/metrics/index'
-import { Route as AuthedEnvEnvSlugManageIndexRouteImport } from './routes/_authed/env/$envSlug/manage/index'
-import { Route as AuthedEnvEnvSlugInsightsIndexRouteImport } from './routes/_authed/env/$envSlug/insights/index'
-import { Route as AuthedEnvEnvSlugFunctionsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/index'
-import { Route as AuthedEnvEnvSlugExperimentsIndexRouteImport } from './routes/_authed/env/$envSlug/experiments/index'
-import { Route as AuthedEnvEnvSlugEventsIndexRouteImport } from './routes/_authed/env/$envSlug/events/index'
-import { Route as AuthedEnvEnvSlugEventTypesIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/index'
-import { Route as AuthedEnvEnvSlugDebuggerIndexRouteImport } from './routes/_authed/env/$envSlug/debugger/index'
+import { Route as AuthedEnvEnvSlugManageRouteRouteImport } from './routes/_authed/env/$envSlug/manage/route'
+import { Route as AuthedEnvEnvSlugOnboardingRouteRouteImport } from './routes/_authed/env/$envSlug/onboarding/route'
+import { Route as AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/route'
+import { Route as AuthedIntegrationsVercelIndexRouteImport } from './routes/_authed/integrations/vercel/index'
+import { Route as AuthedIntentCreateWebhookIndexRouteImport } from './routes/_authed/intent/create-webhook/index'
+import { Route as AuthedIntentSetupAwsMarketplaceIndexRouteImport } from './routes/_authed/intent/setup-aws-marketplace/index'
+import { Route as AuthedMcpSetupIndexRouteImport } from './routes/_authed/mcp/setup/index'
+import { Route as AuthedOauthAuthorizeIndexRouteImport } from './routes/_authed/oauth/authorize/index'
+import { Route as AuthedOauthDeviceIndexRouteImport } from './routes/_authed/oauth/device/index'
+import { Route as AuthedSettingsApiKeysIndexRouteImport } from './routes/_authed/settings/api-keys/index'
+import { Route as AuthedSettingsIntegrationsIndexRouteImport } from './routes/_authed/settings/integrations/index'
+import { Route as AuthedSettingsOrganizationSplatRouteImport } from './routes/_authed/settings/organization/$'
+import { Route as AuthedSettingsUserSplatRouteImport } from './routes/_authed/settings/user/$'
+import { Route as AuthedEnvEnvSlugAiOverviewIndexRouteImport } from './routes/_authed/env/$envSlug/ai-overview/index'
 import { Route as AuthedEnvEnvSlugAppsIndexRouteImport } from './routes/_authed/env/$envSlug/apps/index'
-import { Route as AuthedSettingsIntegrationsSupabaseStepRouteRouteImport } from './routes/_authed/settings/integrations/supabase/$step/route'
-import { Route as AuthedSettingsIntegrationsNeonStepRouteRouteImport } from './routes/_authed/settings/integrations/neon/$step/route'
-import { Route as AuthedEnvEnvSlugOnboardingStepRouteRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/route'
-import { Route as AuthedEnvEnvSlugManageIngestKeysRouteRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/route'
-import { Route as AuthedEnvEnvSlugFunctionsSlugRouteRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/route'
-import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/route'
-import { Route as AuthedEnvEnvSlugAppsSyncNewRouteRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/route'
 import { Route as AuthedEnvEnvSlugAppsExternalIDRouteRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/route'
-import { Route as AuthedSettingsIntegrationsVercelConnectIndexRouteImport } from './routes/_authed/settings/integrations/vercel/connect/index'
-import { Route as AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport } from './routes/_authed/settings/integrations/supabase/connect/index'
-import { Route as AuthedSettingsIntegrationsSupabaseStepIndexRouteImport } from './routes/_authed/settings/integrations/supabase/$step/index'
-import { Route as AuthedSettingsIntegrationsNeonConnectIndexRouteImport } from './routes/_authed/settings/integrations/neon/connect/index'
-import { Route as AuthedSettingsIntegrationsNeonStepIndexRouteImport } from './routes/_authed/settings/integrations/neon/$step/index'
-import { Route as AuthedSettingsIntegrationsDatadogStartIndexRouteImport } from './routes/_authed/settings/integrations/datadog/start/index'
-import { Route as AuthedSettingsIntegrationsDatadogFinishIndexRouteImport } from './routes/_authed/settings/integrations/datadog/finish/index'
-import { Route as AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport } from './routes/_authed/settings/integrations/datadog/connect-env/index'
-import { Route as AuthedIntegrationsVercelCallbackSuccessIndexRouteImport } from './routes/_authed/integrations/vercel/callback/success/index'
-import { Route as AuthedEnvEnvSlugRunsRunIDIndexRouteImport } from './routes/_authed/env/$envSlug/runs/$runID/index'
-import { Route as AuthedEnvEnvSlugOnboardingStepIndexRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/index'
-import { Route as AuthedEnvEnvSlugManageSigningKeyIndexRouteImport } from './routes/_authed/env/$envSlug/manage/signing-key/index'
-import { Route as AuthedEnvEnvSlugManageIngestKeysIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/index'
-import { Route as AuthedEnvEnvSlugFunctionsSlugIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/index'
-import { Route as AuthedEnvEnvSlugEventsEventIDIndexRouteImport } from './routes/_authed/env/$envSlug/events/$eventID/index'
-import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/index'
-import { Route as AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport } from './routes/_authed/env/$envSlug/debugger/$functionSlug/index'
-import { Route as AuthedEnvEnvSlugAppsSyncNewIndexRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/index'
+import { Route as AuthedEnvEnvSlugAppsSyncNewRouteRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/route'
+import { Route as AuthedEnvEnvSlugComputeIndexRouteImport } from './routes/_authed/env/$envSlug/compute/index'
+import { Route as AuthedEnvEnvSlugDebuggerIndexRouteImport } from './routes/_authed/env/$envSlug/debugger/index'
+import { Route as AuthedEnvEnvSlugEventTypesIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/index'
+import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/route'
+import { Route as AuthedEnvEnvSlugEventsIndexRouteImport } from './routes/_authed/env/$envSlug/events/index'
+import { Route as AuthedEnvEnvSlugExperimentsIndexRouteImport } from './routes/_authed/env/$envSlug/experiments/index'
+import { Route as AuthedEnvEnvSlugFunctionsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugRouteRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/route'
+import { Route as AuthedEnvEnvSlugInsightsIndexRouteImport } from './routes/_authed/env/$envSlug/insights/index'
+import { Route as AuthedEnvEnvSlugManageIndexRouteImport } from './routes/_authed/env/$envSlug/manage/index'
+import { Route as AuthedEnvEnvSlugManageIngestKeysRouteRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/route'
+import { Route as AuthedEnvEnvSlugMetricsIndexRouteImport } from './routes/_authed/env/$envSlug/metrics/index'
+import { Route as AuthedEnvEnvSlugOnboardingStepRouteRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/route'
+import { Route as AuthedEnvEnvSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/runs/index'
+import { Route as AuthedEnvEnvSlugSandboxesIndexRouteImport } from './routes/_authed/env/$envSlug/sandboxes/index'
+import { Route as AuthedEnvEnvSlugScoresIndexRouteImport } from './routes/_authed/env/$envSlug/scores/index'
+import { Route as AuthedEnvEnvSlugSessionsIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/index'
+import { Route as AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/index'
+import { Route as AuthedIntegrationsVercelCallbackIndexRouteImport } from './routes/_authed/integrations/vercel/callback/index'
+import { Route as AuthedSettingsIntegrationsDatadogIndexRouteImport } from './routes/_authed/settings/integrations/datadog/index'
+import { Route as AuthedSettingsIntegrationsNeonIndexRouteImport } from './routes/_authed/settings/integrations/neon/index'
+import { Route as AuthedSettingsIntegrationsNeonStepRouteRouteImport } from './routes/_authed/settings/integrations/neon/$step/route'
+import { Route as AuthedSettingsIntegrationsPrometheusIndexRouteImport } from './routes/_authed/settings/integrations/prometheus/index'
+import { Route as AuthedSettingsIntegrationsSupabaseIndexRouteImport } from './routes/_authed/settings/integrations/supabase/index'
+import { Route as AuthedSettingsIntegrationsSupabaseStepRouteRouteImport } from './routes/_authed/settings/integrations/supabase/$step/route'
+import { Route as AuthedSettingsIntegrationsVercelIndexRouteImport } from './routes/_authed/settings/integrations/vercel/index'
 import { Route as AuthedEnvEnvSlugAppsExternalIDIndexRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/index'
-import { Route as AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport } from './routes/_authed/settings/integrations/vercel/configure/$id/index'
-import { Route as AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/$keyID/index'
-import { Route as AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/runs/index'
-import { Route as AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/replays/index'
-import { Route as AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/cancellations/index'
-import { Route as AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport } from './routes/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/index'
-import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/events/index'
+import { Route as AuthedEnvEnvSlugAppsSyncNewIndexRouteImport } from './routes/_authed/env/$envSlug/apps/sync-new/index'
+import { Route as AuthedEnvEnvSlugComputeSecretsIndexRouteImport } from './routes/_authed/env/$envSlug/compute/secrets/index'
+import { Route as AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport } from './routes/_authed/env/$envSlug/debugger/$functionSlug/index'
+import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/index'
+import { Route as AuthedEnvEnvSlugEventsEventIDIndexRouteImport } from './routes/_authed/env/$envSlug/events/$eventID/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/index'
+import { Route as AuthedEnvEnvSlugManageIngestKeysIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/index'
+import { Route as AuthedEnvEnvSlugManageSigningKeyIndexRouteImport } from './routes/_authed/env/$envSlug/manage/signing-key/index'
+import { Route as AuthedEnvEnvSlugOnboardingStepIndexRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/index'
+import { Route as AuthedEnvEnvSlugRunsRunIDIndexRouteImport } from './routes/_authed/env/$envSlug/runs/$runID/index'
+import { Route as AuthedEnvEnvSlugSandboxesSandboxIDIndexRouteImport } from './routes/_authed/env/$envSlug/sandboxes/$sandboxID/index'
+import { Route as AuthedEnvEnvSlugSessionsSessionKeyIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/$sessionKey/index'
+import { Route as AuthedIntegrationsVercelCallbackSuccessIndexRouteImport } from './routes/_authed/integrations/vercel/callback/success/index'
+import { Route as AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport } from './routes/_authed/settings/integrations/datadog/connect-env/index'
+import { Route as AuthedSettingsIntegrationsDatadogFinishIndexRouteImport } from './routes/_authed/settings/integrations/datadog/finish/index'
+import { Route as AuthedSettingsIntegrationsDatadogStartIndexRouteImport } from './routes/_authed/settings/integrations/datadog/start/index'
+import { Route as AuthedSettingsIntegrationsNeonStepIndexRouteImport } from './routes/_authed/settings/integrations/neon/$step/index'
+import { Route as AuthedSettingsIntegrationsNeonConnectIndexRouteImport } from './routes/_authed/settings/integrations/neon/connect/index'
+import { Route as AuthedSettingsIntegrationsSupabaseStepIndexRouteImport } from './routes/_authed/settings/integrations/supabase/$step/index'
+import { Route as AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport } from './routes/_authed/settings/integrations/supabase/connect/index'
+import { Route as AuthedSettingsIntegrationsVercelConnectIndexRouteImport } from './routes/_authed/settings/integrations/vercel/connect/index'
 import { Route as AuthedEnvEnvSlugAppsExternalIDSyncsIndexRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/syncs/index'
+import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport } from './routes/_authed/env/$envSlug/event-types/$eventTypeName/events/index'
+import { Route as AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport } from './routes/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugAiIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/ai/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/cancellations/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/replays/index'
+import { Route as AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/runs/index'
+import { Route as AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/$keyID/index'
+import { Route as AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/index'
+import { Route as AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport } from './routes/_authed/settings/integrations/vercel/configure/$id/index'
 import { Route as AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/replays/$replayID/index'
 
-const AuthedRoute = AuthedRouteImport.update({
-  id: '/_authed',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const SupportIndexRoute = SupportIndexRouteImport.update({
-  id: '/support/',
-  path: '/support/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiSupportTicketsRoute = ApiSupportTicketsRouteImport.update({
-  id: '/api/support-tickets',
-  path: '/api/support-tickets',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiSentryRoute = ApiSentryRouteImport.update({
-  id: '/api/sentry',
-  path: '/api/sentry',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiInngestRoute = ApiInngestRouteImport.update({
-  id: '/api/inngest',
-  path: '/api/inngest',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiCspReportRoute = ApiCspReportRouteImport.update({
-  id: '/api/csp-report',
-  path: '/api/csp-report',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiChatRoute = ApiChatRouteImport.update({
-  id: '/api/chat',
-  path: '/api/chat',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authUserSetupRoute = authUserSetupRouteImport.update({
-  id: '/(auth)/user-setup',
-  path: '/user-setup',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authSwitchOrganizationRoute = authSwitchOrganizationRouteImport.update({
-  id: '/(auth)/switch-organization',
-  path: '/switch-organization',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authSignOutRoute = authSignOutRouteImport.update({
-  id: '/(auth)/sign-out',
-  path: '/sign-out',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const authOrganizationSetupRoute = authOrganizationSetupRouteImport.update({
-  id: '/(auth)/organization-setup',
-  path: '/organization-setup',
+const AuthedRoute = AuthedRouteImport.update({
+  id: '/_authed',
   getParentRoute: () => rootRouteImport,
 } as any)
 const authAgentDeepLinkRoute = authAgentDeepLinkRouteImport.update({
@@ -168,9 +131,29 @@ const authAgentDeepLinkRoute = authAgentDeepLinkRouteImport.update({
   path: '/agent-deep-link',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthedSettingsRouteRoute = AuthedSettingsRouteRouteImport.update({
-  id: '/settings',
-  path: '/settings',
+const authOrganizationSetupRoute = authOrganizationSetupRouteImport.update({
+  id: '/(auth)/organization-setup',
+  path: '/organization-setup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const authSignOutRoute = authSignOutRouteImport.update({
+  id: '/(auth)/sign-out',
+  path: '/sign-out',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const authSwitchOrganizationRoute = authSwitchOrganizationRouteImport.update({
+  id: '/(auth)/switch-organization',
+  path: '/switch-organization',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const authUserSetupRoute = authUserSetupRouteImport.update({
+  id: '/(auth)/user-setup',
+  path: '/user-setup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthedBillingRouteRoute = AuthedBillingRouteRouteImport.update({
+  id: '/billing',
+  path: '/billing',
   getParentRoute: () => AuthedRoute,
 } as any)
 const AuthedIntentRouteRoute = AuthedIntentRouteRouteImport.update({
@@ -178,46 +161,44 @@ const AuthedIntentRouteRoute = AuthedIntentRouteRouteImport.update({
   path: '/intent',
   getParentRoute: () => AuthedRoute,
 } as any)
-const AuthedBillingRouteRoute = AuthedBillingRouteRouteImport.update({
-  id: '/billing',
-  path: '/billing',
+const AuthedSettingsRouteRoute = AuthedSettingsRouteRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => AuthedRoute,
 } as any)
-const SupportImpersonationIndexRoute =
-  SupportImpersonationIndexRouteImport.update({
-    id: '/support/impersonation/',
-    path: '/support/impersonation/',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const AuthedEnvIndexRoute = AuthedEnvIndexRouteImport.update({
-  id: '/env/',
-  path: '/env/',
+const AuthedVerifyRoute = AuthedVerifyRouteImport.update({
+  id: '/verify',
+  path: '/verify',
   getParentRoute: () => AuthedRoute,
 } as any)
-const AuthedCreateEnvironmentIndexRoute =
-  AuthedCreateEnvironmentIndexRouteImport.update({
-    id: '/create-environment/',
-    path: '/create-environment/',
-    getParentRoute: () => AuthedRoute,
-  } as any)
-const AuthedBillingIndexRoute = AuthedBillingIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => AuthedBillingRouteRoute,
-} as any)
-const ApiRealtimeTokenRoute = ApiRealtimeTokenRouteImport.update({
-  id: '/api/realtime/token',
-  path: '/api/realtime/token',
+const ApiChatRoute = ApiChatRouteImport.update({
+  id: '/api/chat',
+  path: '/api/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
-const authSignUpSplatRoute = authSignUpSplatRouteImport.update({
-  id: '/(auth)/sign-up/$',
-  path: '/sign-up/$',
+const ApiChatValidateRoute = ApiChatValidateRouteImport.update({
+  id: '/api/chat-validate',
+  path: '/api/chat-validate',
   getParentRoute: () => rootRouteImport,
 } as any)
-const authSignInSplatRoute = authSignInSplatRouteImport.update({
-  id: '/(auth)/sign-in/$',
-  path: '/sign-in/$',
+const ApiCspReportRoute = ApiCspReportRouteImport.update({
+  id: '/api/csp-report',
+  path: '/api/csp-report',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInngestRoute = ApiInngestRouteImport.update({
+  id: '/api/inngest',
+  path: '/api/inngest',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSentryRoute = ApiSentryRouteImport.update({
+  id: '/api/sentry',
+  path: '/api/sentry',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SupportIndexRoute = SupportIndexRouteImport.update({
+  id: '/support/',
+  path: '/support/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const authOrganizationListSplatRoute =
@@ -226,83 +207,73 @@ const authOrganizationListSplatRoute =
     path: '/organization-list/$',
     getParentRoute: () => rootRouteImport,
   } as any)
+const authSignInSplatRoute = authSignInSplatRouteImport.update({
+  id: '/(auth)/sign-in/$',
+  path: '/sign-in/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const authSignUpSplatRoute = authSignUpSplatRouteImport.update({
+  id: '/(auth)/sign-up/$',
+  path: '/sign-up/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthedBillingIndexRoute = AuthedBillingIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AuthedBillingRouteRoute,
+} as any)
+const AuthedCreateEnvironmentIndexRoute =
+  AuthedCreateEnvironmentIndexRouteImport.update({
+    id: '/create-environment/',
+    path: '/create-environment/',
+    getParentRoute: () => AuthedRoute,
+  } as any)
+const AuthedEnvIndexRoute = AuthedEnvIndexRouteImport.update({
+  id: '/env/',
+  path: '/env/',
+  getParentRoute: () => AuthedRoute,
+} as any)
 const AuthedEnvEnvSlugRouteRoute = AuthedEnvEnvSlugRouteRouteImport.update({
   id: '/env/$envSlug',
   path: '/env/$envSlug',
   getParentRoute: () => AuthedRoute,
 } as any)
-const AuthedSettingsIntegrationsIndexRoute =
-  AuthedSettingsIntegrationsIndexRouteImport.update({
-    id: '/integrations/',
-    path: '/integrations/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsApiKeysIndexRoute =
-  AuthedSettingsApiKeysIndexRouteImport.update({
-    id: '/api-keys/',
-    path: '/api-keys/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedIntentSetupAwsMarketplaceIndexRoute =
-  AuthedIntentSetupAwsMarketplaceIndexRouteImport.update({
-    id: '/setup-aws-marketplace/',
-    path: '/setup-aws-marketplace/',
-    getParentRoute: () => AuthedIntentRouteRoute,
-  } as any)
-const AuthedIntentCreateWebhookIndexRoute =
-  AuthedIntentCreateWebhookIndexRouteImport.update({
-    id: '/create-webhook/',
-    path: '/create-webhook/',
-    getParentRoute: () => AuthedIntentRouteRoute,
-  } as any)
-const AuthedIntegrationsVercelIndexRoute =
-  AuthedIntegrationsVercelIndexRouteImport.update({
-    id: '/integrations/vercel/',
-    path: '/integrations/vercel/',
-    getParentRoute: () => AuthedRoute,
-  } as any)
-const AuthedEnvEnvSlugIndexRoute = AuthedEnvEnvSlugIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+const ApiRealtimeTokenRoute = ApiRealtimeTokenRouteImport.update({
+  id: '/api/realtime/token',
+  path: '/api/realtime/token',
+  getParentRoute: () => rootRouteImport,
 } as any)
-const AuthedBillingUsageIndexRoute = AuthedBillingUsageIndexRouteImport.update({
-  id: '/usage/',
-  path: '/usage/',
-  getParentRoute: () => AuthedBillingRouteRoute,
-} as any)
-const AuthedBillingPlansIndexRoute = AuthedBillingPlansIndexRouteImport.update({
-  id: '/plans/',
-  path: '/plans/',
-  getParentRoute: () => AuthedBillingRouteRoute,
-} as any)
+const SupportImpersonationIndexRoute =
+  SupportImpersonationIndexRouteImport.update({
+    id: '/support/impersonation/',
+    path: '/support/impersonation/',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const AuthedBillingPaymentsIndexRoute =
   AuthedBillingPaymentsIndexRouteImport.update({
     id: '/payments/',
     path: '/payments/',
     getParentRoute: () => AuthedBillingRouteRoute,
   } as any)
-const AuthedSettingsUserSplatRoute = AuthedSettingsUserSplatRouteImport.update({
-  id: '/user/$',
-  path: '/user/$',
-  getParentRoute: () => AuthedSettingsRouteRoute,
+const AuthedBillingPlansIndexRoute = AuthedBillingPlansIndexRouteImport.update({
+  id: '/plans/',
+  path: '/plans/',
+  getParentRoute: () => AuthedBillingRouteRoute,
 } as any)
-const AuthedSettingsOrganizationSplatRoute =
-  AuthedSettingsOrganizationSplatRouteImport.update({
-    id: '/organization/$',
-    path: '/organization/$',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugUnattachedSyncsRouteRoute =
-  AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport.update({
-    id: '/unattached-syncs',
-    path: '/unattached-syncs',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugOnboardingRouteRoute =
-  AuthedEnvEnvSlugOnboardingRouteRouteImport.update({
-    id: '/onboarding',
-    path: '/onboarding',
+const AuthedBillingUsageIndexRoute = AuthedBillingUsageIndexRouteImport.update({
+  id: '/usage/',
+  path: '/usage/',
+  getParentRoute: () => AuthedBillingRouteRoute,
+} as any)
+const AuthedEnvEnvSlugIndexRoute = AuthedEnvEnvSlugIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+} as any)
+const AuthedEnvEnvSlugAppsRouteRoute =
+  AuthedEnvEnvSlugAppsRouteRouteImport.update({
+    id: '/apps',
+    path: '/apps',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugManageRouteRoute =
@@ -311,112 +282,79 @@ const AuthedEnvEnvSlugManageRouteRoute =
     path: '/manage',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugAppsRouteRoute =
-  AuthedEnvEnvSlugAppsRouteRouteImport.update({
-    id: '/apps',
-    path: '/apps',
+const AuthedEnvEnvSlugOnboardingRouteRoute =
+  AuthedEnvEnvSlugOnboardingRouteRouteImport.update({
+    id: '/onboarding',
+    path: '/onboarding',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedSettingsIntegrationsVercelIndexRoute =
-  AuthedSettingsIntegrationsVercelIndexRouteImport.update({
+const AuthedEnvEnvSlugUnattachedSyncsRouteRoute =
+  AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport.update({
+    id: '/unattached-syncs',
+    path: '/unattached-syncs',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedIntegrationsVercelIndexRoute =
+  AuthedIntegrationsVercelIndexRouteImport.update({
     id: '/integrations/vercel/',
     path: '/integrations/vercel/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsSupabaseIndexRoute =
-  AuthedSettingsIntegrationsSupabaseIndexRouteImport.update({
-    id: '/integrations/supabase/',
-    path: '/integrations/supabase/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsPrometheusIndexRoute =
-  AuthedSettingsIntegrationsPrometheusIndexRouteImport.update({
-    id: '/integrations/prometheus/',
-    path: '/integrations/prometheus/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsNeonIndexRoute =
-  AuthedSettingsIntegrationsNeonIndexRouteImport.update({
-    id: '/integrations/neon/',
-    path: '/integrations/neon/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsDatadogIndexRoute =
-  AuthedSettingsIntegrationsDatadogIndexRouteImport.update({
-    id: '/integrations/datadog/',
-    path: '/integrations/datadog/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedIntegrationsVercelCallbackIndexRoute =
-  AuthedIntegrationsVercelCallbackIndexRouteImport.update({
-    id: '/integrations/vercel/callback/',
-    path: '/integrations/vercel/callback/',
     getParentRoute: () => AuthedRoute,
   } as any)
-const AuthedEnvEnvSlugUnattachedSyncsIndexRoute =
-  AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugUnattachedSyncsRouteRoute,
+const AuthedIntentCreateWebhookIndexRoute =
+  AuthedIntentCreateWebhookIndexRouteImport.update({
+    id: '/create-webhook/',
+    path: '/create-webhook/',
+    getParentRoute: () => AuthedIntentRouteRoute,
   } as any)
-const AuthedEnvEnvSlugScoresIndexRoute =
-  AuthedEnvEnvSlugScoresIndexRouteImport.update({
-    id: '/scores/',
-    path: '/scores/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+const AuthedIntentSetupAwsMarketplaceIndexRoute =
+  AuthedIntentSetupAwsMarketplaceIndexRouteImport.update({
+    id: '/setup-aws-marketplace/',
+    path: '/setup-aws-marketplace/',
+    getParentRoute: () => AuthedIntentRouteRoute,
   } as any)
-const AuthedEnvEnvSlugRunsIndexRoute =
-  AuthedEnvEnvSlugRunsIndexRouteImport.update({
-    id: '/runs/',
-    path: '/runs/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+const AuthedMcpSetupIndexRoute = AuthedMcpSetupIndexRouteImport.update({
+  id: '/mcp/setup/',
+  path: '/mcp/setup/',
+  getParentRoute: () => AuthedRoute,
+} as any)
+const AuthedOauthAuthorizeIndexRoute =
+  AuthedOauthAuthorizeIndexRouteImport.update({
+    id: '/oauth/authorize/',
+    path: '/oauth/authorize/',
+    getParentRoute: () => AuthedRoute,
   } as any)
-const AuthedEnvEnvSlugMetricsIndexRoute =
-  AuthedEnvEnvSlugMetricsIndexRouteImport.update({
-    id: '/metrics/',
-    path: '/metrics/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+const AuthedOauthDeviceIndexRoute = AuthedOauthDeviceIndexRouteImport.update({
+  id: '/oauth/device/',
+  path: '/oauth/device/',
+  getParentRoute: () => AuthedRoute,
+} as any)
+const AuthedSettingsApiKeysIndexRoute =
+  AuthedSettingsApiKeysIndexRouteImport.update({
+    id: '/api-keys/',
+    path: '/api-keys/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
   } as any)
-const AuthedEnvEnvSlugManageIndexRoute =
-  AuthedEnvEnvSlugManageIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
+const AuthedSettingsIntegrationsIndexRoute =
+  AuthedSettingsIntegrationsIndexRouteImport.update({
+    id: '/integrations/',
+    path: '/integrations/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
   } as any)
-const AuthedEnvEnvSlugInsightsIndexRoute =
-  AuthedEnvEnvSlugInsightsIndexRouteImport.update({
-    id: '/insights/',
-    path: '/insights/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+const AuthedSettingsOrganizationSplatRoute =
+  AuthedSettingsOrganizationSplatRouteImport.update({
+    id: '/organization/$',
+    path: '/organization/$',
+    getParentRoute: () => AuthedSettingsRouteRoute,
   } as any)
-const AuthedEnvEnvSlugFunctionsIndexRoute =
-  AuthedEnvEnvSlugFunctionsIndexRouteImport.update({
-    id: '/functions/',
-    path: '/functions/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugExperimentsIndexRoute =
-  AuthedEnvEnvSlugExperimentsIndexRouteImport.update({
-    id: '/experiments/',
-    path: '/experiments/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugEventsIndexRoute =
-  AuthedEnvEnvSlugEventsIndexRouteImport.update({
-    id: '/events/',
-    path: '/events/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugEventTypesIndexRoute =
-  AuthedEnvEnvSlugEventTypesIndexRouteImport.update({
-    id: '/event-types/',
-    path: '/event-types/',
-    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugDebuggerIndexRoute =
-  AuthedEnvEnvSlugDebuggerIndexRouteImport.update({
-    id: '/debugger/',
-    path: '/debugger/',
+const AuthedSettingsUserSplatRoute = AuthedSettingsUserSplatRouteImport.update({
+  id: '/user/$',
+  path: '/user/$',
+  getParentRoute: () => AuthedSettingsRouteRoute,
+} as any)
+const AuthedEnvEnvSlugAiOverviewIndexRoute =
+  AuthedEnvEnvSlugAiOverviewIndexRouteImport.update({
+    id: '/ai-overview/',
+    path: '/ai-overview/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugAppsIndexRoute =
@@ -425,34 +363,34 @@ const AuthedEnvEnvSlugAppsIndexRoute =
     path: '/',
     getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
   } as any)
-const AuthedSettingsIntegrationsSupabaseStepRouteRoute =
-  AuthedSettingsIntegrationsSupabaseStepRouteRouteImport.update({
-    id: '/integrations/supabase/$step',
-    path: '/integrations/supabase/$step',
-    getParentRoute: () => AuthedSettingsRouteRoute,
+const AuthedEnvEnvSlugAppsExternalIDRouteRoute =
+  AuthedEnvEnvSlugAppsExternalIDRouteRouteImport.update({
+    id: '/$externalID',
+    path: '/$externalID',
+    getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
   } as any)
-const AuthedSettingsIntegrationsNeonStepRouteRoute =
-  AuthedSettingsIntegrationsNeonStepRouteRouteImport.update({
-    id: '/integrations/neon/$step',
-    path: '/integrations/neon/$step',
-    getParentRoute: () => AuthedSettingsRouteRoute,
+const AuthedEnvEnvSlugAppsSyncNewRouteRoute =
+  AuthedEnvEnvSlugAppsSyncNewRouteRouteImport.update({
+    id: '/sync-new',
+    path: '/sync-new',
+    getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
   } as any)
-const AuthedEnvEnvSlugOnboardingStepRouteRoute =
-  AuthedEnvEnvSlugOnboardingStepRouteRouteImport.update({
-    id: '/$step',
-    path: '/$step',
-    getParentRoute: () => AuthedEnvEnvSlugOnboardingRouteRoute,
+const AuthedEnvEnvSlugComputeIndexRoute =
+  AuthedEnvEnvSlugComputeIndexRouteImport.update({
+    id: '/compute/',
+    path: '/compute/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugManageIngestKeysRouteRoute =
-  AuthedEnvEnvSlugManageIngestKeysRouteRouteImport.update({
-    id: '/$ingestKeys',
-    path: '/$ingestKeys',
-    getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
+const AuthedEnvEnvSlugDebuggerIndexRoute =
+  AuthedEnvEnvSlugDebuggerIndexRouteImport.update({
+    id: '/debugger/',
+    path: '/debugger/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugFunctionsSlugRouteRoute =
-  AuthedEnvEnvSlugFunctionsSlugRouteRouteImport.update({
-    id: '/functions/$slug',
-    path: '/functions/$slug',
+const AuthedEnvEnvSlugEventTypesIndexRoute =
+  AuthedEnvEnvSlugEventTypesIndexRouteImport.update({
+    id: '/event-types/',
+    path: '/event-types/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute =
@@ -461,106 +399,160 @@ const AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute =
     path: '/event-types/$eventTypeName',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugAppsSyncNewRouteRoute =
-  AuthedEnvEnvSlugAppsSyncNewRouteRouteImport.update({
-    id: '/sync-new',
-    path: '/sync-new',
-    getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugAppsExternalIDRouteRoute =
-  AuthedEnvEnvSlugAppsExternalIDRouteRouteImport.update({
-    id: '/$externalID',
-    path: '/$externalID',
-    getParentRoute: () => AuthedEnvEnvSlugAppsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsVercelConnectIndexRoute =
-  AuthedSettingsIntegrationsVercelConnectIndexRouteImport.update({
-    id: '/integrations/vercel/connect/',
-    path: '/integrations/vercel/connect/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsSupabaseConnectIndexRoute =
-  AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport.update({
-    id: '/integrations/supabase/connect/',
-    path: '/integrations/supabase/connect/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsSupabaseStepIndexRoute =
-  AuthedSettingsIntegrationsSupabaseStepIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthedSettingsIntegrationsSupabaseStepRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsNeonConnectIndexRoute =
-  AuthedSettingsIntegrationsNeonConnectIndexRouteImport.update({
-    id: '/integrations/neon/connect/',
-    path: '/integrations/neon/connect/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsNeonStepIndexRoute =
-  AuthedSettingsIntegrationsNeonStepIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthedSettingsIntegrationsNeonStepRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsDatadogStartIndexRoute =
-  AuthedSettingsIntegrationsDatadogStartIndexRouteImport.update({
-    id: '/integrations/datadog/start/',
-    path: '/integrations/datadog/start/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsDatadogFinishIndexRoute =
-  AuthedSettingsIntegrationsDatadogFinishIndexRouteImport.update({
-    id: '/integrations/datadog/finish/',
-    path: '/integrations/datadog/finish/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute =
-  AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport.update({
-    id: '/integrations/datadog/connect-env/',
-    path: '/integrations/datadog/connect-env/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedIntegrationsVercelCallbackSuccessIndexRoute =
-  AuthedIntegrationsVercelCallbackSuccessIndexRouteImport.update({
-    id: '/integrations/vercel/callback/success/',
-    path: '/integrations/vercel/callback/success/',
-    getParentRoute: () => AuthedRoute,
-  } as any)
-const AuthedEnvEnvSlugRunsRunIDIndexRoute =
-  AuthedEnvEnvSlugRunsRunIDIndexRouteImport.update({
-    id: '/runs/$runID/',
-    path: '/runs/$runID/',
+const AuthedEnvEnvSlugEventsIndexRoute =
+  AuthedEnvEnvSlugEventsIndexRouteImport.update({
+    id: '/events/',
+    path: '/events/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugOnboardingStepIndexRoute =
-  AuthedEnvEnvSlugOnboardingStepIndexRouteImport.update({
+const AuthedEnvEnvSlugExperimentsIndexRoute =
+  AuthedEnvEnvSlugExperimentsIndexRouteImport.update({
+    id: '/experiments/',
+    path: '/experiments/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugFunctionsIndexRoute =
+  AuthedEnvEnvSlugFunctionsIndexRouteImport.update({
+    id: '/functions/',
+    path: '/functions/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugFunctionsSlugRouteRoute =
+  AuthedEnvEnvSlugFunctionsSlugRouteRouteImport.update({
+    id: '/functions/$slug',
+    path: '/functions/$slug',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugInsightsIndexRoute =
+  AuthedEnvEnvSlugInsightsIndexRouteImport.update({
+    id: '/insights/',
+    path: '/insights/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugManageIndexRoute =
+  AuthedEnvEnvSlugManageIndexRouteImport.update({
     id: '/',
     path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugOnboardingStepRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugManageSigningKeyIndexRoute =
-  AuthedEnvEnvSlugManageSigningKeyIndexRouteImport.update({
-    id: '/signing-key/',
-    path: '/signing-key/',
     getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
   } as any)
-const AuthedEnvEnvSlugManageIngestKeysIndexRoute =
-  AuthedEnvEnvSlugManageIngestKeysIndexRouteImport.update({
+const AuthedEnvEnvSlugManageIngestKeysRouteRoute =
+  AuthedEnvEnvSlugManageIngestKeysRouteRouteImport.update({
+    id: '/$ingestKeys',
+    path: '/$ingestKeys',
+    getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugMetricsIndexRoute =
+  AuthedEnvEnvSlugMetricsIndexRouteImport.update({
+    id: '/metrics/',
+    path: '/metrics/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugOnboardingStepRouteRoute =
+  AuthedEnvEnvSlugOnboardingStepRouteRouteImport.update({
+    id: '/$step',
+    path: '/$step',
+    getParentRoute: () => AuthedEnvEnvSlugOnboardingRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugRunsIndexRoute =
+  AuthedEnvEnvSlugRunsIndexRouteImport.update({
+    id: '/runs/',
+    path: '/runs/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSandboxesIndexRoute =
+  AuthedEnvEnvSlugSandboxesIndexRouteImport.update({
+    id: '/sandboxes/',
+    path: '/sandboxes/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugScoresIndexRoute =
+  AuthedEnvEnvSlugScoresIndexRouteImport.update({
+    id: '/scores/',
+    path: '/scores/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSessionsIndexRoute =
+  AuthedEnvEnvSlugSessionsIndexRouteImport.update({
+    id: '/sessions/',
+    path: '/sessions/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugUnattachedSyncsIndexRoute =
+  AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport.update({
     id: '/',
     path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugManageIngestKeysRouteRoute,
+    getParentRoute: () => AuthedEnvEnvSlugUnattachedSyncsRouteRoute,
   } as any)
-const AuthedEnvEnvSlugFunctionsSlugIndexRoute =
-  AuthedEnvEnvSlugFunctionsSlugIndexRouteImport.update({
+const AuthedIntegrationsVercelCallbackIndexRoute =
+  AuthedIntegrationsVercelCallbackIndexRouteImport.update({
+    id: '/integrations/vercel/callback/',
+    path: '/integrations/vercel/callback/',
+    getParentRoute: () => AuthedRoute,
+  } as any)
+const AuthedSettingsIntegrationsDatadogIndexRoute =
+  AuthedSettingsIntegrationsDatadogIndexRouteImport.update({
+    id: '/integrations/datadog/',
+    path: '/integrations/datadog/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsNeonIndexRoute =
+  AuthedSettingsIntegrationsNeonIndexRouteImport.update({
+    id: '/integrations/neon/',
+    path: '/integrations/neon/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsNeonStepRouteRoute =
+  AuthedSettingsIntegrationsNeonStepRouteRouteImport.update({
+    id: '/integrations/neon/$step',
+    path: '/integrations/neon/$step',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsPrometheusIndexRoute =
+  AuthedSettingsIntegrationsPrometheusIndexRouteImport.update({
+    id: '/integrations/prometheus/',
+    path: '/integrations/prometheus/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsSupabaseIndexRoute =
+  AuthedSettingsIntegrationsSupabaseIndexRouteImport.update({
+    id: '/integrations/supabase/',
+    path: '/integrations/supabase/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsSupabaseStepRouteRoute =
+  AuthedSettingsIntegrationsSupabaseStepRouteRouteImport.update({
+    id: '/integrations/supabase/$step',
+    path: '/integrations/supabase/$step',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsVercelIndexRoute =
+  AuthedSettingsIntegrationsVercelIndexRouteImport.update({
+    id: '/integrations/vercel/',
+    path: '/integrations/vercel/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugAppsExternalIDIndexRoute =
+  AuthedEnvEnvSlugAppsExternalIDIndexRouteImport.update({
     id: '/',
     path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
+    getParentRoute: () => AuthedEnvEnvSlugAppsExternalIDRouteRoute,
   } as any)
-const AuthedEnvEnvSlugEventsEventIDIndexRoute =
-  AuthedEnvEnvSlugEventsEventIDIndexRouteImport.update({
-    id: '/events/$eventID/',
-    path: '/events/$eventID/',
+const AuthedEnvEnvSlugAppsSyncNewIndexRoute =
+  AuthedEnvEnvSlugAppsSyncNewIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthedEnvEnvSlugAppsSyncNewRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugComputeSecretsIndexRoute =
+  AuthedEnvEnvSlugComputeSecretsIndexRouteImport.update({
+    id: '/compute/secrets/',
+    path: '/compute/secrets/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute =
+  AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport.update({
+    id: '/debugger/$functionSlug/',
+    path: '/debugger/$functionSlug/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugEventTypesEventTypeNameIndexRoute =
@@ -569,46 +561,130 @@ const AuthedEnvEnvSlugEventTypesEventTypeNameIndexRoute =
     path: '/',
     getParentRoute: () => AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute,
   } as any)
-const AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute =
-  AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport.update({
-    id: '/debugger/$functionSlug/',
-    path: '/debugger/$functionSlug/',
+const AuthedEnvEnvSlugEventsEventIDIndexRoute =
+  AuthedEnvEnvSlugEventsEventIDIndexRouteImport.update({
+    id: '/events/$eventID/',
+    path: '/events/$eventID/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugAppsSyncNewIndexRoute =
-  AuthedEnvEnvSlugAppsSyncNewIndexRouteImport.update({
+const AuthedEnvEnvSlugFunctionsSlugIndexRoute =
+  AuthedEnvEnvSlugFunctionsSlugIndexRouteImport.update({
     id: '/',
     path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugAppsSyncNewRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugAppsExternalIDIndexRoute =
-  AuthedEnvEnvSlugAppsExternalIDIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthedEnvEnvSlugAppsExternalIDRouteRoute,
-  } as any)
-const AuthedSettingsIntegrationsVercelConfigureIdIndexRoute =
-  AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport.update({
-    id: '/integrations/vercel/configure/$id/',
-    path: '/integrations/vercel/configure/$id/',
-    getParentRoute: () => AuthedSettingsRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute =
-  AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport.update({
-    id: '/$keyID/',
-    path: '/$keyID/',
-    getParentRoute: () => AuthedEnvEnvSlugManageIngestKeysRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute =
-  AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport.update({
-    id: '/runs/',
-    path: '/runs/',
     getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute =
-  AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport.update({
-    id: '/replays/',
-    path: '/replays/',
+const AuthedEnvEnvSlugManageIngestKeysIndexRoute =
+  AuthedEnvEnvSlugManageIngestKeysIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthedEnvEnvSlugManageIngestKeysRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugManageSigningKeyIndexRoute =
+  AuthedEnvEnvSlugManageSigningKeyIndexRouteImport.update({
+    id: '/signing-key/',
+    path: '/signing-key/',
+    getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugOnboardingStepIndexRoute =
+  AuthedEnvEnvSlugOnboardingStepIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthedEnvEnvSlugOnboardingStepRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugRunsRunIDIndexRoute =
+  AuthedEnvEnvSlugRunsRunIDIndexRouteImport.update({
+    id: '/runs/$runID/',
+    path: '/runs/$runID/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute =
+  AuthedEnvEnvSlugSandboxesSandboxIDIndexRouteImport.update({
+    id: '/sandboxes/$sandboxID/',
+    path: '/sandboxes/$sandboxID/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSessionsSessionKeyIndexRoute =
+  AuthedEnvEnvSlugSessionsSessionKeyIndexRouteImport.update({
+    id: '/sessions/$sessionKey/',
+    path: '/sessions/$sessionKey/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedIntegrationsVercelCallbackSuccessIndexRoute =
+  AuthedIntegrationsVercelCallbackSuccessIndexRouteImport.update({
+    id: '/integrations/vercel/callback/success/',
+    path: '/integrations/vercel/callback/success/',
+    getParentRoute: () => AuthedRoute,
+  } as any)
+const AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute =
+  AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport.update({
+    id: '/integrations/datadog/connect-env/',
+    path: '/integrations/datadog/connect-env/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsDatadogFinishIndexRoute =
+  AuthedSettingsIntegrationsDatadogFinishIndexRouteImport.update({
+    id: '/integrations/datadog/finish/',
+    path: '/integrations/datadog/finish/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsDatadogStartIndexRoute =
+  AuthedSettingsIntegrationsDatadogStartIndexRouteImport.update({
+    id: '/integrations/datadog/start/',
+    path: '/integrations/datadog/start/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsNeonStepIndexRoute =
+  AuthedSettingsIntegrationsNeonStepIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthedSettingsIntegrationsNeonStepRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsNeonConnectIndexRoute =
+  AuthedSettingsIntegrationsNeonConnectIndexRouteImport.update({
+    id: '/integrations/neon/connect/',
+    path: '/integrations/neon/connect/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsSupabaseStepIndexRoute =
+  AuthedSettingsIntegrationsSupabaseStepIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthedSettingsIntegrationsSupabaseStepRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsSupabaseConnectIndexRoute =
+  AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport.update({
+    id: '/integrations/supabase/connect/',
+    path: '/integrations/supabase/connect/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedSettingsIntegrationsVercelConnectIndexRoute =
+  AuthedSettingsIntegrationsVercelConnectIndexRouteImport.update({
+    id: '/integrations/vercel/connect/',
+    path: '/integrations/vercel/connect/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugAppsExternalIDSyncsIndexRoute =
+  AuthedEnvEnvSlugAppsExternalIDSyncsIndexRouteImport.update({
+    id: '/syncs/',
+    path: '/syncs/',
+    getParentRoute: () => AuthedEnvEnvSlugAppsExternalIDRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRoute =
+  AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport.update({
+    id: '/events/',
+    path: '/events/',
+    getParentRoute: () => AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute =
+  AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport.update({
+    id: '/experiments/$functionSlug/$experimentName/',
+    path: '/experiments/$functionSlug/$experimentName/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugFunctionsSlugAiIndexRoute =
+  AuthedEnvEnvSlugFunctionsSlugAiIndexRouteImport.update({
+    id: '/ai/',
+    path: '/ai/',
     getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute =
@@ -617,23 +693,35 @@ const AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute =
     path: '/cancellations/',
     getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute =
-  AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport.update({
-    id: '/experiments/$functionSlug/$experimentName/',
-    path: '/experiments/$functionSlug/$experimentName/',
+const AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute =
+  AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport.update({
+    id: '/replays/',
+    path: '/replays/',
+    getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute =
+  AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport.update({
+    id: '/runs/',
+    path: '/runs/',
+    getParentRoute: () => AuthedEnvEnvSlugFunctionsSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute =
+  AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport.update({
+    id: '/$keyID/',
+    path: '/$keyID/',
+    getParentRoute: () => AuthedEnvEnvSlugManageIngestKeysRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute =
+  AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRouteImport.update({
+    id: '/sessions/$sessionKey/$sessionId/',
+    path: '/sessions/$sessionKey/$sessionId/',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
-const AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRoute =
-  AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport.update({
-    id: '/events/',
-    path: '/events/',
-    getParentRoute: () => AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute,
-  } as any)
-const AuthedEnvEnvSlugAppsExternalIDSyncsIndexRoute =
-  AuthedEnvEnvSlugAppsExternalIDSyncsIndexRouteImport.update({
-    id: '/syncs/',
-    path: '/syncs/',
-    getParentRoute: () => AuthedEnvEnvSlugAppsExternalIDRouteRoute,
+const AuthedSettingsIntegrationsVercelConfigureIdIndexRoute =
+  AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport.update({
+    id: '/integrations/vercel/configure/$id/',
+    path: '/integrations/vercel/configure/$id/',
+    getParentRoute: () => AuthedSettingsRouteRoute,
   } as any)
 const AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute =
   AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRouteImport.update({
@@ -652,11 +740,12 @@ export interface FileRoutesByFullPath {
   '/sign-out': typeof authSignOutRoute
   '/switch-organization': typeof authSwitchOrganizationRoute
   '/user-setup': typeof authUserSetupRoute
+  '/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/organization-list/$': typeof authOrganizationListSplatRoute
@@ -680,6 +769,9 @@ export interface FileRoutesByFullPath {
   '/integrations/vercel/': typeof AuthedIntegrationsVercelIndexRoute
   '/intent/create-webhook/': typeof AuthedIntentCreateWebhookIndexRoute
   '/intent/setup-aws-marketplace/': typeof AuthedIntentSetupAwsMarketplaceIndexRoute
+  '/mcp/setup/': typeof AuthedMcpSetupIndexRoute
+  '/oauth/authorize/': typeof AuthedOauthAuthorizeIndexRoute
+  '/oauth/device/': typeof AuthedOauthDeviceIndexRoute
   '/settings/api-keys/': typeof AuthedSettingsApiKeysIndexRoute
   '/settings/integrations/': typeof AuthedSettingsIntegrationsIndexRoute
   '/env/$envSlug/apps/$externalID': typeof AuthedEnvEnvSlugAppsExternalIDRouteRouteWithChildren
@@ -690,7 +782,9 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepRouteRouteWithChildren
   '/settings/integrations/neon/$step': typeof AuthedSettingsIntegrationsNeonStepRouteRouteWithChildren
   '/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
+  '/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/env/$envSlug/debugger/': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/env/$envSlug/event-types/': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/env/$envSlug/events/': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -700,7 +794,9 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/manage/': typeof AuthedEnvEnvSlugManageIndexRoute
   '/env/$envSlug/metrics/': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/env/$envSlug/runs/': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/env/$envSlug/sandboxes/': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/env/$envSlug/scores/': typeof AuthedEnvEnvSlugScoresIndexRoute
+  '/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -710,6 +806,7 @@ export interface FileRoutesByFullPath {
   '/settings/integrations/vercel/': typeof AuthedSettingsIntegrationsVercelIndexRoute
   '/env/$envSlug/apps/$externalID/': typeof AuthedEnvEnvSlugAppsExternalIDIndexRoute
   '/env/$envSlug/apps/sync-new/': typeof AuthedEnvEnvSlugAppsSyncNewIndexRoute
+  '/env/$envSlug/compute/secrets/': typeof AuthedEnvEnvSlugComputeSecretsIndexRoute
   '/env/$envSlug/debugger/$functionSlug/': typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   '/env/$envSlug/event-types/$eventTypeName/': typeof AuthedEnvEnvSlugEventTypesEventTypeNameIndexRoute
   '/env/$envSlug/events/$eventID/': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
@@ -718,6 +815,8 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/env/$envSlug/sandboxes/$sandboxID/': typeof AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute
+  '/env/$envSlug/sessions/$sessionKey/': typeof AuthedEnvEnvSlugSessionsSessionKeyIndexRoute
   '/integrations/vercel/callback/success/': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/settings/integrations/datadog/connect-env/': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/settings/integrations/datadog/finish/': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -730,10 +829,12 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/apps/$externalID/syncs/': typeof AuthedEnvEnvSlugAppsExternalIDSyncsIndexRoute
   '/env/$envSlug/event-types/$eventTypeName/events/': typeof AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRoute
   '/env/$envSlug/experiments/$functionSlug/$experimentName/': typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute
+  '/env/$envSlug/functions/$slug/ai/': typeof AuthedEnvEnvSlugFunctionsSlugAiIndexRoute
   '/env/$envSlug/functions/$slug/cancellations/': typeof AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute
   '/env/$envSlug/functions/$slug/replays/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/env/$envSlug/functions/$slug/runs/': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/env/$envSlug/manage/$ingestKeys/$keyID/': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/env/$envSlug/sessions/$sessionKey/$sessionId/': typeof AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute
   '/settings/integrations/vercel/configure/$id/': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/env/$envSlug/functions/$slug/replays/$replayID/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -746,11 +847,12 @@ export interface FileRoutesByTo {
   '/sign-out': typeof authSignOutRoute
   '/switch-organization': typeof authSwitchOrganizationRoute
   '/user-setup': typeof authUserSetupRoute
+  '/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support': typeof SupportIndexRoute
   '/organization-list/$': typeof authOrganizationListSplatRoute
   '/sign-in/$': typeof authSignInSplatRoute
@@ -770,9 +872,14 @@ export interface FileRoutesByTo {
   '/integrations/vercel': typeof AuthedIntegrationsVercelIndexRoute
   '/intent/create-webhook': typeof AuthedIntentCreateWebhookIndexRoute
   '/intent/setup-aws-marketplace': typeof AuthedIntentSetupAwsMarketplaceIndexRoute
+  '/mcp/setup': typeof AuthedMcpSetupIndexRoute
+  '/oauth/authorize': typeof AuthedOauthAuthorizeIndexRoute
+  '/oauth/device': typeof AuthedOauthDeviceIndexRoute
   '/settings/api-keys': typeof AuthedSettingsApiKeysIndexRoute
   '/settings/integrations': typeof AuthedSettingsIntegrationsIndexRoute
+  '/env/$envSlug/ai-overview': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/env/$envSlug/compute': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/env/$envSlug/debugger': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/env/$envSlug/event-types': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/env/$envSlug/events': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -782,7 +889,9 @@ export interface FileRoutesByTo {
   '/env/$envSlug/manage': typeof AuthedEnvEnvSlugManageIndexRoute
   '/env/$envSlug/metrics': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/env/$envSlug/runs': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/env/$envSlug/sandboxes': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/env/$envSlug/scores': typeof AuthedEnvEnvSlugScoresIndexRoute
+  '/env/$envSlug/sessions': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/env/$envSlug/unattached-syncs': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -792,6 +901,7 @@ export interface FileRoutesByTo {
   '/settings/integrations/vercel': typeof AuthedSettingsIntegrationsVercelIndexRoute
   '/env/$envSlug/apps/$externalID': typeof AuthedEnvEnvSlugAppsExternalIDIndexRoute
   '/env/$envSlug/apps/sync-new': typeof AuthedEnvEnvSlugAppsSyncNewIndexRoute
+  '/env/$envSlug/compute/secrets': typeof AuthedEnvEnvSlugComputeSecretsIndexRoute
   '/env/$envSlug/debugger/$functionSlug': typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   '/env/$envSlug/event-types/$eventTypeName': typeof AuthedEnvEnvSlugEventTypesEventTypeNameIndexRoute
   '/env/$envSlug/events/$eventID': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
@@ -800,6 +910,8 @@ export interface FileRoutesByTo {
   '/env/$envSlug/manage/signing-key': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/env/$envSlug/sandboxes/$sandboxID': typeof AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute
+  '/env/$envSlug/sessions/$sessionKey': typeof AuthedEnvEnvSlugSessionsSessionKeyIndexRoute
   '/integrations/vercel/callback/success': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/settings/integrations/datadog/connect-env': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/settings/integrations/datadog/finish': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -812,10 +924,12 @@ export interface FileRoutesByTo {
   '/env/$envSlug/apps/$externalID/syncs': typeof AuthedEnvEnvSlugAppsExternalIDSyncsIndexRoute
   '/env/$envSlug/event-types/$eventTypeName/events': typeof AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRoute
   '/env/$envSlug/experiments/$functionSlug/$experimentName': typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute
+  '/env/$envSlug/functions/$slug/ai': typeof AuthedEnvEnvSlugFunctionsSlugAiIndexRoute
   '/env/$envSlug/functions/$slug/cancellations': typeof AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute
   '/env/$envSlug/functions/$slug/replays': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/env/$envSlug/functions/$slug/runs': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/env/$envSlug/manage/$ingestKeys/$keyID': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/env/$envSlug/sessions/$sessionKey/$sessionId': typeof AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute
   '/settings/integrations/vercel/configure/$id': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/env/$envSlug/functions/$slug/replays/$replayID': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -831,11 +945,12 @@ export interface FileRoutesById {
   '/(auth)/sign-out': typeof authSignOutRoute
   '/(auth)/switch-organization': typeof authSwitchOrganizationRoute
   '/(auth)/user-setup': typeof authUserSetupRoute
+  '/_authed/verify': typeof AuthedVerifyRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/chat-validate': typeof ApiChatValidateRoute
   '/api/csp-report': typeof ApiCspReportRoute
   '/api/inngest': typeof ApiInngestRoute
   '/api/sentry': typeof ApiSentryRoute
-  '/api/support-tickets': typeof ApiSupportTicketsRoute
   '/support/': typeof SupportIndexRoute
   '/_authed/env/$envSlug': typeof AuthedEnvEnvSlugRouteRouteWithChildren
   '/(auth)/organization-list/$': typeof authOrganizationListSplatRoute
@@ -859,6 +974,9 @@ export interface FileRoutesById {
   '/_authed/integrations/vercel/': typeof AuthedIntegrationsVercelIndexRoute
   '/_authed/intent/create-webhook/': typeof AuthedIntentCreateWebhookIndexRoute
   '/_authed/intent/setup-aws-marketplace/': typeof AuthedIntentSetupAwsMarketplaceIndexRoute
+  '/_authed/mcp/setup/': typeof AuthedMcpSetupIndexRoute
+  '/_authed/oauth/authorize/': typeof AuthedOauthAuthorizeIndexRoute
+  '/_authed/oauth/device/': typeof AuthedOauthDeviceIndexRoute
   '/_authed/settings/api-keys/': typeof AuthedSettingsApiKeysIndexRoute
   '/_authed/settings/integrations/': typeof AuthedSettingsIntegrationsIndexRoute
   '/_authed/env/$envSlug/apps/$externalID': typeof AuthedEnvEnvSlugAppsExternalIDRouteRouteWithChildren
@@ -869,7 +987,9 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepRouteRouteWithChildren
   '/_authed/settings/integrations/neon/$step': typeof AuthedSettingsIntegrationsNeonStepRouteRouteWithChildren
   '/_authed/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
+  '/_authed/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/_authed/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
+  '/_authed/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
   '/_authed/env/$envSlug/debugger/': typeof AuthedEnvEnvSlugDebuggerIndexRoute
   '/_authed/env/$envSlug/event-types/': typeof AuthedEnvEnvSlugEventTypesIndexRoute
   '/_authed/env/$envSlug/events/': typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -879,7 +999,9 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/manage/': typeof AuthedEnvEnvSlugManageIndexRoute
   '/_authed/env/$envSlug/metrics/': typeof AuthedEnvEnvSlugMetricsIndexRoute
   '/_authed/env/$envSlug/runs/': typeof AuthedEnvEnvSlugRunsIndexRoute
+  '/_authed/env/$envSlug/sandboxes/': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/_authed/env/$envSlug/scores/': typeof AuthedEnvEnvSlugScoresIndexRoute
+  '/_authed/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
   '/_authed/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/_authed/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/_authed/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -889,6 +1011,7 @@ export interface FileRoutesById {
   '/_authed/settings/integrations/vercel/': typeof AuthedSettingsIntegrationsVercelIndexRoute
   '/_authed/env/$envSlug/apps/$externalID/': typeof AuthedEnvEnvSlugAppsExternalIDIndexRoute
   '/_authed/env/$envSlug/apps/sync-new/': typeof AuthedEnvEnvSlugAppsSyncNewIndexRoute
+  '/_authed/env/$envSlug/compute/secrets/': typeof AuthedEnvEnvSlugComputeSecretsIndexRoute
   '/_authed/env/$envSlug/debugger/$functionSlug/': typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   '/_authed/env/$envSlug/event-types/$eventTypeName/': typeof AuthedEnvEnvSlugEventTypesEventTypeNameIndexRoute
   '/_authed/env/$envSlug/events/$eventID/': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
@@ -897,6 +1020,8 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/_authed/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/_authed/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  '/_authed/env/$envSlug/sandboxes/$sandboxID/': typeof AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute
+  '/_authed/env/$envSlug/sessions/$sessionKey/': typeof AuthedEnvEnvSlugSessionsSessionKeyIndexRoute
   '/_authed/integrations/vercel/callback/success/': typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
   '/_authed/settings/integrations/datadog/connect-env/': typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRoute
   '/_authed/settings/integrations/datadog/finish/': typeof AuthedSettingsIntegrationsDatadogFinishIndexRoute
@@ -909,10 +1034,12 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/apps/$externalID/syncs/': typeof AuthedEnvEnvSlugAppsExternalIDSyncsIndexRoute
   '/_authed/env/$envSlug/event-types/$eventTypeName/events/': typeof AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRoute
   '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/': typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute
+  '/_authed/env/$envSlug/functions/$slug/ai/': typeof AuthedEnvEnvSlugFunctionsSlugAiIndexRoute
   '/_authed/env/$envSlug/functions/$slug/cancellations/': typeof AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute
   '/_authed/env/$envSlug/functions/$slug/replays/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   '/_authed/env/$envSlug/functions/$slug/runs/': typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
   '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/': typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRoute
+  '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/': typeof AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute
   '/_authed/settings/integrations/vercel/configure/$id/': typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRoute
   '/_authed/env/$envSlug/functions/$slug/replays/$replayID/': typeof AuthedEnvEnvSlugFunctionsSlugReplaysReplayIDIndexRoute
 }
@@ -928,11 +1055,12 @@ export interface FileRouteTypes {
     | '/sign-out'
     | '/switch-organization'
     | '/user-setup'
+    | '/verify'
     | '/api/chat'
+    | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/env/$envSlug'
     | '/organization-list/$'
@@ -956,6 +1084,9 @@ export interface FileRouteTypes {
     | '/integrations/vercel/'
     | '/intent/create-webhook/'
     | '/intent/setup-aws-marketplace/'
+    | '/mcp/setup/'
+    | '/oauth/authorize/'
+    | '/oauth/device/'
     | '/settings/api-keys/'
     | '/settings/integrations/'
     | '/env/$envSlug/apps/$externalID'
@@ -966,7 +1097,9 @@ export interface FileRouteTypes {
     | '/env/$envSlug/onboarding/$step'
     | '/settings/integrations/neon/$step'
     | '/settings/integrations/supabase/$step'
+    | '/env/$envSlug/ai-overview/'
     | '/env/$envSlug/apps/'
+    | '/env/$envSlug/compute/'
     | '/env/$envSlug/debugger/'
     | '/env/$envSlug/event-types/'
     | '/env/$envSlug/events/'
@@ -976,7 +1109,9 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/'
     | '/env/$envSlug/metrics/'
     | '/env/$envSlug/runs/'
+    | '/env/$envSlug/sandboxes/'
     | '/env/$envSlug/scores/'
+    | '/env/$envSlug/sessions/'
     | '/env/$envSlug/unattached-syncs/'
     | '/integrations/vercel/callback/'
     | '/settings/integrations/datadog/'
@@ -986,6 +1121,7 @@ export interface FileRouteTypes {
     | '/settings/integrations/vercel/'
     | '/env/$envSlug/apps/$externalID/'
     | '/env/$envSlug/apps/sync-new/'
+    | '/env/$envSlug/compute/secrets/'
     | '/env/$envSlug/debugger/$functionSlug/'
     | '/env/$envSlug/event-types/$eventTypeName/'
     | '/env/$envSlug/events/$eventID/'
@@ -994,6 +1130,8 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/signing-key/'
     | '/env/$envSlug/onboarding/$step/'
     | '/env/$envSlug/runs/$runID/'
+    | '/env/$envSlug/sandboxes/$sandboxID/'
+    | '/env/$envSlug/sessions/$sessionKey/'
     | '/integrations/vercel/callback/success/'
     | '/settings/integrations/datadog/connect-env/'
     | '/settings/integrations/datadog/finish/'
@@ -1006,10 +1144,12 @@ export interface FileRouteTypes {
     | '/env/$envSlug/apps/$externalID/syncs/'
     | '/env/$envSlug/event-types/$eventTypeName/events/'
     | '/env/$envSlug/experiments/$functionSlug/$experimentName/'
+    | '/env/$envSlug/functions/$slug/ai/'
     | '/env/$envSlug/functions/$slug/cancellations/'
     | '/env/$envSlug/functions/$slug/replays/'
     | '/env/$envSlug/functions/$slug/runs/'
     | '/env/$envSlug/manage/$ingestKeys/$keyID/'
+    | '/env/$envSlug/sessions/$sessionKey/$sessionId/'
     | '/settings/integrations/vercel/configure/$id/'
     | '/env/$envSlug/functions/$slug/replays/$replayID/'
   fileRoutesByTo: FileRoutesByTo
@@ -1022,11 +1162,12 @@ export interface FileRouteTypes {
     | '/sign-out'
     | '/switch-organization'
     | '/user-setup'
+    | '/verify'
     | '/api/chat'
+    | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support'
     | '/organization-list/$'
     | '/sign-in/$'
@@ -1046,9 +1187,14 @@ export interface FileRouteTypes {
     | '/integrations/vercel'
     | '/intent/create-webhook'
     | '/intent/setup-aws-marketplace'
+    | '/mcp/setup'
+    | '/oauth/authorize'
+    | '/oauth/device'
     | '/settings/api-keys'
     | '/settings/integrations'
+    | '/env/$envSlug/ai-overview'
     | '/env/$envSlug/apps'
+    | '/env/$envSlug/compute'
     | '/env/$envSlug/debugger'
     | '/env/$envSlug/event-types'
     | '/env/$envSlug/events'
@@ -1058,7 +1204,9 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage'
     | '/env/$envSlug/metrics'
     | '/env/$envSlug/runs'
+    | '/env/$envSlug/sandboxes'
     | '/env/$envSlug/scores'
+    | '/env/$envSlug/sessions'
     | '/env/$envSlug/unattached-syncs'
     | '/integrations/vercel/callback'
     | '/settings/integrations/datadog'
@@ -1068,6 +1216,7 @@ export interface FileRouteTypes {
     | '/settings/integrations/vercel'
     | '/env/$envSlug/apps/$externalID'
     | '/env/$envSlug/apps/sync-new'
+    | '/env/$envSlug/compute/secrets'
     | '/env/$envSlug/debugger/$functionSlug'
     | '/env/$envSlug/event-types/$eventTypeName'
     | '/env/$envSlug/events/$eventID'
@@ -1076,6 +1225,8 @@ export interface FileRouteTypes {
     | '/env/$envSlug/manage/signing-key'
     | '/env/$envSlug/onboarding/$step'
     | '/env/$envSlug/runs/$runID'
+    | '/env/$envSlug/sandboxes/$sandboxID'
+    | '/env/$envSlug/sessions/$sessionKey'
     | '/integrations/vercel/callback/success'
     | '/settings/integrations/datadog/connect-env'
     | '/settings/integrations/datadog/finish'
@@ -1088,10 +1239,12 @@ export interface FileRouteTypes {
     | '/env/$envSlug/apps/$externalID/syncs'
     | '/env/$envSlug/event-types/$eventTypeName/events'
     | '/env/$envSlug/experiments/$functionSlug/$experimentName'
+    | '/env/$envSlug/functions/$slug/ai'
     | '/env/$envSlug/functions/$slug/cancellations'
     | '/env/$envSlug/functions/$slug/replays'
     | '/env/$envSlug/functions/$slug/runs'
     | '/env/$envSlug/manage/$ingestKeys/$keyID'
+    | '/env/$envSlug/sessions/$sessionKey/$sessionId'
     | '/settings/integrations/vercel/configure/$id'
     | '/env/$envSlug/functions/$slug/replays/$replayID'
   id:
@@ -1106,11 +1259,12 @@ export interface FileRouteTypes {
     | '/(auth)/sign-out'
     | '/(auth)/switch-organization'
     | '/(auth)/user-setup'
+    | '/_authed/verify'
     | '/api/chat'
+    | '/api/chat-validate'
     | '/api/csp-report'
     | '/api/inngest'
     | '/api/sentry'
-    | '/api/support-tickets'
     | '/support/'
     | '/_authed/env/$envSlug'
     | '/(auth)/organization-list/$'
@@ -1134,6 +1288,9 @@ export interface FileRouteTypes {
     | '/_authed/integrations/vercel/'
     | '/_authed/intent/create-webhook/'
     | '/_authed/intent/setup-aws-marketplace/'
+    | '/_authed/mcp/setup/'
+    | '/_authed/oauth/authorize/'
+    | '/_authed/oauth/device/'
     | '/_authed/settings/api-keys/'
     | '/_authed/settings/integrations/'
     | '/_authed/env/$envSlug/apps/$externalID'
@@ -1144,7 +1301,9 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/onboarding/$step'
     | '/_authed/settings/integrations/neon/$step'
     | '/_authed/settings/integrations/supabase/$step'
+    | '/_authed/env/$envSlug/ai-overview/'
     | '/_authed/env/$envSlug/apps/'
+    | '/_authed/env/$envSlug/compute/'
     | '/_authed/env/$envSlug/debugger/'
     | '/_authed/env/$envSlug/event-types/'
     | '/_authed/env/$envSlug/events/'
@@ -1154,7 +1313,9 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/manage/'
     | '/_authed/env/$envSlug/metrics/'
     | '/_authed/env/$envSlug/runs/'
+    | '/_authed/env/$envSlug/sandboxes/'
     | '/_authed/env/$envSlug/scores/'
+    | '/_authed/env/$envSlug/sessions/'
     | '/_authed/env/$envSlug/unattached-syncs/'
     | '/_authed/integrations/vercel/callback/'
     | '/_authed/settings/integrations/datadog/'
@@ -1164,6 +1325,7 @@ export interface FileRouteTypes {
     | '/_authed/settings/integrations/vercel/'
     | '/_authed/env/$envSlug/apps/$externalID/'
     | '/_authed/env/$envSlug/apps/sync-new/'
+    | '/_authed/env/$envSlug/compute/secrets/'
     | '/_authed/env/$envSlug/debugger/$functionSlug/'
     | '/_authed/env/$envSlug/event-types/$eventTypeName/'
     | '/_authed/env/$envSlug/events/$eventID/'
@@ -1172,6 +1334,8 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/manage/signing-key/'
     | '/_authed/env/$envSlug/onboarding/$step/'
     | '/_authed/env/$envSlug/runs/$runID/'
+    | '/_authed/env/$envSlug/sandboxes/$sandboxID/'
+    | '/_authed/env/$envSlug/sessions/$sessionKey/'
     | '/_authed/integrations/vercel/callback/success/'
     | '/_authed/settings/integrations/datadog/connect-env/'
     | '/_authed/settings/integrations/datadog/finish/'
@@ -1184,10 +1348,12 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/apps/$externalID/syncs/'
     | '/_authed/env/$envSlug/event-types/$eventTypeName/events/'
     | '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/'
+    | '/_authed/env/$envSlug/functions/$slug/ai/'
     | '/_authed/env/$envSlug/functions/$slug/cancellations/'
     | '/_authed/env/$envSlug/functions/$slug/replays/'
     | '/_authed/env/$envSlug/functions/$slug/runs/'
     | '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/'
+    | '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/'
     | '/_authed/settings/integrations/vercel/configure/$id/'
     | '/_authed/env/$envSlug/functions/$slug/replays/$replayID/'
   fileRoutesById: FileRoutesById
@@ -1201,10 +1367,10 @@ export interface RootRouteChildren {
   authSwitchOrganizationRoute: typeof authSwitchOrganizationRoute
   authUserSetupRoute: typeof authUserSetupRoute
   ApiChatRoute: typeof ApiChatRoute
+  ApiChatValidateRoute: typeof ApiChatValidateRoute
   ApiCspReportRoute: typeof ApiCspReportRoute
   ApiInngestRoute: typeof ApiInngestRoute
   ApiSentryRoute: typeof ApiSentryRoute
-  ApiSupportTicketsRoute: typeof ApiSupportTicketsRoute
   SupportIndexRoute: typeof SupportIndexRoute
   authOrganizationListSplatRoute: typeof authOrganizationListSplatRoute
   authSignInSplatRoute: typeof authSignInSplatRoute
@@ -1215,13 +1381,6 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/_authed': {
-      id: '/_authed'
-      path: ''
-      fullPath: '/'
-      preLoaderRoute: typeof AuthedRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/': {
       id: '/'
       path: '/'
@@ -1229,74 +1388,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/support/': {
-      id: '/support/'
-      path: '/support'
-      fullPath: '/support/'
-      preLoaderRoute: typeof SupportIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/support-tickets': {
-      id: '/api/support-tickets'
-      path: '/api/support-tickets'
-      fullPath: '/api/support-tickets'
-      preLoaderRoute: typeof ApiSupportTicketsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/sentry': {
-      id: '/api/sentry'
-      path: '/api/sentry'
-      fullPath: '/api/sentry'
-      preLoaderRoute: typeof ApiSentryRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/inngest': {
-      id: '/api/inngest'
-      path: '/api/inngest'
-      fullPath: '/api/inngest'
-      preLoaderRoute: typeof ApiInngestRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/csp-report': {
-      id: '/api/csp-report'
-      path: '/api/csp-report'
-      fullPath: '/api/csp-report'
-      preLoaderRoute: typeof ApiCspReportRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/chat': {
-      id: '/api/chat'
-      path: '/api/chat'
-      fullPath: '/api/chat'
-      preLoaderRoute: typeof ApiChatRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/(auth)/user-setup': {
-      id: '/(auth)/user-setup'
-      path: '/user-setup'
-      fullPath: '/user-setup'
-      preLoaderRoute: typeof authUserSetupRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/(auth)/switch-organization': {
-      id: '/(auth)/switch-organization'
-      path: '/switch-organization'
-      fullPath: '/switch-organization'
-      preLoaderRoute: typeof authSwitchOrganizationRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/(auth)/sign-out': {
-      id: '/(auth)/sign-out'
-      path: '/sign-out'
-      fullPath: '/sign-out'
-      preLoaderRoute: typeof authSignOutRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/(auth)/organization-setup': {
-      id: '/(auth)/organization-setup'
-      path: '/organization-setup'
-      fullPath: '/organization-setup'
-      preLoaderRoute: typeof authOrganizationSetupRouteImport
+    '/_authed': {
+      id: '/_authed'
+      path: ''
+      fullPath: '/'
+      preLoaderRoute: typeof AuthedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/(auth)/agent-deep-link': {
@@ -1306,11 +1402,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof authAgentDeepLinkRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_authed/settings': {
-      id: '/_authed/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof AuthedSettingsRouteRouteImport
+    '/(auth)/organization-setup': {
+      id: '/(auth)/organization-setup'
+      path: '/organization-setup'
+      fullPath: '/organization-setup'
+      preLoaderRoute: typeof authOrganizationSetupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/(auth)/sign-out': {
+      id: '/(auth)/sign-out'
+      path: '/sign-out'
+      fullPath: '/sign-out'
+      preLoaderRoute: typeof authSignOutRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/(auth)/switch-organization': {
+      id: '/(auth)/switch-organization'
+      path: '/switch-organization'
+      fullPath: '/switch-organization'
+      preLoaderRoute: typeof authSwitchOrganizationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/(auth)/user-setup': {
+      id: '/(auth)/user-setup'
+      path: '/user-setup'
+      fullPath: '/user-setup'
+      preLoaderRoute: typeof authUserSetupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authed/billing': {
+      id: '/_authed/billing'
+      path: '/billing'
+      fullPath: '/billing'
+      preLoaderRoute: typeof AuthedBillingRouteRouteImport
       parentRoute: typeof AuthedRoute
     }
     '/_authed/intent': {
@@ -1320,60 +1444,60 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedIntentRouteRouteImport
       parentRoute: typeof AuthedRoute
     }
-    '/_authed/billing': {
-      id: '/_authed/billing'
-      path: '/billing'
-      fullPath: '/billing'
-      preLoaderRoute: typeof AuthedBillingRouteRouteImport
+    '/_authed/settings': {
+      id: '/_authed/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AuthedSettingsRouteRouteImport
       parentRoute: typeof AuthedRoute
     }
-    '/support/impersonation/': {
-      id: '/support/impersonation/'
-      path: '/support/impersonation'
-      fullPath: '/support/impersonation/'
-      preLoaderRoute: typeof SupportImpersonationIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/_authed/env/': {
-      id: '/_authed/env/'
-      path: '/env'
-      fullPath: '/env/'
-      preLoaderRoute: typeof AuthedEnvIndexRouteImport
+    '/_authed/verify': {
+      id: '/_authed/verify'
+      path: '/verify'
+      fullPath: '/verify'
+      preLoaderRoute: typeof AuthedVerifyRouteImport
       parentRoute: typeof AuthedRoute
     }
-    '/_authed/create-environment/': {
-      id: '/_authed/create-environment/'
-      path: '/create-environment'
-      fullPath: '/create-environment/'
-      preLoaderRoute: typeof AuthedCreateEnvironmentIndexRouteImport
-      parentRoute: typeof AuthedRoute
-    }
-    '/_authed/billing/': {
-      id: '/_authed/billing/'
-      path: '/'
-      fullPath: '/billing/'
-      preLoaderRoute: typeof AuthedBillingIndexRouteImport
-      parentRoute: typeof AuthedBillingRouteRoute
-    }
-    '/api/realtime/token': {
-      id: '/api/realtime/token'
-      path: '/api/realtime/token'
-      fullPath: '/api/realtime/token'
-      preLoaderRoute: typeof ApiRealtimeTokenRouteImport
+    '/api/chat': {
+      id: '/api/chat'
+      path: '/api/chat'
+      fullPath: '/api/chat'
+      preLoaderRoute: typeof ApiChatRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/(auth)/sign-up/$': {
-      id: '/(auth)/sign-up/$'
-      path: '/sign-up/$'
-      fullPath: '/sign-up/$'
-      preLoaderRoute: typeof authSignUpSplatRouteImport
+    '/api/chat-validate': {
+      id: '/api/chat-validate'
+      path: '/api/chat-validate'
+      fullPath: '/api/chat-validate'
+      preLoaderRoute: typeof ApiChatValidateRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/(auth)/sign-in/$': {
-      id: '/(auth)/sign-in/$'
-      path: '/sign-in/$'
-      fullPath: '/sign-in/$'
-      preLoaderRoute: typeof authSignInSplatRouteImport
+    '/api/csp-report': {
+      id: '/api/csp-report'
+      path: '/api/csp-report'
+      fullPath: '/api/csp-report'
+      preLoaderRoute: typeof ApiCspReportRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/inngest': {
+      id: '/api/inngest'
+      path: '/api/inngest'
+      fullPath: '/api/inngest'
+      preLoaderRoute: typeof ApiInngestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/sentry': {
+      id: '/api/sentry'
+      path: '/api/sentry'
+      fullPath: '/api/sentry'
+      preLoaderRoute: typeof ApiSentryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/support/': {
+      id: '/support/'
+      path: '/support'
+      fullPath: '/support/'
+      preLoaderRoute: typeof SupportIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/(auth)/organization-list/$': {
@@ -1383,6 +1507,41 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof authOrganizationListSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/(auth)/sign-in/$': {
+      id: '/(auth)/sign-in/$'
+      path: '/sign-in/$'
+      fullPath: '/sign-in/$'
+      preLoaderRoute: typeof authSignInSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/(auth)/sign-up/$': {
+      id: '/(auth)/sign-up/$'
+      path: '/sign-up/$'
+      fullPath: '/sign-up/$'
+      preLoaderRoute: typeof authSignUpSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authed/billing/': {
+      id: '/_authed/billing/'
+      path: '/'
+      fullPath: '/billing/'
+      preLoaderRoute: typeof AuthedBillingIndexRouteImport
+      parentRoute: typeof AuthedBillingRouteRoute
+    }
+    '/_authed/create-environment/': {
+      id: '/_authed/create-environment/'
+      path: '/create-environment'
+      fullPath: '/create-environment/'
+      preLoaderRoute: typeof AuthedCreateEnvironmentIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/_authed/env/': {
+      id: '/_authed/env/'
+      path: '/env'
+      fullPath: '/env/'
+      preLoaderRoute: typeof AuthedEnvIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
     '/_authed/env/$envSlug': {
       id: '/_authed/env/$envSlug'
       path: '/env/$envSlug'
@@ -1390,53 +1549,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugRouteRouteImport
       parentRoute: typeof AuthedRoute
     }
-    '/_authed/settings/integrations/': {
-      id: '/_authed/settings/integrations/'
-      path: '/integrations'
-      fullPath: '/settings/integrations/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
+    '/api/realtime/token': {
+      id: '/api/realtime/token'
+      path: '/api/realtime/token'
+      fullPath: '/api/realtime/token'
+      preLoaderRoute: typeof ApiRealtimeTokenRouteImport
+      parentRoute: typeof rootRouteImport
     }
-    '/_authed/settings/api-keys/': {
-      id: '/_authed/settings/api-keys/'
-      path: '/api-keys'
-      fullPath: '/settings/api-keys/'
-      preLoaderRoute: typeof AuthedSettingsApiKeysIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
+    '/support/impersonation/': {
+      id: '/support/impersonation/'
+      path: '/support/impersonation'
+      fullPath: '/support/impersonation/'
+      preLoaderRoute: typeof SupportImpersonationIndexRouteImport
+      parentRoute: typeof rootRouteImport
     }
-    '/_authed/intent/setup-aws-marketplace/': {
-      id: '/_authed/intent/setup-aws-marketplace/'
-      path: '/setup-aws-marketplace'
-      fullPath: '/intent/setup-aws-marketplace/'
-      preLoaderRoute: typeof AuthedIntentSetupAwsMarketplaceIndexRouteImport
-      parentRoute: typeof AuthedIntentRouteRoute
-    }
-    '/_authed/intent/create-webhook/': {
-      id: '/_authed/intent/create-webhook/'
-      path: '/create-webhook'
-      fullPath: '/intent/create-webhook/'
-      preLoaderRoute: typeof AuthedIntentCreateWebhookIndexRouteImport
-      parentRoute: typeof AuthedIntentRouteRoute
-    }
-    '/_authed/integrations/vercel/': {
-      id: '/_authed/integrations/vercel/'
-      path: '/integrations/vercel'
-      fullPath: '/integrations/vercel/'
-      preLoaderRoute: typeof AuthedIntegrationsVercelIndexRouteImport
-      parentRoute: typeof AuthedRoute
-    }
-    '/_authed/env/$envSlug/': {
-      id: '/_authed/env/$envSlug/'
-      path: '/'
-      fullPath: '/env/$envSlug/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
-    }
-    '/_authed/billing/usage/': {
-      id: '/_authed/billing/usage/'
-      path: '/usage'
-      fullPath: '/billing/usage/'
-      preLoaderRoute: typeof AuthedBillingUsageIndexRouteImport
+    '/_authed/billing/payments/': {
+      id: '/_authed/billing/payments/'
+      path: '/payments'
+      fullPath: '/billing/payments/'
+      preLoaderRoute: typeof AuthedBillingPaymentsIndexRouteImport
       parentRoute: typeof AuthedBillingRouteRoute
     }
     '/_authed/billing/plans/': {
@@ -1446,46 +1577,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedBillingPlansIndexRouteImport
       parentRoute: typeof AuthedBillingRouteRoute
     }
-    '/_authed/billing/payments/': {
-      id: '/_authed/billing/payments/'
-      path: '/payments'
-      fullPath: '/billing/payments/'
-      preLoaderRoute: typeof AuthedBillingPaymentsIndexRouteImport
+    '/_authed/billing/usage/': {
+      id: '/_authed/billing/usage/'
+      path: '/usage'
+      fullPath: '/billing/usage/'
+      preLoaderRoute: typeof AuthedBillingUsageIndexRouteImport
       parentRoute: typeof AuthedBillingRouteRoute
     }
-    '/_authed/settings/user/$': {
-      id: '/_authed/settings/user/$'
-      path: '/user/$'
-      fullPath: '/settings/user/$'
-      preLoaderRoute: typeof AuthedSettingsUserSplatRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/organization/$': {
-      id: '/_authed/settings/organization/$'
-      path: '/organization/$'
-      fullPath: '/settings/organization/$'
-      preLoaderRoute: typeof AuthedSettingsOrganizationSplatRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/env/$envSlug/unattached-syncs': {
-      id: '/_authed/env/$envSlug/unattached-syncs'
-      path: '/unattached-syncs'
-      fullPath: '/env/$envSlug/unattached-syncs'
-      preLoaderRoute: typeof AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
-    }
-    '/_authed/env/$envSlug/onboarding': {
-      id: '/_authed/env/$envSlug/onboarding'
-      path: '/onboarding'
-      fullPath: '/env/$envSlug/onboarding'
-      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
-    }
-    '/_authed/env/$envSlug/manage': {
-      id: '/_authed/env/$envSlug/manage'
-      path: '/manage'
-      fullPath: '/env/$envSlug/manage'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageRouteRouteImport
+    '/_authed/env/$envSlug/': {
+      id: '/_authed/env/$envSlug/'
+      path: '/'
+      fullPath: '/env/$envSlug/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/apps': {
@@ -1495,123 +1598,102 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugAppsRouteRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/settings/integrations/vercel/': {
-      id: '/_authed/settings/integrations/vercel/'
+    '/_authed/env/$envSlug/manage': {
+      id: '/_authed/env/$envSlug/manage'
+      path: '/manage'
+      fullPath: '/env/$envSlug/manage'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/onboarding': {
+      id: '/_authed/env/$envSlug/onboarding'
+      path: '/onboarding'
+      fullPath: '/env/$envSlug/onboarding'
+      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/unattached-syncs': {
+      id: '/_authed/env/$envSlug/unattached-syncs'
+      path: '/unattached-syncs'
+      fullPath: '/env/$envSlug/unattached-syncs'
+      preLoaderRoute: typeof AuthedEnvEnvSlugUnattachedSyncsRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/integrations/vercel/': {
+      id: '/_authed/integrations/vercel/'
       path: '/integrations/vercel'
-      fullPath: '/settings/integrations/vercel/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/supabase/': {
-      id: '/_authed/settings/integrations/supabase/'
-      path: '/integrations/supabase'
-      fullPath: '/settings/integrations/supabase/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/prometheus/': {
-      id: '/_authed/settings/integrations/prometheus/'
-      path: '/integrations/prometheus'
-      fullPath: '/settings/integrations/prometheus/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsPrometheusIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/neon/': {
-      id: '/_authed/settings/integrations/neon/'
-      path: '/integrations/neon'
-      fullPath: '/settings/integrations/neon/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/datadog/': {
-      id: '/_authed/settings/integrations/datadog/'
-      path: '/integrations/datadog'
-      fullPath: '/settings/integrations/datadog/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/integrations/vercel/callback/': {
-      id: '/_authed/integrations/vercel/callback/'
-      path: '/integrations/vercel/callback'
-      fullPath: '/integrations/vercel/callback/'
-      preLoaderRoute: typeof AuthedIntegrationsVercelCallbackIndexRouteImport
+      fullPath: '/integrations/vercel/'
+      preLoaderRoute: typeof AuthedIntegrationsVercelIndexRouteImport
       parentRoute: typeof AuthedRoute
     }
-    '/_authed/env/$envSlug/unattached-syncs/': {
-      id: '/_authed/env/$envSlug/unattached-syncs/'
-      path: '/'
-      fullPath: '/env/$envSlug/unattached-syncs/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugUnattachedSyncsRouteRoute
+    '/_authed/intent/create-webhook/': {
+      id: '/_authed/intent/create-webhook/'
+      path: '/create-webhook'
+      fullPath: '/intent/create-webhook/'
+      preLoaderRoute: typeof AuthedIntentCreateWebhookIndexRouteImport
+      parentRoute: typeof AuthedIntentRouteRoute
     }
-    '/_authed/env/$envSlug/scores/': {
-      id: '/_authed/env/$envSlug/scores/'
-      path: '/scores'
-      fullPath: '/env/$envSlug/scores/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugScoresIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/intent/setup-aws-marketplace/': {
+      id: '/_authed/intent/setup-aws-marketplace/'
+      path: '/setup-aws-marketplace'
+      fullPath: '/intent/setup-aws-marketplace/'
+      preLoaderRoute: typeof AuthedIntentSetupAwsMarketplaceIndexRouteImport
+      parentRoute: typeof AuthedIntentRouteRoute
     }
-    '/_authed/env/$envSlug/runs/': {
-      id: '/_authed/env/$envSlug/runs/'
-      path: '/runs'
-      fullPath: '/env/$envSlug/runs/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugRunsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/mcp/setup/': {
+      id: '/_authed/mcp/setup/'
+      path: '/mcp/setup'
+      fullPath: '/mcp/setup/'
+      preLoaderRoute: typeof AuthedMcpSetupIndexRouteImport
+      parentRoute: typeof AuthedRoute
     }
-    '/_authed/env/$envSlug/metrics/': {
-      id: '/_authed/env/$envSlug/metrics/'
-      path: '/metrics'
-      fullPath: '/env/$envSlug/metrics/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugMetricsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/oauth/authorize/': {
+      id: '/_authed/oauth/authorize/'
+      path: '/oauth/authorize'
+      fullPath: '/oauth/authorize/'
+      preLoaderRoute: typeof AuthedOauthAuthorizeIndexRouteImport
+      parentRoute: typeof AuthedRoute
     }
-    '/_authed/env/$envSlug/manage/': {
-      id: '/_authed/env/$envSlug/manage/'
-      path: '/'
-      fullPath: '/env/$envSlug/manage/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
+    '/_authed/oauth/device/': {
+      id: '/_authed/oauth/device/'
+      path: '/oauth/device'
+      fullPath: '/oauth/device/'
+      preLoaderRoute: typeof AuthedOauthDeviceIndexRouteImport
+      parentRoute: typeof AuthedRoute
     }
-    '/_authed/env/$envSlug/insights/': {
-      id: '/_authed/env/$envSlug/insights/'
-      path: '/insights'
-      fullPath: '/env/$envSlug/insights/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugInsightsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/settings/api-keys/': {
+      id: '/_authed/settings/api-keys/'
+      path: '/api-keys'
+      fullPath: '/settings/api-keys/'
+      preLoaderRoute: typeof AuthedSettingsApiKeysIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
     }
-    '/_authed/env/$envSlug/functions/': {
-      id: '/_authed/env/$envSlug/functions/'
-      path: '/functions'
-      fullPath: '/env/$envSlug/functions/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/settings/integrations/': {
+      id: '/_authed/settings/integrations/'
+      path: '/integrations'
+      fullPath: '/settings/integrations/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
     }
-    '/_authed/env/$envSlug/experiments/': {
-      id: '/_authed/env/$envSlug/experiments/'
-      path: '/experiments'
-      fullPath: '/env/$envSlug/experiments/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugExperimentsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/settings/organization/$': {
+      id: '/_authed/settings/organization/$'
+      path: '/organization/$'
+      fullPath: '/settings/organization/$'
+      preLoaderRoute: typeof AuthedSettingsOrganizationSplatRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
     }
-    '/_authed/env/$envSlug/events/': {
-      id: '/_authed/env/$envSlug/events/'
-      path: '/events'
-      fullPath: '/env/$envSlug/events/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugEventsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    '/_authed/settings/user/$': {
+      id: '/_authed/settings/user/$'
+      path: '/user/$'
+      fullPath: '/settings/user/$'
+      preLoaderRoute: typeof AuthedSettingsUserSplatRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
     }
-    '/_authed/env/$envSlug/event-types/': {
-      id: '/_authed/env/$envSlug/event-types/'
-      path: '/event-types'
-      fullPath: '/env/$envSlug/event-types/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
-    }
-    '/_authed/env/$envSlug/debugger/': {
-      id: '/_authed/env/$envSlug/debugger/'
-      path: '/debugger'
-      fullPath: '/env/$envSlug/debugger/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugDebuggerIndexRouteImport
+    '/_authed/env/$envSlug/ai-overview/': {
+      id: '/_authed/env/$envSlug/ai-overview/'
+      path: '/ai-overview'
+      fullPath: '/env/$envSlug/ai-overview/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAiOverviewIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/apps/': {
@@ -1621,39 +1703,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugAppsIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
     }
-    '/_authed/settings/integrations/supabase/$step': {
-      id: '/_authed/settings/integrations/supabase/$step'
-      path: '/integrations/supabase/$step'
-      fullPath: '/settings/integrations/supabase/$step'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
+    '/_authed/env/$envSlug/apps/$externalID': {
+      id: '/_authed/env/$envSlug/apps/$externalID'
+      path: '/$externalID'
+      fullPath: '/env/$envSlug/apps/$externalID'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
     }
-    '/_authed/settings/integrations/neon/$step': {
-      id: '/_authed/settings/integrations/neon/$step'
-      path: '/integrations/neon/$step'
-      fullPath: '/settings/integrations/neon/$step'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonStepRouteRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
+    '/_authed/env/$envSlug/apps/sync-new': {
+      id: '/_authed/env/$envSlug/apps/sync-new'
+      path: '/sync-new'
+      fullPath: '/env/$envSlug/apps/sync-new'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAppsSyncNewRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
     }
-    '/_authed/env/$envSlug/onboarding/$step': {
-      id: '/_authed/env/$envSlug/onboarding/$step'
-      path: '/$step'
-      fullPath: '/env/$envSlug/onboarding/$step'
-      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingStepRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugOnboardingRouteRoute
+    '/_authed/env/$envSlug/compute/': {
+      id: '/_authed/env/$envSlug/compute/'
+      path: '/compute'
+      fullPath: '/env/$envSlug/compute/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugComputeIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/manage/$ingestKeys': {
-      id: '/_authed/env/$envSlug/manage/$ingestKeys'
-      path: '/$ingestKeys'
-      fullPath: '/env/$envSlug/manage/$ingestKeys'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
+    '/_authed/env/$envSlug/debugger/': {
+      id: '/_authed/env/$envSlug/debugger/'
+      path: '/debugger'
+      fullPath: '/env/$envSlug/debugger/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugDebuggerIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/functions/$slug': {
-      id: '/_authed/env/$envSlug/functions/$slug'
-      path: '/functions/$slug'
-      fullPath: '/env/$envSlug/functions/$slug'
-      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRouteImport
+    '/_authed/env/$envSlug/event-types/': {
+      id: '/_authed/env/$envSlug/event-types/'
+      path: '/event-types'
+      fullPath: '/env/$envSlug/event-types/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/event-types/$eventTypeName': {
@@ -1663,123 +1745,186 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/apps/sync-new': {
-      id: '/_authed/env/$envSlug/apps/sync-new'
-      path: '/sync-new'
-      fullPath: '/env/$envSlug/apps/sync-new'
-      preLoaderRoute: typeof AuthedEnvEnvSlugAppsSyncNewRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
-    }
-    '/_authed/env/$envSlug/apps/$externalID': {
-      id: '/_authed/env/$envSlug/apps/$externalID'
-      path: '/$externalID'
-      fullPath: '/env/$envSlug/apps/$externalID'
-      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugAppsRouteRoute
-    }
-    '/_authed/settings/integrations/vercel/connect/': {
-      id: '/_authed/settings/integrations/vercel/connect/'
-      path: '/integrations/vercel/connect'
-      fullPath: '/settings/integrations/vercel/connect/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelConnectIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/supabase/connect/': {
-      id: '/_authed/settings/integrations/supabase/connect/'
-      path: '/integrations/supabase/connect'
-      fullPath: '/settings/integrations/supabase/connect/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/supabase/$step/': {
-      id: '/_authed/settings/integrations/supabase/$step/'
-      path: '/'
-      fullPath: '/settings/integrations/supabase/$step/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseStepIndexRouteImport
-      parentRoute: typeof AuthedSettingsIntegrationsSupabaseStepRouteRoute
-    }
-    '/_authed/settings/integrations/neon/connect/': {
-      id: '/_authed/settings/integrations/neon/connect/'
-      path: '/integrations/neon/connect'
-      fullPath: '/settings/integrations/neon/connect/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonConnectIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/neon/$step/': {
-      id: '/_authed/settings/integrations/neon/$step/'
-      path: '/'
-      fullPath: '/settings/integrations/neon/$step/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonStepIndexRouteImport
-      parentRoute: typeof AuthedSettingsIntegrationsNeonStepRouteRoute
-    }
-    '/_authed/settings/integrations/datadog/start/': {
-      id: '/_authed/settings/integrations/datadog/start/'
-      path: '/integrations/datadog/start'
-      fullPath: '/settings/integrations/datadog/start/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogStartIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/datadog/finish/': {
-      id: '/_authed/settings/integrations/datadog/finish/'
-      path: '/integrations/datadog/finish'
-      fullPath: '/settings/integrations/datadog/finish/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogFinishIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/settings/integrations/datadog/connect-env/': {
-      id: '/_authed/settings/integrations/datadog/connect-env/'
-      path: '/integrations/datadog/connect-env'
-      fullPath: '/settings/integrations/datadog/connect-env/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/integrations/vercel/callback/success/': {
-      id: '/_authed/integrations/vercel/callback/success/'
-      path: '/integrations/vercel/callback/success'
-      fullPath: '/integrations/vercel/callback/success/'
-      preLoaderRoute: typeof AuthedIntegrationsVercelCallbackSuccessIndexRouteImport
-      parentRoute: typeof AuthedRoute
-    }
-    '/_authed/env/$envSlug/runs/$runID/': {
-      id: '/_authed/env/$envSlug/runs/$runID/'
-      path: '/runs/$runID'
-      fullPath: '/env/$envSlug/runs/$runID/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugRunsRunIDIndexRouteImport
+    '/_authed/env/$envSlug/events/': {
+      id: '/_authed/env/$envSlug/events/'
+      path: '/events'
+      fullPath: '/env/$envSlug/events/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugEventsIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/onboarding/$step/': {
-      id: '/_authed/env/$envSlug/onboarding/$step/'
-      path: '/'
-      fullPath: '/env/$envSlug/onboarding/$step/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingStepIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugOnboardingStepRouteRoute
+    '/_authed/env/$envSlug/experiments/': {
+      id: '/_authed/env/$envSlug/experiments/'
+      path: '/experiments'
+      fullPath: '/env/$envSlug/experiments/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugExperimentsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/manage/signing-key/': {
-      id: '/_authed/env/$envSlug/manage/signing-key/'
-      path: '/signing-key'
-      fullPath: '/env/$envSlug/manage/signing-key/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageSigningKeyIndexRouteImport
+    '/_authed/env/$envSlug/functions/': {
+      id: '/_authed/env/$envSlug/functions/'
+      path: '/functions'
+      fullPath: '/env/$envSlug/functions/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/functions/$slug': {
+      id: '/_authed/env/$envSlug/functions/$slug'
+      path: '/functions/$slug'
+      fullPath: '/env/$envSlug/functions/$slug'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/insights/': {
+      id: '/_authed/env/$envSlug/insights/'
+      path: '/insights'
+      fullPath: '/env/$envSlug/insights/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugInsightsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/manage/': {
+      id: '/_authed/env/$envSlug/manage/'
+      path: '/'
+      fullPath: '/env/$envSlug/manage/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
     }
-    '/_authed/env/$envSlug/manage/$ingestKeys/': {
-      id: '/_authed/env/$envSlug/manage/$ingestKeys/'
-      path: '/'
-      fullPath: '/env/$envSlug/manage/$ingestKeys/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRoute
+    '/_authed/env/$envSlug/manage/$ingestKeys': {
+      id: '/_authed/env/$envSlug/manage/$ingestKeys'
+      path: '/$ingestKeys'
+      fullPath: '/env/$envSlug/manage/$ingestKeys'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
     }
-    '/_authed/env/$envSlug/functions/$slug/': {
-      id: '/_authed/env/$envSlug/functions/$slug/'
-      path: '/'
-      fullPath: '/env/$envSlug/functions/$slug/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
+    '/_authed/env/$envSlug/metrics/': {
+      id: '/_authed/env/$envSlug/metrics/'
+      path: '/metrics'
+      fullPath: '/env/$envSlug/metrics/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugMetricsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/events/$eventID/': {
-      id: '/_authed/env/$envSlug/events/$eventID/'
-      path: '/events/$eventID'
-      fullPath: '/env/$envSlug/events/$eventID/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugEventsEventIDIndexRouteImport
+    '/_authed/env/$envSlug/onboarding/$step': {
+      id: '/_authed/env/$envSlug/onboarding/$step'
+      path: '/$step'
+      fullPath: '/env/$envSlug/onboarding/$step'
+      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingStepRouteRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugOnboardingRouteRoute
+    }
+    '/_authed/env/$envSlug/runs/': {
+      id: '/_authed/env/$envSlug/runs/'
+      path: '/runs'
+      fullPath: '/env/$envSlug/runs/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugRunsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/sandboxes/': {
+      id: '/_authed/env/$envSlug/sandboxes/'
+      path: '/sandboxes'
+      fullPath: '/env/$envSlug/sandboxes/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSandboxesIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/scores/': {
+      id: '/_authed/env/$envSlug/scores/'
+      path: '/scores'
+      fullPath: '/env/$envSlug/scores/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugScoresIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/sessions/': {
+      id: '/_authed/env/$envSlug/sessions/'
+      path: '/sessions'
+      fullPath: '/env/$envSlug/sessions/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/unattached-syncs/': {
+      id: '/_authed/env/$envSlug/unattached-syncs/'
+      path: '/'
+      fullPath: '/env/$envSlug/unattached-syncs/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugUnattachedSyncsRouteRoute
+    }
+    '/_authed/integrations/vercel/callback/': {
+      id: '/_authed/integrations/vercel/callback/'
+      path: '/integrations/vercel/callback'
+      fullPath: '/integrations/vercel/callback/'
+      preLoaderRoute: typeof AuthedIntegrationsVercelCallbackIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/_authed/settings/integrations/datadog/': {
+      id: '/_authed/settings/integrations/datadog/'
+      path: '/integrations/datadog'
+      fullPath: '/settings/integrations/datadog/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/neon/': {
+      id: '/_authed/settings/integrations/neon/'
+      path: '/integrations/neon'
+      fullPath: '/settings/integrations/neon/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/neon/$step': {
+      id: '/_authed/settings/integrations/neon/$step'
+      path: '/integrations/neon/$step'
+      fullPath: '/settings/integrations/neon/$step'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonStepRouteRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/prometheus/': {
+      id: '/_authed/settings/integrations/prometheus/'
+      path: '/integrations/prometheus'
+      fullPath: '/settings/integrations/prometheus/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsPrometheusIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/supabase/': {
+      id: '/_authed/settings/integrations/supabase/'
+      path: '/integrations/supabase'
+      fullPath: '/settings/integrations/supabase/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/supabase/$step': {
+      id: '/_authed/settings/integrations/supabase/$step'
+      path: '/integrations/supabase/$step'
+      fullPath: '/settings/integrations/supabase/$step'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/vercel/': {
+      id: '/_authed/settings/integrations/vercel/'
+      path: '/integrations/vercel'
+      fullPath: '/settings/integrations/vercel/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/env/$envSlug/apps/$externalID/': {
+      id: '/_authed/env/$envSlug/apps/$externalID/'
+      path: '/'
+      fullPath: '/env/$envSlug/apps/$externalID/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRoute
+    }
+    '/_authed/env/$envSlug/apps/sync-new/': {
+      id: '/_authed/env/$envSlug/apps/sync-new/'
+      path: '/'
+      fullPath: '/env/$envSlug/apps/sync-new/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAppsSyncNewIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugAppsSyncNewRouteRoute
+    }
+    '/_authed/env/$envSlug/compute/secrets/': {
+      id: '/_authed/env/$envSlug/compute/secrets/'
+      path: '/compute/secrets'
+      fullPath: '/env/$envSlug/compute/secrets/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugComputeSecretsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/debugger/$functionSlug/': {
+      id: '/_authed/env/$envSlug/debugger/$functionSlug/'
+      path: '/debugger/$functionSlug'
+      fullPath: '/env/$envSlug/debugger/$functionSlug/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/event-types/$eventTypeName/': {
@@ -1789,53 +1934,151 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute
     }
-    '/_authed/env/$envSlug/debugger/$functionSlug/': {
-      id: '/_authed/env/$envSlug/debugger/$functionSlug/'
-      path: '/debugger/$functionSlug'
-      fullPath: '/env/$envSlug/debugger/$functionSlug/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRouteImport
+    '/_authed/env/$envSlug/events/$eventID/': {
+      id: '/_authed/env/$envSlug/events/$eventID/'
+      path: '/events/$eventID'
+      fullPath: '/env/$envSlug/events/$eventID/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugEventsEventIDIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/apps/sync-new/': {
-      id: '/_authed/env/$envSlug/apps/sync-new/'
+    '/_authed/env/$envSlug/functions/$slug/': {
+      id: '/_authed/env/$envSlug/functions/$slug/'
       path: '/'
-      fullPath: '/env/$envSlug/apps/sync-new/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugAppsSyncNewIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugAppsSyncNewRouteRoute
-    }
-    '/_authed/env/$envSlug/apps/$externalID/': {
-      id: '/_authed/env/$envSlug/apps/$externalID/'
-      path: '/'
-      fullPath: '/env/$envSlug/apps/$externalID/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRoute
-    }
-    '/_authed/settings/integrations/vercel/configure/$id/': {
-      id: '/_authed/settings/integrations/vercel/configure/$id/'
-      path: '/integrations/vercel/configure/$id'
-      fullPath: '/settings/integrations/vercel/configure/$id/'
-      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport
-      parentRoute: typeof AuthedSettingsRouteRoute
-    }
-    '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/': {
-      id: '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/'
-      path: '/$keyID'
-      fullPath: '/env/$envSlug/manage/$ingestKeys/$keyID/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRoute
-    }
-    '/_authed/env/$envSlug/functions/$slug/runs/': {
-      id: '/_authed/env/$envSlug/functions/$slug/runs/'
-      path: '/runs'
-      fullPath: '/env/$envSlug/functions/$slug/runs/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport
+      fullPath: '/env/$envSlug/functions/$slug/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
     }
-    '/_authed/env/$envSlug/functions/$slug/replays/': {
-      id: '/_authed/env/$envSlug/functions/$slug/replays/'
-      path: '/replays'
-      fullPath: '/env/$envSlug/functions/$slug/replays/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport
+    '/_authed/env/$envSlug/manage/$ingestKeys/': {
+      id: '/_authed/env/$envSlug/manage/$ingestKeys/'
+      path: '/'
+      fullPath: '/env/$envSlug/manage/$ingestKeys/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRoute
+    }
+    '/_authed/env/$envSlug/manage/signing-key/': {
+      id: '/_authed/env/$envSlug/manage/signing-key/'
+      path: '/signing-key'
+      fullPath: '/env/$envSlug/manage/signing-key/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageSigningKeyIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
+    }
+    '/_authed/env/$envSlug/onboarding/$step/': {
+      id: '/_authed/env/$envSlug/onboarding/$step/'
+      path: '/'
+      fullPath: '/env/$envSlug/onboarding/$step/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugOnboardingStepIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugOnboardingStepRouteRoute
+    }
+    '/_authed/env/$envSlug/runs/$runID/': {
+      id: '/_authed/env/$envSlug/runs/$runID/'
+      path: '/runs/$runID'
+      fullPath: '/env/$envSlug/runs/$runID/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugRunsRunIDIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/sandboxes/$sandboxID/': {
+      id: '/_authed/env/$envSlug/sandboxes/$sandboxID/'
+      path: '/sandboxes/$sandboxID'
+      fullPath: '/env/$envSlug/sandboxes/$sandboxID/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSandboxesSandboxIDIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/sessions/$sessionKey/': {
+      id: '/_authed/env/$envSlug/sessions/$sessionKey/'
+      path: '/sessions/$sessionKey'
+      fullPath: '/env/$envSlug/sessions/$sessionKey/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsSessionKeyIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/integrations/vercel/callback/success/': {
+      id: '/_authed/integrations/vercel/callback/success/'
+      path: '/integrations/vercel/callback/success'
+      fullPath: '/integrations/vercel/callback/success/'
+      preLoaderRoute: typeof AuthedIntegrationsVercelCallbackSuccessIndexRouteImport
+      parentRoute: typeof AuthedRoute
+    }
+    '/_authed/settings/integrations/datadog/connect-env/': {
+      id: '/_authed/settings/integrations/datadog/connect-env/'
+      path: '/integrations/datadog/connect-env'
+      fullPath: '/settings/integrations/datadog/connect-env/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogConnectEnvIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/datadog/finish/': {
+      id: '/_authed/settings/integrations/datadog/finish/'
+      path: '/integrations/datadog/finish'
+      fullPath: '/settings/integrations/datadog/finish/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogFinishIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/datadog/start/': {
+      id: '/_authed/settings/integrations/datadog/start/'
+      path: '/integrations/datadog/start'
+      fullPath: '/settings/integrations/datadog/start/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsDatadogStartIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/neon/$step/': {
+      id: '/_authed/settings/integrations/neon/$step/'
+      path: '/'
+      fullPath: '/settings/integrations/neon/$step/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonStepIndexRouteImport
+      parentRoute: typeof AuthedSettingsIntegrationsNeonStepRouteRoute
+    }
+    '/_authed/settings/integrations/neon/connect/': {
+      id: '/_authed/settings/integrations/neon/connect/'
+      path: '/integrations/neon/connect'
+      fullPath: '/settings/integrations/neon/connect/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsNeonConnectIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/supabase/$step/': {
+      id: '/_authed/settings/integrations/supabase/$step/'
+      path: '/'
+      fullPath: '/settings/integrations/supabase/$step/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseStepIndexRouteImport
+      parentRoute: typeof AuthedSettingsIntegrationsSupabaseStepRouteRoute
+    }
+    '/_authed/settings/integrations/supabase/connect/': {
+      id: '/_authed/settings/integrations/supabase/connect/'
+      path: '/integrations/supabase/connect'
+      fullPath: '/settings/integrations/supabase/connect/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsSupabaseConnectIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/settings/integrations/vercel/connect/': {
+      id: '/_authed/settings/integrations/vercel/connect/'
+      path: '/integrations/vercel/connect'
+      fullPath: '/settings/integrations/vercel/connect/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelConnectIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
+    }
+    '/_authed/env/$envSlug/apps/$externalID/syncs/': {
+      id: '/_authed/env/$envSlug/apps/$externalID/syncs/'
+      path: '/syncs'
+      fullPath: '/env/$envSlug/apps/$externalID/syncs/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDSyncsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRoute
+    }
+    '/_authed/env/$envSlug/event-types/$eventTypeName/events/': {
+      id: '/_authed/env/$envSlug/event-types/$eventTypeName/events/'
+      path: '/events'
+      fullPath: '/env/$envSlug/event-types/$eventTypeName/events/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute
+    }
+    '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/': {
+      id: '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/'
+      path: '/experiments/$functionSlug/$experimentName'
+      fullPath: '/env/$envSlug/experiments/$functionSlug/$experimentName/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/functions/$slug/ai/': {
+      id: '/_authed/env/$envSlug/functions/$slug/ai/'
+      path: '/ai'
+      fullPath: '/env/$envSlug/functions/$slug/ai/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugAiIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
     }
     '/_authed/env/$envSlug/functions/$slug/cancellations/': {
@@ -1845,26 +2088,40 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
     }
-    '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/': {
-      id: '/_authed/env/$envSlug/experiments/$functionSlug/$experimentName/'
-      path: '/experiments/$functionSlug/$experimentName'
-      fullPath: '/env/$envSlug/experiments/$functionSlug/$experimentName/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRouteImport
+    '/_authed/env/$envSlug/functions/$slug/replays/': {
+      id: '/_authed/env/$envSlug/functions/$slug/replays/'
+      path: '/replays'
+      fullPath: '/env/$envSlug/functions/$slug/replays/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/functions/$slug/runs/': {
+      id: '/_authed/env/$envSlug/functions/$slug/runs/'
+      path: '/runs'
+      fullPath: '/env/$envSlug/functions/$slug/runs/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/': {
+      id: '/_authed/env/$envSlug/manage/$ingestKeys/$keyID/'
+      path: '/$keyID'
+      fullPath: '/env/$envSlug/manage/$ingestKeys/$keyID/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysKeyIDIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRoute
+    }
+    '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/': {
+      id: '/_authed/env/$envSlug/sessions/$sessionKey/$sessionId/'
+      path: '/sessions/$sessionKey/$sessionId'
+      fullPath: '/env/$envSlug/sessions/$sessionKey/$sessionId/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
-    '/_authed/env/$envSlug/event-types/$eventTypeName/events/': {
-      id: '/_authed/env/$envSlug/event-types/$eventTypeName/events/'
-      path: '/events'
-      fullPath: '/env/$envSlug/event-types/$eventTypeName/events/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameEventsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute
-    }
-    '/_authed/env/$envSlug/apps/$externalID/syncs/': {
-      id: '/_authed/env/$envSlug/apps/$externalID/syncs/'
-      path: '/syncs'
-      fullPath: '/env/$envSlug/apps/$externalID/syncs/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugAppsExternalIDSyncsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugAppsExternalIDRouteRoute
+    '/_authed/settings/integrations/vercel/configure/$id/': {
+      id: '/_authed/settings/integrations/vercel/configure/$id/'
+      path: '/integrations/vercel/configure/$id'
+      fullPath: '/settings/integrations/vercel/configure/$id/'
+      preLoaderRoute: typeof AuthedSettingsIntegrationsVercelConfigureIdIndexRouteImport
+      parentRoute: typeof AuthedSettingsRouteRoute
     }
     '/_authed/env/$envSlug/functions/$slug/replays/$replayID/': {
       id: '/_authed/env/$envSlug/functions/$slug/replays/$replayID/'
@@ -2152,6 +2409,7 @@ const AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren =
 
 interface AuthedEnvEnvSlugFunctionsSlugRouteRouteChildren {
   AuthedEnvEnvSlugFunctionsSlugIndexRoute: typeof AuthedEnvEnvSlugFunctionsSlugIndexRoute
+  AuthedEnvEnvSlugFunctionsSlugAiIndexRoute: typeof AuthedEnvEnvSlugFunctionsSlugAiIndexRoute
   AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute: typeof AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute
   AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute: typeof AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute
   AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute: typeof AuthedEnvEnvSlugFunctionsSlugRunsIndexRoute
@@ -2162,6 +2420,8 @@ const AuthedEnvEnvSlugFunctionsSlugRouteRouteChildren: AuthedEnvEnvSlugFunctions
   {
     AuthedEnvEnvSlugFunctionsSlugIndexRoute:
       AuthedEnvEnvSlugFunctionsSlugIndexRoute,
+    AuthedEnvEnvSlugFunctionsSlugAiIndexRoute:
+      AuthedEnvEnvSlugFunctionsSlugAiIndexRoute,
     AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute:
       AuthedEnvEnvSlugFunctionsSlugCancellationsIndexRoute,
     AuthedEnvEnvSlugFunctionsSlugReplaysIndexRoute:
@@ -2185,6 +2445,8 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugIndexRoute: typeof AuthedEnvEnvSlugIndexRoute
   AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren
   AuthedEnvEnvSlugFunctionsSlugRouteRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren
+  AuthedEnvEnvSlugAiOverviewIndexRoute: typeof AuthedEnvEnvSlugAiOverviewIndexRoute
+  AuthedEnvEnvSlugComputeIndexRoute: typeof AuthedEnvEnvSlugComputeIndexRoute
   AuthedEnvEnvSlugDebuggerIndexRoute: typeof AuthedEnvEnvSlugDebuggerIndexRoute
   AuthedEnvEnvSlugEventTypesIndexRoute: typeof AuthedEnvEnvSlugEventTypesIndexRoute
   AuthedEnvEnvSlugEventsIndexRoute: typeof AuthedEnvEnvSlugEventsIndexRoute
@@ -2193,11 +2455,17 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugInsightsIndexRoute: typeof AuthedEnvEnvSlugInsightsIndexRoute
   AuthedEnvEnvSlugMetricsIndexRoute: typeof AuthedEnvEnvSlugMetricsIndexRoute
   AuthedEnvEnvSlugRunsIndexRoute: typeof AuthedEnvEnvSlugRunsIndexRoute
+  AuthedEnvEnvSlugSandboxesIndexRoute: typeof AuthedEnvEnvSlugSandboxesIndexRoute
   AuthedEnvEnvSlugScoresIndexRoute: typeof AuthedEnvEnvSlugScoresIndexRoute
+  AuthedEnvEnvSlugSessionsIndexRoute: typeof AuthedEnvEnvSlugSessionsIndexRoute
+  AuthedEnvEnvSlugComputeSecretsIndexRoute: typeof AuthedEnvEnvSlugComputeSecretsIndexRoute
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute: typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   AuthedEnvEnvSlugEventsEventIDIndexRoute: typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
   AuthedEnvEnvSlugRunsRunIDIndexRoute: typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
+  AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute: typeof AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute
+  AuthedEnvEnvSlugSessionsSessionKeyIndexRoute: typeof AuthedEnvEnvSlugSessionsSessionKeyIndexRoute
   AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute: typeof AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute
+  AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute: typeof AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute
 }
 
 const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
@@ -2213,6 +2481,8 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
     AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren,
   AuthedEnvEnvSlugFunctionsSlugRouteRoute:
     AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren,
+  AuthedEnvEnvSlugAiOverviewIndexRoute: AuthedEnvEnvSlugAiOverviewIndexRoute,
+  AuthedEnvEnvSlugComputeIndexRoute: AuthedEnvEnvSlugComputeIndexRoute,
   AuthedEnvEnvSlugDebuggerIndexRoute: AuthedEnvEnvSlugDebuggerIndexRoute,
   AuthedEnvEnvSlugEventTypesIndexRoute: AuthedEnvEnvSlugEventTypesIndexRoute,
   AuthedEnvEnvSlugEventsIndexRoute: AuthedEnvEnvSlugEventsIndexRoute,
@@ -2221,14 +2491,24 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
   AuthedEnvEnvSlugInsightsIndexRoute: AuthedEnvEnvSlugInsightsIndexRoute,
   AuthedEnvEnvSlugMetricsIndexRoute: AuthedEnvEnvSlugMetricsIndexRoute,
   AuthedEnvEnvSlugRunsIndexRoute: AuthedEnvEnvSlugRunsIndexRoute,
+  AuthedEnvEnvSlugSandboxesIndexRoute: AuthedEnvEnvSlugSandboxesIndexRoute,
   AuthedEnvEnvSlugScoresIndexRoute: AuthedEnvEnvSlugScoresIndexRoute,
+  AuthedEnvEnvSlugSessionsIndexRoute: AuthedEnvEnvSlugSessionsIndexRoute,
+  AuthedEnvEnvSlugComputeSecretsIndexRoute:
+    AuthedEnvEnvSlugComputeSecretsIndexRoute,
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute:
     AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute,
   AuthedEnvEnvSlugEventsEventIDIndexRoute:
     AuthedEnvEnvSlugEventsEventIDIndexRoute,
   AuthedEnvEnvSlugRunsRunIDIndexRoute: AuthedEnvEnvSlugRunsRunIDIndexRoute,
+  AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute:
+    AuthedEnvEnvSlugSandboxesSandboxIDIndexRoute,
+  AuthedEnvEnvSlugSessionsSessionKeyIndexRoute:
+    AuthedEnvEnvSlugSessionsSessionKeyIndexRoute,
   AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute:
     AuthedEnvEnvSlugExperimentsFunctionSlugExperimentNameIndexRoute,
+  AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute:
+    AuthedEnvEnvSlugSessionsSessionKeySessionIdIndexRoute,
 }
 
 const AuthedEnvEnvSlugRouteRouteWithChildren =
@@ -2240,10 +2520,14 @@ interface AuthedRouteChildren {
   AuthedBillingRouteRoute: typeof AuthedBillingRouteRouteWithChildren
   AuthedIntentRouteRoute: typeof AuthedIntentRouteRouteWithChildren
   AuthedSettingsRouteRoute: typeof AuthedSettingsRouteRouteWithChildren
+  AuthedVerifyRoute: typeof AuthedVerifyRoute
   AuthedEnvEnvSlugRouteRoute: typeof AuthedEnvEnvSlugRouteRouteWithChildren
   AuthedCreateEnvironmentIndexRoute: typeof AuthedCreateEnvironmentIndexRoute
   AuthedEnvIndexRoute: typeof AuthedEnvIndexRoute
   AuthedIntegrationsVercelIndexRoute: typeof AuthedIntegrationsVercelIndexRoute
+  AuthedMcpSetupIndexRoute: typeof AuthedMcpSetupIndexRoute
+  AuthedOauthAuthorizeIndexRoute: typeof AuthedOauthAuthorizeIndexRoute
+  AuthedOauthDeviceIndexRoute: typeof AuthedOauthDeviceIndexRoute
   AuthedIntegrationsVercelCallbackIndexRoute: typeof AuthedIntegrationsVercelCallbackIndexRoute
   AuthedIntegrationsVercelCallbackSuccessIndexRoute: typeof AuthedIntegrationsVercelCallbackSuccessIndexRoute
 }
@@ -2252,10 +2536,14 @@ const AuthedRouteChildren: AuthedRouteChildren = {
   AuthedBillingRouteRoute: AuthedBillingRouteRouteWithChildren,
   AuthedIntentRouteRoute: AuthedIntentRouteRouteWithChildren,
   AuthedSettingsRouteRoute: AuthedSettingsRouteRouteWithChildren,
+  AuthedVerifyRoute: AuthedVerifyRoute,
   AuthedEnvEnvSlugRouteRoute: AuthedEnvEnvSlugRouteRouteWithChildren,
   AuthedCreateEnvironmentIndexRoute: AuthedCreateEnvironmentIndexRoute,
   AuthedEnvIndexRoute: AuthedEnvIndexRoute,
   AuthedIntegrationsVercelIndexRoute: AuthedIntegrationsVercelIndexRoute,
+  AuthedMcpSetupIndexRoute: AuthedMcpSetupIndexRoute,
+  AuthedOauthAuthorizeIndexRoute: AuthedOauthAuthorizeIndexRoute,
+  AuthedOauthDeviceIndexRoute: AuthedOauthDeviceIndexRoute,
   AuthedIntegrationsVercelCallbackIndexRoute:
     AuthedIntegrationsVercelCallbackIndexRoute,
   AuthedIntegrationsVercelCallbackSuccessIndexRoute:
@@ -2274,10 +2562,10 @@ const rootRouteChildren: RootRouteChildren = {
   authSwitchOrganizationRoute: authSwitchOrganizationRoute,
   authUserSetupRoute: authUserSetupRoute,
   ApiChatRoute: ApiChatRoute,
+  ApiChatValidateRoute: ApiChatValidateRoute,
   ApiCspReportRoute: ApiCspReportRoute,
   ApiInngestRoute: ApiInngestRoute,
   ApiSentryRoute: ApiSentryRoute,
-  ApiSupportTicketsRoute: ApiSupportTicketsRoute,
   SupportIndexRoute: SupportIndexRoute,
   authOrganizationListSplatRoute: authOrganizationListSplatRoute,
   authSignInSplatRoute: authSignInSplatRoute,

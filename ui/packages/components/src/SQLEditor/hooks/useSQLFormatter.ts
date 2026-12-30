@@ -1,9 +1,11 @@
 import { useEffect } from 'react';
 import { useMonaco } from '@monaco-editor/react';
 import type { languages } from 'monaco-editor';
-import { format } from 'sql-formatter';
+import { clickhouse, formatDialect } from 'sql-formatter';
 
-export function useSQLFormatter() {
+export type SQLFormatterDialect = typeof clickhouse;
+
+export function useSQLFormatter(dialect: SQLFormatterDialect = clickhouse) {
   const monaco = useMonaco();
 
   useEffect(() => {
@@ -15,10 +17,9 @@ export function useSQLFormatter() {
         const text = model.getValue();
 
         try {
-          const formatted = format(text, {
-            language: 'sql',
+          const formatted = formatDialect(text, {
+            dialect,
             tabWidth: 2,
-            keywordCase: 'upper',
             linesBetweenQueries: 2,
           });
 
@@ -40,5 +41,5 @@ export function useSQLFormatter() {
     return () => {
       disposable.dispose();
     };
-  }, [monaco]);
+  }, [monaco, dialect]);
 }

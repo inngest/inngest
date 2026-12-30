@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/execution/state"
 	"github.com/inngest/inngest/pkg/logger"
@@ -22,22 +24,26 @@ func (q *queueProcessor) ProcessItem(
 	ctx context.Context,
 	i ProcessItem,
 	f RunFunc,
-) error {
+) (ProcessItemResult, error) {
 	shard := q.Shard()
-	accountID, envID, fnID, runID := i.I.Data.Identifier.AccountID, i.I.Data.Identifier.WorkspaceID, i.I.Data.Identifier.WorkflowID, i.I.Data.Identifier.RunID
+	accountID := i.I.Data.Identifier.AccountID
+	envID := i.I.Data.Identifier.WorkspaceID
+	fnID := i.I.Data.Identifier.WorkflowID
+	if fnID == uuid.Nil {
+		fnID = i.I.FunctionID
+	}
+	runID := i.I.Data.Identifier.RunID
 
 	l := logger.StdlibLogger(ctx).With(
 		"item_id", i.I.ID,
 		"account_id", accountID,
 		"env_id", envID,
 		"fn_id", fnID,
-		"partition_id", i.P.ID,
 		"run_id", i.I.Data.Identifier.RunID,
 	)
 
-	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.ProcessItem", accountID, envID, fnID)
+	ctx, span := q.ConditionalTracer.NewSpan(ctx, "queue.ProcessItem", TraceScopeFromQueueItem(i.I, shard.Name()))
 	defer span.End()
-	span.SetAttributes(attribute.String("partition_id", i.P.ID))
 	span.SetAttributes(attribute.String("item_id", i.I.ID))
 	span.SetAttributes(attribute.String("item_kind", i.I.Data.Kind))
 	span.SetAttributes(attribute.String("run_id", runID.String()))
@@ -49,11 +55,24 @@ func (q *queueProcessor) ProcessItem(
 	}
 
 	qi := i.I
-	p := i.P
-	continuationCtr := i.PCtr
+	capacityReleaseItem := qi
+	queueMutationDone := make(chan struct{})
+	defer close(queueMutationDone)
+	continuationCtr := i.ContinueCount
+
+	// An item holding a capacity lease has that capacity released after the
+	// final queue mutation (see releaseCapacityLease). Tell the shard so it can
+	// defer any capacity-release wakeup until CapacityReleased is called.
+	var dequeueOpts []DequeueOptionFn
+	var requeueOpts []RequeueOptionFn
+	if i.CapacityLease != nil {
+		dequeueOpts = append(dequeueOpts, DequeueCapacityLeased())
+		requeueOpts = append(requeueOpts, RequeueCapacityLeased())
+	}
 
 	leaseID := qi.LeaseID
 	leaseMu := sync.RWMutex{}
+	processResult := ProcessItemResult{}
 
 	currentLeaseID := func() *ulid.ULID {
 		leaseMu.RLock()
@@ -78,9 +97,19 @@ func (q *queueProcessor) ProcessItem(
 
 	// Allow the main runner to block until this work is done
 	q.wg.Add(1)
-	defer q.wg.Done()
+	q.inProgress.Add(1)
+	defer func() {
+		q.inProgress.Add(-1)
+		q.wg.Done()
+	}()
 
 	errCh := make(chan error, 1)
+	sendErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 
 	// XXX: Add a max job time here, configurable.
 	jobCtx, jobDone := context.WithCancel(context.WithoutCancel(ctx))
@@ -119,9 +148,9 @@ func (q *queueProcessor) ProcessItem(
 
 				current := currentLeaseID()
 				if current == nil {
-					l.Error("cannot extend lease since lease ID is nil", "qi", qi, "partition", p)
+					l.Error("cannot extend lease since lease ID is nil", "qi", qi)
 					// Don't extend lease since one doesn't exist
-					errCh <- fmt.Errorf("cannot extend lease since lease ID is nil")
+					sendErr(fmt.Errorf("cannot extend lease since lease ID is nil"))
 					return
 				}
 
@@ -135,12 +164,16 @@ func (q *queueProcessor) ProcessItem(
 				if err != nil {
 					// log error if unexpected; the queue item may be removed by a Dequeue() operation
 					// invoked by finalize() (Cancellations, Parallelism)
-					if !errors.Is(ErrQueueItemNotFound, err) {
-						l.Error("error extending lease", "error", err, "qi", qi, "partition", p)
+					if !errors.Is(err, ErrQueueItemNotFound) {
+						l.Error("error extending lease", "error", err, "qi", qi)
 					}
 
-					// always stop processing the queue item if lease cannot be extended
-					errCh <- fmt.Errorf("error extending lease while processing: %w", err)
+					// always stop processing the queue item if lease cannot be extended.
+					// a lost lease is a queue failure, not an attempt of the job, so it
+					// does not use up an attempt.  on the last attempt a plain error
+					// dequeues the item with no finalize, and the run keeps its
+					// function concurrency slot with nothing left to end it.
+					sendErr(AlwaysRetryError(fmt.Errorf("error extending lease while processing: %w", err)))
 					return
 				}
 				setLeaseID(nextLeaseID)
@@ -166,36 +199,64 @@ func (q *queueProcessor) ProcessItem(
 	extendCapacityLeaseCtx, cancelExtendCapacityLease := context.WithCancel(jobCtx)
 	defer cancelExtendCapacityLease()
 
-	releaseCapacityLease := func() {
+	releaseCapacityLeaseMu := sync.Mutex{}
+	capacityReleased := false
+	// forceReleaseSemaphores gives the function concurrency slot back with
+	// the capacity lease.  it is on for every item that carries a manual
+	// semaphore, and goes off only when the run function calls
+	// CapacityLease.KeepManualSemaphores.  the run then has the slot, and
+	// Finalize releases it.
+	forceReleaseSemaphores := hasManualSemaphore(qi.Data.Semaphores)
+	var keepManualSemaphores atomic.Bool
+	keepSemaphoresIfAsked := func() bool {
+		if !keepManualSemaphores.Load() {
+			return false
+		}
+		releaseCapacityLeaseMu.Lock()
+		forceReleaseSemaphores = false
+		releaseCapacityLeaseMu.Unlock()
+		return true
+	}
+	// releaseCapacityLeaseOnce releases the capacity lease under
+	// releaseCapacityLeaseMu and reports whether this call released it.
+	releaseCapacityLeaseOnce := func() bool {
+		releaseCapacityLeaseMu.Lock()
+		defer releaseCapacityLeaseMu.Unlock()
+		if capacityReleased {
+			return false
+		}
+
 		cancelExtendCapacityLease()
 
 		currentLeaseID := capacityLeaseID.get()
 		if currentLeaseID == nil {
-			return
+			return false
 		}
 
 		leaseIssuedAt := capacityLeaseID.issuedAt()
 
 		res, err := q.CapacityManager.Release(context.Background(), &constraintapi.CapacityReleaseRequest{
-			AccountID:      p.AccountID,
-			IdempotencyKey: qi.ID,
+			AccountID:      accountID,
+			IdempotencyKey: capacityReleaseItem.ID,
 			LeaseID:        *currentLeaseID,
 			Source: constraintapi.LeaseSource{
 				Location:          constraintapi.CallerLocationItemLease,
 				Service:           constraintapi.ServiceExecutor,
 				RunProcessingMode: constraintapi.RunProcessingModeBackground,
 			},
-			LeaseIssuedAt: leaseIssuedAt,
+			LeaseIssuedAt:          leaseIssuedAt,
+			ForceReleaseSemaphores: forceReleaseSemaphores,
 		})
 		if err != nil {
 			l.ReportError(err, "failed to release capacity", logger.WithErrorReportTags(map[string]string{
-				"account_id":      p.AccountID.String(),
+				"account_id":      accountID.String(),
 				"lease_id":        currentLeaseID.String(),
-				"function_id":     p.FunctionID.String(),
+				"function_id":     fnID.String(),
 				"lease_issued_at": leaseIssuedAt.String(),
 			}))
-			return
+			return false
 		}
+		capacityReleased = true
 
 		if instrumentCapacityLease {
 			l.Debug(
@@ -204,11 +265,67 @@ func (q *queueProcessor) ProcessItem(
 				"lease_id", currentLeaseID.String(),
 			)
 		}
+		return true
+	}
+	releaseCapacityLease := func() {
+		if !releaseCapacityLeaseOnce() {
+			return
+		}
+
+		// Capacity may be released early while the run function is still active.
+		// Wait for ProcessItem's final Dequeue/Requeue attempt before waking the
+		// shard, otherwise the wakeup can be consumed while the old item remains.
+		// Wait without releaseCapacityLeaseMu: a failed requeue takes that lock
+		// before ProcessItem returns and closes queueMutationDone.
+		<-queueMutationDone
+		if notifier, ok := shard.(CapacityReleaseNotifier); ok {
+			notifier.CapacityReleased(context.Background(), capacityReleaseItem)
+		}
 	}
 
 	if capacityLeaseID.has() {
 		extendCapacityLeaseTick = q.Clock().NewTicker(q.CapacityLeaseExtendInterval)
 		defer extendCapacityLeaseTick.Stop()
+
+		// Cancel processing if the current capacity lease reaches its expiry
+		// before a renewal succeeds. The renewal request itself may be delayed or
+		// hang, so relying only on its eventual response can allow work to
+		// continue after the concurrency reservation has been scavenged.
+		go func() {
+			for {
+				currentCapacityLease := capacityLeaseID.get()
+				if currentCapacityLease == nil {
+					return
+				}
+
+				untilExpiry := currentCapacityLease.Timestamp().Sub(q.Clock().Now())
+				if untilExpiry > 0 {
+					expiryTimer := q.Clock().NewTimer(untilExpiry)
+					select {
+					case <-extendCapacityLeaseCtx.Done():
+						expiryTimer.Stop()
+						return
+					case <-expiryTimer.Chan():
+					}
+				}
+
+				if extendCapacityLeaseCtx.Err() != nil {
+					return
+				}
+
+				latestCapacityLease := capacityLeaseID.get()
+				if latestCapacityLease != nil && latestCapacityLease.Timestamp().After(q.Clock().Now()) {
+					// A renewal won the race with the previous lease's expiry.
+					continue
+				}
+
+				select {
+				case errCh <- AlwaysRetryError(fmt.Errorf("capacity lease expired while processing")):
+				case <-extendCapacityLeaseCtx.Done():
+				}
+				return
+			}
+		}()
 
 		go func() {
 			lastCapacityLeaseExtension := time.Now()
@@ -217,6 +334,13 @@ func (q *queueProcessor) ProcessItem(
 				case <-extendCapacityLeaseCtx.Done():
 					return
 				case <-extendCapacityLeaseTick.Chan():
+					if extendCapacityLeaseCtx.Err() != nil {
+						// The capacity lease was released early (or the job
+						// finished) after this tick was buffered. Don't extend
+						// a lease we no longer hold.
+						return
+					}
+
 					if ctx.Err() != nil {
 						// Don't extend lease when the ctx is done.
 						return
@@ -224,9 +348,9 @@ func (q *queueProcessor) ProcessItem(
 
 					currentCapacityLease := capacityLeaseID.get()
 					if currentCapacityLease == nil {
-						l.Error("cannot extend capacity lease since capacity lease ID is nil", "qi", qi, "partition", p)
+						l.Error("cannot extend capacity lease since capacity lease ID is nil", "qi", qi)
 						// Don't extend lease since one doesn't exist
-						errCh <- AlwaysRetryError(fmt.Errorf("cannot extend capacity lease since lease ID is nil"))
+						sendErr(AlwaysRetryError(fmt.Errorf("cannot extend capacity lease since lease ID is nil")))
 						return
 					}
 
@@ -246,27 +370,43 @@ func (q *queueProcessor) ProcessItem(
 						LeaseIssuedAt: capacityLeaseID.issuedAt(),
 					})
 					if err != nil {
+						if extendCapacityLeaseCtx.Err() != nil {
+							// The lease was released early while this extension
+							// was in flight; releaseCapacityLease cancels the
+							// context before releasing, so a failure observed
+							// after cancellation is expected and must not
+							// requeue the item.
+							return
+						}
+
 						l.ReportError(
 							err,
 							"error extending capacity lease",
 							logger.WithErrorReportLog(true),
 							logger.WithErrorReportTags(map[string]string{
-								"partitionID": p.ID,
-								"accountID":   accountID.String(),
-								"item":        qi.ID,
-								"leaseID":     currentCapacityLease.String(),
+								"accountID": accountID.String(),
+								"item":      qi.ID,
+								"leaseID":   currentCapacityLease.String(),
 							}),
 						)
 
 						// always stop processing the queue item if lease cannot be extended
-						errCh <- AlwaysRetryError(fmt.Errorf("error extending capacity lease while processing: %w", err))
+						sendErr(AlwaysRetryError(fmt.Errorf("error extending capacity lease while processing: %w", err)))
 						return
 					}
 
 					if res.LeaseID == nil {
+						if extendCapacityLeaseCtx.Err() != nil {
+							// The lease was released early while this extension
+							// was in flight (release wins over extend on the
+							// capacity manager); this is expected and must not
+							// requeue the item.
+							return
+						}
+
 						// Lease could not be extended
-						l.Error("failed to extend capacity lease, no new lease ID received", "qi", qi, "partition", p)
-						errCh <- AlwaysRetryError(fmt.Errorf("failed to extend capacity lease, no new lease ID received"))
+						l.Error("failed to extend capacity lease, no new lease ID received", "qi", qi)
+						sendErr(AlwaysRetryError(fmt.Errorf("failed to extend capacity lease, no new lease ID received")))
 						return
 					}
 
@@ -316,7 +456,7 @@ func (q *queueProcessor) ProcessItem(
 				// Always retry this job.
 				stack := debug.Stack()
 				l.Error("job panicked", "error", fmt.Errorf("%v", r), "stack", string(stack))
-				errCh <- AlwaysRetryError(fmt.Errorf("job panicked: %v", r))
+				sendErr(AlwaysRetryError(fmt.Errorf("job panicked: %v", r)))
 			}
 		}()
 
@@ -332,6 +472,14 @@ func (q *queueProcessor) ProcessItem(
 			)
 		}
 		n := q.Clock().Now()
+		// Measure only work dispatched by a hint, after the wait-until-due.
+		// Unlike qi.Latency, this includes time waiting for capacity or a backlog.
+		if i.fromHint && qi.EnqueuedAt > 0 && n.UnixMilli() >= qi.EnqueuedAt {
+			metrics.HistogramFastPathExecutionLatency(ctx, n.UnixMilli()-qi.EnqueuedAt, metrics.HistogramOpt{
+				PkgName: pkgName,
+				Tags:    map[string]any{"queue_shard": shard.Name(), "queue_backend": string(shard.Kind())},
+			})
+		}
 
 		// Track the sojourn (concurrency) latency.
 		sojourn := qi.SojournLatency(n)
@@ -344,6 +492,15 @@ func (q *queueProcessor) ProcessItem(
 		}
 		latency := qi.Latency(n)
 		doCtx = context.WithValue(doCtx, latencyKey, latency)
+
+		metrics.HistogramQueueItemStartLatency(ctx, qi.StartLatency(n).Milliseconds(), metrics.HistogramOpt{
+			PkgName: pkgName,
+			Tags: map[string]any{
+				"kind":          qi.Data.Kind,
+				"queue_shard":   shard.Name(),
+				"queue_backend": string(shard.Kind()),
+			},
+		})
 
 		// store started at and latency in ctx
 		doCtx = context.WithValue(doCtx, startedAtKey, n)
@@ -375,7 +532,11 @@ func (q *queueProcessor) ProcessItem(
 		// early.
 		// In this case, we need to stop extending the lease,
 		// and call Release() in a non-blocking way.
-		if i.CapacityLease != nil {
+		//
+		// an item with a manual semaphore gets no early release.  the early
+		// release deletes the capacity lease and keeps the slot, so an error
+		// after it leaves nothing for the exit to give back.
+		if i.CapacityLease != nil && !hasManualSemaphore(qi.Data.Semaphores) {
 			// Provide the release handle
 			i.CapacityLease.release = func() error {
 				// Stop extending capacity lease
@@ -388,10 +549,16 @@ func (q *queueProcessor) ProcessItem(
 			}
 		}
 
+		if i.CapacityLease != nil {
+			i.CapacityLease.keepManualSemaphores = func() {
+				keepManualSemaphores.Store(true)
+			}
+		}
+
 		runInfo := RunInfo{
 			Latency:             latency,
 			SojournDelay:        sojourn,
-			Priority:            q.PartitionPriorityFinder(ctx, p),
+			Priority:            i.Priority,
 			QueueShardName:      shard.Name(),
 			ContinueCount:       continuationCtr,
 			RefilledFromBacklog: qi.RefilledFrom,
@@ -401,6 +568,7 @@ func (q *queueProcessor) ProcessItem(
 
 		// Call the run func.
 		res, err := f(doCtx, runInfo, qi.Data)
+		processResult.RunResult = res
 
 		{
 			// Clean up leases and such
@@ -412,16 +580,10 @@ func (q *queueProcessor) ProcessItem(
 
 		}
 
-		if res.ScheduledImmediateJob {
-			// Add the partition to be continued again.  Note that if we've already
-			// continued beyond the limit this is a noop.
-			q.addContinue(ctx, &p, continuationCtr+1)
-		}
-
 		status := "completed"
 		if err != nil {
 			status = "errored"
-			errCh <- err
+			sendErr(err)
 		}
 
 		metrics.IncrQueueItemStatusCounter(ctx, metrics.CounterOpt{
@@ -442,6 +604,7 @@ func (q *queueProcessor) ProcessItem(
 		// Job errored or extending lease errored.  Signal that the job is done to
 		// stop everything.
 		stopItemLeaseRenewal()
+		keptSemaphores := keepSemaphoresIfAsked()
 
 		if ShouldRetry(err, qi.Data.Attempt, qi.Data.GetMaxAttempts()) {
 			at := q.backoffFunc(qi.Data.Attempt)
@@ -458,47 +621,82 @@ func (q *queueProcessor) ProcessItem(
 
 			qi.AtMS = at.UnixMilli()
 			requeueItem := itemWithCurrentLease(qi)
-			if err := shard.Requeue(context.WithoutCancel(ctx), requeueItem, at); err != nil {
-				if err == ErrQueueItemNotFound {
-					// Safe. The executor may have dequeued.
-					return nil
+			if keptSemaphores {
+				// the run has the slot, so the retry must not take one more.
+				// a retry that carries the manual semaphore waits on the slot
+				// of its own run.
+				requeueItem.Data.Semaphores = constraintapi.AutoReleaseSemaphores(requeueItem.Data.Semaphores)
+			}
+			if requeueErr := q.Requeue(context.WithoutCancel(ctx), shard.Name(), requeueItem, at, requeueOpts...); requeueErr != nil {
+				if requeueErr == ErrQueueItemNotFound {
+					// The item is gone, so there is nothing to requeue and this retry is
+					// dropped.
+					//
+					// A cancelled run is the expected, high-volume case: Finalize()
+					// dequeues the run's jobs, and the in-flight job then returns
+					// ErrFunctionCancelled, which ShouldRetry treats as retryable because
+					// it is a plain error.  The run is already terminal, so dropping the
+					// retry is correct and not worth logging -- it would emit a line for
+					// every cancellation that catches a job in flight.
+					//
+					// Any other cause is suspicious: if the run is still live, nothing
+					// remains to drive it to a terminal state, so it stays non-terminal
+					// and holds its function concurrency capacity until cancelled by hand.
+					if !errors.Is(err, state.ErrFunctionCancelled) {
+						l.Warn("dropped retry; queue item not found on requeue",
+							"cause", err,
+							"next_attempt", qi.Data.Attempt,
+							"max_attempts", qi.Data.GetMaxAttempts(),
+							"lease_id", requeueItem.LeaseID,
+							"requeue_at", at,
+						)
+					}
+					return ProcessItemResult{}, nil
 				}
 
-				l.Error("error requeuing job", "error", err, "item", requeueItem)
-				return err
+				// the item is still in the queue with its manual semaphore,
+				// and takes a slot again when the queue scavenger requeues
+				// it.  give this slot back, or the run has two.
+				releaseCapacityLeaseMu.Lock()
+				forceReleaseSemaphores = hasManualSemaphore(qi.Data.Semaphores)
+				releaseCapacityLeaseMu.Unlock()
+
+				l.Error("error requeuing job", "error", requeueErr, "item", requeueItem)
+				return ProcessItemResult{}, requeueErr
 			}
 			if _, ok := err.(QuitError); ok {
-				q.quit <- err
-				return err
+				q.signalQuit(err)
+				return ProcessItemResult{}, err
 			}
-			return nil
+			return ProcessItemResult{}, nil
 		}
 
 		// Dequeue this entirely, as this permanently failed.
 		// XXX: Increase permanently failed counter here.
-		if err := shard.Dequeue(context.WithoutCancel(ctx), itemWithCurrentLease(qi)); err != nil {
+		if err := q.Dequeue(context.WithoutCancel(ctx), shard.Name(), itemWithCurrentLease(qi), dequeueOpts...); err != nil {
 			if err == ErrQueueItemNotFound {
 				// Safe. The executor may have dequeued.
-				return nil
+				return ProcessItemResult{}, nil
 			}
-			return err
+			return ProcessItemResult{}, err
 		}
 
 		if _, ok := err.(QuitError); ok {
 			l.Warn("received queue quit error", "error", err)
-			q.quit <- err
-			return err
+			q.signalQuit(err)
+			return ProcessItemResult{}, err
 		}
 	case <-jobCtx.Done():
 		stopItemLeaseRenewal()
-		if err := shard.Dequeue(context.WithoutCancel(ctx), itemWithCurrentLease(qi)); err != nil {
+		keepSemaphoresIfAsked()
+		if err := q.Dequeue(context.WithoutCancel(ctx), shard.Name(), itemWithCurrentLease(qi), dequeueOpts...); err != nil {
 			if err == ErrQueueItemNotFound {
 				// Safe. The executor may have dequeued.
-				return nil
+				return processResult, nil
 			}
-			return err
+			return ProcessItemResult{}, err
 		}
 	}
 
-	return nil
+	return processResult, nil
 }

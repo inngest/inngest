@@ -4,32 +4,28 @@ export const pathCreator = {
     return '/apps';
   },
   eventPopout({ eventID }: { eventID: string }): string {
-    return `/event?eventID=${eventID}`;
+    return `/event?eventID=${encodeURIComponent(eventID)}`;
   },
   function({ functionSlug }: { functionSlug: string }): string {
-    // TODO: Make this goes to a specific app page when we add that feature
-    return '/functions';
+    const params = new URLSearchParams({ slug: functionSlug });
+    return `/functions/config?${params.toString()}`;
   },
   runPopout({ runID }: { runID: string }): string {
     return `/run?runID=${runID}`;
   },
-  debugger({
-    functionSlug,
-    runID,
-    debugRunID,
-    debugSessionID,
+  sessions({ sessionKey }: { sessionKey?: string }): string {
+    if (!sessionKey) {
+      return '/sessions';
+    }
+    return `/sessions/${encodeURIComponent(sessionKey)}`;
+  },
+  session({
+    sessionKey,
+    sessionId,
   }: {
-    functionSlug: string;
-    runID?: string;
-    debugRunID?: string | null;
-    debugSessionID?: string | null;
+    sessionKey: string;
+    sessionId: string;
   }): string {
-    const params = new URLSearchParams();
-    params.set('function', functionSlug);
-    runID && params.set('runID', runID);
-    debugRunID && params.set('debugRunID', debugRunID);
-    debugSessionID && params.set('debugSessionID', debugSessionID);
-
-    return `/debugger/function?${params.toString()}`;
+    return `${this.sessions({ sessionKey })}/${encodeURIComponent(sessionId)}`;
   },
 };

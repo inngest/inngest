@@ -61,6 +61,9 @@ func (m *MockStateManager) UpsertConnection(ctx context.Context, conn *state.Con
 func (m *MockStateManager) DeleteConnection(ctx context.Context, envID uuid.UUID, connId ulid.ULID) error {
 	panic("not implemented")
 }
+func (m *MockStateManager) DeleteConnectionIfUnchanged(ctx context.Context, envID uuid.UUID, connID ulid.ULID, expected *connectpb.ConnMetadata) (bool, error) {
+	panic("not implemented")
+}
 func (m *MockStateManager) GarbageCollectConnections(ctx context.Context) (int, error) {
 	panic("not implemented")
 }
@@ -113,6 +116,9 @@ func (m *MockStateManager) CreateLease(ctx context.Context, envID uuid.UUID, req
 	panic("not implemented")
 }
 func (m *MockStateManager) DeleteLease(ctx context.Context, envID uuid.UUID, requestID string) error {
+	panic("not implemented")
+}
+func (m *MockStateManager) ReleaseRequestLease(ctx context.Context, envID uuid.UUID, requestID string, leaseID ulid.ULID) error {
 	panic("not implemented")
 }
 func (m *MockStateManager) GetExecutorIP(ctx context.Context, envID uuid.UUID, requestID string) (net.IP, error) {

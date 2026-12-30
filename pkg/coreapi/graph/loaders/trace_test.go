@@ -15,8 +15,6 @@ import (
 )
 
 func TestStepStatusToGQL(t *testing.T) {
-	tr := &traceReader{}
-
 	tests := []struct {
 		name     string
 		input    enums.StepStatus
@@ -39,16 +37,77 @@ func TestStepStatusToGQL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			status := tt.input
-			result := tr.stepStatusToGQL(&status)
+			result := stepStatusToGQL(&status)
 			require.NotNil(t, result, "stepStatusToGQL should not return nil for %s", tt.name)
 			assert.Equal(t, tt.expected, *result)
 		})
 	}
 
 	t.Run("nil input", func(t *testing.T) {
-		result := tr.stepStatusToGQL(nil)
+		result := stepStatusToGQL(nil)
 		assert.Nil(t, result)
 	})
+}
+
+func TestOpcodeToGQL(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    enums.Opcode
+		expected models.StepOp
+	}{
+		{"StepRun", enums.OpcodeStepRun, models.StepOpRun},
+		{"StepError", enums.OpcodeStepError, models.StepOpRun},
+		{"StepFailed", enums.OpcodeStepFailed, models.StepOpRun},
+		{"StepPlanned", enums.OpcodeStepPlanned, models.StepOpRun},
+		{"Sleep", enums.OpcodeSleep, models.StepOpSleep},
+		{"WaitForEvent", enums.OpcodeWaitForEvent, models.StepOpWaitForEvent},
+		{"WaitForSignal", enums.OpcodeWaitForSignal, models.StepOpWaitForSignal},
+		{"Subscribe", enums.OpcodeSubscribe, models.StepOpSubscribe},
+		{"SubscribeWait", enums.OpcodeSubscribeWait, models.StepOpInboxRead},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			op := tt.input
+			result := opcodeToGQL(&op)
+			require.NotNil(t, result, "opcodeToGQL should not return nil for %s", tt.name)
+			assert.Equal(t, tt.expected, *result)
+		})
+	}
+}
+
+func TestOpcodeToGQL_InboxOpsWithoutAWait(t *testing.T) {
+	for _, op := range []enums.Opcode{enums.OpcodeSubscribeRead, enums.OpcodeSubscribeClose} {
+		op := op
+		assert.Nil(t, opcodeToGQL(&op), "%s answers at once and keeps the plain bar", op)
+	}
+}
+
+// TestConvertRunSpanToGQL_InboxOpsHaveNoStepInfo checks an inbox op that waits
+// carries its own step op and none of a wait's details, which would need a
+// timeout the op does not have.
+func TestConvertRunSpanToGQL_InboxOpsHaveNoStepInfo(t *testing.T) {
+	cases := map[enums.Opcode]models.StepOp{
+		enums.OpcodeSubscribe:     models.StepOpSubscribe,
+		enums.OpcodeSubscribeWait: models.StepOpInboxRead,
+	}
+	for opcode, want := range cases {
+		for name, convert := range runConverters {
+			t.Run(opcode.String()+"/"+name, func(t *testing.T) {
+				op := opcode
+				span := &cqrs.OtelSpan{
+					RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameStepDiscovery},
+					Attributes:  &meta.ExtractedValues{StepOp: &op},
+				}
+
+				result, err := convert(context.Background(), span)
+				require.NoError(t, err)
+				require.NotNil(t, result.StepOp)
+				assert.Equal(t, want, *result.StepOp)
+				assert.Nil(t, result.StepInfo)
+			})
+		}
+	}
 }
 
 func TestRunTraceEnded(t *testing.T) {
@@ -72,11 +131,53 @@ func TestRunTraceEnded(t *testing.T) {
 	}
 }
 
-func boolPtr(b bool) *bool    { return &b }
-func strPtr(s string) *string { return &s }
+func TestConvertRunSpanToGQL_CustomConcurrencyKeys(t *testing.T) {
+	keys := []meta.CustomConcurrencyKey{{Scope: "fn", Expression: "event.data.customer", Value: "customer-a"}}
+	span := &cqrs.OtelSpan{
+		RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameRun},
+		Attributes:  &meta.ExtractedValues{CustomConcurrencyKeys: &keys},
+	}
+
+	for name, convert := range runConverters {
+		t.Run(name, func(t *testing.T) {
+			result, err := convert(context.Background(), span)
+			require.NoError(t, err)
+			assert.Equal(t, keys, result.CustomConcurrencyKeys)
+		})
+	}
+}
+
+// TestConvertRunSpanToGQL_MetadataIsUser checks both converters map isUser,
+// so a user and an internal kind w/ the same prefix-stripped name (as DuckDB
+// returns them) stay distinct.
+func TestConvertRunSpanToGQL_MetadataIsUser(t *testing.T) {
+	converters := map[string]func(context.Context, *cqrs.OtelSpan) (*models.RunTraceSpan, error){
+		"dynamic": convertDynamicRunSpanToGQL,
+		"flat":    convertFlatRunSpanToGQL,
+	}
+	for name, convert := range converters {
+		t.Run(name, func(t *testing.T) {
+			span := &cqrs.OtelSpan{
+				RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameRun},
+				Attributes:  &meta.ExtractedValues{},
+				Metadata: []*cqrs.SpanMetadata{
+					{Scope: enums.MetadataScopeRun, Kind: "score", IsUser: true, Values: metadata.Values{}},
+					{Scope: enums.MetadataScopeRun, Kind: "score", IsUser: false, Values: metadata.Values{}},
+				},
+			}
+
+			result, err := convert(context.Background(), span)
+			require.NoError(t, err)
+			require.Len(t, result.Metadata, 2)
+			assert.Equal(t, metadata.Kind("score"), result.Metadata[0].Kind)
+			assert.True(t, result.Metadata[0].IsUser)
+			assert.Equal(t, metadata.Kind("score"), result.Metadata[1].Kind)
+			assert.False(t, result.Metadata[1].IsUser)
+		})
+	}
+}
 
 func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
-	tr := &traceReader{}
 	ctx := context.Background()
 
 	t.Run("leaf userland span is preserved", func(t *testing.T) {
@@ -87,14 +188,14 @@ func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
 				{
 					RawOtelSpan: cqrs.RawOtelSpan{Name: "GET"},
 					Attributes: &meta.ExtractedValues{
-						IsUserland:   boolPtr(true),
-						UserlandName: strPtr("GET"),
+						IsUserland:   new(true),
+						UserlandName: new("GET"),
 					},
 				},
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 1, "leaf userland span should not be dropped")
 		assert.True(t, result.ChildrenSpans[0].IsUserland)
@@ -109,15 +210,15 @@ func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
 				{
 					RawOtelSpan: cqrs.RawOtelSpan{Name: SDKExecutionSpanName},
 					Attributes: &meta.ExtractedValues{
-						IsUserland:   boolPtr(true),
-						UserlandName: strPtr(SDKExecutionSpanName),
+						IsUserland:   new(true),
+						UserlandName: new(SDKExecutionSpanName),
 					},
 					Children: []*cqrs.OtelSpan{
 						{
 							RawOtelSpan: cqrs.RawOtelSpan{Name: "GET"},
 							Attributes: &meta.ExtractedValues{
-								IsUserland:   boolPtr(true),
-								UserlandName: strPtr("GET"),
+								IsUserland:   new(true),
+								UserlandName: new("GET"),
 							},
 						},
 					},
@@ -125,7 +226,7 @@ func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 1, "should collapse to grandchild")
 		assert.Equal(t, "GET", result.ChildrenSpans[0].Name)
@@ -139,15 +240,15 @@ func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
 				{
 					RawOtelSpan: cqrs.RawOtelSpan{Name: "my-span"},
 					Attributes: &meta.ExtractedValues{
-						IsUserland:   boolPtr(true),
-						UserlandName: strPtr("my-span"),
+						IsUserland:   new(true),
+						UserlandName: new("my-span"),
 					},
 					Children: []*cqrs.OtelSpan{
 						{
 							RawOtelSpan: cqrs.RawOtelSpan{Name: "child-span"},
 							Attributes: &meta.ExtractedValues{
-								IsUserland:   boolPtr(true),
-								UserlandName: strPtr("child-span"),
+								IsUserland:   new(true),
+								UserlandName: new("child-span"),
 							},
 						},
 					},
@@ -155,7 +256,7 @@ func TestConvertRunSpanToGQL_UserlandCollapse(t *testing.T) {
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 1, "should keep the userland span")
 		assert.Equal(t, "my-span", result.ChildrenSpans[0].Name)
@@ -169,7 +270,7 @@ func TestConvertRunSpan(t *testing.T) {
 	status := enums.StepStatusCompleted
 	queuedAt := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
 
-	result, err := ConvertRunSpan(context.Background(), &cqrs.OtelSpan{
+	result, err := convertDynamicRunSpanToGQL(context.Background(), &cqrs.OtelSpan{
 		RawOtelSpan: cqrs.RawOtelSpan{
 			Name:      meta.SpanNameRun,
 			SpanID:    "run-span",
@@ -189,7 +290,6 @@ func TestConvertRunSpan(t *testing.T) {
 }
 
 func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
-	tr := &traceReader{}
 	ctx := context.Background()
 	now := time.Now()
 
@@ -230,13 +330,13 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 					Attributes: &meta.ExtractedValues{
 						DynamicStatus: &completedStatus,
 						StepOp:        &stepOpRun,
-						StepID:        strPtr("step-a"),
+						StepID:        new("step-a"),
 					},
 				},
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 1, "only the visible step child")
 		assert.Len(t, result.ChildrenSpans[0].Metadata, 1, "step should have promoted metadata")
@@ -260,7 +360,7 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 					Attributes: &meta.ExtractedValues{
 						DynamicStatus: &completedStatus,
 						StepOp:        &stepOpRun,
-						StepID:        strPtr("step-a"),
+						StepID:        new("step-a"),
 					},
 				},
 				{
@@ -275,13 +375,13 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 					Attributes: &meta.ExtractedValues{
 						DynamicStatus: &completedStatus,
 						StepOp:        &stepOpRun,
-						StepID:        strPtr("step-b"),
+						StepID:        new("step-b"),
 					},
 				},
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 2, "two visible step children")
 
@@ -324,7 +424,7 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 							Attributes: &meta.ExtractedValues{
 								DynamicStatus: &executionStatus,
 								StepOp:        &executionOp,
-								StepID:        strPtr("visible-discovery"),
+								StepID:        new("visible-discovery"),
 							},
 						},
 					},
@@ -335,13 +435,13 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 					Attributes: &meta.ExtractedValues{
 						DynamicStatus: &completedStatus,
 						StepOp:        &stepOpRun,
-						StepID:        strPtr("step-a"),
+						StepID:        new("step-a"),
 					},
 				},
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 
 		// Find the visible step span (not the discovery)
@@ -376,7 +476,7 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 					Attributes: &meta.ExtractedValues{
 						DynamicStatus: &completedStatus,
 						StepOp:        &stepOpRun,
-						StepID:        strPtr("step-a"),
+						StepID:        new("step-a"),
 					},
 				},
 				{
@@ -388,9 +488,102 @@ func TestConvertRunSpanToGQL_MetadataPromotion(t *testing.T) {
 			},
 		}
 
-		result, err := tr.convertRunSpanToGQL(ctx, span)
+		result, err := convertDynamicRunSpanToGQL(ctx, span)
 		require.NoError(t, err)
 		require.Len(t, result.ChildrenSpans, 1, "only the visible step")
 		assert.Empty(t, result.ChildrenSpans[0].Metadata, "step should not have trailing discovery metadata")
+	})
+}
+
+func TestConvertRunSpanToGQL_FinalizationGroup(t *testing.T) {
+	ctx := context.Background()
+
+	completed := enums.StepStatusCompleted
+	failed := enums.StepStatusFailed
+
+	execChild := func(spanID string, attempt int, status enums.StepStatus, functionOutput bool, outputID string) *cqrs.OtelSpan {
+		attrs := &meta.ExtractedValues{
+			DynamicStatus: &status,
+			StepAttempt:   new(attempt),
+		}
+		if functionOutput {
+			attrs.IsFunctionOutput = new(true)
+			attrs.StepID = new("fn-hash")
+		}
+		return &cqrs.OtelSpan{
+			RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameExecution, SpanID: spanID},
+			Attributes:  attrs,
+			OutputID:    new(outputID),
+		}
+	}
+
+	t.Run("retried finalization group carries no StepID or OutputID", func(t *testing.T) {
+		// The final discovery request fails once and succeeds on retry: the
+		// discovery span has one FAILED exec child and one COMPLETED exec
+		// child marked as function output. The loose executor.nonstep
+		// siblings (parented to the run root, not present here) carry the
+		// same attempts, so this group must not masquerade as a step or
+		// carry the output — clients render finalization from the nonstep
+		// spans and drop this shape (matching the cloud renderer).
+		discovery := &cqrs.OtelSpan{
+			RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameStepDiscovery, SpanID: "disc"},
+			Attributes:  &meta.ExtractedValues{},
+			Children: []*cqrs.OtelSpan{
+				execChild("exec-0", 0, failed, false, "output-0"),
+				execChild("exec-1", 1, completed, true, "output-1"),
+			},
+		}
+
+		result, err := convertDynamicRunSpanToGQL(ctx, discovery)
+		require.NoError(t, err)
+		assert.Equal(t, FinalizationSpanName, result.Name)
+		assert.Nil(t, result.StepID, "finalization group must not carry a step ID")
+		assert.Nil(t, result.OutputID, "finalization group must not carry an output ID")
+		// The per-attempt children keep their identity and outputs.
+		require.Len(t, result.ChildrenSpans, 2)
+		assert.Equal(t, "Attempt 0", result.ChildrenSpans[0].Name)
+		assert.Equal(t, "Attempt 1", result.ChildrenSpans[1].Name)
+		require.NotNil(t, result.ChildrenSpans[1].OutputID)
+		assert.Equal(t, "output-1", *result.ChildrenSpans[1].OutputID)
+	})
+
+	t.Run("single-attempt finalization group is also cleared", func(t *testing.T) {
+		discovery := &cqrs.OtelSpan{
+			RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameStepDiscovery, SpanID: "disc"},
+			Attributes:  &meta.ExtractedValues{},
+			Children: []*cqrs.OtelSpan{
+				execChild("exec-0", 0, completed, true, "output-0"),
+			},
+		}
+
+		result, err := convertDynamicRunSpanToGQL(ctx, discovery)
+		require.NoError(t, err)
+		assert.Equal(t, FinalizationSpanName, result.Name)
+		assert.Nil(t, result.StepID)
+		assert.Nil(t, result.OutputID)
+	})
+
+	t.Run("real step keeps its StepID and OutputID", func(t *testing.T) {
+		// Guard against over-clearing: a step span whose exec child is NOT a
+		// function output must keep step identity and output.
+		child := execChild("exec-0", 0, completed, false, "step-output")
+		child.Attributes.StepID = new("step-1")
+
+		step := &cqrs.OtelSpan{
+			RawOtelSpan: cqrs.RawOtelSpan{Name: meta.SpanNameStep, SpanID: "step"},
+			Attributes: &meta.ExtractedValues{
+				StepName: new("my-step"),
+				StepID:   new("step-1"),
+			},
+			Children: []*cqrs.OtelSpan{child},
+		}
+
+		result, err := convertDynamicRunSpanToGQL(ctx, step)
+		require.NoError(t, err)
+		assert.Equal(t, "my-step", result.Name)
+		require.NotNil(t, result.StepID)
+		assert.Equal(t, "step-1", *result.StepID)
+		require.NotNil(t, result.OutputID)
+		assert.Equal(t, "step-output", *result.OutputID)
 	})
 }

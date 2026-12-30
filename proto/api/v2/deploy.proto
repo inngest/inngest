@@ -1,0 +1,149 @@
+syntax = "proto3";
+package api.v2;
+
+import "google/protobuf/timestamp.proto";
+import "third_party/google/api/field_behavior.proto";
+import "third_party/protoc-gen-openapiv2/options/annotations.proto";
+option go_package = "github.com/inngest/inngest/proto/gen/api/v2;apiv2";
+
+message Deploy {
+  string id = 1;
+  string name = 2;
+  string tag = 3;
+  string architecture = 4;
+  // ready confirms artifact publication.  the post-deploy step runs after publication.
+  string status = 5;
+  string artifact_digest = 6;
+  string error = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp updated_at = 9;
+  google.protobuf.Timestamp finished_at = 10;
+  // sync is the app sync of a serve deploy, which starts when status is
+  // ready.  it is unset before then and for connect deploys.
+  DeploySync sync = 11;
+}
+
+message DeploySync {
+  // syncing, synced, or failed.
+  string status = 1;
+  // error says why a failed sync failed.
+  string error = 2;
+  // url is the sync's page in the Inngest dashboard.  it is empty while the
+  // sync has no page yet.
+  string url = 3;
+}
+
+// runtime config such as ENV and CMD comes from the image archive.
+message CreateDeployRequest {
+  string name = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Workspace-local app or image name, without an account, registry, or inngest/ prefix."
+    }
+  ];
+  string tag = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Tag only, such as v1 or local; not hello-compute:local or a registry URL. Use 1-128 lowercase letters, digits, dots, underscores, or hyphens, starting with a letter or digit."
+      pattern: "^[a-z0-9][a-z0-9._-]{0,127}$"
+    }
+  ];
+  string architecture = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Architecture of the single linux/amd64 image in the docker-save archive."
+      enum: "amd64"
+    }
+  ];
+  int64 upload_size_bytes = 4 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Size in bytes of the exact tar or tar.gz archive to upload, between 1 byte and 5 GiB (5368709120 bytes), inclusive."
+      minimum: 1
+      maximum: 5368709120
+    }
+  ];
+  string upload_sha256 = 5 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "SHA256 of the exact archive bytes to upload: 64 lowercase hexadecimal characters without a sha256: prefix. Not the Docker image or published artifact digest. Do not modify the archive after hashing it."
+      pattern: "^[a-f0-9]{64}$"
+    }
+  ];
+  DeployConfig config = 6 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Workload settings from the selected apps entry in inngest.toml. Include exactly one of serve or connect."
+    }
+  ];
+}
+
+message DeployConfig {
+  optional string description = 1;
+  DeploySpec spec = 2;
+  // exactly one mode is required to select the app's workload type.
+  oneof mode {
+    DeployConnectConfig connect = 3;
+    DeployServeConfig serve = 4;
+  }
+  // omitted settings use node defaults so the server can change them.
+  // serve_config is valid only with serve.
+  DeployServeRuntimeConfig serve_config = 5;
+  // secrets names the environment secrets that the app gets.  each one is set
+  // in the app's environment as a variable with the same name when an
+  // instance starts.  the deploy fails when the environment has no secret
+  // with a listed name.  omission gives the app no secrets.
+  repeated string secrets = 6;
+}
+
+message DeploySpec {
+  // memory is in MiB.  omission uses 1024 MiB per vCPU, and at least 2048 MiB.
+  optional uint32 memory = 1;
+  // cpu is in vCPUs.  omission uses 1 vCPU.
+  optional uint32 cpu = 2;
+}
+
+message DeployConnectConfig {
+  // omission uses one replica.  an explicit zero is invalid.
+  optional uint32 replicas = 1;
+}
+
+message DeployServeConfig {
+  // omission probes each port that the app listens on at launch.
+  optional uint32 port = 1;
+  // omission uses /api/inngest inside the workload.
+  optional string path = 2;
+}
+
+message DeployServeRuntimeConfig {
+  optional uint32 multiplex = 1;
+  optional uint32 max_requests = 2;
+  // durations use Go syntax such as 15s and 15m.
+  optional string idle = 3;
+  optional string lifetime = 4;
+}
+
+message CreateDeployResponse {
+  Deploy data = 1;
+  // send the archive in a PUT request body with every header in
+  // upload_headers.  set Content-Length to upload_size_bytes.  storage
+  // rejects a request that changes a header or the length.
+  string upload_url = 2;
+  google.protobuf.Timestamp expires_at = 3;
+  // send each header with its exact value.  the server can add a header,
+  // such as a checksum of the archive, without a client change.
+  map<string, string> upload_headers = 4;
+}
+message CommitDeployRequest {
+  string deploy_id = 1;
+  // the name must match CreateDeployRequest so a commit cannot select another deploy.
+  string name = 2;
+}
+message GetDeployRequest { string deploy_id = 1; }
+message CancelDeployRequest { string deploy_id = 1; }
+message DeployResponse { Deploy data = 1; }
+message ListDeploysRequest {}
+message ListDeploysResponse {
+  // the response has at most 100 deploys to bound its size.
+  repeated Deploy data = 1;
+}

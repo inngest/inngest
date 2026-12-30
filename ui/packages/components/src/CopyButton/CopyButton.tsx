@@ -3,7 +3,12 @@ import { RiCheckLine, RiFileCopy2Line } from '@remixicon/react';
 
 type ButtonCopyProps = {
   code?: string;
+  label?: string;
+  disabled?: boolean;
+  ariaLabel?: string;
+  className?: string;
   iconOnly?: boolean;
+  showIcon?: boolean;
   isCopying: boolean;
   handleCopyClick: (code: string) => void;
   size?: 'small' | 'medium' | 'large';
@@ -12,26 +17,33 @@ type ButtonCopyProps = {
 
 export function CopyButton({
   size,
+  ariaLabel = 'Copy',
+  className,
   code,
+  label: copyLabel = 'Copy',
+  disabled,
   iconOnly,
+  showIcon,
   isCopying,
   handleCopyClick,
   appearance = 'solid',
 }: ButtonCopyProps) {
   const icon = isCopying ? <RiCheckLine /> : <RiFileCopy2Line />;
-  const label = isCopying ? 'Copied!' : 'Copy';
+  const label = isCopying ? 'Copied!' : copyLabel;
 
   return (
     <Button
-      disabled={!code}
+      className={className}
+      disabled={disabled || !code}
       size={size}
       kind={isCopying ? 'primary' : 'secondary'}
       onClick={code ? () => handleCopyClick(code) : undefined}
       label={iconOnly ? undefined : label}
       appearance={iconOnly ? 'ghost' : isCopying ? 'solid' : appearance}
-      icon={iconOnly && icon}
+      iconSide={!iconOnly && showIcon ? 'left' : undefined}
+      icon={(iconOnly || showIcon) && icon}
       title="Click to copy"
-      aria-label="Copy"
+      aria-label={ariaLabel}
     />
   );
 }

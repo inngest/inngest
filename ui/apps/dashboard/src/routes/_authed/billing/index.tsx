@@ -9,33 +9,72 @@ import EntitlementListItem from '@/components/Billing/Addons/EntitlementListItem
 import BillingInformation from '@/components/Billing/BillingDetails/BillingInformation';
 import PaymentMethod from '@/components/Billing/BillingDetails/PaymentMethod';
 import { LimitBar, type Data } from '@/components/Billing/LimitBar';
-import { isHobbyFreePlan, isHobbyPlan } from '@/components/Billing/Plans/utils';
+import {
+  displayPlanName,
+  executionUsageDescription,
+  isHobbyFreePlan,
+  isHobbyPlan,
+} from '@/components/Billing/Plans/utils';
+import { usageKind } from '@/components/ExecutionLimit/executionLimit';
+import { useExecutionLimit } from '@/components/ExecutionLimit/useExecutionLimit';
 import { ClientFeatureFlag } from '@/components/FeatureFlags/ClientFeatureFlag';
 import { BillingPaymentStatusBanner } from '@/components/PaymentStatusBanner/BillingPaymentStatusBanner';
+import { CreditsOverview } from '@/components/Billing/Credits/CreditsOverview';
+import { PreSwitchBanner } from '@/components/Billing/Credits/MigrationBanner';
+import { BillingModel } from '@/gql/graphql';
 import {
   billingDetails as getBillingDetails,
   currentPlan as getCurrentPlan,
   entitlementUsage as getEntitlementUsage,
+  upcomingInvoice as getUpcomingInvoice,
 } from '@/queries/server/billing';
 import { pathCreator } from '@/utils/urls';
 
-const hasUsageMetrics = (obj: unknown): obj is { usage: number } => {
-  return typeof obj === 'object' && obj !== null && 'usage' in obj;
+const hasUsageMetrics = (usage: {
+  userCount: number;
+}): usage is typeof usage & {
+  executions: number;
+  runCount: number;
+  stepCount: number;
+} => {
+  return 'executions' in usage && 'runCount' in usage && 'stepCount' in usage;
 };
 
 export const Route = createFileRoute('/_authed/billing/')({
   component: BillingComponent,
   ssr: true,
   loader: async () => {
-    const { addons, entitlements } = await getEntitlementUsage();
-
     const { plan: currentPlan, subscription: currentSubscription } =
       await getCurrentPlan();
-    const billing = await getBillingDetails();
 
     if (!currentPlan) {
       throw new Error('Failed to fetch current plan');
     }
+
+    // Credit plans get their own overview, which doesn't use the
+    // allowance-based entitlement usage below.
+    if (currentPlan.billingModel === BillingModel.Credits) {
+      const [upcomingInvoice, billing] = await Promise.all([
+        // The invoice preview calls Stripe, so it's slower and less reliable
+        // than the rest of the page. When it fails, only the Current bill
+        // card says so.
+        getUpcomingInvoice().catch((error: unknown) => {
+          console.error('Failed to fetch upcoming invoice', error);
+          return 'failed' as const;
+        }),
+        getBillingDetails(),
+      ]);
+      return {
+        billingModel: BillingModel.Credits as const,
+        currentPlan,
+        currentSubscription,
+        upcomingInvoice,
+        paymentMethod: billing.paymentMethods?.[0] ?? null,
+      };
+    }
+
+    const { addons, entitlements } = await getEntitlementUsage();
+    const billing = await getBillingDetails();
 
     let runs: Data | null = null;
     let steps: Data | null = null;
@@ -46,32 +85,29 @@ export const Route = createFileRoute('/_authed/billing/')({
     //
     // usageMetricsCacheEnabled is checked inside getEntitlementUsage()
     // we can infer it's enabled if usage data is present
-    const usageMetricsCacheEnabled = hasUsageMetrics(entitlements.stepCount);
+    const usage = entitlements.usage;
+    const usageMetricsCacheEnabled = hasUsageMetrics(usage);
 
     if (usageMetricsCacheEnabled) {
       isCurrentHobbyPlan = isHobbyPlan(currentPlan);
       legacyNoRunsPlan = entitlements.runCount.limit === null;
 
-      const stepUsage = hasUsageMetrics(entitlements.stepCount)
-        ? entitlements.stepCount.usage
-        : 0;
+      const stepUsage = usage.stepCount ?? 0;
       const stepLimit = entitlements.stepCount.limit;
-      const runUsage = hasUsageMetrics(entitlements.runCount)
-        ? entitlements.runCount.usage
-        : 0;
+      const runUsage = usage.runCount ?? 0;
       const runLimit = entitlements.runCount.limit;
 
       const executionsData = (entitlements as Record<string, unknown>)
         .executions;
-      const executionUsage = hasUsageMetrics(executionsData)
-        ? executionsData.usage
-        : 0;
+      const executionUsage = usage.executions ?? 0;
       const executionLimit =
         typeof executionsData === 'object' &&
         executionsData !== null &&
         'limit' in executionsData
           ? (executionsData.limit as number | null)
           : null;
+      const executionOverageAllowed =
+        (entitlements as any).executions?.overageAllowed || false;
 
       runs = {
         isVisible: !!runLimit,
@@ -104,18 +140,19 @@ export const Route = createFileRoute('/_authed/billing/')({
       executions = {
         isVisible: !!executionLimit,
         title: 'Executions',
-        description: isCurrentHobbyPlan
-          ? 'The maximum number of executions per month'
-          : 'Additional usage billed at the start of the next billing cycle.',
+        description: executionUsageDescription(currentPlan, {
+          limit: executionLimit,
+          overageAllowed: executionOverageAllowed,
+        }),
         current: executionUsage,
         limit: executionLimit,
-        overageAllowed:
-          (entitlements as any).executions?.overageAllowed || false,
+        overageAllowed: executionOverageAllowed,
         tooltipContent: 'Combined total of runs and steps executed.',
       };
     }
 
     return {
+      billingModel: BillingModel.Allowance as const,
       addons,
       entitlements,
       currentPlan,
@@ -138,7 +175,28 @@ const kbyteDisplayValue = (kibibytes: number): string => {
   return `${kibibytes} KiB`;
 };
 
+type LoaderData = ReturnType<typeof Route.useLoaderData>;
+
 function BillingComponent() {
+  const data = Route.useLoaderData();
+  if (data.billingModel === BillingModel.Credits) {
+    return (
+      <CreditsOverview
+        plan={data.currentPlan}
+        subscription={data.currentSubscription}
+        invoice={data.upcomingInvoice}
+        paymentMethod={data.paymentMethod}
+      />
+    );
+  }
+  return <AllowanceOverview data={data} />;
+}
+
+function AllowanceOverview({
+  data,
+}: {
+  data: Extract<LoaderData, { billingModel: BillingModel.Allowance }>;
+}) {
   const {
     addons,
     entitlements,
@@ -151,7 +209,8 @@ function BillingComponent() {
     executions,
     isCurrentHobbyPlan,
     legacyNoRunsPlan,
-  } = Route.useLoaderData();
+  } = data;
+  const executionLimit = useExecutionLimit();
 
   const refetch = async () => {
     await getCurrentPlan();
@@ -188,6 +247,11 @@ function BillingComponent() {
   return (
     <>
       <BillingPaymentStatusBanner canManageBilling={canManageBilling} />
+      <PreSwitchBanner
+        className="mb-4"
+        change={currentSubscription?.upcomingPlanChange}
+        executionLimit={executions?.limit ?? null}
+      />
       <div className="grid grid-cols-3 gap-4">
         <Card className="col-span-2">
           {!overageAllowed && !isHobbyFreePlan(currentPlan) && (
@@ -232,7 +296,9 @@ function BillingComponent() {
           <Card.Content>
             <p className="text-muted mb-1">Your plan</p>
             <div className="flex items-center justify-between">
-              <p className="text-basis text-xl">{currentPlan.name}</p>
+              <p className="text-basis text-xl">
+                {displayPlanName(currentPlan.name)}
+              </p>
               <Button
                 appearance="ghost"
                 label="Change plan"
@@ -249,6 +315,11 @@ function BillingComponent() {
                   <LimitBar
                     data={executions}
                     className="mb-6"
+                    kind={
+                      executionLimit?.enhanced
+                        ? usageKind(executionLimit.band)
+                        : undefined
+                    }
                     usageURL={pathCreator.billingUsage({
                       dimension: 'execution',
                     })}
@@ -291,7 +362,7 @@ function BillingComponent() {
               description="Maximum number of users on the account"
               entitlement={{
                 currentValue: entitlements.userCount.limit,
-                displayValue: `${entitlements.userCount.usage} of ${entitlements.userCount.limit} maximum users`,
+                displayValue: `${entitlements.usage.userCount} of ${entitlements.userCount.limit} maximum users`,
               }}
               addon={addons.userCount}
               onChange={refetch}

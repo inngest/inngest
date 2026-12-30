@@ -3,26 +3,34 @@
  * Feature: 001-composable-timeline-bar
  */
 
-import { toMaybeDate } from '@inngest/components/utils/date';
+import { maxDateString, toMaybeDate } from '@inngest/components/utils/date';
 import { max, min } from 'date-fns';
 
-import { KindInngestExperiment } from '../../generated';
+import { scoreRows } from '../../RunDetails/ScoresAttrs';
+import { hasMetadataKind } from '../../RunDetailsShared/metadataKind';
 import type {
+  BarMarkerData,
   BarStyleKey,
   HTTPTimingBreakdownData,
   InngestBreakdownData,
+  ScoreBadgeData,
   TimelineBarData,
   TimelineData,
 } from '../TimelineBar.types';
 import { traceWalk } from '../runDetailsUtils';
 import {
   isExperimentMetadata,
+  isScoreMetadata,
+  isSpanGroup,
   isStepInfoRun,
+  isWarningMetadata,
   type SpanMetadata,
   type SpanMetadataInngestHTTPTiming,
   type SpanMetadataInngestTiming,
   type Trace,
 } from '../types';
+import { getStepWarnings, type StepWarning } from '../warnings';
+import { badgeSandboxes, sandboxBarData } from './sandboxes';
 import { TIMELINE_CONSTANTS } from './timing';
 
 /**
@@ -34,6 +42,15 @@ function isStepRunSpan(trace: Trace): boolean {
 
 function isNonStepSpan(trace: Trace): boolean {
   return !trace.stepOp && !trace.stepType;
+}
+
+/**
+ * Whether Inngest's own libraries (`inngest` or any `@inngest/*` package)
+ * created this row, rather than the user's code. An origin is
+ * `<package>@<version>`.
+ */
+function isInngestOrigin(origin: string | null | undefined): boolean {
+  return /^(inngest|@inngest\/[^@]+)(@|$)/.test(origin ?? '');
 }
 
 /**
@@ -66,9 +83,13 @@ function getStyleForTrace(trace: Trace): BarStyleKey {
       return 'step.sleep';
     case 'WAIT_FOR_EVENT':
     case 'WAITFOREVENT':
+    case 'SUBSCRIBE':
+    case 'INBOX_READ':
       return 'step.waitForEvent';
     case 'INVOKE':
       return 'step.invoke';
+    case 'SPAN_GROUP':
+      return 'span.group';
     default:
       return 'step.run';
   }
@@ -106,7 +127,9 @@ function getTimingFromMetadata(
 ): { inngestMs: number; executionMs: number; totalMs: number } | null {
   if (!metadata) return null;
 
-  const timing = metadata.find((m): m is SpanMetadataInngestTiming => m.kind === 'inngest.timing');
+  const timing = metadata.find((m): m is SpanMetadataInngestTiming =>
+    hasMetadataKind(m, 'inngest.timing')
+  );
 
   if (!timing) return null;
 
@@ -142,8 +165,8 @@ function getInngestBreakdown(
   let queueDelayMs = 0;
   let systemLatencyMs = 0;
 
-  const timing = trace.metadata?.find(
-    (m): m is SpanMetadataInngestTiming => m.kind === 'inngest.timing'
+  const timing = trace.metadata?.find((m): m is SpanMetadataInngestTiming =>
+    hasMetadataKind(m, 'inngest.timing')
   );
   if (timing) {
     queueDelayMs = timing.values.queue_delay_ms ?? 0;
@@ -195,8 +218,8 @@ function tracesToBarData(
 function getHTTPTimingFromMetadata(metadata?: SpanMetadata[]): HTTPTimingBreakdownData | null {
   if (!metadata) return null;
 
-  const httpTiming = metadata.find(
-    (m): m is SpanMetadataInngestHTTPTiming => m.kind === 'inngest.http.timing'
+  const httpTiming = metadata.find((m): m is SpanMetadataInngestHTTPTiming =>
+    hasMetadataKind(m, 'inngest.http.timing')
   );
 
   if (!httpTiming) return null;
@@ -209,6 +232,41 @@ function getHTTPTimingFromMetadata(metadata?: SpanMetadata[]): HTTPTimingBreakdo
     contentTransferMs: httpTiming.values.content_transfer_ms,
     totalMs: httpTiming.values.total_ms,
   };
+}
+
+/**
+ * Extract scores recorded directly on this span. Child spans are deliberately
+ * not walked: the timeline already renders them as their own bars.
+ */
+function getScores(metadata?: SpanMetadata[]): ScoreBadgeData[] | undefined {
+  const scores = scoreRows(metadata?.filter(isScoreMetadata) ?? []).map(({ name, value }) => ({
+    name,
+    value,
+  }));
+
+  return scores.length > 0 ? scores : undefined;
+}
+
+/** Warning messages for a span, or undefined when it has none. */
+function getWarnings(metadata?: SpanMetadata[]): StepWarning[] | undefined {
+  const warnings = getStepWarnings(metadata);
+
+  return warnings.length > 0 ? warnings : undefined;
+}
+
+/**
+ * A rolled-up span's metadata: the last attempt's, plus the `inngest.warnings`
+ * of earlier attempts, so a warning isn't hidden in a collapsed attempt when a
+ * retry succeeds without one. Newer warnings still win on the same key.
+ */
+function rolledUpMetadata(attempts: Map<number, Trace>, last: Trace): SpanMetadata[] | undefined {
+  const earlier = [...attempts.values()]
+    .filter((attempt) => attempt !== last)
+    .flatMap((attempt) => {
+      return (attempt.metadata ?? []).filter((md) => isWarningMetadata(md));
+    });
+
+  return earlier.length > 0 ? [...earlier, ...(last.metadata ?? [])] : last.metadata;
 }
 
 /**
@@ -253,7 +311,7 @@ function traceToBarData(
     : traceStartedAtMs ?? traceQueuedAtMs ?? discoveryStartAtMs;
 
   // Check if this step has experiment metadata
-  const hasExperiment = trace.metadata?.some((m) => m.kind === KindInngestExperiment) ?? false;
+  const hasExperiment = trace.metadata?.some(isExperimentMetadata) ?? false;
 
   // Extract experiment metadata for hover card display
   const experimentMd = trace.metadata?.find(isExperimentMetadata);
@@ -288,22 +346,71 @@ function traceToBarData(
     delayMs,
     hasExperiment,
     experimentMetadata,
+    scores: getScores(trace.metadata),
+    warnings: getWarnings(trace.metadata),
+    sandbox: sandboxBarData(trace),
+    groupKind: trace.groupKind ?? undefined,
+    markers: ticksToMarkers(trace.ticks),
+    dimmed: isInngestOrigin(trace.origin) && status !== 'FAILED',
   };
 }
 
-// traceRollup groups attempts by stepID and groupID
-// (for spans without stepIDs, typically finalization spans or failures hitting the SDK entirely)
-// and creates virtual "rollup" spans that represent the entire step/finalization
-// with all attempts grouped together. This simplifies the trace for
-// display in the timeline while still allowing users to see
-// individual attempts when they expand the step details.
-export function traceRollup(root: Trace): Trace {
+/**
+ * Turns the ticks of a span into markers: one dot at each tick's arrival.
+ */
+function ticksToMarkers(ticks: Trace['ticks']): BarMarkerData[] | undefined {
+  if (!ticks || ticks.length === 0) return undefined;
+
+  return ticks.map((tick) => {
+    return { id: tick.id, at: new Date(tick.at) };
+  });
+}
+
+/**
+ * Attempt spans bucketed for rollup, produced by a single pass over the
+ * run's direct children.
+ */
+type RollupGroups = {
+  /** stepIDs in first-seen order, so rollups keep the original span order */
+  stepOrder: string[];
+  /** attempt spans per stepID, keyed by attempt number */
+  steps: Map<string, Map<number, Trace>>;
+  /**
+   * Finalization-type spans (output, no stepID) that also carry no groupID,
+   * so they can't be rolled into a step or finalization group. Usually
+   * emitted unchanged, but dropped when the finalization rollup renders the
+   * same terminal failure — the duplicate is the server's relabeled discovery
+   * span mirroring the grouped failed attempts (EXE-1992).
+   */
+  ungroupedFinalizations: Trace[];
+  /** attempt spans of the trailing group that never matched a step, if any */
+  finalizationAttempts: Map<number, Trace> | null;
+};
+
+/**
+ * Classify the run's direct children for rollup.
+ *
+ * Spans with an outputID but no stepID (network failures, finalization) are
+ * grouped by groupID. A group later claimed by a step span becomes extra
+ * attempts of that step; a group that never matches a step is the run's
+ * finalization.
+ *
+ * Classification is ORDER-SENSITIVE, deliberately: a grouped no-stepID span
+ * is adopted by a step only when the step span appears LATER in
+ * childrenSpans than the grouped span (see the `finalSpan?.groupID ==
+ * child.groupID` check below). The happy path relies on this ordering — the
+ * genuine finalization span shares the last step's groupID, and is only
+ * classified as finalization (rather than being claimed as an extra attempt
+ * of that step) because the server emits it after that step.
+ */
+function collectRollupGroups(children: Trace[]): RollupGroups {
   const stepOrder: string[] = [];
   const steps = new Map<string, Map<number, Trace>>();
-  const rolledUpRunChildren: Trace[] = [];
+  const ungroupedFinalizations: Trace[] = [];
   const groupedSpans = new Map<string, Map<number, Trace>>();
   let finalSpan: Trace | null = null;
-  for (const child of root.childrenSpans ?? []) {
+
+  for (const child of children) {
     if (child.outputID && !child.stepID) {
       if (child.groupID) {
         finalSpan = child;
@@ -311,13 +418,15 @@ export function traceRollup(root: Trace): Trace {
         attempts.set(child.attempts ?? 0, child);
         groupedSpans.set(child.groupID, attempts);
       } else {
-        rolledUpRunChildren.push(child);
+        ungroupedFinalizations.push(child);
       }
       continue;
-    } else if (!child.stepID || child.attempts === null) {
+    }
+    if (!child.stepID || child.attempts === null) {
       continue;
     }
 
+    // The grouped spans we saw belong to this step, not finalization
     if (finalSpan?.groupID == child.groupID) {
       finalSpan = null;
     }
@@ -338,102 +447,232 @@ export function traceRollup(root: Trace): Trace {
     steps.set(child.stepID, attempts);
   }
 
+  const finalizationAttempts = finalSpan?.groupID
+    ? groupedSpans.get(finalSpan.groupID) ?? null
+    : null;
+
+  return { stepOrder, steps, ungroupedFinalizations, finalizationAttempts };
+}
+
+/**
+ * The latest end time across these spans and everything nested under them
+ * (span groups, step attempts), or null if none of it has ended. Unfinished
+ * work has no end yet, so it never pulls the result earlier or to zero.
+ */
+function latestEnd(spans: Trace[] | undefined): string | null {
+  let latest: string | null = null;
+  let latestMs = Number.NEGATIVE_INFINITY;
+
+  for (const span of spans ?? []) {
+    for (const candidate of [span.endedAt, latestEnd(span.childrenSpans)]) {
+      const ms = candidate ? new Date(candidate).getTime() : Number.NaN;
+      if (ms > latestMs) {
+        latest = candidate ?? null;
+        latestMs = ms;
+      }
+    }
+  }
+
+  return latest;
+}
+
+/** First (lowest attempt number) and last (highest) attempt spans of a group */
+function attemptBounds(attempts: Map<number, Trace>): {
+  first: Trace;
+  last: Trace;
+  lastAttempt: number;
+} {
+  const lastAttempt = Math.max(...attempts.keys());
+  return {
+    first: attempts.get(Math.min(...attempts.keys())) as Trace,
+    last: attempts.get(lastAttempt) as Trace,
+    lastAttempt,
+  };
+}
+
+/**
+ * Rename each attempt span (in place) to "Attempt N" and return them ordered
+ * by attempt number, for nesting under a rollup span.
+ */
+function toAttemptChildren(attempts: Map<number, Trace>): Trace[] {
+  for (const attempt of attempts.values()) {
+    attempt.name = `Attempt ${attempt.attempts}`;
+  }
+  return Array.from(attempts.values()).sort((a, b) => (a.attempts ?? 0) - (b.attempts ?? 0));
+}
+
+/**
+ * Roll up a step's attempts into a single span: a single attempt passes
+ * through unchanged; multiple attempts get a virtual span that spans the
+ * first attempt's queue time to the last attempt's end, carries the last
+ * attempt's status/output, and nests the attempts as children.
+ */
+function rollupStepAttempts(stepID: string, attempts: Map<number, Trace>): Trace {
+  const { first, last, lastAttempt } = attemptBounds(attempts);
+  if (attempts.size === 1) {
+    return last;
+  }
+
+  const name = last.name; // capture before toAttemptChildren renames the attempts
+  return {
+    isRoot: false,
+    isUserland: false,
+    spanID: `${stepID}-rollup`, // virtual span
+    groupID: last.groupID,
+    name,
+    attempts: lastAttempt,
+    stepID: stepID,
+    queuedAt: first.queuedAt,
+    scheduledAt: first.scheduledAt,
+    startedAt: first.startedAt,
+    endedAt: last.endedAt,
+    status: last.status,
+    outputID: last.outputID,
+    debugRunID: last.debugRunID,
+    debugSessionID: last.debugSessionID,
+    stepInfo: last.stepInfo,
+    childrenSpans: toAttemptChildren(attempts),
+    metadata: rolledUpMetadata(attempts, last), // scores from the last attempt, warnings from all
+    origin: last.origin,
+    userlandSpan: null,
+  };
+}
+
+/**
+ * Roll up the trailing unmatched group's attempts into a single span. These
+ * spans can carry queue timestamps from before the last step finished, so
+ * start timestamps are clamped to the last step's end to keep the timeline
+ * ordered.
+ *
+ * Naming is decided by how the group ended, not by attempt count — the final
+ * discovery itself can retry (e.g. the app 500s on the final request, then
+ * succeeds), so multiple attempts don't imply an unresolved step:
+ * - Ends COMPLETED: only the finalization can produce the function's output
+ *   with no stepID (a step that succeeds gets a stepID and is claimed out of
+ *   the trailing group), so this is genuinely "Finalization".
+ * - Ends FAILED: this group is the site of the run's failure, but the client
+ *   can't tell why — the attempts may have died before the SDK identified the
+ *   work, or the SDK may have returned the function's own terminal error.
+ *   "Function error" is neutral and truthful for both, unlike "Finalization",
+ *   which implies a normal wind-down.
+ * - Still running: default to "Finalization" rather than flickering "Function
+ *   error" on in-flight runs.
+ *
+ * Only a FAILED terminal status flips the label to "Function error" —
+ * CANCELLED or any other non-COMPLETED terminal state deliberately keeps
+ * "Finalization", matching the pre-existing default and avoiding label
+ * flicker for groups that aren't cleanly resolved as failures.
+ */
+function rollupFinalization(
+  attempts: Map<number, Trace>,
+  notBefore: string | null | undefined
+): Trace {
+  const { first, last } = attemptBounds(attempts);
+  const name = last.status === 'FAILED' ? 'Function error' : 'Finalization';
+
+  if (attempts.size === 1) {
+    last.name = name;
+    last.queuedAt = maxDateString(last.queuedAt, notBefore);
+    last.scheduledAt = maxDateString(last.scheduledAt, notBefore);
+    last.startedAt = maxDateString(last.startedAt, notBefore);
+    return last;
+  }
+
+  return {
+    isRoot: false,
+    isUserland: false,
+    name,
+    spanID: `final-rollup`, // virtual span
+    groupID: last.groupID,
+    attempts: last.attempts,
+    queuedAt: maxDateString(first.queuedAt, notBefore),
+    scheduledAt: maxDateString(first.scheduledAt, notBefore),
+    startedAt: maxDateString(first.startedAt, notBefore),
+    endedAt: last.endedAt,
+    status: last.status,
+    outputID: last.outputID,
+    debugRunID: last.debugRunID,
+    debugSessionID: last.debugSessionID,
+    childrenSpans: toAttemptChildren(attempts),
+    metadata: rolledUpMetadata(attempts, last),
+    origin: last.origin,
+    stepInfo: null,
+    userlandSpan: null,
+  };
+}
+
+// traceRollup groups attempts by stepID and groupID
+// (for spans without stepIDs, typically finalization spans or failures hitting the SDK entirely)
+// and creates virtual "rollup" spans that represent the entire step/finalization
+// with all attempts grouped together. This simplifies the trace for
+// display in the timeline while still allowing users to see
+// individual attempts when they expand the step details.
+export function traceRollup(root: Trace): Trace {
+  // Operate on a clone so we never mutate the caller's (cached) trace. The
+  // rolled-up result is memoized against the trace object; without this, a
+  // re-render would feed our own output back in and roll it up a second time
+  // (which, e.g., collapses the multi-attempt "Function error" group into a
+  // single-span group and relabels it — see rollupFinalization's size === 1
+  // branch). The helpers below rename/reshape spans in place, which is safe
+  // precisely because they only ever see this clone.
+  root = structuredClone(root);
+  root.childrenSpans = rollupChildren(root.childrenSpans ?? []);
+  return root;
+}
+
+/**
+ * Roll up one level of a trace: the run's children, or a span group's, whose
+ * steps retry as separate spans just like the run's do.
+ */
+function rollupChildren(children: Trace[]): Trace[] {
+  const { stepOrder, steps, ungroupedFinalizations, finalizationAttempts } = collectRollupGroups(
+    children.filter((child) => !isSpanGroup(child))
+  );
+
+  const rolledUpRunChildren = children.filter(isSpanGroup);
+  for (const group of rolledUpRunChildren) {
+    group.childrenSpans = rollupChildren(group.childrenSpans ?? []);
+  }
+
   for (const stepID of stepOrder) {
     const attempts = steps.get(stepID);
     if (!attempts) {
       continue;
     }
-
-    const minAttempt = Math.min(...attempts.keys());
-    const minAttemptTrace = attempts.get(minAttempt) as Trace;
-    const maxAttempt = Math.max(...attempts.keys());
-    const maxAttemptTrace = attempts.get(maxAttempt) as Trace;
-    if (attempts.size == 1) {
-      rolledUpRunChildren.push(maxAttemptTrace);
-      continue;
-    }
-
-    // Create a virtual span to represent the step as a whole with all attempts
-    const virtualSpan: Trace = {
-      isRoot: false,
-      isUserland: false,
-      spanID: `${stepID}-rollup`, // virtual span
-      groupID: maxAttemptTrace.groupID,
-      name: maxAttemptTrace.name,
-      attempts: maxAttempt,
-      stepID: stepID,
-      queuedAt: minAttemptTrace.queuedAt,
-      scheduledAt: minAttemptTrace.scheduledAt,
-      startedAt: minAttemptTrace.startedAt,
-      endedAt: maxAttemptTrace.endedAt,
-      status: maxAttemptTrace.status,
-      outputID: maxAttemptTrace.outputID,
-      debugRunID: maxAttemptTrace.debugRunID,
-      debugSessionID: maxAttemptTrace.debugSessionID,
-      stepInfo: maxAttemptTrace.stepInfo,
-
-      childrenSpans: Array.from(attempts.values()).sort(
-        (a, b) => (a.attempts ?? 0) - (b.attempts ?? 0)
-      ),
-
-      userlandSpan: null,
-    };
-
-    for (const attempt of attempts.values()) {
-      attempt.name = `Attempt ${attempt.attempts}`;
-    }
-
-    rolledUpRunChildren.push(virtualSpan);
+    rolledUpRunChildren.push(rollupStepAttempts(stepID, attempts));
   }
 
-  if (finalSpan && finalSpan.groupID && groupedSpans.has(finalSpan.groupID)) {
-    const attempts = groupedSpans.get(finalSpan.groupID) as Map<number, Trace>;
-    const minAttempt = Math.min(...attempts.keys());
-    const minAttemptTrace = attempts.get(minAttempt) as Trace;
-    const maxAttempt = Math.max(...attempts.keys());
-    const maxAttemptTrace = attempts.get(maxAttempt) as Trace;
-    if (attempts.size == 1) {
-      maxAttemptTrace.name = 'Finalization';
-      rolledUpRunChildren.push(maxAttemptTrace);
-    } else {
-      // Create a virtual span to represent the finalization as a whole with all attempts
-      const virtualSpan: Trace = {
-        isRoot: false,
-        isUserland: false,
-        name: 'Finalization',
-        spanID: `final-rollup`, // virtual span
-        groupID: maxAttemptTrace.groupID,
-        attempts: maxAttemptTrace.attempts,
-        queuedAt: minAttemptTrace.queuedAt,
-        scheduledAt: minAttemptTrace.scheduledAt,
-        startedAt: minAttemptTrace.startedAt,
-        endedAt: maxAttemptTrace.endedAt,
-        status: maxAttemptTrace.status,
-        outputID: maxAttemptTrace.outputID,
-        debugRunID: maxAttemptTrace.debugRunID,
-        debugSessionID: maxAttemptTrace.debugSessionID,
+  let finalization: Trace | null = null;
+  if (finalizationAttempts) {
+    // Finalization can't start before any step work ends, however deeply a
+    // span group nests it
+    finalization = rollupFinalization(finalizationAttempts, latestEnd(rolledUpRunChildren));
+    rolledUpRunChildren.push(finalization);
+  }
 
-        childrenSpans: Array.from(attempts.values()).sort(
-          (a, b) => (a.attempts ?? 0) - (b.attempts ?? 0)
-        ),
-
-        stepInfo: null,
-        userlandSpan: null,
-      };
-
-      for (const attempt of attempts.values()) {
-        attempt.name = `Attempt ${attempt.attempts}`;
-      }
-
-      rolledUpRunChildren.push(virtualSpan);
-    }
+  // Emit ungrouped finalization spans only when they don't duplicate a
+  // terminal failure already rendered as the finalization rollup (the single
+  // "Finalization" or the multi-attempt "Function error") — that duplicate is
+  // the server's relabeled discovery span mirroring the grouped failed
+  // attempts (EXE-1992); the grouped attempts already carry the terminal
+  // error output. A COMPLETED finalization is legitimate and left alone.
+  if (finalization?.status !== 'FAILED') {
+    rolledUpRunChildren.push(...ungroupedFinalizations);
   }
 
   const sortingKey = (trace: Trace) =>
     toMaybeDate(trace.queuedAt)?.getTime() ?? toMaybeDate(trace.startedAt)?.getTime() ?? 0;
-  root.childrenSpans = rolledUpRunChildren.sort((a, b) => sortingKey(a) - sortingKey(b));
+  return rolledUpRunChildren.sort((a, b) => sortingKey(a) - sortingKey(b));
+}
 
-  return root;
+/**
+ * Replace each span group with the steps inside it, at any depth, so a group
+ * counts only its steps' time and not the gaps between them.
+ */
+function withoutSpanGroups(bars: TimelineBarData[]): TimelineBarData[] {
+  return bars.flatMap((bar) => {
+    return bar.style === 'span.group' ? withoutSpanGroups(bar.children ?? []) : [bar];
+  });
 }
 
 /**
@@ -480,11 +719,12 @@ export function traceToTimelineData(
   // Sum execution time from all step children, and attribute the rest to Inngest overhead.
   // For children without a timingBreakdown (sleep, waitForEvent, invoke, etc.),
   // use their wall-clock duration as execution time so it isn't misattributed as overhead.
+  const steps = withoutSpanGroups(rootBar.children ?? []);
   if (rootBar.endTime) {
     const runDurationMs = rootBar.endTime.getTime() - rootBar.startTime.getTime();
     if (runDurationMs > 0) {
       let totalExecutionMs = 0;
-      for (const child of rootBar.children ?? []) {
+      for (const child of steps) {
         if (child.timingBreakdown) {
           totalExecutionMs += child.timingBreakdown.executionMs;
         } else if (child.endTime) {
@@ -513,7 +753,7 @@ export function traceToTimelineData(
 
     // Finalization: time after last step ended until run ended
     let lastStepEndedAtMs = 0;
-    for (const child of rootBar.children ?? []) {
+    for (const child of steps) {
       if (child.endTime) {
         lastStepEndedAtMs = Math.max(lastStepEndedAtMs, child.endTime.getTime());
       }
@@ -534,6 +774,7 @@ export function traceToTimelineData(
   // Include the root bar in the rendered bars so users can click it
   // to return to the TopInfo view (Input/Function Payload)
   const bars = [rootBar];
+  badgeSandboxes(bars);
 
   return {
     minTime,

@@ -1,4 +1,9 @@
 import SendEventButton from '@/components/Event/SendEventButton';
+import { LinkedRunDetails } from '@/components/Runs/LinkedRunDetails';
+import {
+  RunsOnboarding,
+  isRunsListRequested,
+} from '@/components/Runs/RunsOnboarding';
 import { useGetTrigger } from '@/hooks/useGetTrigger';
 import { client } from '@/store/baseApi';
 import { useInfoQuery } from '@/store/devApi';
@@ -30,7 +35,7 @@ import {
 import { toMaybeDate } from '@inngest/components/utils/date';
 import { parseCelSearchError } from '@inngest/components/utils/searchErrorParser';
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, useSearch } from '@tanstack/react-router';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 
 // Dev mode polls aggressively so iterations feel instant; serve (single-node
@@ -54,12 +59,17 @@ function RunsComponent() {
     'polling-disabled',
     false,
   );
-  const { value: tracesPreviewEnabled, isReady: tracesPreviewFlagReady } =
-    booleanFlag('traces-preview', true, true);
-  const { value: v4Enabled } = booleanFlag('run-details-v4', false, true);
+  // DuckDB/ClickHouse-backed runs reads support CEL search at any result
+  // size, so the 1000-row search cap below only applies when reads still
+  // hit the (slower) SQLite/Postgres path.
+  const { value: duckdbReadsEnabled } = booleanFlag('duckdb-reads', false);
+  const { value: clickhouseReadsEnabled } = booleanFlag(
+    'clickhouse-reads',
+    false,
+  );
+  const analyticsReadsEnabled = duckdbReadsEnabled || clickhouseReadsEnabled;
 
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [preview, setPreview] = useState(false);
 
   const [filterApp] = useStringArraySearchParam('filterApp');
   const [totalCount, setTotalCount] = useState<number>();
@@ -72,10 +82,12 @@ function RunsComponent() {
     isFunctionTimeField,
   );
   const [excludeDeferred] = useBooleanSearchParam('excludeDeferred');
+  const showAllRuns = useSearch({ strict: false, select: isRunsListRequested });
   const [lastDays] = useSearchParam('last');
   const [startTime] = useSearchParam('start');
   const [endTime] = useSearchParam('end');
   const [search] = useSearchParam('search');
+  const [runID] = useSearchParam('runID');
   const calculatedStartTime = useCalculatedStartTime({ lastDays, startTime });
   const appsRes = useGetAppsQuery();
 
@@ -84,10 +96,6 @@ function RunsComponent() {
       setAutoRefresh(false);
     }
   }, [pollingDisabled, pollingFlagReady]);
-
-  useEffect(() => {
-    setPreview(tracesPreviewEnabled);
-  }, [tracesPreviewEnabled, tracesPreviewFlagReady]);
 
   const queryFn = useCallback(
     async ({ pageParam }: { pageParam: string | null }) => {
@@ -99,7 +107,6 @@ function RunsComponent() {
         status: filteredStatus,
         timeField,
         celQuery: search,
-        preview,
         isDeferred: excludeDeferred ? false : null,
       });
 
@@ -127,7 +134,6 @@ function RunsComponent() {
       calculatedStartTime,
       timeField,
       search,
-      preview,
       excludeDeferred,
     ],
   );
@@ -143,12 +149,10 @@ function RunsComponent() {
           endTime,
           timeField,
           search,
-          preview,
           excludeDeferred,
         },
       ],
       queryFn,
-      enabled: tracesPreviewFlagReady,
       refetchInterval: autoRefresh ? pollInterval : false,
       initialPageParam: null,
       getNextPageParam: (lastPage) => {
@@ -171,7 +175,6 @@ function RunsComponent() {
         status: filteredStatus,
         timeField,
         celQuery: search,
-        preview,
         isDeferred: excludeDeferred ? false : null,
       });
       setTotalCount(data.runs.totalCount);
@@ -182,7 +185,6 @@ function RunsComponent() {
     filteredStatus,
     timeField,
     search,
-    preview,
     excludeDeferred,
   ]);
 
@@ -232,50 +234,57 @@ function RunsComponent() {
             />
             <RunsActionMenu
               setAutoRefresh={() => setAutoRefresh((v) => !v)}
-              setPreview={() => setPreview((p) => !p)}
+              setPreview={() => {}}
               autoRefresh={autoRefresh}
               intervalSeconds={pollInterval / 1000}
             />
           </div>
         }
       />
-      <RunsPage
-        apps={appsRes.data?.apps || []}
-        data={runs ?? []}
-        defaultVisibleColumns={[
-          'status',
-          'id',
-          'trigger',
-          'function',
-          'queuedAt',
-          'endedAt',
-        ]}
-        features={{
-          history: Number.MAX_SAFE_INTEGER,
-          tracesPreview: tracesPreviewEnabled,
-          runDetailsV4: v4Enabled,
-          isDeferred: true,
-        }}
-        hasMore={hasNextPage ?? false}
-        isLoadingInitial={isFetching && runs === undefined}
-        isLoadingMore={isFetching && runs !== undefined}
-        onScrollToTop={onScrollToTop}
-        onRefresh={onRefresh}
-        getTrigger={getTrigger}
-        pollInterval={pollInterval}
-        scope="env"
-        totalCount={totalCount}
-        searchError={searchError}
-        searchLimit={1000}
-        infiniteScrollTrigger={(containerRef) => (
-          <InfiniteScrollTrigger
-            onIntersect={fetchNextPage}
-            hasMore={hasNextPage ?? false}
-            isLoading={isFetching}
-            root={containerRef}
-          />
-        )}
-      />
+      <RunsOnboarding runID={runID || undefined} showAllRuns={showAllRuns}>
+        <LinkedRunDetails
+          runID={runID || undefined}
+          runs={runs}
+          getTrigger={getTrigger}
+          pollInterval={autoRefresh ? pollInterval : 0}
+        />
+        <RunsPage
+          initialExpandedRunID={runID || undefined}
+          apps={appsRes.data?.apps || []}
+          data={runs ?? []}
+          defaultVisibleColumns={[
+            'status',
+            'id',
+            'trigger',
+            'function',
+            'queuedAt',
+            'endedAt',
+          ]}
+          features={{
+            history: Number.MAX_SAFE_INTEGER,
+            isDeferred: true,
+          }}
+          hasMore={hasNextPage ?? false}
+          isLoadingInitial={isFetching && runs === undefined}
+          isLoadingMore={isFetching && runs !== undefined}
+          onScrollToTop={onScrollToTop}
+          onRefresh={onRefresh}
+          getTrigger={getTrigger}
+          pollInterval={pollInterval}
+          scope="env"
+          totalCount={totalCount}
+          searchError={searchError}
+          searchLimit={analyticsReadsEnabled ? undefined : 1000}
+          infiniteScrollTrigger={(containerRef) => (
+            <InfiniteScrollTrigger
+              onIntersect={fetchNextPage}
+              hasMore={hasNextPage ?? false}
+              isLoading={isFetching}
+              root={containerRef}
+            />
+          )}
+        />
+      </RunsOnboarding>
     </>
   );
 }

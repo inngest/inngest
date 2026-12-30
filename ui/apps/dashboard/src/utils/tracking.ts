@@ -1,5 +1,7 @@
 import { useOrganization, useUser } from '@clerk/tanstack-react-start';
 
+export const trackingReadyEvent = 'inngest:tracking-ready';
+
 type TrackingUser = {
   external_id: string | null;
   email?: string;

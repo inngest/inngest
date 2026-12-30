@@ -14,9 +14,23 @@ const (
 	// Used for worker concurrency where each step independently acquires and releases.
 	SemaphoreReleaseAuto SemaphoreReleaseMode = 0
 
-	// SemaphoreReleaseManual requires explicit release via the SemaphoreManager API.
-	// Used for function concurrency where the hold persists across the entire run.
+	// SemaphoreReleaseManual keeps the slot past the lease that acquired it,
+	// for function concurrency.  the slot is taken when the run's start item
+	// is leased, and the run has it from the moment the executor writes
+	// StartedAt to run metadata, until Finalize releases it.  when the start
+	// item exits before that write, and when the lease expires after an
+	// executor crash, the release of the lease gives the slot back.
 	SemaphoreReleaseManual SemaphoreReleaseMode = 1
+)
+
+type SemaphoreKind int
+
+const (
+	SemaphoreKindUnknown  SemaphoreKind = 0
+	SemaphoreKindAccount  SemaphoreKind = 1
+	SemaphoreKindApp      SemaphoreKind = 2
+	SemaphoreKindFunction SemaphoreKind = 3
+	SemaphoreKindFnKey    SemaphoreKind = 4
 )
 
 // SemaphoreIDApp returns the semaphore ID for worker concurrency (per-app).
@@ -35,6 +49,20 @@ func SemaphoreIDFnKey(functionID uuid.UUID, expression string) string {
 	return fmt.Sprintf("fnkey:%s", util.XXHash(functionID.String()+expression))
 }
 
+func semaphoreKind(id string) SemaphoreKind {
+	if len(id) > 3 {
+		switch id[0:3] {
+		case "app":
+			return SemaphoreKindApp
+		case "fn:":
+			return SemaphoreKindFunction
+		case "fnk":
+			return SemaphoreKindFnKey
+		}
+	}
+	return SemaphoreKindUnknown
+}
+
 // SemaphoreConstraint represents a semaphore-based capacity constraint.
 // Semaphores track usage via simple counters (INCRBY/DECRBY) with separately
 // managed capacity, providing O(1) capacity checks.
@@ -45,9 +73,9 @@ type SemaphoreConstraint struct {
 	//   fnkey:<xxhash(fnID + expression)> — hash of function ID & unevaluated expression
 	ID string
 
-	// UsageValue is the xxhash of the *evaluated* expression, if the semaphore was created via
+	// EvaluatedKeyHash is the xxhash of the *evaluated* expression, if the semaphore was created via
 	// expressions.  This allows arbitrary expressions per fn for semaphores.
-	UsageValue string
+	EvaluatedKeyHash string
 
 	// Weight is the number of units to acquire from the semaphore (default 1).
 	Weight int64
@@ -56,8 +84,12 @@ type SemaphoreConstraint struct {
 	Release SemaphoreReleaseMode
 }
 
+func (s SemaphoreConstraint) Kind() SemaphoreKind {
+	return semaphoreKind(s.ID)
+}
+
 func (s *SemaphoreConstraint) UsageKey(accountID uuid.UUID) string {
-	return fmt.Sprintf("{cs}:%s:sem:%s:usage:%s", accountScope(accountID), s.ID, s.UsageValue)
+	return fmt.Sprintf("{cs}:%s:sem:%s:usage:%s", accountScope(accountID), s.ID, s.EvaluatedKeyHash)
 }
 
 func (s *SemaphoreConstraint) CapacityKey(accountID uuid.UUID) string {
@@ -65,8 +97,8 @@ func (s *SemaphoreConstraint) CapacityKey(accountID uuid.UUID) string {
 }
 
 func (s *SemaphoreConstraint) PrettyString() string {
-	if s.UsageValue != "" {
-		return fmt.Sprintf("id %s, usage_value %s, weight %d, release %d", s.ID, s.UsageValue, s.Weight, s.Release)
+	if s.EvaluatedKeyHash != "" {
+		return fmt.Sprintf("id %s, evaluated_key_hash %s, weight %d, release %d", s.ID, s.EvaluatedKeyHash, s.Weight, s.Release)
 	}
 	return fmt.Sprintf("id %s, weight %d, release %d", s.ID, s.Weight, s.Release)
 }

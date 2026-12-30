@@ -3,116 +3,97 @@ package devserver
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
+	"github.com/inngest/inngest/cmd/internal/cloudsandboxes"
 	localconfig "github.com/inngest/inngest/cmd/internal/config"
-	"github.com/inngest/inngest/pkg/api"
+	"github.com/inngest/inngest/cmd/internal/server"
+	"github.com/inngest/inngest/pkg/api/tel"
 	"github.com/inngest/inngest/pkg/config"
-	connectConfig "github.com/inngest/inngest/pkg/config/connect"
-	connectgrpc "github.com/inngest/inngest/pkg/connect/grpc"
 	"github.com/inngest/inngest/pkg/devserver"
 	"github.com/inngest/inngest/pkg/headers"
 	"github.com/inngest/inngest/pkg/logger"
-	itrace "github.com/inngest/inngest/pkg/telemetry/trace"
 	"github.com/urfave/cli/v3"
 )
 
 func action(ctx context.Context, cmd *cli.Command) error {
-	go func() {
-		ctx, cleanup := signal.NotifyContext(
-			context.Background(),
-			os.Interrupt,
-			syscall.SIGTERM,
-			syscall.SIGINT,
-			syscall.SIGQUIT,
-		)
-		defer cleanup()
-		<-ctx.Done()
-		os.Exit(0)
-	}()
-
 	conf, err := config.Dev(ctx)
 	if err != nil {
-		fmt.Println(err.Error())
-		os.Exit(1)
+		return err
 	}
 
 	if err = localconfig.InitDevConfig(ctx, cmd); err != nil {
-		fmt.Println(err.Error())
-		os.Exit(1)
+		return err
 	}
 
-	port := localconfig.GetIntValue(cmd, "port", api.DefaultAPIPort)
-	conf.EventAPI.Port = port
-	conf.CoreAPI.Port = port
+	// Sent here instead of the root Before hook so subcommand flags and the
+	// config file/env have been resolved.
+	tel.SendCommandExecutedEvent(ctx, "inngest dev", map[string]any{
+		"flags": localconfig.NonDefaultFlags(cmd),
+	})
 
-	host := localconfig.GetValue(cmd, "host", "")
-	if host != "" {
-		conf.EventAPI.Addr = host
-		conf.CoreAPI.Addr = host
-	}
-
-	urls := localconfig.GetStringSlice(cmd, "sdk-url")
-
-	// Run auto-discovery unless we've explicitly disabled it.
-	noDiscovery := localconfig.GetBoolValue(cmd, "no-discovery", false)
-	noPoll := localconfig.GetBoolValue(cmd, "no-poll", false)
-	pollInterval := localconfig.GetIntValue(cmd, "poll-interval", devserver.DefaultPollInterval)
-	retryInterval := localconfig.GetIntValue(cmd, "retry-interval", 0)
-	queueWorkers := localconfig.GetIntValue(cmd, "queue-workers", devserver.DefaultQueueWorkers)
-	tick := localconfig.GetIntValue(cmd, "tick", devserver.DefaultTick)
-	persist := localconfig.GetBoolValue(cmd, "persist", false)
-	sqliteDir := localconfig.GetValue(cmd, "sqlite-dir", "")
-
-	debugAPIPort := localconfig.GetIntValue(cmd, "debug-api-port", devserver.DefaultDebugAPIPort)
-
-	connectGatewayPort := localconfig.GetIntValue(cmd, "connect-gateway-port", devserver.DefaultConnectGatewayPort)
-	connectGatewayGRPCPort := localconfig.GetIntValue(cmd, "connect-gateway-grpc-port", devserver.DefaultConnectGatewayGRPCPort)
-	connectExecutorGRPCPort := localconfig.GetIntValue(cmd, "connect-executor-grpc-port", devserver.DefaultConnectExecutorGRPCPort)
-
-	postgresURI := localconfig.GetValue(cmd, "postgres-uri", "")
-	postgresMaxIdleConns := localconfig.GetIntValue(cmd, "postgres-max-idle-conns", 10)
-	postgresMaxOpenConns := localconfig.GetIntValue(cmd, "postgres-max-open-conns", 100)
-	postgresConnMaxIdleTime := localconfig.GetIntValue(cmd, "postgres-conn-max-idle-time", 5)
-	postgresConnMaxLifetime := localconfig.GetIntValue(cmd, "postgres-conn-max-lifetime", 30)
-
+	server.SetAddress(cmd, conf)
 	conf.ServerKind = headers.ServerKindDev
 
-	opts := devserver.StartOpts{
-		Autodiscover:       !noDiscovery,
-		Config:             *conf,
-		Poll:               !noPoll,
-		PollInterval:       pollInterval,
-		RetryInterval:      retryInterval,
-		QueueWorkers:       queueWorkers,
-		Tick:               time.Duration(tick) * time.Millisecond,
-		URLs:               urls,
-		ConnectGatewayPort: connectGatewayPort,
-		ConnectGatewayHost: conf.CoreAPI.Addr,
-		ConnectGRPCConfig: connectConfig.NewGRPCConfig(
-			ctx,
-			connectgrpc.DefaultConnectGRPCIP, connectGatewayGRPCPort,
-			connectgrpc.DefaultConnectGRPCIP, connectExecutorGRPCPort,
-		),
-		Persist:                 persist,
-		SQLiteDir:               sqliteDir,
-		PostgresURI:             postgresURI,
-		PostgresMaxIdleConns:    postgresMaxIdleConns,
-		PostgresMaxOpenConns:    postgresMaxOpenConns,
-		PostgresConnMaxIdleTime: postgresConnMaxIdleTime,
-		PostgresConnMaxLifetime: postgresConnMaxLifetime,
-		DebugAPIPort:            debugAPIPort,
+	connectGRPCConfig, err := server.ConnectGRPCConfig(ctx, cmd)
+	if err != nil {
+		return err
 	}
 
-	l := logger.StdlibLogger(ctx)
+	tick := localconfig.GetIntValue(cmd, "tick", devserver.DefaultTick)
+	opts := devserver.StartOpts{
+		Autodiscover:             !localconfig.GetBoolValue(cmd, "no-discovery", false),
+		Config:                   *conf,
+		Poll:                     !localconfig.GetBoolValue(cmd, "no-poll", false),
+		PollInterval:             localconfig.GetIntValue(cmd, "poll-interval", devserver.DefaultPollInterval),
+		RetryInterval:            localconfig.GetIntValue(cmd, "retry-interval", 0),
+		QueueWorkers:             localconfig.GetIntValue(cmd, "queue-workers", devserver.DefaultQueueWorkers),
+		Tick:                     time.Duration(tick) * time.Millisecond,
+		URLs:                     localconfig.GetStringSlice(cmd, "sdk-url"),
+		ConnectGatewayPort:       localconfig.GetIntValue(cmd, "connect-gateway-port", devserver.DefaultConnectGatewayPort),
+		ConnectGatewayHost:       conf.CoreAPI.Addr,
+		ConnectGRPCConfig:        connectGRPCConfig,
+		Persist:                  localconfig.GetBoolValue(cmd, "persist", false),
+		SQLiteDir:                localconfig.GetValue(cmd, "sqlite-dir", ""),
+		EnableDuckDB:             localconfig.GetBoolValue(cmd, "duckdb", false),
+		EnableDuckDBReads:        localconfig.GetBoolValue(cmd, "duckdb-reads", false),
+		EnableClickHouse:         localconfig.GetBoolValue(cmd, "clickhouse", false),
+		EnableClickHouseReads:    localconfig.GetBoolValue(cmd, "clickhouse-reads", false),
+		ClickHouseMode:           localconfig.GetValue(cmd, "clickhouse-mode", ""),
+		ClickHouseDSN:            localconfig.GetValue(cmd, "clickhouse-dsn", ""),
+		ClickHouseReadOnlyDSN:    localconfig.GetValue(cmd, "clickhouse-readonly-dsn", ""),
+		ClickHouseDatabase:       localconfig.GetValue(cmd, "clickhouse-database", ""),
+		ClickHouseBinaryPath:     localconfig.GetValue(cmd, "clickhouse-bin", ""),
+		ClickHouseSkipMigrations: localconfig.GetBoolValue(cmd, "clickhouse-skip-migrations", false),
+		PostgresURI:              localconfig.GetValue(cmd, "postgres-uri", ""),
+		PostgresMaxIdleConns:     localconfig.GetIntValue(cmd, "postgres-max-idle-conns", 10),
+		PostgresMaxOpenConns:     localconfig.GetIntValue(cmd, "postgres-max-open-conns", 100),
+		PostgresConnMaxIdleTime:  localconfig.GetIntValue(cmd, "postgres-conn-max-idle-time", 5),
+		PostgresConnMaxLifetime:  localconfig.GetIntValue(cmd, "postgres-conn-max-lifetime", 30),
+		DebugAPIPort:             localconfig.GetIntValue(cmd, "debug-api-port", devserver.DefaultDebugAPIPort),
+	}
+
+	// nil when telemetry is disabled.
+	if session := devserver.NewSession(); session != nil {
+		opts.Session = session
+		server.ExitAfterHangup(session.Finish)
+	}
+
+	// a second signal always exits at once.  without --duckdb or --clickhouse
+	// the first signal exits at once too, because nothing needs to flush.  with
+	// --duckdb or --clickhouse the first signal stops the server gracefully, so
+	// dual-write flushes its batches and any managed subprocess stops cleanly.
+	signals := 1
+	if opts.EnableDuckDB || opts.EnableClickHouse {
+		signals = 2
+	}
+	server.ExitAfterSignals(signals, opts.Session.Finish)
 
 	opts, changes, err := devserver.ResolvePortConflicts(opts)
 	if err != nil {
 		return err
 	}
+	l := logger.StdlibLogger(ctx)
 	for _, change := range changes {
 		l.Info(
 			"Port conflict, using new port",
@@ -122,39 +103,22 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		)
 	}
 
-	traceEndpoint := fmt.Sprintf("localhost:%d", opts.Config.EventAPI.Port)
-	if err := itrace.NewUserTracer(ctx, itrace.TracerOpts{
-		ServiceName:   "tracing",
-		TraceEndpoint: traceEndpoint,
-		TraceURLPath:  "/dev/traces",
-		Type:          itrace.TracerTypeOTLPHTTP,
-	}); err != nil {
-		fmt.Println(err)
-		os.Exit(1)
+	bridge, err := cloudsandboxes.New(ctx, opts.Config.EventAPI.Port)
+	if err != nil {
+		return fmt.Errorf("could not create the cloud sandboxes bridge: %w", err)
 	}
-	defer func() {
-		_ = itrace.CloseUserTracer(ctx)
-	}()
+	opts.CloudSandboxes = bridge
 
-	systemTraceEndpoint := localconfig.GetValue(cmd, "system-trace-endpoint", traceEndpoint)
-	systemTraceURLPath := localconfig.GetValue(cmd, "system-trace-url-path", "/dev/traces/system")
-
-	if err := itrace.NewSystemTracer(ctx, itrace.TracerOpts{
-		ServiceName:   "tracing-system",
-		TraceEndpoint: systemTraceEndpoint,
-		TraceURLPath:  systemTraceURLPath,
-		Type:          itrace.TracerTypeOTLPHTTP,
-	}); err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-	defer func() {
-		_ = itrace.CloseSystemTracer(ctx)
-	}()
-
-	err = devserver.New(ctx, opts)
+	closeTracers, err := server.SetupTracers(
+		ctx,
+		opts.Config.EventAPI.Port,
+		localconfig.GetValue(cmd, "system-trace-endpoint", ""),
+		localconfig.GetValue(cmd, "system-trace-url-path", ""),
+	)
 	if err != nil {
 		return err
 	}
-	return nil
+	defer closeTracers()
+
+	return devserver.New(ctx, opts)
 }

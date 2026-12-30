@@ -22,6 +22,7 @@ import (
 	types "github.com/inngest/inngest/pkg/gql_scalars"
 	"github.com/inngest/inngest/pkg/headers"
 	"github.com/inngest/inngest/pkg/history_reader"
+	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/inngest/inngest/pkg/tracing/metadata"
 	ulid "github.com/oklog/ulid/v2"
 	gqlparser "github.com/vektah/gqlparser/v2"
@@ -60,6 +61,7 @@ type ResolverRoot interface {
 	RunDefer() RunDeferResolver
 	RunDeferredFrom() RunDeferredFromResolver
 	RunsV2Connection() RunsV2ConnectionResolver
+	SessionRunsConnection() SessionRunsConnectionResolver
 	StreamItem() StreamItemResolver
 }
 
@@ -68,21 +70,22 @@ type DirectiveRoot struct {
 
 type ComplexityRoot struct {
 	App struct {
-		AppVersion     func(childComplexity int) int
-		Autodiscovered func(childComplexity int) int
-		Checksum       func(childComplexity int) int
-		Connected      func(childComplexity int) int
-		Error          func(childComplexity int) int
-		ExternalID     func(childComplexity int) int
-		Framework      func(childComplexity int) int
-		FunctionCount  func(childComplexity int) int
-		Functions      func(childComplexity int) int
-		ID             func(childComplexity int) int
-		Method         func(childComplexity int) int
-		Name           func(childComplexity int) int
-		SdkLanguage    func(childComplexity int) int
-		SdkVersion     func(childComplexity int) int
-		Url            func(childComplexity int) int
+		AppVersion          func(childComplexity int) int
+		Autodiscovered      func(childComplexity int) int
+		Checksum            func(childComplexity int) int
+		Connected           func(childComplexity int) int
+		Error               func(childComplexity int) int
+		ExternalID          func(childComplexity int) int
+		Framework           func(childComplexity int) int
+		FunctionCount       func(childComplexity int) int
+		Functions           func(childComplexity int) int
+		ID                  func(childComplexity int) int
+		Method              func(childComplexity int) int
+		Name                func(childComplexity int) int
+		SdkFeatureReadiness func(childComplexity int) int
+		SdkLanguage         func(childComplexity int) int
+		SdkVersion          func(childComplexity int) int
+		Url                 func(childComplexity int) int
 	}
 
 	CancellationConfiguration struct {
@@ -140,32 +143,9 @@ type ComplexityRoot struct {
 		TotalCount func(childComplexity int) int
 	}
 
-	CreateDebugSessionResponse struct {
-		DebugRunID     func(childComplexity int) int
-		DebugSessionID func(childComplexity int) int
-	}
-
 	DebounceConfiguration struct {
 		Key    func(childComplexity int) int
 		Period func(childComplexity int) int
-	}
-
-	DebugRun struct {
-		DebugTraces func(childComplexity int) int
-	}
-
-	DebugSession struct {
-		DebugRuns func(childComplexity int) int
-	}
-
-	DebugSessionRun struct {
-		DebugRunID func(childComplexity int) int
-		EndedAt    func(childComplexity int) int
-		QueuedAt   func(childComplexity int) int
-		StartedAt  func(childComplexity int) int
-		Status     func(childComplexity int) int
-		Tags       func(childComplexity int) int
-		Versions   func(childComplexity int) int
 	}
 
 	Event struct {
@@ -295,7 +275,7 @@ type ComplexityRoot struct {
 		SourceID       func(childComplexity int) int
 		StartedAt      func(childComplexity int) int
 		Status         func(childComplexity int) int
-		Trace          func(childComplexity int, preview *bool) int
+		Trace          func(childComplexity int) int
 		TraceID        func(childComplexity int) int
 		TriggerIDs     func(childComplexity int) int
 	}
@@ -321,6 +301,48 @@ type ComplexityRoot struct {
 		Version    func(childComplexity int) int
 	}
 
+	InsightsDiagnostic struct {
+		Code     func(childComplexity int) int
+		End      func(childComplexity int) int
+		Message  func(childComplexity int) int
+		Severity func(childComplexity int) int
+		Start    func(childComplexity int) int
+	}
+
+	InsightsDiagnosticPosition struct {
+		Column func(childComplexity int) int
+		Line   func(childComplexity int) int
+	}
+
+	InsightsPathHint struct {
+		Hint func(childComplexity int) int
+		Path func(childComplexity int) int
+	}
+
+	InsightsPathSegment struct {
+		Key      func(childComplexity int) int
+		Wildcard func(childComplexity int) int
+	}
+
+	InsightsQueryColumn struct {
+		Name      func(childComplexity int) int
+		PathHints func(childComplexity int) int
+		Type      func(childComplexity int) int
+	}
+
+	InsightsQueryInfo struct {
+		Limited      func(childComplexity int) int
+		PrimaryTable func(childComplexity int) int
+		Tables       func(childComplexity int) int
+	}
+
+	InsightsQueryResult struct {
+		Columns     func(childComplexity int) int
+		Diagnostics func(childComplexity int) int
+		Info        func(childComplexity int) int
+		Rows        func(childComplexity int) int
+	}
+
 	InvokeStepInfo struct {
 		FunctionID        func(childComplexity int) int
 		ReturnEventID     func(childComplexity int) int
@@ -331,14 +353,13 @@ type ComplexityRoot struct {
 	}
 
 	Mutation struct {
-		CancelRun          func(childComplexity int, runID ulid.ULID) int
-		CreateApp          func(childComplexity int, input models.CreateAppInput) int
-		CreateDebugSession func(childComplexity int, input models.CreateDebugSessionInput) int
-		DeleteApp          func(childComplexity int, id string) int
-		DeleteAppByName    func(childComplexity int, name string) int
-		InvokeFunction     func(childComplexity int, data map[string]interface{}, functionSlug string, user map[string]interface{}, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) int
-		Rerun              func(childComplexity int, runID ulid.ULID, fromStep *models.RerunFromStepInput, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) int
-		UpdateApp          func(childComplexity int, input models.UpdateAppInput) int
+		CancelRun       func(childComplexity int, runID ulid.ULID) int
+		CreateApp       func(childComplexity int, input models.CreateAppInput) int
+		DeleteApp       func(childComplexity int, id string) int
+		DeleteAppByName func(childComplexity int, name string) int
+		InvokeFunction  func(childComplexity int, data map[string]interface{}, functionSlug string, meta map[string]interface{}, user map[string]interface{}, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) int
+		Rerun           func(childComplexity int, runID ulid.ULID, fromStep *models.RerunFromStepInput, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) int
+		UpdateApp       func(childComplexity int, input models.UpdateAppInput) int
 	}
 
 	PageInfo struct {
@@ -351,8 +372,6 @@ type ComplexityRoot struct {
 	Query struct {
 		App                    func(childComplexity int, id uuid.UUID) int
 		Apps                   func(childComplexity int, filter *models.AppsFilterV1) int
-		DebugRun               func(childComplexity int, query models.DebugRunQuery) int
-		DebugSession           func(childComplexity int, query models.DebugSessionQuery) int
 		Event                  func(childComplexity int, query models.EventQuery) int
 		EventV2                func(childComplexity int, id ulid.ULID) int
 		Events                 func(childComplexity int, query models.EventsQuery) int
@@ -360,11 +379,17 @@ type ComplexityRoot struct {
 		FunctionBySlug         func(childComplexity int, query models.FunctionQuery) int
 		FunctionRun            func(childComplexity int, query models.FunctionRunQuery) int
 		Functions              func(childComplexity int) int
+		Insights               func(childComplexity int, sql string) int
 		Run                    func(childComplexity int, runID string) int
 		RunTrace               func(childComplexity int, runID string) int
 		RunTraceSpanOutputByID func(childComplexity int, outputID string) int
 		RunTrigger             func(childComplexity int, runID string) int
-		Runs                   func(childComplexity int, first int, after *string, orderBy []*models.RunsV2OrderBy, filter models.RunsFilterV2, preview *bool) int
+		Runs                   func(childComplexity int, first int, after *string, orderBy []*models.RunsV2OrderBy, filter models.RunsFilterV2) int
+		ScoreNames             func(childComplexity int, functionIDs []uuid.UUID, filter models.ScoreFilter) int
+		ScoreTimeSeries        func(childComplexity int, functionIDs []uuid.UUID, filter models.ScoreFilter, scoreNames []string, bucketSeconds *int) int
+		SessionKeys            func(childComplexity int, search *string, first int, after *string) int
+		SessionRuns            func(childComplexity int, sessionKey string, sessionID string, timeRange *models.TimeRangeInput, first int, after *string) int
+		Sessions               func(childComplexity int, sessionKey string, sessionIDSearch *string, timeRange *models.TimeRangeInput, first int, after *string) int
 		Stream                 func(childComplexity int, query models.StreamQuery) int
 		WorkerConnection       func(childComplexity int, connectionID ulid.ULID) int
 		WorkerConnections      func(childComplexity int, first int, after *string, orderBy []*models.ConnectV1WorkerConnectionsOrderBy, filter models.ConnectV1WorkerConnectionsFilter) int
@@ -470,40 +495,52 @@ type ComplexityRoot struct {
 		Type func(childComplexity int) int
 	}
 
+	RunTraceConcurrencyKey struct {
+		Expression          func(childComplexity int) int
+		ExpressionTruncated func(childComplexity int) int
+		Scope               func(childComplexity int) int
+		Value               func(childComplexity int) int
+		ValueTruncated      func(childComplexity int) int
+	}
+
 	RunTraceSpan struct {
-		AppID             func(childComplexity int) int
-		Attempts          func(childComplexity int) int
-		ChildrenSpans     func(childComplexity int) int
-		DebugPaused       func(childComplexity int) int
-		DebugRunID        func(childComplexity int) int
-		DebugSessionID    func(childComplexity int) int
-		Duration          func(childComplexity int) int
-		EndedAt           func(childComplexity int) int
-		FunctionID        func(childComplexity int) int
-		GroupID           func(childComplexity int) int
-		IsRoot            func(childComplexity int) int
-		IsUserland        func(childComplexity int) int
-		Metadata          func(childComplexity int) int
-		Name              func(childComplexity int) int
-		OutputID          func(childComplexity int) int
-		ParentSpan        func(childComplexity int) int
-		ParentSpanID      func(childComplexity int) int
-		QueuedAt          func(childComplexity int) int
-		Response          func(childComplexity int) int
-		Run               func(childComplexity int) int
-		RunID             func(childComplexity int) int
-		ScheduledAt       func(childComplexity int) int
-		SkipExistingRunID func(childComplexity int) int
-		SkipReason        func(childComplexity int) int
-		SpanID            func(childComplexity int) int
-		StartedAt         func(childComplexity int) int
-		Status            func(childComplexity int) int
-		StepID            func(childComplexity int) int
-		StepInfo          func(childComplexity int) int
-		StepOp            func(childComplexity int) int
-		StepType          func(childComplexity int) int
-		TraceID           func(childComplexity int) int
-		UserlandSpan      func(childComplexity int) int
+		AppID                 func(childComplexity int) int
+		Attempts              func(childComplexity int) int
+		ChildrenSpans         func(childComplexity int) int
+		CustomConcurrencyKeys func(childComplexity int) int
+		DebugPaused           func(childComplexity int) int
+		DebugRunID            func(childComplexity int) int
+		DebugSessionID        func(childComplexity int) int
+		Duration              func(childComplexity int) int
+		EndedAt               func(childComplexity int) int
+		FunctionID            func(childComplexity int) int
+		GroupID               func(childComplexity int) int
+		GroupKind             func(childComplexity int) int
+		IsRoot                func(childComplexity int) int
+		IsUserland            func(childComplexity int) int
+		Metadata              func(childComplexity int) int
+		Name                  func(childComplexity int) int
+		Origin                func(childComplexity int) int
+		OutputID              func(childComplexity int) int
+		ParentSpan            func(childComplexity int) int
+		ParentSpanID          func(childComplexity int) int
+		QueuedAt              func(childComplexity int) int
+		Response              func(childComplexity int) int
+		Run                   func(childComplexity int) int
+		RunID                 func(childComplexity int) int
+		ScheduledAt           func(childComplexity int) int
+		SkipExistingRunID     func(childComplexity int) int
+		SkipReason            func(childComplexity int) int
+		SpanID                func(childComplexity int) int
+		StartedAt             func(childComplexity int) int
+		Status                func(childComplexity int) int
+		StepID                func(childComplexity int) int
+		StepInfo              func(childComplexity int) int
+		StepOp                func(childComplexity int) int
+		StepType              func(childComplexity int) int
+		Ticks                 func(childComplexity int) int
+		TraceID               func(childComplexity int) int
+		UserlandSpan          func(childComplexity int) int
 	}
 
 	RunTraceSpanOutput struct {
@@ -530,7 +567,87 @@ type ComplexityRoot struct {
 	RunsV2Connection struct {
 		Edges      func(childComplexity int) int
 		PageInfo   func(childComplexity int) int
-		TotalCount func(childComplexity int, preview *bool) int
+		TotalCount func(childComplexity int) int
+	}
+
+	SDKFeatureReadiness struct {
+		AiMetadataExtraction func(childComplexity int) int
+		ExtendedTraces       func(childComplexity int) int
+	}
+
+	SDKFeatureStatus struct {
+		Ready  func(childComplexity int) int
+		Reason func(childComplexity int) int
+	}
+
+	Score struct {
+		Kind func(childComplexity int) int
+		Name func(childComplexity int) int
+	}
+
+	ScoreBucket struct {
+		Avg         func(childComplexity int) int
+		BucketStart func(childComplexity int) int
+		FalseCount  func(childComplexity int) int
+		Max         func(childComplexity int) int
+		P50         func(childComplexity int) int
+		P90         func(childComplexity int) int
+		P99         func(childComplexity int) int
+		RunCount    func(childComplexity int) int
+		TrueCount   func(childComplexity int) int
+	}
+
+	ScoreSeries struct {
+		BucketSeconds func(childComplexity int) int
+		Buckets       func(childComplexity int) int
+		Kind          func(childComplexity int) int
+		ScoreName     func(childComplexity int) int
+	}
+
+	SessionFunction struct {
+		Name func(childComplexity int) int
+		Slug func(childComplexity int) int
+	}
+
+	SessionGroup struct {
+		FailedRunCount func(childComplexity int) int
+		FailureRate    func(childComplexity int) int
+		Functions      func(childComplexity int) int
+		LastActiveAt   func(childComplexity int) int
+		RunCount       func(childComplexity int) int
+		SessionID      func(childComplexity int) int
+		SessionKey     func(childComplexity int) int
+	}
+
+	SessionGroupsConnection struct {
+		Nodes    func(childComplexity int) int
+		PageInfo func(childComplexity int) int
+	}
+
+	SessionKey struct {
+		CreatedAt  func(childComplexity int) int
+		SessionKey func(childComplexity int) int
+	}
+
+	SessionKeysConnection struct {
+		Nodes    func(childComplexity int) int
+		PageInfo func(childComplexity int) int
+	}
+
+	SessionRun struct {
+		EndedAt      func(childComplexity int) int
+		EventName    func(childComplexity int) int
+		FunctionSlug func(childComplexity int) int
+		ID           func(childComplexity int) int
+		QueuedAt     func(childComplexity int) int
+		StartedAt    func(childComplexity int) int
+		Status       func(childComplexity int) int
+	}
+
+	SessionRunsConnection struct {
+		Nodes      func(childComplexity int) int
+		PageInfo   func(childComplexity int) int
+		TotalCount func(childComplexity int) int
 	}
 
 	SingletonConfiguration struct {
@@ -543,10 +660,18 @@ type ComplexityRoot struct {
 	}
 
 	SpanMetadata struct {
+		IsUser    func(childComplexity int) int
 		Kind      func(childComplexity int) int
 		Scope     func(childComplexity int) int
 		UpdatedAt func(childComplexity int) int
 		Values    func(childComplexity int) int
+	}
+
+	SpanTick struct {
+		At      func(childComplexity int) int
+		ID      func(childComplexity int) int
+		ReadAt  func(childComplexity int) int
+		Sources func(childComplexity int) int
 	}
 
 	StepError struct {
@@ -628,6 +753,7 @@ type AppResolver interface {
 	Functions(ctx context.Context, obj *cqrs.App) ([]*models.Function, error)
 	Method(ctx context.Context, obj *cqrs.App) (models.AppMethod, error)
 
+	SdkFeatureReadiness(ctx context.Context, obj *cqrs.App) (*models.SDKFeatureReadiness, error)
 	Connected(ctx context.Context, obj *cqrs.App) (bool, error)
 	FunctionCount(ctx context.Context, obj *cqrs.App) (int, error)
 	Autodiscovered(ctx context.Context, obj *cqrs.App) (bool, error)
@@ -677,7 +803,7 @@ type FunctionRunV2Resolver interface {
 
 	Function(ctx context.Context, obj *models.FunctionRunV2) (*models.Function, error)
 
-	Trace(ctx context.Context, obj *models.FunctionRunV2, preview *bool) (*models.RunTraceSpan, error)
+	Trace(ctx context.Context, obj *models.FunctionRunV2) (*models.RunTraceSpan, error)
 
 	Defers(ctx context.Context, obj *models.FunctionRunV2) ([]*models.RunDefer, error)
 	SiblingDefers(ctx context.Context, obj *models.FunctionRunV2) ([]*models.RunDefer, error)
@@ -688,10 +814,9 @@ type MutationResolver interface {
 	UpdateApp(ctx context.Context, input models.UpdateAppInput) (*cqrs.App, error)
 	DeleteApp(ctx context.Context, id string) (string, error)
 	DeleteAppByName(ctx context.Context, name string) (bool, error)
-	InvokeFunction(ctx context.Context, data map[string]interface{}, functionSlug string, user map[string]interface{}, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) (*bool, error)
+	InvokeFunction(ctx context.Context, data map[string]interface{}, functionSlug string, meta map[string]interface{}, user map[string]interface{}, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) (*bool, error)
 	CancelRun(ctx context.Context, runID ulid.ULID) (*models.FunctionRun, error)
 	Rerun(ctx context.Context, runID ulid.ULID, fromStep *models.RerunFromStepInput, debugSessionID *ulid.ULID, debugRunID *ulid.ULID) (ulid.ULID, error)
-	CreateDebugSession(ctx context.Context, input models.CreateDebugSessionInput) (*models.CreateDebugSessionResponse, error)
 }
 type QueryResolver interface {
 	Apps(ctx context.Context, filter *models.AppsFilterV1) ([]*cqrs.App, error)
@@ -704,13 +829,17 @@ type QueryResolver interface {
 	FunctionBySlug(ctx context.Context, query models.FunctionQuery) (*models.Function, error)
 	Functions(ctx context.Context) ([]*models.Function, error)
 	FunctionRun(ctx context.Context, query models.FunctionRunQuery) (*models.FunctionRun, error)
-	Runs(ctx context.Context, first int, after *string, orderBy []*models.RunsV2OrderBy, filter models.RunsFilterV2, preview *bool) (*models.RunsV2Connection, error)
+	Runs(ctx context.Context, first int, after *string, orderBy []*models.RunsV2OrderBy, filter models.RunsFilterV2) (*models.RunsV2Connection, error)
 	Run(ctx context.Context, runID string) (*models.FunctionRunV2, error)
 	RunTraceSpanOutputByID(ctx context.Context, outputID string) (*models.RunTraceSpanOutput, error)
 	RunTrigger(ctx context.Context, runID string) (*models.RunTraceTrigger, error)
 	RunTrace(ctx context.Context, runID string) (*models.RunTraceSpan, error)
-	DebugRun(ctx context.Context, query models.DebugRunQuery) (*models.DebugRun, error)
-	DebugSession(ctx context.Context, query models.DebugSessionQuery) (*models.DebugSession, error)
+	Insights(ctx context.Context, sql string) (*models.InsightsQueryResult, error)
+	SessionKeys(ctx context.Context, search *string, first int, after *string) (*models.SessionKeysConnection, error)
+	Sessions(ctx context.Context, sessionKey string, sessionIDSearch *string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionGroupsConnection, error)
+	SessionRuns(ctx context.Context, sessionKey string, sessionID string, timeRange *models.TimeRangeInput, first int, after *string) (*models.SessionRunsConnection, error)
+	ScoreNames(ctx context.Context, functionIDs []uuid.UUID, filter models.ScoreFilter) ([]*models.Score, error)
+	ScoreTimeSeries(ctx context.Context, functionIDs []uuid.UUID, filter models.ScoreFilter, scoreNames []string, bucketSeconds *int) ([]*models.ScoreSeries, error)
 	WorkerConnections(ctx context.Context, first int, after *string, orderBy []*models.ConnectV1WorkerConnectionsOrderBy, filter models.ConnectV1WorkerConnectionsFilter) (*models.WorkerConnectionsConnection, error)
 	WorkerConnection(ctx context.Context, connectionID ulid.ULID) (*models.ConnectV1WorkerConnection, error)
 }
@@ -724,7 +853,10 @@ type RunDeferredFromResolver interface {
 	Run(ctx context.Context, obj *models.RunDeferredFrom) (*models.FunctionRunV2, error)
 }
 type RunsV2ConnectionResolver interface {
-	TotalCount(ctx context.Context, obj *models.RunsV2Connection, preview *bool) (int, error)
+	TotalCount(ctx context.Context, obj *models.RunsV2Connection) (int, error)
+}
+type SessionRunsConnectionResolver interface {
+	TotalCount(ctx context.Context, obj *models.SessionRunsConnection) (int, error)
 }
 type StreamItemResolver interface {
 	InBatch(ctx context.Context, obj *models.StreamItem) (bool, error)
@@ -828,6 +960,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.App.Name(childComplexity), true
+
+	case "App.sdkFeatureReadiness":
+		if e.complexity.App.SdkFeatureReadiness == nil {
+			break
+		}
+
+		return e.complexity.App.SdkFeatureReadiness(childComplexity), true
 
 	case "App.sdkLanguage":
 		if e.complexity.App.SdkLanguage == nil {
@@ -1109,20 +1248,6 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.ConnectV1WorkerConnectionsConnection.TotalCount(childComplexity), true
 
-	case "CreateDebugSessionResponse.debugRunID":
-		if e.complexity.CreateDebugSessionResponse.DebugRunID == nil {
-			break
-		}
-
-		return e.complexity.CreateDebugSessionResponse.DebugRunID(childComplexity), true
-
-	case "CreateDebugSessionResponse.debugSessionID":
-		if e.complexity.CreateDebugSessionResponse.DebugSessionID == nil {
-			break
-		}
-
-		return e.complexity.CreateDebugSessionResponse.DebugSessionID(childComplexity), true
-
 	case "DebounceConfiguration.key":
 		if e.complexity.DebounceConfiguration.Key == nil {
 			break
@@ -1136,69 +1261,6 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.DebounceConfiguration.Period(childComplexity), true
-
-	case "DebugRun.debugTraces":
-		if e.complexity.DebugRun.DebugTraces == nil {
-			break
-		}
-
-		return e.complexity.DebugRun.DebugTraces(childComplexity), true
-
-	case "DebugSession.debugRuns":
-		if e.complexity.DebugSession.DebugRuns == nil {
-			break
-		}
-
-		return e.complexity.DebugSession.DebugRuns(childComplexity), true
-
-	case "DebugSessionRun.debugRunID":
-		if e.complexity.DebugSessionRun.DebugRunID == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.DebugRunID(childComplexity), true
-
-	case "DebugSessionRun.endedAt":
-		if e.complexity.DebugSessionRun.EndedAt == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.EndedAt(childComplexity), true
-
-	case "DebugSessionRun.queuedAt":
-		if e.complexity.DebugSessionRun.QueuedAt == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.QueuedAt(childComplexity), true
-
-	case "DebugSessionRun.startedAt":
-		if e.complexity.DebugSessionRun.StartedAt == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.StartedAt(childComplexity), true
-
-	case "DebugSessionRun.status":
-		if e.complexity.DebugSessionRun.Status == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.Status(childComplexity), true
-
-	case "DebugSessionRun.tags":
-		if e.complexity.DebugSessionRun.Tags == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.Tags(childComplexity), true
-
-	case "DebugSessionRun.versions":
-		if e.complexity.DebugSessionRun.Versions == nil {
-			break
-		}
-
-		return e.complexity.DebugSessionRun.Versions(childComplexity), true
 
 	case "Event.createdAt":
 		if e.complexity.Event.CreatedAt == nil {
@@ -1882,12 +1944,7 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 			break
 		}
 
-		args, err := ec.field_FunctionRunV2_trace_args(context.TODO(), rawArgs)
-		if err != nil {
-			return 0, false
-		}
-
-		return e.complexity.FunctionRunV2.Trace(childComplexity, args["preview"].(*bool)), true
+		return e.complexity.FunctionRunV2.Trace(childComplexity), true
 
 	case "FunctionRunV2.traceID":
 		if e.complexity.FunctionRunV2.TraceID == nil {
@@ -1987,6 +2044,153 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.FunctionVersion.Version(childComplexity), true
 
+	case "InsightsDiagnostic.code":
+		if e.complexity.InsightsDiagnostic.Code == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnostic.Code(childComplexity), true
+
+	case "InsightsDiagnostic.end":
+		if e.complexity.InsightsDiagnostic.End == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnostic.End(childComplexity), true
+
+	case "InsightsDiagnostic.message":
+		if e.complexity.InsightsDiagnostic.Message == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnostic.Message(childComplexity), true
+
+	case "InsightsDiagnostic.severity":
+		if e.complexity.InsightsDiagnostic.Severity == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnostic.Severity(childComplexity), true
+
+	case "InsightsDiagnostic.start":
+		if e.complexity.InsightsDiagnostic.Start == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnostic.Start(childComplexity), true
+
+	case "InsightsDiagnosticPosition.column":
+		if e.complexity.InsightsDiagnosticPosition.Column == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnosticPosition.Column(childComplexity), true
+
+	case "InsightsDiagnosticPosition.line":
+		if e.complexity.InsightsDiagnosticPosition.Line == nil {
+			break
+		}
+
+		return e.complexity.InsightsDiagnosticPosition.Line(childComplexity), true
+
+	case "InsightsPathHint.hint":
+		if e.complexity.InsightsPathHint.Hint == nil {
+			break
+		}
+
+		return e.complexity.InsightsPathHint.Hint(childComplexity), true
+
+	case "InsightsPathHint.path":
+		if e.complexity.InsightsPathHint.Path == nil {
+			break
+		}
+
+		return e.complexity.InsightsPathHint.Path(childComplexity), true
+
+	case "InsightsPathSegment.key":
+		if e.complexity.InsightsPathSegment.Key == nil {
+			break
+		}
+
+		return e.complexity.InsightsPathSegment.Key(childComplexity), true
+
+	case "InsightsPathSegment.wildcard":
+		if e.complexity.InsightsPathSegment.Wildcard == nil {
+			break
+		}
+
+		return e.complexity.InsightsPathSegment.Wildcard(childComplexity), true
+
+	case "InsightsQueryColumn.name":
+		if e.complexity.InsightsQueryColumn.Name == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryColumn.Name(childComplexity), true
+
+	case "InsightsQueryColumn.pathHints":
+		if e.complexity.InsightsQueryColumn.PathHints == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryColumn.PathHints(childComplexity), true
+
+	case "InsightsQueryColumn.type":
+		if e.complexity.InsightsQueryColumn.Type == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryColumn.Type(childComplexity), true
+
+	case "InsightsQueryInfo.limited":
+		if e.complexity.InsightsQueryInfo.Limited == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryInfo.Limited(childComplexity), true
+
+	case "InsightsQueryInfo.primaryTable":
+		if e.complexity.InsightsQueryInfo.PrimaryTable == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryInfo.PrimaryTable(childComplexity), true
+
+	case "InsightsQueryInfo.tables":
+		if e.complexity.InsightsQueryInfo.Tables == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryInfo.Tables(childComplexity), true
+
+	case "InsightsQueryResult.columns":
+		if e.complexity.InsightsQueryResult.Columns == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryResult.Columns(childComplexity), true
+
+	case "InsightsQueryResult.diagnostics":
+		if e.complexity.InsightsQueryResult.Diagnostics == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryResult.Diagnostics(childComplexity), true
+
+	case "InsightsQueryResult.info":
+		if e.complexity.InsightsQueryResult.Info == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryResult.Info(childComplexity), true
+
+	case "InsightsQueryResult.rows":
+		if e.complexity.InsightsQueryResult.Rows == nil {
+			break
+		}
+
+		return e.complexity.InsightsQueryResult.Rows(childComplexity), true
+
 	case "InvokeStepInfo.functionID":
 		if e.complexity.InvokeStepInfo.FunctionID == nil {
 			break
@@ -2053,18 +2257,6 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.Mutation.CreateApp(childComplexity, args["input"].(models.CreateAppInput)), true
 
-	case "Mutation.createDebugSession":
-		if e.complexity.Mutation.CreateDebugSession == nil {
-			break
-		}
-
-		args, err := ec.field_Mutation_createDebugSession_args(context.TODO(), rawArgs)
-		if err != nil {
-			return 0, false
-		}
-
-		return e.complexity.Mutation.CreateDebugSession(childComplexity, args["input"].(models.CreateDebugSessionInput)), true
-
 	case "Mutation.deleteApp":
 		if e.complexity.Mutation.DeleteApp == nil {
 			break
@@ -2099,7 +2291,7 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 			return 0, false
 		}
 
-		return e.complexity.Mutation.InvokeFunction(childComplexity, args["data"].(map[string]interface{}), args["functionSlug"].(string), args["user"].(map[string]interface{}), args["debugSessionID"].(*ulid.ULID), args["debugRunID"].(*ulid.ULID)), true
+		return e.complexity.Mutation.InvokeFunction(childComplexity, args["data"].(map[string]interface{}), args["functionSlug"].(string), args["meta"].(map[string]interface{}), args["user"].(map[string]interface{}), args["debugSessionID"].(*ulid.ULID), args["debugRunID"].(*ulid.ULID)), true
 
 	case "Mutation.rerun":
 		if e.complexity.Mutation.Rerun == nil {
@@ -2176,30 +2368,6 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.Query.Apps(childComplexity, args["filter"].(*models.AppsFilterV1)), true
-
-	case "Query.debugRun":
-		if e.complexity.Query.DebugRun == nil {
-			break
-		}
-
-		args, err := ec.field_Query_debugRun_args(context.TODO(), rawArgs)
-		if err != nil {
-			return 0, false
-		}
-
-		return e.complexity.Query.DebugRun(childComplexity, args["query"].(models.DebugRunQuery)), true
-
-	case "Query.debugSession":
-		if e.complexity.Query.DebugSession == nil {
-			break
-		}
-
-		args, err := ec.field_Query_debugSession_args(context.TODO(), rawArgs)
-		if err != nil {
-			return 0, false
-		}
-
-		return e.complexity.Query.DebugSession(childComplexity, args["query"].(models.DebugSessionQuery)), true
 
 	case "Query.event":
 		if e.complexity.Query.Event == nil {
@@ -2280,6 +2448,18 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.Query.Functions(childComplexity), true
 
+	case "Query.insights":
+		if e.complexity.Query.Insights == nil {
+			break
+		}
+
+		args, err := ec.field_Query_insights_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.Insights(childComplexity, args["sql"].(string)), true
+
 	case "Query.run":
 		if e.complexity.Query.Run == nil {
 			break
@@ -2338,7 +2518,67 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 			return 0, false
 		}
 
-		return e.complexity.Query.Runs(childComplexity, args["first"].(int), args["after"].(*string), args["orderBy"].([]*models.RunsV2OrderBy), args["filter"].(models.RunsFilterV2), args["preview"].(*bool)), true
+		return e.complexity.Query.Runs(childComplexity, args["first"].(int), args["after"].(*string), args["orderBy"].([]*models.RunsV2OrderBy), args["filter"].(models.RunsFilterV2)), true
+
+	case "Query.scoreNames":
+		if e.complexity.Query.ScoreNames == nil {
+			break
+		}
+
+		args, err := ec.field_Query_scoreNames_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.ScoreNames(childComplexity, args["functionIDs"].([]uuid.UUID), args["filter"].(models.ScoreFilter)), true
+
+	case "Query.scoreTimeSeries":
+		if e.complexity.Query.ScoreTimeSeries == nil {
+			break
+		}
+
+		args, err := ec.field_Query_scoreTimeSeries_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.ScoreTimeSeries(childComplexity, args["functionIDs"].([]uuid.UUID), args["filter"].(models.ScoreFilter), args["scoreNames"].([]string), args["bucketSeconds"].(*int)), true
+
+	case "Query.sessionKeys":
+		if e.complexity.Query.SessionKeys == nil {
+			break
+		}
+
+		args, err := ec.field_Query_sessionKeys_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.SessionKeys(childComplexity, args["search"].(*string), args["first"].(int), args["after"].(*string)), true
+
+	case "Query.sessionRuns":
+		if e.complexity.Query.SessionRuns == nil {
+			break
+		}
+
+		args, err := ec.field_Query_sessionRuns_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.SessionRuns(childComplexity, args["sessionKey"].(string), args["sessionId"].(string), args["timeRange"].(*models.TimeRangeInput), args["first"].(int), args["after"].(*string)), true
+
+	case "Query.sessions":
+		if e.complexity.Query.Sessions == nil {
+			break
+		}
+
+		args, err := ec.field_Query_sessions_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.Sessions(childComplexity, args["sessionKey"].(string), args["sessionIdSearch"].(*string), args["timeRange"].(*models.TimeRangeInput), args["first"].(int), args["after"].(*string)), true
 
 	case "Query.stream":
 		if e.complexity.Query.Stream == nil {
@@ -2782,6 +3022,41 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.RunStepInfo.Type(childComplexity), true
 
+	case "RunTraceConcurrencyKey.expression":
+		if e.complexity.RunTraceConcurrencyKey.Expression == nil {
+			break
+		}
+
+		return e.complexity.RunTraceConcurrencyKey.Expression(childComplexity), true
+
+	case "RunTraceConcurrencyKey.expressionTruncated":
+		if e.complexity.RunTraceConcurrencyKey.ExpressionTruncated == nil {
+			break
+		}
+
+		return e.complexity.RunTraceConcurrencyKey.ExpressionTruncated(childComplexity), true
+
+	case "RunTraceConcurrencyKey.scope":
+		if e.complexity.RunTraceConcurrencyKey.Scope == nil {
+			break
+		}
+
+		return e.complexity.RunTraceConcurrencyKey.Scope(childComplexity), true
+
+	case "RunTraceConcurrencyKey.value":
+		if e.complexity.RunTraceConcurrencyKey.Value == nil {
+			break
+		}
+
+		return e.complexity.RunTraceConcurrencyKey.Value(childComplexity), true
+
+	case "RunTraceConcurrencyKey.valueTruncated":
+		if e.complexity.RunTraceConcurrencyKey.ValueTruncated == nil {
+			break
+		}
+
+		return e.complexity.RunTraceConcurrencyKey.ValueTruncated(childComplexity), true
+
 	case "RunTraceSpan.appID":
 		if e.complexity.RunTraceSpan.AppID == nil {
 			break
@@ -2802,6 +3077,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.RunTraceSpan.ChildrenSpans(childComplexity), true
+
+	case "RunTraceSpan.customConcurrencyKeys":
+		if e.complexity.RunTraceSpan.CustomConcurrencyKeys == nil {
+			break
+		}
+
+		return e.complexity.RunTraceSpan.CustomConcurrencyKeys(childComplexity), true
 
 	case "RunTraceSpan.debugPaused":
 		if e.complexity.RunTraceSpan.DebugPaused == nil {
@@ -2852,6 +3134,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.RunTraceSpan.GroupID(childComplexity), true
 
+	case "RunTraceSpan.groupKind":
+		if e.complexity.RunTraceSpan.GroupKind == nil {
+			break
+		}
+
+		return e.complexity.RunTraceSpan.GroupKind(childComplexity), true
+
 	case "RunTraceSpan.isRoot":
 		if e.complexity.RunTraceSpan.IsRoot == nil {
 			break
@@ -2879,6 +3168,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.RunTraceSpan.Name(childComplexity), true
+
+	case "RunTraceSpan.origin":
+		if e.complexity.RunTraceSpan.Origin == nil {
+			break
+		}
+
+		return e.complexity.RunTraceSpan.Origin(childComplexity), true
 
 	case "RunTraceSpan.outputID":
 		if e.complexity.RunTraceSpan.OutputID == nil {
@@ -2999,6 +3295,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.RunTraceSpan.StepType(childComplexity), true
 
+	case "RunTraceSpan.ticks":
+		if e.complexity.RunTraceSpan.Ticks == nil {
+			break
+		}
+
+		return e.complexity.RunTraceSpan.Ticks(childComplexity), true
+
 	case "RunTraceSpan.traceID":
 		if e.complexity.RunTraceSpan.TraceID == nil {
 			break
@@ -3116,12 +3419,315 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 			break
 		}
 
-		args, err := ec.field_RunsV2Connection_totalCount_args(context.TODO(), rawArgs)
-		if err != nil {
-			return 0, false
+		return e.complexity.RunsV2Connection.TotalCount(childComplexity), true
+
+	case "SDKFeatureReadiness.aiMetadataExtraction":
+		if e.complexity.SDKFeatureReadiness.AiMetadataExtraction == nil {
+			break
 		}
 
-		return e.complexity.RunsV2Connection.TotalCount(childComplexity, args["preview"].(*bool)), true
+		return e.complexity.SDKFeatureReadiness.AiMetadataExtraction(childComplexity), true
+
+	case "SDKFeatureReadiness.extendedTraces":
+		if e.complexity.SDKFeatureReadiness.ExtendedTraces == nil {
+			break
+		}
+
+		return e.complexity.SDKFeatureReadiness.ExtendedTraces(childComplexity), true
+
+	case "SDKFeatureStatus.ready":
+		if e.complexity.SDKFeatureStatus.Ready == nil {
+			break
+		}
+
+		return e.complexity.SDKFeatureStatus.Ready(childComplexity), true
+
+	case "SDKFeatureStatus.reason":
+		if e.complexity.SDKFeatureStatus.Reason == nil {
+			break
+		}
+
+		return e.complexity.SDKFeatureStatus.Reason(childComplexity), true
+
+	case "Score.kind":
+		if e.complexity.Score.Kind == nil {
+			break
+		}
+
+		return e.complexity.Score.Kind(childComplexity), true
+
+	case "Score.name":
+		if e.complexity.Score.Name == nil {
+			break
+		}
+
+		return e.complexity.Score.Name(childComplexity), true
+
+	case "ScoreBucket.avg":
+		if e.complexity.ScoreBucket.Avg == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.Avg(childComplexity), true
+
+	case "ScoreBucket.bucketStart":
+		if e.complexity.ScoreBucket.BucketStart == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.BucketStart(childComplexity), true
+
+	case "ScoreBucket.falseCount":
+		if e.complexity.ScoreBucket.FalseCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.FalseCount(childComplexity), true
+
+	case "ScoreBucket.max":
+		if e.complexity.ScoreBucket.Max == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.Max(childComplexity), true
+
+	case "ScoreBucket.p50":
+		if e.complexity.ScoreBucket.P50 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P50(childComplexity), true
+
+	case "ScoreBucket.p90":
+		if e.complexity.ScoreBucket.P90 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P90(childComplexity), true
+
+	case "ScoreBucket.p99":
+		if e.complexity.ScoreBucket.P99 == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.P99(childComplexity), true
+
+	case "ScoreBucket.runCount":
+		if e.complexity.ScoreBucket.RunCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.RunCount(childComplexity), true
+
+	case "ScoreBucket.trueCount":
+		if e.complexity.ScoreBucket.TrueCount == nil {
+			break
+		}
+
+		return e.complexity.ScoreBucket.TrueCount(childComplexity), true
+
+	case "ScoreSeries.bucketSeconds":
+		if e.complexity.ScoreSeries.BucketSeconds == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.BucketSeconds(childComplexity), true
+
+	case "ScoreSeries.buckets":
+		if e.complexity.ScoreSeries.Buckets == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.Buckets(childComplexity), true
+
+	case "ScoreSeries.kind":
+		if e.complexity.ScoreSeries.Kind == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.Kind(childComplexity), true
+
+	case "ScoreSeries.scoreName":
+		if e.complexity.ScoreSeries.ScoreName == nil {
+			break
+		}
+
+		return e.complexity.ScoreSeries.ScoreName(childComplexity), true
+
+	case "SessionFunction.name":
+		if e.complexity.SessionFunction.Name == nil {
+			break
+		}
+
+		return e.complexity.SessionFunction.Name(childComplexity), true
+
+	case "SessionFunction.slug":
+		if e.complexity.SessionFunction.Slug == nil {
+			break
+		}
+
+		return e.complexity.SessionFunction.Slug(childComplexity), true
+
+	case "SessionGroup.failedRunCount":
+		if e.complexity.SessionGroup.FailedRunCount == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.FailedRunCount(childComplexity), true
+
+	case "SessionGroup.failureRate":
+		if e.complexity.SessionGroup.FailureRate == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.FailureRate(childComplexity), true
+
+	case "SessionGroup.functions":
+		if e.complexity.SessionGroup.Functions == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.Functions(childComplexity), true
+
+	case "SessionGroup.lastActiveAt":
+		if e.complexity.SessionGroup.LastActiveAt == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.LastActiveAt(childComplexity), true
+
+	case "SessionGroup.runCount":
+		if e.complexity.SessionGroup.RunCount == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.RunCount(childComplexity), true
+
+	case "SessionGroup.sessionId":
+		if e.complexity.SessionGroup.SessionID == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.SessionID(childComplexity), true
+
+	case "SessionGroup.sessionKey":
+		if e.complexity.SessionGroup.SessionKey == nil {
+			break
+		}
+
+		return e.complexity.SessionGroup.SessionKey(childComplexity), true
+
+	case "SessionGroupsConnection.nodes":
+		if e.complexity.SessionGroupsConnection.Nodes == nil {
+			break
+		}
+
+		return e.complexity.SessionGroupsConnection.Nodes(childComplexity), true
+
+	case "SessionGroupsConnection.pageInfo":
+		if e.complexity.SessionGroupsConnection.PageInfo == nil {
+			break
+		}
+
+		return e.complexity.SessionGroupsConnection.PageInfo(childComplexity), true
+
+	case "SessionKey.createdAt":
+		if e.complexity.SessionKey.CreatedAt == nil {
+			break
+		}
+
+		return e.complexity.SessionKey.CreatedAt(childComplexity), true
+
+	case "SessionKey.sessionKey":
+		if e.complexity.SessionKey.SessionKey == nil {
+			break
+		}
+
+		return e.complexity.SessionKey.SessionKey(childComplexity), true
+
+	case "SessionKeysConnection.nodes":
+		if e.complexity.SessionKeysConnection.Nodes == nil {
+			break
+		}
+
+		return e.complexity.SessionKeysConnection.Nodes(childComplexity), true
+
+	case "SessionKeysConnection.pageInfo":
+		if e.complexity.SessionKeysConnection.PageInfo == nil {
+			break
+		}
+
+		return e.complexity.SessionKeysConnection.PageInfo(childComplexity), true
+
+	case "SessionRun.endedAt":
+		if e.complexity.SessionRun.EndedAt == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.EndedAt(childComplexity), true
+
+	case "SessionRun.eventName":
+		if e.complexity.SessionRun.EventName == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.EventName(childComplexity), true
+
+	case "SessionRun.functionSlug":
+		if e.complexity.SessionRun.FunctionSlug == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.FunctionSlug(childComplexity), true
+
+	case "SessionRun.id":
+		if e.complexity.SessionRun.ID == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.ID(childComplexity), true
+
+	case "SessionRun.queuedAt":
+		if e.complexity.SessionRun.QueuedAt == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.QueuedAt(childComplexity), true
+
+	case "SessionRun.startedAt":
+		if e.complexity.SessionRun.StartedAt == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.StartedAt(childComplexity), true
+
+	case "SessionRun.status":
+		if e.complexity.SessionRun.Status == nil {
+			break
+		}
+
+		return e.complexity.SessionRun.Status(childComplexity), true
+
+	case "SessionRunsConnection.nodes":
+		if e.complexity.SessionRunsConnection.Nodes == nil {
+			break
+		}
+
+		return e.complexity.SessionRunsConnection.Nodes(childComplexity), true
+
+	case "SessionRunsConnection.pageInfo":
+		if e.complexity.SessionRunsConnection.PageInfo == nil {
+			break
+		}
+
+		return e.complexity.SessionRunsConnection.PageInfo(childComplexity), true
+
+	case "SessionRunsConnection.totalCount":
+		if e.complexity.SessionRunsConnection.TotalCount == nil {
+			break
+		}
+
+		return e.complexity.SessionRunsConnection.TotalCount(childComplexity), true
 
 	case "SingletonConfiguration.key":
 		if e.complexity.SingletonConfiguration.Key == nil {
@@ -3143,6 +3749,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.SleepStepInfo.SleepUntil(childComplexity), true
+
+	case "SpanMetadata.isUser":
+		if e.complexity.SpanMetadata.IsUser == nil {
+			break
+		}
+
+		return e.complexity.SpanMetadata.IsUser(childComplexity), true
 
 	case "SpanMetadata.kind":
 		if e.complexity.SpanMetadata.Kind == nil {
@@ -3171,6 +3784,34 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.SpanMetadata.Values(childComplexity), true
+
+	case "SpanTick.at":
+		if e.complexity.SpanTick.At == nil {
+			break
+		}
+
+		return e.complexity.SpanTick.At(childComplexity), true
+
+	case "SpanTick.id":
+		if e.complexity.SpanTick.ID == nil {
+			break
+		}
+
+		return e.complexity.SpanTick.ID(childComplexity), true
+
+	case "SpanTick.readAt":
+		if e.complexity.SpanTick.ReadAt == nil {
+			break
+		}
+
+		return e.complexity.SpanTick.ReadAt(childComplexity), true
+
+	case "SpanTick.sources":
+		if e.complexity.SpanTick.Sources == nil {
+			break
+		}
+
+		return e.complexity.SpanTick.Sources(childComplexity), true
 
 	case "StepError.cause":
 		if e.complexity.StepError.Cause == nil {
@@ -3472,9 +4113,6 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 		ec.unmarshalInputConnectV1WorkerConnectionsFilter,
 		ec.unmarshalInputConnectV1WorkerConnectionsOrderBy,
 		ec.unmarshalInputCreateAppInput,
-		ec.unmarshalInputCreateDebugSessionInput,
-		ec.unmarshalInputDebugRunQuery,
-		ec.unmarshalInputDebugSessionQuery,
 		ec.unmarshalInputEventQuery,
 		ec.unmarshalInputEventsFilter,
 		ec.unmarshalInputEventsQuery,
@@ -3484,7 +4122,9 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 		ec.unmarshalInputRerunFromStepInput,
 		ec.unmarshalInputRunsFilterV2,
 		ec.unmarshalInputRunsV2OrderBy,
+		ec.unmarshalInputScoreFilter,
 		ec.unmarshalInputStreamQuery,
+		ec.unmarshalInputTimeRangeInput,
 		ec.unmarshalInputUpdateAppInput,
 	)
 	first := true
@@ -3557,6 +4197,7 @@ type Mutation {
   invokeFunction(
     data: Map
     functionSlug: String!
+    meta: Map
     user: Map
     debugSessionID: ULID
     debugRunID: ULID
@@ -3569,10 +4210,6 @@ type Mutation {
     debugSessionID: ULID
     debugRunID: ULID
   ): ULID!
-
-  createDebugSession(
-    input: CreateDebugSessionInput!
-  ): CreateDebugSessionResponse!
 }
 
 input CreateAppInput {
@@ -3589,16 +4226,6 @@ input RerunFromStepInput {
   input: Bytes
 }
 
-input CreateDebugSessionInput {
-  workspaceId: ID! = "local"
-  functionSlug: String!
-  runID: String
-}
-
-type CreateDebugSessionResponse {
-  debugSessionID: ULID!
-  debugRunID: ULID!
-}
 `, BuiltIn: false},
 	{Name: "../gql.query.graphql", Input: `type Query {
   apps(filter: AppsFilterV1): [App!]!
@@ -3633,7 +4260,6 @@ type CreateDebugSessionResponse {
     after: String
     orderBy: [RunsV2OrderBy!]!
     filter: RunsFilterV2!
-    preview: Boolean
   ): RunsV2Connection!
   # runsMetrics(filter: RunsFilterV2!): MetricsResponse!
   run(runID: String!): FunctionRunV2
@@ -3641,8 +4267,40 @@ type CreateDebugSessionResponse {
   runTrigger(runID: String!): RunTraceTrigger!
   runTrace(runID: String!): RunTraceSpan!
 
-  debugRun(query: DebugRunQuery!): DebugRun
-  debugSession(query: DebugSessionQuery!): DebugSession
+  insights(sql: String!): InsightsQueryResult!
+
+  # Sessions pagination matches /v2/sessions: first is 1-100 (default
+  # 20), after is the previous page's pageInfo.endCursor.
+  sessionKeys(
+    search: String
+    first: Int! = 20
+    after: String
+  ): SessionKeysConnection!
+  sessions(
+    sessionKey: String!
+    sessionIdSearch: String
+    timeRange: TimeRangeInput
+    first: Int! = 20
+    after: String
+  ): SessionGroupsConnection!
+  sessionRuns(
+    sessionKey: String!
+    sessionId: String!
+    timeRange: TimeRangeInput
+    first: Int! = 20
+    after: String
+  ): SessionRunsConnection!
+
+  scoreNames(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+  ): [Score!]!
+  scoreTimeSeries(
+    functionIDs: [UUID!]
+    filter: ScoreFilter!
+    scoreNames: [String!]
+    bucketSeconds: Int
+  ): [ScoreSeries!]!
 
   workerConnections(
     first: Int! = 100
@@ -3674,20 +4332,6 @@ input FunctionQuery {
   functionSlug: String!
 }
 
-input DebugRunQuery {
-  workspaceId: ID! = "local"
-  functionSlug: String!
-  debugRunID: String
-  runID: String
-}
-
-input DebugSessionQuery {
-  workspaceId: ID! = "local"
-  functionSlug: String!
-  debugSessionID: String
-  runID: String
-}
-
 input FunctionRunQuery {
   workspaceId: ID! = "local"
   functionRunId: ID!
@@ -3695,6 +4339,11 @@ input FunctionRunQuery {
 
 input FunctionRunsQuery {
   workspaceId: ID! = "local"
+}
+
+input TimeRangeInput {
+  from: Time!
+  until: Time
 }
 
 input StreamQuery {
@@ -3892,11 +4541,22 @@ type App {
   method: AppMethod!
 
   appVersion: String
+  sdkFeatureReadiness: SDKFeatureReadiness!
 
   # These fields are UI convenience fields
   connected: Boolean!
   functionCount: Int!
   autodiscovered: Boolean!
+}
+
+type SDKFeatureReadiness {
+  aiMetadataExtraction: SDKFeatureStatus
+  extendedTraces: SDKFeatureStatus
+}
+
+type SDKFeatureStatus {
+  ready: Boolean!
+  reason: Int
 }
 
 type Function {
@@ -4219,7 +4879,7 @@ type FunctionRunV2 {
 
   output: Bytes
 
-  trace(preview: Boolean): RunTraceSpan
+  trace: RunTraceSpan
   hasAI: Boolean!
   defers: [RunDefer!]!
   siblingDefers: [RunDefer!]!
@@ -4230,7 +4890,7 @@ type FunctionRunV2 {
 type RunsV2Connection {
   edges: [FunctionRunV2Edge!]!
   pageInfo: PageInfo!
-  totalCount(preview: Boolean): Int!
+  totalCount: Int!
 }
 
 type FunctionRunV2Edge {
@@ -4286,6 +4946,8 @@ enum StepOp {
   WAIT_FOR_EVENT # wait for an event
   AI_GATEWAY
   WAIT_FOR_SIGNAL
+  SUBSCRIBE # open an inbox
+  INBOX_READ # a read of an inbox that waited
 }
 
 union StepInfo =
@@ -4354,6 +5016,8 @@ type RunTraceSpan {
   stepID: String # the ID of the step this span is associated with
   stepInfo: StepInfo # info about the step - use fragments to access appropriately
   stepType: String!
+  groupKind: String # the kind its caller gave a span group, such as "job" or "agent"; null otherwise
+  origin: String # the library that created a step or span group on the user's behalf, as "<package>@<version>", such as "@inngest/ci@0.1.0"; null otherwise
   # Nice-to-haves for navigating the trace
   isRoot: Boolean! # whether this span is the root span of the trace (shortcut for presence of rootspan)
   parentSpanID: String
@@ -4365,8 +5029,25 @@ type RunTraceSpan {
   debugPaused: Boolean!
   skipReason: String
   skipExistingRunID: String
+  customConcurrencyKeys: [RunTraceConcurrencyKey!]!
   metadata: [SpanMetadata!]!
+  ticks: [SpanTick!]! # small events on this row, such as messages arriving at an inbox; never rows
   response: RunTraceSpanResponseInfo # Response status and headers
+}
+
+type SpanTick {
+  id: String! # what ticked, such as a message's step ID
+  sources: [String!]! # the pauses of the sources it came through
+  at: Time! # when it arrived
+  readAt: Time # when a read took it
+}
+
+type RunTraceConcurrencyKey {
+  scope: String!
+  expression: String!
+  value: String!
+  expressionTruncated: Boolean!
+  valueTruncated: Boolean!
 }
 
 type RunTraceSpanResponseInfo {
@@ -4376,7 +5057,9 @@ type RunTraceSpanResponseInfo {
 
 type SpanMetadata {
   scope: SpanMetadataScope!
+  "The kind, with or without its userland/inngest prefix depending on the trace store; isUser disambiguates."
   kind: SpanMetadataKind!
+  isUser: Boolean!
   values: SpanMetadataValues!
   updatedAt: Time!
 }
@@ -4412,26 +5095,6 @@ type RunTraceTrigger {
   isBatch: Boolean! # indicates if this trigger is a batch trigger
   batchID: ULID # the batchID of this list of events if available
   cron: String # The cron expression if available
-}
-
-# debug types
-
-type DebugRun {
-  debugTraces: [RunTraceSpan!]
-}
-
-type DebugSessionRun {
-  status: RunTraceSpanStatus!
-  queuedAt: Time!
-  startedAt: Time
-  endedAt: Time
-  debugRunID: ULID
-  tags: [String!]
-  versions: [String!]
-}
-
-type DebugSession {
-  debugRuns: [DebugSessionRun!]
 }
 
 type RunStep {
@@ -4526,10 +5189,190 @@ enum AppMethod {
   SERVE
   CONNECT
   API
+  INNGEST_SERVE
 }
 
 input AppsFilterV1 {
   method: AppMethod
+}
+
+enum InsightsColumnType {
+  STRING
+  NUMBER
+  BOOLEAN
+  DATETIME
+  JSON
+  UNKNOWN
+}
+
+enum InsightsColumnHint {
+  APP_ID
+  FUNCTION_ID
+  RUN_ID
+  EVENT_ID
+  # A session reference: a STRUCT(key, id) object (runs.sessions' element
+  # type), not a bare ID string like the other hints -- a UI needs both
+  # fields to build a working session link.
+  SESSION
+}
+
+# InsightsPathSegment is one step of a path into a JSON column's value:
+# either a literal object key (key set, wildcard false) or "every element
+# of the array here" (wildcard true, key null). See
+# pkg/duckdb/insights.PathSegment's own doc comment for why a path is a
+# list of these instead of a single dotted string: a literal key can
+# itself contain a "." (an OTel span attribute name, say), which would
+# otherwise be indistinguishable from real nested JSON access.
+type InsightsPathSegment {
+  key: String
+  wildcard: Boolean!
+}
+
+# InsightsPathHint pairs one path into an InsightsQueryColumn's own value
+# (empty for the column's own whole value) with the hint the value found
+# there carries -- e.g. runs.inputs' [{wildcard:true}, {key:"id"}] path
+# carries EVENT_ID, describing each inputs[i].id, not inputs itself.
+type InsightsPathHint {
+  path: [InsightsPathSegment!]!
+  hint: InsightsColumnHint!
+}
+
+type InsightsQueryColumn {
+  name: String!
+  type: InsightsColumnType!
+  # pathHints exposes every hint found at any JSON sub-path of this
+  # column's own value -- empty when the column isn't traceable back to
+  # exactly one known table column, or has no known sub-paths. The
+  # column's own whole-value hint (what used to be a separate plain
+  # ` + "`" + `hint` + "`" + ` field) is the entry whose path is empty, if any -- there's no
+  # separate field for it any more, exactly one source of hint
+  # information. A consumer (e.g. a UI cell-detail renderer) resolving a
+  # specific JSON value found inside this column's own data matches it
+  # against each entry's path the same way pkg/duckdb/insights' own
+  # resolveSubPathHint does.
+  pathHints: [InsightsPathHint!]!
+}
+
+type InsightsQueryInfo {
+  primaryTable: String
+  tables: [String!]!
+  limited: Boolean!
+}
+
+enum InsightsDiagnosticSeverity {
+  INFO
+  WARNING
+  ERROR
+}
+
+type InsightsDiagnosticPosition {
+  line: Int!
+  column: Int!
+}
+
+type InsightsDiagnostic {
+  start: InsightsDiagnosticPosition!
+  end: InsightsDiagnosticPosition!
+  severity: InsightsDiagnosticSeverity!
+  code: String!
+  message: String!
+}
+
+type InsightsQueryResult {
+  columns: [InsightsQueryColumn!]!
+  rows: [[Unknown]!]!
+  info: InsightsQueryInfo!
+  diagnostics: [InsightsDiagnostic!]!
+}
+
+# Sessions groups runs by the (key, id) pairs a triggering event tagged
+# them with -- see pkg/duckdb/dashboards (the DuckDB-backed query layer
+# every Sessions surface, GQL included, reads from) and
+# pkg/api/v2/endpoints_sessions.go (the REST/MCP counterpart of these
+# fields). Schema shape matches PR #4530 ("sessions oss") so the
+# already-shared dev-server-ui components (SessionKeys/SessionResults)
+# work against either backend unmodified.
+type SessionKey {
+  sessionKey: String!
+  createdAt: Time!
+}
+
+type SessionFunction {
+  slug: String!
+  name: String!
+}
+
+type SessionGroup {
+  sessionKey: String!
+  sessionId: String!
+  runCount: Int!
+  failedRunCount: Int!
+  failureRate: Float!
+  lastActiveAt: Time!
+  functions: [SessionFunction!]!
+}
+
+type SessionRun {
+  id: String!
+  functionSlug: String!
+  eventName: String
+  status: String!
+  queuedAt: Time!
+  startedAt: Time
+  endedAt: Time
+}
+
+# One page of a Sessions listing. pageInfo.hasNextPage/endCursor are
+# /v2/sessions' page.hasMore/page.cursor; hasPreviousPage/startCursor are
+# always false/null (forward-only, like REST).
+type SessionKeysConnection {
+  nodes: [SessionKey!]!
+  pageInfo: PageInfo!
+}
+
+type SessionGroupsConnection {
+  nodes: [SessionGroup!]!
+  pageInfo: PageInfo!
+}
+
+type SessionRunsConnection {
+  nodes: [SessionRun!]!
+  pageInfo: PageInfo!
+  # Every run in the session for the time range, across all pages.
+  totalCount: Int!
+}
+
+input ScoreFilter {
+  timeRange: TimeRangeInput!
+}
+
+enum ScoreKind {
+  NUMERIC
+  BOOLEAN
+}
+
+type Score {
+  name: String!
+  kind: ScoreKind!
+}
+
+type ScoreSeries {
+  scoreName: String!
+  kind: ScoreKind!
+  bucketSeconds: Int!
+  buckets: [ScoreBucket!]!
+}
+
+type ScoreBucket {
+  bucketStart: Time!
+  runCount: Int!
+  avg: Float
+  max: Float
+  p50: Float
+  p90: Float
+  p99: Float
+  trueCount: Int
+  falseCount: Int
 }
 `, BuiltIn: false},
 }
@@ -4538,21 +5381,6 @@ var parsedSchema = gqlparser.MustLoadSchema(sources...)
 // endregion ************************** generated!.gotpl **************************
 
 // region    ***************************** args.gotpl *****************************
-
-func (ec *executionContext) field_FunctionRunV2_trace_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
-	var err error
-	args := map[string]interface{}{}
-	var arg0 *bool
-	if tmp, ok := rawArgs["preview"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("preview"))
-		arg0, err = ec.unmarshalOBoolean2ᚖbool(ctx, tmp)
-		if err != nil {
-			return nil, err
-		}
-	}
-	args["preview"] = arg0
-	return args, nil
-}
 
 func (ec *executionContext) field_FunctionRun_historyItemOutput_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
 	var err error
@@ -4591,21 +5419,6 @@ func (ec *executionContext) field_Mutation_createApp_args(ctx context.Context, r
 	if tmp, ok := rawArgs["input"]; ok {
 		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("input"))
 		arg0, err = ec.unmarshalNCreateAppInput2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateAppInput(ctx, tmp)
-		if err != nil {
-			return nil, err
-		}
-	}
-	args["input"] = arg0
-	return args, nil
-}
-
-func (ec *executionContext) field_Mutation_createDebugSession_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
-	var err error
-	args := map[string]interface{}{}
-	var arg0 models.CreateDebugSessionInput
-	if tmp, ok := rawArgs["input"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("input"))
-		arg0, err = ec.unmarshalNCreateDebugSessionInput2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateDebugSessionInput(ctx, tmp)
 		if err != nil {
 			return nil, err
 		}
@@ -4666,32 +5479,41 @@ func (ec *executionContext) field_Mutation_invokeFunction_args(ctx context.Conte
 	}
 	args["functionSlug"] = arg1
 	var arg2 map[string]interface{}
-	if tmp, ok := rawArgs["user"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("user"))
+	if tmp, ok := rawArgs["meta"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("meta"))
 		arg2, err = ec.unmarshalOMap2map(ctx, tmp)
 		if err != nil {
 			return nil, err
 		}
 	}
-	args["user"] = arg2
-	var arg3 *ulid.ULID
-	if tmp, ok := rawArgs["debugSessionID"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugSessionID"))
-		arg3, err = ec.unmarshalOULID2ᚖgithubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, tmp)
+	args["meta"] = arg2
+	var arg3 map[string]interface{}
+	if tmp, ok := rawArgs["user"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("user"))
+		arg3, err = ec.unmarshalOMap2map(ctx, tmp)
 		if err != nil {
 			return nil, err
 		}
 	}
-	args["debugSessionID"] = arg3
+	args["user"] = arg3
 	var arg4 *ulid.ULID
-	if tmp, ok := rawArgs["debugRunID"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugRunID"))
+	if tmp, ok := rawArgs["debugSessionID"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugSessionID"))
 		arg4, err = ec.unmarshalOULID2ᚖgithubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, tmp)
 		if err != nil {
 			return nil, err
 		}
 	}
-	args["debugRunID"] = arg4
+	args["debugSessionID"] = arg4
+	var arg5 *ulid.ULID
+	if tmp, ok := rawArgs["debugRunID"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugRunID"))
+		arg5, err = ec.unmarshalOULID2ᚖgithubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["debugRunID"] = arg5
 	return args, nil
 }
 
@@ -4794,36 +5616,6 @@ func (ec *executionContext) field_Query_apps_args(ctx context.Context, rawArgs m
 		}
 	}
 	args["filter"] = arg0
-	return args, nil
-}
-
-func (ec *executionContext) field_Query_debugRun_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
-	var err error
-	args := map[string]interface{}{}
-	var arg0 models.DebugRunQuery
-	if tmp, ok := rawArgs["query"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("query"))
-		arg0, err = ec.unmarshalNDebugRunQuery2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugRunQuery(ctx, tmp)
-		if err != nil {
-			return nil, err
-		}
-	}
-	args["query"] = arg0
-	return args, nil
-}
-
-func (ec *executionContext) field_Query_debugSession_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
-	var err error
-	args := map[string]interface{}{}
-	var arg0 models.DebugSessionQuery
-	if tmp, ok := rawArgs["query"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("query"))
-		arg0, err = ec.unmarshalNDebugSessionQuery2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionQuery(ctx, tmp)
-		if err != nil {
-			return nil, err
-		}
-	}
-	args["query"] = arg0
 	return args, nil
 }
 
@@ -4935,6 +5727,21 @@ func (ec *executionContext) field_Query_functionRun_args(ctx context.Context, ra
 	return args, nil
 }
 
+func (ec *executionContext) field_Query_insights_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["sql"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sql"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sql"] = arg0
+	return args, nil
+}
+
 func (ec *executionContext) field_Query_runTraceSpanOutputByID_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
 	var err error
 	args := map[string]interface{}{}
@@ -5034,15 +5841,207 @@ func (ec *executionContext) field_Query_runs_args(ctx context.Context, rawArgs m
 		}
 	}
 	args["filter"] = arg3
-	var arg4 *bool
-	if tmp, ok := rawArgs["preview"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("preview"))
-		arg4, err = ec.unmarshalOBoolean2ᚖbool(ctx, tmp)
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_scoreNames_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 []uuid.UUID
+	if tmp, ok := rawArgs["functionIDs"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionIDs"))
+		arg0, err = ec.unmarshalOUUID2ᚕgithubᚗcomᚋgoogleᚋuuidᚐUUIDᚄ(ctx, tmp)
 		if err != nil {
 			return nil, err
 		}
 	}
-	args["preview"] = arg4
+	args["functionIDs"] = arg0
+	var arg1 models.ScoreFilter
+	if tmp, ok := rawArgs["filter"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("filter"))
+		arg1, err = ec.unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["filter"] = arg1
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_scoreTimeSeries_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 []uuid.UUID
+	if tmp, ok := rawArgs["functionIDs"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionIDs"))
+		arg0, err = ec.unmarshalOUUID2ᚕgithubᚗcomᚋgoogleᚋuuidᚐUUIDᚄ(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["functionIDs"] = arg0
+	var arg1 models.ScoreFilter
+	if tmp, ok := rawArgs["filter"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("filter"))
+		arg1, err = ec.unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["filter"] = arg1
+	var arg2 []string
+	if tmp, ok := rawArgs["scoreNames"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("scoreNames"))
+		arg2, err = ec.unmarshalOString2ᚕstringᚄ(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["scoreNames"] = arg2
+	var arg3 *int
+	if tmp, ok := rawArgs["bucketSeconds"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("bucketSeconds"))
+		arg3, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["bucketSeconds"] = arg3
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_sessionKeys_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 *string
+	if tmp, ok := rawArgs["search"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("search"))
+		arg0, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["search"] = arg0
+	var arg1 int
+	if tmp, ok := rawArgs["first"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("first"))
+		arg1, err = ec.unmarshalNInt2int(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["first"] = arg1
+	var arg2 *string
+	if tmp, ok := rawArgs["after"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("after"))
+		arg2, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["after"] = arg2
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_sessionRuns_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["sessionKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sessionKey"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sessionKey"] = arg0
+	var arg1 string
+	if tmp, ok := rawArgs["sessionId"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sessionId"))
+		arg1, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sessionId"] = arg1
+	var arg2 *models.TimeRangeInput
+	if tmp, ok := rawArgs["timeRange"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("timeRange"))
+		arg2, err = ec.unmarshalOTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["timeRange"] = arg2
+	var arg3 int
+	if tmp, ok := rawArgs["first"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("first"))
+		arg3, err = ec.unmarshalNInt2int(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["first"] = arg3
+	var arg4 *string
+	if tmp, ok := rawArgs["after"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("after"))
+		arg4, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["after"] = arg4
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_sessions_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["sessionKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sessionKey"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sessionKey"] = arg0
+	var arg1 *string
+	if tmp, ok := rawArgs["sessionIdSearch"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sessionIdSearch"))
+		arg1, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sessionIdSearch"] = arg1
+	var arg2 *models.TimeRangeInput
+	if tmp, ok := rawArgs["timeRange"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("timeRange"))
+		arg2, err = ec.unmarshalOTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["timeRange"] = arg2
+	var arg3 int
+	if tmp, ok := rawArgs["first"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("first"))
+		arg3, err = ec.unmarshalNInt2int(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["first"] = arg3
+	var arg4 *string
+	if tmp, ok := rawArgs["after"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("after"))
+		arg4, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["after"] = arg4
 	return args, nil
 }
 
@@ -5115,21 +6114,6 @@ func (ec *executionContext) field_Query_workerConnections_args(ctx context.Conte
 		}
 	}
 	args["filter"] = arg3
-	return args, nil
-}
-
-func (ec *executionContext) field_RunsV2Connection_totalCount_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
-	var err error
-	args := map[string]interface{}{}
-	var arg0 *bool
-	if tmp, ok := rawArgs["preview"]; ok {
-		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("preview"))
-		arg0, err = ec.unmarshalOBoolean2ᚖbool(ctx, tmp)
-		if err != nil {
-			return nil, err
-		}
-	}
-	args["preview"] = arg0
 	return args, nil
 }
 
@@ -5703,6 +6687,56 @@ func (ec *executionContext) fieldContext_App_appVersion(ctx context.Context, fie
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _App_sdkFeatureReadiness(ctx context.Context, field graphql.CollectedField, obj *cqrs.App) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.App().SdkFeatureReadiness(rctx, obj)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.SDKFeatureReadiness)
+	fc.Result = res
+	return ec.marshalNSDKFeatureReadiness2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureReadiness(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_App_sdkFeatureReadiness(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "App",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "aiMetadataExtraction":
+				return ec.fieldContext_SDKFeatureReadiness_aiMetadataExtraction(ctx, field)
+			case "extendedTraces":
+				return ec.fieldContext_SDKFeatureReadiness_extendedTraces(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SDKFeatureReadiness", field.Name)
 		},
 	}
 	return fc, nil
@@ -6548,6 +7582,8 @@ func (ec *executionContext) fieldContext_ConnectV1WorkerConnection_app(ctx conte
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -7533,94 +8569,6 @@ func (ec *executionContext) fieldContext_ConnectV1WorkerConnectionsConnection_to
 	return fc, nil
 }
 
-func (ec *executionContext) _CreateDebugSessionResponse_debugSessionID(ctx context.Context, field graphql.CollectedField, obj *models.CreateDebugSessionResponse) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_CreateDebugSessionResponse_debugSessionID(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.DebugSessionID, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		if !graphql.HasFieldError(ctx, fc) {
-			ec.Errorf(ctx, "must not be null")
-		}
-		return graphql.Null
-	}
-	res := resTmp.(ulid.ULID)
-	fc.Result = res
-	return ec.marshalNULID2githubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_CreateDebugSessionResponse_debugSessionID(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "CreateDebugSessionResponse",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type ULID does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _CreateDebugSessionResponse_debugRunID(ctx context.Context, field graphql.CollectedField, obj *models.CreateDebugSessionResponse) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_CreateDebugSessionResponse_debugRunID(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.DebugRunID, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		if !graphql.HasFieldError(ctx, fc) {
-			ec.Errorf(ctx, "must not be null")
-		}
-		return graphql.Null
-	}
-	res := resTmp.(ulid.ULID)
-	fc.Result = res
-	return ec.marshalNULID2githubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_CreateDebugSessionResponse_debugRunID(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "CreateDebugSessionResponse",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type ULID does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
 func (ec *executionContext) _DebounceConfiguration_period(ctx context.Context, field graphql.CollectedField, obj *models.DebounceConfiguration) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_DebounceConfiguration_period(ctx, field)
 	if err != nil {
@@ -7696,465 +8644,6 @@ func (ec *executionContext) _DebounceConfiguration_key(ctx context.Context, fiel
 func (ec *executionContext) fieldContext_DebounceConfiguration_key(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	fc = &graphql.FieldContext{
 		Object:     "DebounceConfiguration",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type String does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugRun_debugTraces(ctx context.Context, field graphql.CollectedField, obj *models.DebugRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugRun_debugTraces(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.DebugTraces, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.([]*models.RunTraceSpan)
-	fc.Result = res
-	return ec.marshalORunTraceSpan2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpanᚄ(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugRun_debugTraces(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			switch field.Name {
-			case "appID":
-				return ec.fieldContext_RunTraceSpan_appID(ctx, field)
-			case "functionID":
-				return ec.fieldContext_RunTraceSpan_functionID(ctx, field)
-			case "runID":
-				return ec.fieldContext_RunTraceSpan_runID(ctx, field)
-			case "run":
-				return ec.fieldContext_RunTraceSpan_run(ctx, field)
-			case "spanID":
-				return ec.fieldContext_RunTraceSpan_spanID(ctx, field)
-			case "traceID":
-				return ec.fieldContext_RunTraceSpan_traceID(ctx, field)
-			case "groupID":
-				return ec.fieldContext_RunTraceSpan_groupID(ctx, field)
-			case "name":
-				return ec.fieldContext_RunTraceSpan_name(ctx, field)
-			case "status":
-				return ec.fieldContext_RunTraceSpan_status(ctx, field)
-			case "attempts":
-				return ec.fieldContext_RunTraceSpan_attempts(ctx, field)
-			case "duration":
-				return ec.fieldContext_RunTraceSpan_duration(ctx, field)
-			case "outputID":
-				return ec.fieldContext_RunTraceSpan_outputID(ctx, field)
-			case "queuedAt":
-				return ec.fieldContext_RunTraceSpan_queuedAt(ctx, field)
-			case "scheduledAt":
-				return ec.fieldContext_RunTraceSpan_scheduledAt(ctx, field)
-			case "startedAt":
-				return ec.fieldContext_RunTraceSpan_startedAt(ctx, field)
-			case "endedAt":
-				return ec.fieldContext_RunTraceSpan_endedAt(ctx, field)
-			case "childrenSpans":
-				return ec.fieldContext_RunTraceSpan_childrenSpans(ctx, field)
-			case "stepOp":
-				return ec.fieldContext_RunTraceSpan_stepOp(ctx, field)
-			case "stepID":
-				return ec.fieldContext_RunTraceSpan_stepID(ctx, field)
-			case "stepInfo":
-				return ec.fieldContext_RunTraceSpan_stepInfo(ctx, field)
-			case "stepType":
-				return ec.fieldContext_RunTraceSpan_stepType(ctx, field)
-			case "isRoot":
-				return ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
-			case "parentSpanID":
-				return ec.fieldContext_RunTraceSpan_parentSpanID(ctx, field)
-			case "parentSpan":
-				return ec.fieldContext_RunTraceSpan_parentSpan(ctx, field)
-			case "isUserland":
-				return ec.fieldContext_RunTraceSpan_isUserland(ctx, field)
-			case "userlandSpan":
-				return ec.fieldContext_RunTraceSpan_userlandSpan(ctx, field)
-			case "debugRunID":
-				return ec.fieldContext_RunTraceSpan_debugRunID(ctx, field)
-			case "debugSessionID":
-				return ec.fieldContext_RunTraceSpan_debugSessionID(ctx, field)
-			case "debugPaused":
-				return ec.fieldContext_RunTraceSpan_debugPaused(ctx, field)
-			case "skipReason":
-				return ec.fieldContext_RunTraceSpan_skipReason(ctx, field)
-			case "skipExistingRunID":
-				return ec.fieldContext_RunTraceSpan_skipExistingRunID(ctx, field)
-			case "metadata":
-				return ec.fieldContext_RunTraceSpan_metadata(ctx, field)
-			case "response":
-				return ec.fieldContext_RunTraceSpan_response(ctx, field)
-			}
-			return nil, fmt.Errorf("no field named %q was found under type RunTraceSpan", field.Name)
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSession_debugRuns(ctx context.Context, field graphql.CollectedField, obj *models.DebugSession) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSession_debugRuns(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.DebugRuns, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.([]*models.DebugSessionRun)
-	fc.Result = res
-	return ec.marshalODebugSessionRun2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionRunᚄ(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSession_debugRuns(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSession",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			switch field.Name {
-			case "status":
-				return ec.fieldContext_DebugSessionRun_status(ctx, field)
-			case "queuedAt":
-				return ec.fieldContext_DebugSessionRun_queuedAt(ctx, field)
-			case "startedAt":
-				return ec.fieldContext_DebugSessionRun_startedAt(ctx, field)
-			case "endedAt":
-				return ec.fieldContext_DebugSessionRun_endedAt(ctx, field)
-			case "debugRunID":
-				return ec.fieldContext_DebugSessionRun_debugRunID(ctx, field)
-			case "tags":
-				return ec.fieldContext_DebugSessionRun_tags(ctx, field)
-			case "versions":
-				return ec.fieldContext_DebugSessionRun_versions(ctx, field)
-			}
-			return nil, fmt.Errorf("no field named %q was found under type DebugSessionRun", field.Name)
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_status(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_status(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.Status, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		if !graphql.HasFieldError(ctx, fc) {
-			ec.Errorf(ctx, "must not be null")
-		}
-		return graphql.Null
-	}
-	res := resTmp.(models.RunTraceSpanStatus)
-	fc.Result = res
-	return ec.marshalNRunTraceSpanStatus2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpanStatus(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_status(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type RunTraceSpanStatus does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_queuedAt(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_queuedAt(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.QueuedAt, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		if !graphql.HasFieldError(ctx, fc) {
-			ec.Errorf(ctx, "must not be null")
-		}
-		return graphql.Null
-	}
-	res := resTmp.(time.Time)
-	fc.Result = res
-	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_queuedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type Time does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_startedAt(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_startedAt(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.StartedAt, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.(*time.Time)
-	fc.Result = res
-	return ec.marshalOTime2ᚖtimeᚐTime(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_startedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type Time does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_endedAt(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_endedAt(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.EndedAt, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.(*time.Time)
-	fc.Result = res
-	return ec.marshalOTime2ᚖtimeᚐTime(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_endedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type Time does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_debugRunID(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_debugRunID(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.DebugRunID, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.(*ulid.ULID)
-	fc.Result = res
-	return ec.marshalOULID2ᚖgithubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_debugRunID(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type ULID does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_tags(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_tags(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.Tags, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.([]string)
-	fc.Result = res
-	return ec.marshalOString2ᚕstringᚄ(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_tags(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
-		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			return nil, errors.New("field of type String does not have child fields")
-		},
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _DebugSessionRun_versions(ctx context.Context, field graphql.CollectedField, obj *models.DebugSessionRun) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_DebugSessionRun_versions(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return obj.Versions, nil
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		return graphql.Null
-	}
-	res := resTmp.([]string)
-	fc.Result = res
-	return ec.marshalOString2ᚕstringᚄ(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_DebugSessionRun_versions(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "DebugSessionRun",
 		Field:      field,
 		IsMethod:   false,
 		IsResolver: false,
@@ -10254,6 +10743,8 @@ func (ec *executionContext) fieldContext_Function_app(ctx context.Context, field
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -11989,6 +12480,8 @@ func (ec *executionContext) fieldContext_FunctionRunV2_app(ctx context.Context, 
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -12635,7 +13128,7 @@ func (ec *executionContext) _FunctionRunV2_trace(ctx context.Context, field grap
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.FunctionRunV2().Trace(rctx, obj, fc.Args["preview"].(*bool))
+		return ec.resolvers.FunctionRunV2().Trace(rctx, obj)
 	})
 	if err != nil {
 		ec.Error(ctx, err)
@@ -12699,6 +13192,10 @@ func (ec *executionContext) fieldContext_FunctionRunV2_trace(ctx context.Context
 				return ec.fieldContext_RunTraceSpan_stepInfo(ctx, field)
 			case "stepType":
 				return ec.fieldContext_RunTraceSpan_stepType(ctx, field)
+			case "groupKind":
+				return ec.fieldContext_RunTraceSpan_groupKind(ctx, field)
+			case "origin":
+				return ec.fieldContext_RunTraceSpan_origin(ctx, field)
 			case "isRoot":
 				return ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
 			case "parentSpanID":
@@ -12719,24 +13216,17 @@ func (ec *executionContext) fieldContext_FunctionRunV2_trace(ctx context.Context
 				return ec.fieldContext_RunTraceSpan_skipReason(ctx, field)
 			case "skipExistingRunID":
 				return ec.fieldContext_RunTraceSpan_skipExistingRunID(ctx, field)
+			case "customConcurrencyKeys":
+				return ec.fieldContext_RunTraceSpan_customConcurrencyKeys(ctx, field)
 			case "metadata":
 				return ec.fieldContext_RunTraceSpan_metadata(ctx, field)
+			case "ticks":
+				return ec.fieldContext_RunTraceSpan_ticks(ctx, field)
 			case "response":
 				return ec.fieldContext_RunTraceSpan_response(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type RunTraceSpan", field.Name)
 		},
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			err = ec.Recover(ctx, r)
-			ec.Error(ctx, err)
-		}
-	}()
-	ctx = graphql.WithFieldContext(ctx, fc)
-	if fc.Args, err = ec.field_FunctionRunV2_trace_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
-		ec.Error(ctx, err)
-		return
 	}
 	return fc, nil
 }
@@ -13568,6 +14058,976 @@ func (ec *executionContext) fieldContext_FunctionVersion_updatedAt(ctx context.C
 	return fc, nil
 }
 
+func (ec *executionContext) _InsightsDiagnostic_start(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnostic) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnostic_start(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Start, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.InsightsDiagnosticPosition)
+	fc.Result = res
+	return ec.marshalNInsightsDiagnosticPosition2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticPosition(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnostic_start(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnostic",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "line":
+				return ec.fieldContext_InsightsDiagnosticPosition_line(ctx, field)
+			case "column":
+				return ec.fieldContext_InsightsDiagnosticPosition_column(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsDiagnosticPosition", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnostic_end(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnostic) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnostic_end(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.End, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.InsightsDiagnosticPosition)
+	fc.Result = res
+	return ec.marshalNInsightsDiagnosticPosition2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticPosition(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnostic_end(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnostic",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "line":
+				return ec.fieldContext_InsightsDiagnosticPosition_line(ctx, field)
+			case "column":
+				return ec.fieldContext_InsightsDiagnosticPosition_column(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsDiagnosticPosition", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnostic_severity(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnostic) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnostic_severity(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Severity, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.InsightsDiagnosticSeverity)
+	fc.Result = res
+	return ec.marshalNInsightsDiagnosticSeverity2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticSeverity(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnostic_severity(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnostic",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type InsightsDiagnosticSeverity does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnostic_code(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnostic) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnostic_code(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Code, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnostic_code(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnostic",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnostic_message(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnostic) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnostic_message(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Message, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnostic_message(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnostic",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnosticPosition_line(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnosticPosition) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnosticPosition_line(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Line, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnosticPosition_line(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnosticPosition",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsDiagnosticPosition_column(ctx context.Context, field graphql.CollectedField, obj *models.InsightsDiagnosticPosition) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsDiagnosticPosition_column(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Column, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsDiagnosticPosition_column(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsDiagnosticPosition",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsPathHint_path(ctx context.Context, field graphql.CollectedField, obj *models.InsightsPathHint) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsPathHint_path(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Path, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.InsightsPathSegment)
+	fc.Result = res
+	return ec.marshalNInsightsPathSegment2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathSegmentᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsPathHint_path(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsPathHint",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "key":
+				return ec.fieldContext_InsightsPathSegment_key(ctx, field)
+			case "wildcard":
+				return ec.fieldContext_InsightsPathSegment_wildcard(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsPathSegment", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsPathHint_hint(ctx context.Context, field graphql.CollectedField, obj *models.InsightsPathHint) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsPathHint_hint(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Hint, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.InsightsColumnHint)
+	fc.Result = res
+	return ec.marshalNInsightsColumnHint2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnHint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsPathHint_hint(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsPathHint",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type InsightsColumnHint does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsPathSegment_key(ctx context.Context, field graphql.CollectedField, obj *models.InsightsPathSegment) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsPathSegment_key(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Key, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsPathSegment_key(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsPathSegment",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsPathSegment_wildcard(ctx context.Context, field graphql.CollectedField, obj *models.InsightsPathSegment) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsPathSegment_wildcard(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Wildcard, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsPathSegment_wildcard(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsPathSegment",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryColumn_name(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryColumn) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryColumn_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryColumn_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryColumn",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryColumn_type(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryColumn) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryColumn_type(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Type, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.InsightsColumnType)
+	fc.Result = res
+	return ec.marshalNInsightsColumnType2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnType(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryColumn_type(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryColumn",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type InsightsColumnType does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryColumn_pathHints(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryColumn) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryColumn_pathHints(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PathHints, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.InsightsPathHint)
+	fc.Result = res
+	return ec.marshalNInsightsPathHint2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathHintᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryColumn_pathHints(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryColumn",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "path":
+				return ec.fieldContext_InsightsPathHint_path(ctx, field)
+			case "hint":
+				return ec.fieldContext_InsightsPathHint_hint(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsPathHint", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryInfo_primaryTable(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryInfo) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryInfo_primaryTable(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PrimaryTable, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryInfo_primaryTable(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryInfo",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryInfo_tables(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryInfo) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryInfo_tables(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Tables, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]string)
+	fc.Result = res
+	return ec.marshalNString2ᚕstringᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryInfo_tables(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryInfo",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryInfo_limited(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryInfo) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryInfo_limited(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Limited, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryInfo_limited(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryInfo",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryResult_columns(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryResult) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryResult_columns(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Columns, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.InsightsQueryColumn)
+	fc.Result = res
+	return ec.marshalNInsightsQueryColumn2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryColumnᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryResult_columns(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryResult",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "name":
+				return ec.fieldContext_InsightsQueryColumn_name(ctx, field)
+			case "type":
+				return ec.fieldContext_InsightsQueryColumn_type(ctx, field)
+			case "pathHints":
+				return ec.fieldContext_InsightsQueryColumn_pathHints(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsQueryColumn", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryResult_rows(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryResult) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryResult_rows(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Rows, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([][]interface{})
+	fc.Result = res
+	return ec.marshalNUnknown2ᚕᚕinterfaceᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryResult_rows(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryResult",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Unknown does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryResult_info(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryResult) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryResult_info(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Info, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.InsightsQueryInfo)
+	fc.Result = res
+	return ec.marshalNInsightsQueryInfo2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryInfo(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryResult_info(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryResult",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "primaryTable":
+				return ec.fieldContext_InsightsQueryInfo_primaryTable(ctx, field)
+			case "tables":
+				return ec.fieldContext_InsightsQueryInfo_tables(ctx, field)
+			case "limited":
+				return ec.fieldContext_InsightsQueryInfo_limited(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsQueryInfo", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _InsightsQueryResult_diagnostics(ctx context.Context, field graphql.CollectedField, obj *models.InsightsQueryResult) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_InsightsQueryResult_diagnostics(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Diagnostics, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.InsightsDiagnostic)
+	fc.Result = res
+	return ec.marshalNInsightsDiagnostic2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_InsightsQueryResult_diagnostics(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "InsightsQueryResult",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "start":
+				return ec.fieldContext_InsightsDiagnostic_start(ctx, field)
+			case "end":
+				return ec.fieldContext_InsightsDiagnostic_end(ctx, field)
+			case "severity":
+				return ec.fieldContext_InsightsDiagnostic_severity(ctx, field)
+			case "code":
+				return ec.fieldContext_InsightsDiagnostic_code(ctx, field)
+			case "message":
+				return ec.fieldContext_InsightsDiagnostic_message(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type InsightsDiagnostic", field.Name)
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _InvokeStepInfo_triggeringEventID(ctx context.Context, field graphql.CollectedField, obj *models.InvokeStepInfo) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_InvokeStepInfo_triggeringEventID(ctx, field)
 	if err != nil {
@@ -13886,6 +15346,8 @@ func (ec *executionContext) fieldContext_Mutation_createApp(ctx context.Context,
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -13973,6 +15435,8 @@ func (ec *executionContext) fieldContext_Mutation_updateApp(ctx context.Context,
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -14121,7 +15585,7 @@ func (ec *executionContext) _Mutation_invokeFunction(ctx context.Context, field 
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.Mutation().InvokeFunction(rctx, fc.Args["data"].(map[string]interface{}), fc.Args["functionSlug"].(string), fc.Args["user"].(map[string]interface{}), fc.Args["debugSessionID"].(*ulid.ULID), fc.Args["debugRunID"].(*ulid.ULID))
+		return ec.resolvers.Mutation().InvokeFunction(rctx, fc.Args["data"].(map[string]interface{}), fc.Args["functionSlug"].(string), fc.Args["meta"].(map[string]interface{}), fc.Args["user"].(map[string]interface{}), fc.Args["debugSessionID"].(*ulid.ULID), fc.Args["debugRunID"].(*ulid.ULID))
 	})
 	if err != nil {
 		ec.Error(ctx, err)
@@ -14301,67 +15765,6 @@ func (ec *executionContext) fieldContext_Mutation_rerun(ctx context.Context, fie
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
 	if fc.Args, err = ec.field_Mutation_rerun_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
-		ec.Error(ctx, err)
-		return
-	}
-	return fc, nil
-}
-
-func (ec *executionContext) _Mutation_createDebugSession(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_Mutation_createDebugSession(ctx, field)
-	if err != nil {
-		return graphql.Null
-	}
-	ctx = graphql.WithFieldContext(ctx, fc)
-	defer func() {
-		if r := recover(); r != nil {
-			ec.Error(ctx, ec.Recover(ctx, r))
-			ret = graphql.Null
-		}
-	}()
-	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
-		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.Mutation().CreateDebugSession(rctx, fc.Args["input"].(models.CreateDebugSessionInput))
-	})
-	if err != nil {
-		ec.Error(ctx, err)
-		return graphql.Null
-	}
-	if resTmp == nil {
-		if !graphql.HasFieldError(ctx, fc) {
-			ec.Errorf(ctx, "must not be null")
-		}
-		return graphql.Null
-	}
-	res := resTmp.(*models.CreateDebugSessionResponse)
-	fc.Result = res
-	return ec.marshalNCreateDebugSessionResponse2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateDebugSessionResponse(ctx, field.Selections, res)
-}
-
-func (ec *executionContext) fieldContext_Mutation_createDebugSession(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	fc = &graphql.FieldContext{
-		Object:     "Mutation",
-		Field:      field,
-		IsMethod:   true,
-		IsResolver: true,
-		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
-			switch field.Name {
-			case "debugSessionID":
-				return ec.fieldContext_CreateDebugSessionResponse_debugSessionID(ctx, field)
-			case "debugRunID":
-				return ec.fieldContext_CreateDebugSessionResponse_debugRunID(ctx, field)
-			}
-			return nil, fmt.Errorf("no field named %q was found under type CreateDebugSessionResponse", field.Name)
-		},
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			err = ec.Recover(ctx, r)
-			ec.Error(ctx, err)
-		}
-	}()
-	ctx = graphql.WithFieldContext(ctx, fc)
-	if fc.Args, err = ec.field_Mutation_createDebugSession_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return
 	}
@@ -14601,6 +16004,8 @@ func (ec *executionContext) fieldContext_Query_apps(ctx context.Context, field g
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -14685,6 +16090,8 @@ func (ec *executionContext) fieldContext_Query_app(ctx context.Context, field gr
 				return ec.fieldContext_App_method(ctx, field)
 			case "appVersion":
 				return ec.fieldContext_App_appVersion(ctx, field)
+			case "sdkFeatureReadiness":
+				return ec.fieldContext_App_sdkFeatureReadiness(ctx, field)
 			case "connected":
 				return ec.fieldContext_App_connected(ctx, field)
 			case "functionCount":
@@ -15319,7 +16726,7 @@ func (ec *executionContext) _Query_runs(ctx context.Context, field graphql.Colle
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.Query().Runs(rctx, fc.Args["first"].(int), fc.Args["after"].(*string), fc.Args["orderBy"].([]*models.RunsV2OrderBy), fc.Args["filter"].(models.RunsFilterV2), fc.Args["preview"].(*bool))
+		return ec.resolvers.Query().Runs(rctx, fc.Args["first"].(int), fc.Args["after"].(*string), fc.Args["orderBy"].([]*models.RunsV2OrderBy), fc.Args["filter"].(models.RunsFilterV2))
 	})
 	if err != nil {
 		ec.Error(ctx, err)
@@ -15683,6 +17090,10 @@ func (ec *executionContext) fieldContext_Query_runTrace(ctx context.Context, fie
 				return ec.fieldContext_RunTraceSpan_stepInfo(ctx, field)
 			case "stepType":
 				return ec.fieldContext_RunTraceSpan_stepType(ctx, field)
+			case "groupKind":
+				return ec.fieldContext_RunTraceSpan_groupKind(ctx, field)
+			case "origin":
+				return ec.fieldContext_RunTraceSpan_origin(ctx, field)
 			case "isRoot":
 				return ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
 			case "parentSpanID":
@@ -15703,8 +17114,12 @@ func (ec *executionContext) fieldContext_Query_runTrace(ctx context.Context, fie
 				return ec.fieldContext_RunTraceSpan_skipReason(ctx, field)
 			case "skipExistingRunID":
 				return ec.fieldContext_RunTraceSpan_skipExistingRunID(ctx, field)
+			case "customConcurrencyKeys":
+				return ec.fieldContext_RunTraceSpan_customConcurrencyKeys(ctx, field)
 			case "metadata":
 				return ec.fieldContext_RunTraceSpan_metadata(ctx, field)
+			case "ticks":
+				return ec.fieldContext_RunTraceSpan_ticks(ctx, field)
 			case "response":
 				return ec.fieldContext_RunTraceSpan_response(ctx, field)
 			}
@@ -15725,8 +17140,8 @@ func (ec *executionContext) fieldContext_Query_runTrace(ctx context.Context, fie
 	return fc, nil
 }
 
-func (ec *executionContext) _Query_debugRun(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_Query_debugRun(ctx, field)
+func (ec *executionContext) _Query_insights(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_insights(ctx, field)
 	if err != nil {
 		return graphql.Null
 	}
@@ -15739,21 +17154,24 @@ func (ec *executionContext) _Query_debugRun(ctx context.Context, field graphql.C
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.Query().DebugRun(rctx, fc.Args["query"].(models.DebugRunQuery))
+		return ec.resolvers.Query().Insights(rctx, fc.Args["sql"].(string))
 	})
 	if err != nil {
 		ec.Error(ctx, err)
 		return graphql.Null
 	}
 	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
 		return graphql.Null
 	}
-	res := resTmp.(*models.DebugRun)
+	res := resTmp.(*models.InsightsQueryResult)
 	fc.Result = res
-	return ec.marshalODebugRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugRun(ctx, field.Selections, res)
+	return ec.marshalNInsightsQueryResult2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryResult(ctx, field.Selections, res)
 }
 
-func (ec *executionContext) fieldContext_Query_debugRun(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+func (ec *executionContext) fieldContext_Query_insights(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	fc = &graphql.FieldContext{
 		Object:     "Query",
 		Field:      field,
@@ -15761,10 +17179,16 @@ func (ec *executionContext) fieldContext_Query_debugRun(ctx context.Context, fie
 		IsResolver: true,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			switch field.Name {
-			case "debugTraces":
-				return ec.fieldContext_DebugRun_debugTraces(ctx, field)
+			case "columns":
+				return ec.fieldContext_InsightsQueryResult_columns(ctx, field)
+			case "rows":
+				return ec.fieldContext_InsightsQueryResult_rows(ctx, field)
+			case "info":
+				return ec.fieldContext_InsightsQueryResult_info(ctx, field)
+			case "diagnostics":
+				return ec.fieldContext_InsightsQueryResult_diagnostics(ctx, field)
 			}
-			return nil, fmt.Errorf("no field named %q was found under type DebugRun", field.Name)
+			return nil, fmt.Errorf("no field named %q was found under type InsightsQueryResult", field.Name)
 		},
 	}
 	defer func() {
@@ -15774,15 +17198,15 @@ func (ec *executionContext) fieldContext_Query_debugRun(ctx context.Context, fie
 		}
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
-	if fc.Args, err = ec.field_Query_debugRun_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+	if fc.Args, err = ec.field_Query_insights_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return
 	}
 	return fc, nil
 }
 
-func (ec *executionContext) _Query_debugSession(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
-	fc, err := ec.fieldContext_Query_debugSession(ctx, field)
+func (ec *executionContext) _Query_sessionKeys(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_sessionKeys(ctx, field)
 	if err != nil {
 		return graphql.Null
 	}
@@ -15795,21 +17219,24 @@ func (ec *executionContext) _Query_debugSession(ctx context.Context, field graph
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.Query().DebugSession(rctx, fc.Args["query"].(models.DebugSessionQuery))
+		return ec.resolvers.Query().SessionKeys(rctx, fc.Args["search"].(*string), fc.Args["first"].(int), fc.Args["after"].(*string))
 	})
 	if err != nil {
 		ec.Error(ctx, err)
 		return graphql.Null
 	}
 	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
 		return graphql.Null
 	}
-	res := resTmp.(*models.DebugSession)
+	res := resTmp.(*models.SessionKeysConnection)
 	fc.Result = res
-	return ec.marshalODebugSession2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSession(ctx, field.Selections, res)
+	return ec.marshalNSessionKeysConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKeysConnection(ctx, field.Selections, res)
 }
 
-func (ec *executionContext) fieldContext_Query_debugSession(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+func (ec *executionContext) fieldContext_Query_sessionKeys(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	fc = &graphql.FieldContext{
 		Object:     "Query",
 		Field:      field,
@@ -15817,10 +17244,12 @@ func (ec *executionContext) fieldContext_Query_debugSession(ctx context.Context,
 		IsResolver: true,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			switch field.Name {
-			case "debugRuns":
-				return ec.fieldContext_DebugSession_debugRuns(ctx, field)
+			case "nodes":
+				return ec.fieldContext_SessionKeysConnection_nodes(ctx, field)
+			case "pageInfo":
+				return ec.fieldContext_SessionKeysConnection_pageInfo(ctx, field)
 			}
-			return nil, fmt.Errorf("no field named %q was found under type DebugSession", field.Name)
+			return nil, fmt.Errorf("no field named %q was found under type SessionKeysConnection", field.Name)
 		},
 	}
 	defer func() {
@@ -15830,7 +17259,257 @@ func (ec *executionContext) fieldContext_Query_debugSession(ctx context.Context,
 		}
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
-	if fc.Args, err = ec.field_Query_debugSession_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+	if fc.Args, err = ec.field_Query_sessionKeys_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_sessions(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_sessions(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().Sessions(rctx, fc.Args["sessionKey"].(string), fc.Args["sessionIdSearch"].(*string), fc.Args["timeRange"].(*models.TimeRangeInput), fc.Args["first"].(int), fc.Args["after"].(*string))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.SessionGroupsConnection)
+	fc.Result = res
+	return ec.marshalNSessionGroupsConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroupsConnection(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_sessions(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "nodes":
+				return ec.fieldContext_SessionGroupsConnection_nodes(ctx, field)
+			case "pageInfo":
+				return ec.fieldContext_SessionGroupsConnection_pageInfo(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionGroupsConnection", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_sessions_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_sessionRuns(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_sessionRuns(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().SessionRuns(rctx, fc.Args["sessionKey"].(string), fc.Args["sessionId"].(string), fc.Args["timeRange"].(*models.TimeRangeInput), fc.Args["first"].(int), fc.Args["after"].(*string))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.SessionRunsConnection)
+	fc.Result = res
+	return ec.marshalNSessionRunsConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRunsConnection(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_sessionRuns(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "nodes":
+				return ec.fieldContext_SessionRunsConnection_nodes(ctx, field)
+			case "pageInfo":
+				return ec.fieldContext_SessionRunsConnection_pageInfo(ctx, field)
+			case "totalCount":
+				return ec.fieldContext_SessionRunsConnection_totalCount(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionRunsConnection", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_sessionRuns_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_scoreNames(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_scoreNames(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().ScoreNames(rctx, fc.Args["functionIDs"].([]uuid.UUID), fc.Args["filter"].(models.ScoreFilter))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.Score)
+	fc.Result = res
+	return ec.marshalNScore2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_scoreNames(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "name":
+				return ec.fieldContext_Score_name(ctx, field)
+			case "kind":
+				return ec.fieldContext_Score_kind(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type Score", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_scoreNames_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_scoreTimeSeries(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_scoreTimeSeries(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Query().ScoreTimeSeries(rctx, fc.Args["functionIDs"].([]uuid.UUID), fc.Args["filter"].(models.ScoreFilter), fc.Args["scoreNames"].([]string), fc.Args["bucketSeconds"].(*int))
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.ScoreSeries)
+	fc.Result = res
+	return ec.marshalNScoreSeries2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeriesᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_scoreTimeSeries(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "scoreName":
+				return ec.fieldContext_ScoreSeries_scoreName(ctx, field)
+			case "kind":
+				return ec.fieldContext_ScoreSeries_kind(ctx, field)
+			case "bucketSeconds":
+				return ec.fieldContext_ScoreSeries_bucketSeconds(ctx, field)
+			case "buckets":
+				return ec.fieldContext_ScoreSeries_buckets(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ScoreSeries", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_scoreTimeSeries_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return
 	}
@@ -18800,6 +20479,226 @@ func (ec *executionContext) fieldContext_RunStepInfo_type(ctx context.Context, f
 	return fc, nil
 }
 
+func (ec *executionContext) _RunTraceConcurrencyKey_scope(ctx context.Context, field graphql.CollectedField, obj *meta.CustomConcurrencyKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceConcurrencyKey_scope(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Scope, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceConcurrencyKey_scope(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceConcurrencyKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceConcurrencyKey_expression(ctx context.Context, field graphql.CollectedField, obj *meta.CustomConcurrencyKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceConcurrencyKey_expression(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Expression, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceConcurrencyKey_expression(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceConcurrencyKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceConcurrencyKey_value(ctx context.Context, field graphql.CollectedField, obj *meta.CustomConcurrencyKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceConcurrencyKey_value(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Value, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceConcurrencyKey_value(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceConcurrencyKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceConcurrencyKey_expressionTruncated(ctx context.Context, field graphql.CollectedField, obj *meta.CustomConcurrencyKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceConcurrencyKey_expressionTruncated(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ExpressionTruncated, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceConcurrencyKey_expressionTruncated(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceConcurrencyKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceConcurrencyKey_valueTruncated(ctx context.Context, field graphql.CollectedField, obj *meta.CustomConcurrencyKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceConcurrencyKey_valueTruncated(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ValueTruncated, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceConcurrencyKey_valueTruncated(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceConcurrencyKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _RunTraceSpan_appID(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_RunTraceSpan_appID(ctx, field)
 	if err != nil {
@@ -19602,6 +21501,10 @@ func (ec *executionContext) fieldContext_RunTraceSpan_childrenSpans(ctx context.
 				return ec.fieldContext_RunTraceSpan_stepInfo(ctx, field)
 			case "stepType":
 				return ec.fieldContext_RunTraceSpan_stepType(ctx, field)
+			case "groupKind":
+				return ec.fieldContext_RunTraceSpan_groupKind(ctx, field)
+			case "origin":
+				return ec.fieldContext_RunTraceSpan_origin(ctx, field)
 			case "isRoot":
 				return ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
 			case "parentSpanID":
@@ -19622,8 +21525,12 @@ func (ec *executionContext) fieldContext_RunTraceSpan_childrenSpans(ctx context.
 				return ec.fieldContext_RunTraceSpan_skipReason(ctx, field)
 			case "skipExistingRunID":
 				return ec.fieldContext_RunTraceSpan_skipExistingRunID(ctx, field)
+			case "customConcurrencyKeys":
+				return ec.fieldContext_RunTraceSpan_customConcurrencyKeys(ctx, field)
 			case "metadata":
 				return ec.fieldContext_RunTraceSpan_metadata(ctx, field)
+			case "ticks":
+				return ec.fieldContext_RunTraceSpan_ticks(ctx, field)
 			case "response":
 				return ec.fieldContext_RunTraceSpan_response(ctx, field)
 			}
@@ -19800,6 +21707,88 @@ func (ec *executionContext) fieldContext_RunTraceSpan_stepType(ctx context.Conte
 	return fc, nil
 }
 
+func (ec *executionContext) _RunTraceSpan_groupKind(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceSpan_groupKind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.GroupKind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceSpan_groupKind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceSpan",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceSpan_origin(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceSpan_origin(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Origin, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceSpan_origin(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceSpan",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _RunTraceSpan_isRoot(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
 	if err != nil {
@@ -19963,6 +21952,10 @@ func (ec *executionContext) fieldContext_RunTraceSpan_parentSpan(ctx context.Con
 				return ec.fieldContext_RunTraceSpan_stepInfo(ctx, field)
 			case "stepType":
 				return ec.fieldContext_RunTraceSpan_stepType(ctx, field)
+			case "groupKind":
+				return ec.fieldContext_RunTraceSpan_groupKind(ctx, field)
+			case "origin":
+				return ec.fieldContext_RunTraceSpan_origin(ctx, field)
 			case "isRoot":
 				return ec.fieldContext_RunTraceSpan_isRoot(ctx, field)
 			case "parentSpanID":
@@ -19983,8 +21976,12 @@ func (ec *executionContext) fieldContext_RunTraceSpan_parentSpan(ctx context.Con
 				return ec.fieldContext_RunTraceSpan_skipReason(ctx, field)
 			case "skipExistingRunID":
 				return ec.fieldContext_RunTraceSpan_skipExistingRunID(ctx, field)
+			case "customConcurrencyKeys":
+				return ec.fieldContext_RunTraceSpan_customConcurrencyKeys(ctx, field)
 			case "metadata":
 				return ec.fieldContext_RunTraceSpan_metadata(ctx, field)
+			case "ticks":
+				return ec.fieldContext_RunTraceSpan_ticks(ctx, field)
 			case "response":
 				return ec.fieldContext_RunTraceSpan_response(ctx, field)
 			}
@@ -20303,6 +22300,62 @@ func (ec *executionContext) fieldContext_RunTraceSpan_skipExistingRunID(ctx cont
 	return fc, nil
 }
 
+func (ec *executionContext) _RunTraceSpan_customConcurrencyKeys(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceSpan_customConcurrencyKeys(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.CustomConcurrencyKeys, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]meta.CustomConcurrencyKey)
+	fc.Result = res
+	return ec.marshalNRunTraceConcurrencyKey2ᚕgithubᚗcomᚋinngestᚋinngestᚋpkgᚋtracingᚋmetaᚐCustomConcurrencyKeyᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceSpan_customConcurrencyKeys(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceSpan",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "scope":
+				return ec.fieldContext_RunTraceConcurrencyKey_scope(ctx, field)
+			case "expression":
+				return ec.fieldContext_RunTraceConcurrencyKey_expression(ctx, field)
+			case "value":
+				return ec.fieldContext_RunTraceConcurrencyKey_value(ctx, field)
+			case "expressionTruncated":
+				return ec.fieldContext_RunTraceConcurrencyKey_expressionTruncated(ctx, field)
+			case "valueTruncated":
+				return ec.fieldContext_RunTraceConcurrencyKey_valueTruncated(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type RunTraceConcurrencyKey", field.Name)
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _RunTraceSpan_metadata(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_RunTraceSpan_metadata(ctx, field)
 	if err != nil {
@@ -20346,12 +22399,68 @@ func (ec *executionContext) fieldContext_RunTraceSpan_metadata(ctx context.Conte
 				return ec.fieldContext_SpanMetadata_scope(ctx, field)
 			case "kind":
 				return ec.fieldContext_SpanMetadata_kind(ctx, field)
+			case "isUser":
+				return ec.fieldContext_SpanMetadata_isUser(ctx, field)
 			case "values":
 				return ec.fieldContext_SpanMetadata_values(ctx, field)
 			case "updatedAt":
 				return ec.fieldContext_SpanMetadata_updatedAt(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type SpanMetadata", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _RunTraceSpan_ticks(ctx context.Context, field graphql.CollectedField, obj *models.RunTraceSpan) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_RunTraceSpan_ticks(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Ticks, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.SpanTick)
+	fc.Result = res
+	return ec.marshalNSpanTick2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSpanTickᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_RunTraceSpan_ticks(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "RunTraceSpan",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_SpanTick_id(ctx, field)
+			case "sources":
+				return ec.fieldContext_SpanTick_sources(ctx, field)
+			case "at":
+				return ec.fieldContext_SpanTick_at(ctx, field)
+			case "readAt":
+				return ec.fieldContext_SpanTick_readAt(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SpanTick", field.Name)
 		},
 	}
 	return fc, nil
@@ -21042,7 +23151,7 @@ func (ec *executionContext) _RunsV2Connection_totalCount(ctx context.Context, fi
 	}()
 	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
 		ctx = rctx // use context from middleware stack in children
-		return ec.resolvers.RunsV2Connection().TotalCount(rctx, obj, fc.Args["preview"].(*bool))
+		return ec.resolvers.RunsV2Connection().TotalCount(rctx, obj)
 	})
 	if err != nil {
 		ec.Error(ctx, err)
@@ -21069,16 +23178,2008 @@ func (ec *executionContext) fieldContext_RunsV2Connection_totalCount(ctx context
 			return nil, errors.New("field of type Int does not have child fields")
 		},
 	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SDKFeatureReadiness_aiMetadataExtraction(ctx context.Context, field graphql.CollectedField, obj *models.SDKFeatureReadiness) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SDKFeatureReadiness_aiMetadataExtraction(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
 	defer func() {
 		if r := recover(); r != nil {
-			err = ec.Recover(ctx, r)
-			ec.Error(ctx, err)
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
 		}
 	}()
-	ctx = graphql.WithFieldContext(ctx, fc)
-	if fc.Args, err = ec.field_RunsV2Connection_totalCount_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.AiMetadataExtraction, nil
+	})
+	if err != nil {
 		ec.Error(ctx, err)
-		return
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*models.SDKFeatureStatus)
+	fc.Result = res
+	return ec.marshalOSDKFeatureStatus2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureStatus(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SDKFeatureReadiness_aiMetadataExtraction(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SDKFeatureReadiness",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "ready":
+				return ec.fieldContext_SDKFeatureStatus_ready(ctx, field)
+			case "reason":
+				return ec.fieldContext_SDKFeatureStatus_reason(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SDKFeatureStatus", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SDKFeatureReadiness_extendedTraces(ctx context.Context, field graphql.CollectedField, obj *models.SDKFeatureReadiness) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SDKFeatureReadiness_extendedTraces(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ExtendedTraces, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*models.SDKFeatureStatus)
+	fc.Result = res
+	return ec.marshalOSDKFeatureStatus2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureStatus(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SDKFeatureReadiness_extendedTraces(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SDKFeatureReadiness",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "ready":
+				return ec.fieldContext_SDKFeatureStatus_ready(ctx, field)
+			case "reason":
+				return ec.fieldContext_SDKFeatureStatus_reason(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SDKFeatureStatus", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SDKFeatureStatus_ready(ctx context.Context, field graphql.CollectedField, obj *models.SDKFeatureStatus) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SDKFeatureStatus_ready(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Ready, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SDKFeatureStatus_ready(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SDKFeatureStatus",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SDKFeatureStatus_reason(ctx context.Context, field graphql.CollectedField, obj *models.SDKFeatureStatus) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SDKFeatureStatus_reason(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Reason, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*int)
+	fc.Result = res
+	return ec.marshalOInt2ᚖint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SDKFeatureStatus_reason(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SDKFeatureStatus",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Score_name(ctx context.Context, field graphql.CollectedField, obj *models.Score) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Score_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Score_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Score",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Score_kind(ctx context.Context, field graphql.CollectedField, obj *models.Score) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Score_kind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Kind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.ScoreKind)
+	fc.Result = res
+	return ec.marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Score_kind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Score",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ScoreKind does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_bucketStart(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_bucketStart(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.BucketStart, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_bucketStart(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_runCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_runCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.RunCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_runCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_avg(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_avg(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Avg, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_avg(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_max(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_max(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Max, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_max(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p50(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p50(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P50, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p50(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p90(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p90(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P90, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p90(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_p99(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_p99(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.P99, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*float64)
+	fc.Result = res
+	return ec.marshalOFloat2ᚖfloat64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_p99(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_trueCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_trueCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.TrueCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*int)
+	fc.Result = res
+	return ec.marshalOInt2ᚖint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_trueCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreBucket_falseCount(ctx context.Context, field graphql.CollectedField, obj *models.ScoreBucket) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreBucket_falseCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FalseCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*int)
+	fc.Result = res
+	return ec.marshalOInt2ᚖint(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreBucket_falseCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreBucket",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_scoreName(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_scoreName(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ScoreName, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_scoreName(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_kind(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_kind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Kind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(models.ScoreKind)
+	fc.Result = res
+	return ec.marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_kind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ScoreKind does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_bucketSeconds(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_bucketSeconds(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.BucketSeconds, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_bucketSeconds(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ScoreSeries_buckets(ctx context.Context, field graphql.CollectedField, obj *models.ScoreSeries) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_ScoreSeries_buckets(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Buckets, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.ScoreBucket)
+	fc.Result = res
+	return ec.marshalNScoreBucket2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucketᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_ScoreSeries_buckets(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ScoreSeries",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "bucketStart":
+				return ec.fieldContext_ScoreBucket_bucketStart(ctx, field)
+			case "runCount":
+				return ec.fieldContext_ScoreBucket_runCount(ctx, field)
+			case "avg":
+				return ec.fieldContext_ScoreBucket_avg(ctx, field)
+			case "max":
+				return ec.fieldContext_ScoreBucket_max(ctx, field)
+			case "p50":
+				return ec.fieldContext_ScoreBucket_p50(ctx, field)
+			case "p90":
+				return ec.fieldContext_ScoreBucket_p90(ctx, field)
+			case "p99":
+				return ec.fieldContext_ScoreBucket_p99(ctx, field)
+			case "trueCount":
+				return ec.fieldContext_ScoreBucket_trueCount(ctx, field)
+			case "falseCount":
+				return ec.fieldContext_ScoreBucket_falseCount(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ScoreBucket", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionFunction_slug(ctx context.Context, field graphql.CollectedField, obj *models.SessionFunction) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionFunction_slug(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Slug, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionFunction_slug(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionFunction",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionFunction_name(ctx context.Context, field graphql.CollectedField, obj *models.SessionFunction) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionFunction_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionFunction_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionFunction",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_sessionKey(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_sessionKey(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SessionKey, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_sessionKey(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_sessionId(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_sessionId(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SessionID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_sessionId(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_runCount(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_runCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.RunCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_runCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_failedRunCount(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_failedRunCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FailedRunCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_failedRunCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_failureRate(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_failureRate(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FailureRate, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(float64)
+	fc.Result = res
+	return ec.marshalNFloat2float64(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_failureRate(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Float does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_lastActiveAt(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_lastActiveAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.LastActiveAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_lastActiveAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroup_functions(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroup) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroup_functions(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Functions, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.SessionFunction)
+	fc.Result = res
+	return ec.marshalNSessionFunction2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionFunctionᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroup_functions(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroup",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "slug":
+				return ec.fieldContext_SessionFunction_slug(ctx, field)
+			case "name":
+				return ec.fieldContext_SessionFunction_name(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionFunction", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroupsConnection_nodes(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroupsConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroupsConnection_nodes(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Nodes, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.SessionGroup)
+	fc.Result = res
+	return ec.marshalNSessionGroup2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroupᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroupsConnection_nodes(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroupsConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "sessionKey":
+				return ec.fieldContext_SessionGroup_sessionKey(ctx, field)
+			case "sessionId":
+				return ec.fieldContext_SessionGroup_sessionId(ctx, field)
+			case "runCount":
+				return ec.fieldContext_SessionGroup_runCount(ctx, field)
+			case "failedRunCount":
+				return ec.fieldContext_SessionGroup_failedRunCount(ctx, field)
+			case "failureRate":
+				return ec.fieldContext_SessionGroup_failureRate(ctx, field)
+			case "lastActiveAt":
+				return ec.fieldContext_SessionGroup_lastActiveAt(ctx, field)
+			case "functions":
+				return ec.fieldContext_SessionGroup_functions(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionGroup", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionGroupsConnection_pageInfo(ctx context.Context, field graphql.CollectedField, obj *models.SessionGroupsConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionGroupsConnection_pageInfo(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PageInfo, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.PageInfo)
+	fc.Result = res
+	return ec.marshalNPageInfo2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐPageInfo(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionGroupsConnection_pageInfo(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionGroupsConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "hasNextPage":
+				return ec.fieldContext_PageInfo_hasNextPage(ctx, field)
+			case "hasPreviousPage":
+				return ec.fieldContext_PageInfo_hasPreviousPage(ctx, field)
+			case "startCursor":
+				return ec.fieldContext_PageInfo_startCursor(ctx, field)
+			case "endCursor":
+				return ec.fieldContext_PageInfo_endCursor(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type PageInfo", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionKey_sessionKey(ctx context.Context, field graphql.CollectedField, obj *models.SessionKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionKey_sessionKey(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SessionKey, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionKey_sessionKey(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionKey_createdAt(ctx context.Context, field graphql.CollectedField, obj *models.SessionKey) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionKey_createdAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.CreatedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionKey_createdAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionKey",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionKeysConnection_nodes(ctx context.Context, field graphql.CollectedField, obj *models.SessionKeysConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionKeysConnection_nodes(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Nodes, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.SessionKey)
+	fc.Result = res
+	return ec.marshalNSessionKey2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKeyᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionKeysConnection_nodes(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionKeysConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "sessionKey":
+				return ec.fieldContext_SessionKey_sessionKey(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_SessionKey_createdAt(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionKey", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionKeysConnection_pageInfo(ctx context.Context, field graphql.CollectedField, obj *models.SessionKeysConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionKeysConnection_pageInfo(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PageInfo, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.PageInfo)
+	fc.Result = res
+	return ec.marshalNPageInfo2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐPageInfo(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionKeysConnection_pageInfo(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionKeysConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "hasNextPage":
+				return ec.fieldContext_PageInfo_hasNextPage(ctx, field)
+			case "hasPreviousPage":
+				return ec.fieldContext_PageInfo_hasPreviousPage(ctx, field)
+			case "startCursor":
+				return ec.fieldContext_PageInfo_startCursor(ctx, field)
+			case "endCursor":
+				return ec.fieldContext_PageInfo_endCursor(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type PageInfo", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_id(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_id(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_id(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_functionSlug(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_functionSlug(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FunctionSlug, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_functionSlug(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_eventName(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_eventName(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.EventName, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_eventName(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_status(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_status(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Status, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_status(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_queuedAt(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_queuedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.QueuedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_queuedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_startedAt(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_startedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.StartedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*time.Time)
+	fc.Result = res
+	return ec.marshalOTime2ᚖtimeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_startedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRun_endedAt(ctx context.Context, field graphql.CollectedField, obj *models.SessionRun) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRun_endedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.EndedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*time.Time)
+	fc.Result = res
+	return ec.marshalOTime2ᚖtimeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRun_endedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRun",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRunsConnection_nodes(ctx context.Context, field graphql.CollectedField, obj *models.SessionRunsConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRunsConnection_nodes(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Nodes, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*models.SessionRun)
+	fc.Result = res
+	return ec.marshalNSessionRun2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRunᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRunsConnection_nodes(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRunsConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_SessionRun_id(ctx, field)
+			case "functionSlug":
+				return ec.fieldContext_SessionRun_functionSlug(ctx, field)
+			case "eventName":
+				return ec.fieldContext_SessionRun_eventName(ctx, field)
+			case "status":
+				return ec.fieldContext_SessionRun_status(ctx, field)
+			case "queuedAt":
+				return ec.fieldContext_SessionRun_queuedAt(ctx, field)
+			case "startedAt":
+				return ec.fieldContext_SessionRun_startedAt(ctx, field)
+			case "endedAt":
+				return ec.fieldContext_SessionRun_endedAt(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SessionRun", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRunsConnection_pageInfo(ctx context.Context, field graphql.CollectedField, obj *models.SessionRunsConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRunsConnection_pageInfo(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PageInfo, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.PageInfo)
+	fc.Result = res
+	return ec.marshalNPageInfo2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐPageInfo(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRunsConnection_pageInfo(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRunsConnection",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "hasNextPage":
+				return ec.fieldContext_PageInfo_hasNextPage(ctx, field)
+			case "hasPreviousPage":
+				return ec.fieldContext_PageInfo_hasPreviousPage(ctx, field)
+			case "startCursor":
+				return ec.fieldContext_PageInfo_startCursor(ctx, field)
+			case "endCursor":
+				return ec.fieldContext_PageInfo_endCursor(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type PageInfo", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SessionRunsConnection_totalCount(ctx context.Context, field graphql.CollectedField, obj *models.SessionRunsConnection) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SessionRunsConnection_totalCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.SessionRunsConnection().TotalCount(rctx, obj)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SessionRunsConnection_totalCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SessionRunsConnection",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
 	}
 	return fc, nil
 }
@@ -21300,6 +25401,50 @@ func (ec *executionContext) fieldContext_SpanMetadata_kind(ctx context.Context, 
 	return fc, nil
 }
 
+func (ec *executionContext) _SpanMetadata_isUser(ctx context.Context, field graphql.CollectedField, obj *models.SpanMetadata) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SpanMetadata_isUser(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.IsUser, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SpanMetadata_isUser(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SpanMetadata",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _SpanMetadata_values(ctx context.Context, field graphql.CollectedField, obj *models.SpanMetadata) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_SpanMetadata_values(ctx, field)
 	if err != nil {
@@ -21378,6 +25523,179 @@ func (ec *executionContext) _SpanMetadata_updatedAt(ctx context.Context, field g
 func (ec *executionContext) fieldContext_SpanMetadata_updatedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	fc = &graphql.FieldContext{
 		Object:     "SpanMetadata",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SpanTick_id(ctx context.Context, field graphql.CollectedField, obj *models.SpanTick) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SpanTick_id(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SpanTick_id(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SpanTick",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SpanTick_sources(ctx context.Context, field graphql.CollectedField, obj *models.SpanTick) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SpanTick_sources(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Sources, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]string)
+	fc.Result = res
+	return ec.marshalNString2ᚕstringᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SpanTick_sources(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SpanTick",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SpanTick_at(ctx context.Context, field graphql.CollectedField, obj *models.SpanTick) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SpanTick_at(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.At, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SpanTick_at(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SpanTick",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _SpanTick_readAt(ctx context.Context, field graphql.CollectedField, obj *models.SpanTick) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_SpanTick_readAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ReadAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*time.Time)
+	fc.Result = res
+	return ec.marshalOTime2ᚖtimeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_SpanTick_readAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "SpanTick",
 		Field:      field,
 		IsMethod:   false,
 		IsResolver: false,
@@ -25175,166 +29493,6 @@ func (ec *executionContext) unmarshalInputCreateAppInput(ctx context.Context, ob
 	return it, nil
 }
 
-func (ec *executionContext) unmarshalInputCreateDebugSessionInput(ctx context.Context, obj interface{}) (models.CreateDebugSessionInput, error) {
-	var it models.CreateDebugSessionInput
-	asMap := map[string]interface{}{}
-	for k, v := range obj.(map[string]interface{}) {
-		asMap[k] = v
-	}
-
-	if _, present := asMap["workspaceId"]; !present {
-		asMap["workspaceId"] = "local"
-	}
-
-	fieldsInOrder := [...]string{"workspaceId", "functionSlug", "runID"}
-	for _, k := range fieldsInOrder {
-		v, ok := asMap[k]
-		if !ok {
-			continue
-		}
-		switch k {
-		case "workspaceId":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("workspaceId"))
-			it.WorkspaceID, err = ec.unmarshalNID2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "functionSlug":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionSlug"))
-			it.FunctionSlug, err = ec.unmarshalNString2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "runID":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("runID"))
-			it.RunID, err = ec.unmarshalOString2ᚖstring(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		}
-	}
-
-	return it, nil
-}
-
-func (ec *executionContext) unmarshalInputDebugRunQuery(ctx context.Context, obj interface{}) (models.DebugRunQuery, error) {
-	var it models.DebugRunQuery
-	asMap := map[string]interface{}{}
-	for k, v := range obj.(map[string]interface{}) {
-		asMap[k] = v
-	}
-
-	if _, present := asMap["workspaceId"]; !present {
-		asMap["workspaceId"] = "local"
-	}
-
-	fieldsInOrder := [...]string{"workspaceId", "functionSlug", "debugRunID", "runID"}
-	for _, k := range fieldsInOrder {
-		v, ok := asMap[k]
-		if !ok {
-			continue
-		}
-		switch k {
-		case "workspaceId":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("workspaceId"))
-			it.WorkspaceID, err = ec.unmarshalNID2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "functionSlug":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionSlug"))
-			it.FunctionSlug, err = ec.unmarshalNString2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "debugRunID":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugRunID"))
-			it.DebugRunID, err = ec.unmarshalOString2ᚖstring(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "runID":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("runID"))
-			it.RunID, err = ec.unmarshalOString2ᚖstring(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		}
-	}
-
-	return it, nil
-}
-
-func (ec *executionContext) unmarshalInputDebugSessionQuery(ctx context.Context, obj interface{}) (models.DebugSessionQuery, error) {
-	var it models.DebugSessionQuery
-	asMap := map[string]interface{}{}
-	for k, v := range obj.(map[string]interface{}) {
-		asMap[k] = v
-	}
-
-	if _, present := asMap["workspaceId"]; !present {
-		asMap["workspaceId"] = "local"
-	}
-
-	fieldsInOrder := [...]string{"workspaceId", "functionSlug", "debugSessionID", "runID"}
-	for _, k := range fieldsInOrder {
-		v, ok := asMap[k]
-		if !ok {
-			continue
-		}
-		switch k {
-		case "workspaceId":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("workspaceId"))
-			it.WorkspaceID, err = ec.unmarshalNID2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "functionSlug":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("functionSlug"))
-			it.FunctionSlug, err = ec.unmarshalNString2string(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "debugSessionID":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("debugSessionID"))
-			it.DebugSessionID, err = ec.unmarshalOString2ᚖstring(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		case "runID":
-			var err error
-
-			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("runID"))
-			it.RunID, err = ec.unmarshalOString2ᚖstring(ctx, v)
-			if err != nil {
-				return it, err
-			}
-		}
-	}
-
-	return it, nil
-}
-
 func (ec *executionContext) unmarshalInputEventQuery(ctx context.Context, obj interface{}) (models.EventQuery, error) {
 	var it models.EventQuery
 	asMap := map[string]interface{}{}
@@ -25751,6 +29909,34 @@ func (ec *executionContext) unmarshalInputRunsV2OrderBy(ctx context.Context, obj
 	return it, nil
 }
 
+func (ec *executionContext) unmarshalInputScoreFilter(ctx context.Context, obj interface{}) (models.ScoreFilter, error) {
+	var it models.ScoreFilter
+	asMap := map[string]interface{}{}
+	for k, v := range obj.(map[string]interface{}) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"timeRange"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "timeRange":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("timeRange"))
+			it.TimeRange, err = ec.unmarshalNTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx, v)
+			if err != nil {
+				return it, err
+			}
+		}
+	}
+
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputStreamQuery(ctx context.Context, obj interface{}) (models.StreamQuery, error) {
 	var it models.StreamQuery
 	asMap := map[string]interface{}{}
@@ -25798,6 +29984,42 @@ func (ec *executionContext) unmarshalInputStreamQuery(ctx context.Context, obj i
 
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("includeInternalEvents"))
 			it.IncludeInternalEvents, err = ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+		}
+	}
+
+	return it, nil
+}
+
+func (ec *executionContext) unmarshalInputTimeRangeInput(ctx context.Context, obj interface{}) (models.TimeRangeInput, error) {
+	var it models.TimeRangeInput
+	asMap := map[string]interface{}{}
+	for k, v := range obj.(map[string]interface{}) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"from", "until"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "from":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("from"))
+			it.From, err = ec.unmarshalNTime2timeᚐTime(ctx, v)
+			if err != nil {
+				return it, err
+			}
+		case "until":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("until"))
+			it.Until, err = ec.unmarshalOTime2ᚖtimeᚐTime(ctx, v)
 			if err != nil {
 				return it, err
 			}
@@ -26075,6 +30297,26 @@ func (ec *executionContext) _App(ctx context.Context, sel ast.SelectionSet, obj 
 
 			out.Values[i] = ec._App_appVersion(ctx, field, obj)
 
+		case "sdkFeatureReadiness":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._App_sdkFeatureReadiness(ctx, field, obj)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return innerFunc(ctx)
+
+			})
 		case "connected":
 			field := field
 
@@ -26518,41 +30760,6 @@ func (ec *executionContext) _ConnectV1WorkerConnectionsConnection(ctx context.Co
 	return out
 }
 
-var createDebugSessionResponseImplementors = []string{"CreateDebugSessionResponse"}
-
-func (ec *executionContext) _CreateDebugSessionResponse(ctx context.Context, sel ast.SelectionSet, obj *models.CreateDebugSessionResponse) graphql.Marshaler {
-	fields := graphql.CollectFields(ec.OperationContext, sel, createDebugSessionResponseImplementors)
-	out := graphql.NewFieldSet(fields)
-	var invalids uint32
-	for i, field := range fields {
-		switch field.Name {
-		case "__typename":
-			out.Values[i] = graphql.MarshalString("CreateDebugSessionResponse")
-		case "debugSessionID":
-
-			out.Values[i] = ec._CreateDebugSessionResponse_debugSessionID(ctx, field, obj)
-
-			if out.Values[i] == graphql.Null {
-				invalids++
-			}
-		case "debugRunID":
-
-			out.Values[i] = ec._CreateDebugSessionResponse_debugRunID(ctx, field, obj)
-
-			if out.Values[i] == graphql.Null {
-				invalids++
-			}
-		default:
-			panic("unknown field " + strconv.Quote(field.Name))
-		}
-	}
-	out.Dispatch()
-	if invalids > 0 {
-		return graphql.Null
-	}
-	return out
-}
-
 var debounceConfigurationImplementors = []string{"DebounceConfiguration"}
 
 func (ec *executionContext) _DebounceConfiguration(ctx context.Context, sel ast.SelectionSet, obj *models.DebounceConfiguration) graphql.Marshaler {
@@ -26573,111 +30780,6 @@ func (ec *executionContext) _DebounceConfiguration(ctx context.Context, sel ast.
 		case "key":
 
 			out.Values[i] = ec._DebounceConfiguration_key(ctx, field, obj)
-
-		default:
-			panic("unknown field " + strconv.Quote(field.Name))
-		}
-	}
-	out.Dispatch()
-	if invalids > 0 {
-		return graphql.Null
-	}
-	return out
-}
-
-var debugRunImplementors = []string{"DebugRun"}
-
-func (ec *executionContext) _DebugRun(ctx context.Context, sel ast.SelectionSet, obj *models.DebugRun) graphql.Marshaler {
-	fields := graphql.CollectFields(ec.OperationContext, sel, debugRunImplementors)
-	out := graphql.NewFieldSet(fields)
-	var invalids uint32
-	for i, field := range fields {
-		switch field.Name {
-		case "__typename":
-			out.Values[i] = graphql.MarshalString("DebugRun")
-		case "debugTraces":
-
-			out.Values[i] = ec._DebugRun_debugTraces(ctx, field, obj)
-
-		default:
-			panic("unknown field " + strconv.Quote(field.Name))
-		}
-	}
-	out.Dispatch()
-	if invalids > 0 {
-		return graphql.Null
-	}
-	return out
-}
-
-var debugSessionImplementors = []string{"DebugSession"}
-
-func (ec *executionContext) _DebugSession(ctx context.Context, sel ast.SelectionSet, obj *models.DebugSession) graphql.Marshaler {
-	fields := graphql.CollectFields(ec.OperationContext, sel, debugSessionImplementors)
-	out := graphql.NewFieldSet(fields)
-	var invalids uint32
-	for i, field := range fields {
-		switch field.Name {
-		case "__typename":
-			out.Values[i] = graphql.MarshalString("DebugSession")
-		case "debugRuns":
-
-			out.Values[i] = ec._DebugSession_debugRuns(ctx, field, obj)
-
-		default:
-			panic("unknown field " + strconv.Quote(field.Name))
-		}
-	}
-	out.Dispatch()
-	if invalids > 0 {
-		return graphql.Null
-	}
-	return out
-}
-
-var debugSessionRunImplementors = []string{"DebugSessionRun"}
-
-func (ec *executionContext) _DebugSessionRun(ctx context.Context, sel ast.SelectionSet, obj *models.DebugSessionRun) graphql.Marshaler {
-	fields := graphql.CollectFields(ec.OperationContext, sel, debugSessionRunImplementors)
-	out := graphql.NewFieldSet(fields)
-	var invalids uint32
-	for i, field := range fields {
-		switch field.Name {
-		case "__typename":
-			out.Values[i] = graphql.MarshalString("DebugSessionRun")
-		case "status":
-
-			out.Values[i] = ec._DebugSessionRun_status(ctx, field, obj)
-
-			if out.Values[i] == graphql.Null {
-				invalids++
-			}
-		case "queuedAt":
-
-			out.Values[i] = ec._DebugSessionRun_queuedAt(ctx, field, obj)
-
-			if out.Values[i] == graphql.Null {
-				invalids++
-			}
-		case "startedAt":
-
-			out.Values[i] = ec._DebugSessionRun_startedAt(ctx, field, obj)
-
-		case "endedAt":
-
-			out.Values[i] = ec._DebugSessionRun_endedAt(ctx, field, obj)
-
-		case "debugRunID":
-
-			out.Values[i] = ec._DebugSessionRun_debugRunID(ctx, field, obj)
-
-		case "tags":
-
-			out.Values[i] = ec._DebugSessionRun_tags(ctx, field, obj)
-
-		case "versions":
-
-			out.Values[i] = ec._DebugSessionRun_versions(ctx, field, obj)
 
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
@@ -27914,6 +32016,294 @@ func (ec *executionContext) _FunctionVersion(ctx context.Context, sel ast.Select
 	return out
 }
 
+var insightsDiagnosticImplementors = []string{"InsightsDiagnostic"}
+
+func (ec *executionContext) _InsightsDiagnostic(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsDiagnostic) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsDiagnosticImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsDiagnostic")
+		case "start":
+
+			out.Values[i] = ec._InsightsDiagnostic_start(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "end":
+
+			out.Values[i] = ec._InsightsDiagnostic_end(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "severity":
+
+			out.Values[i] = ec._InsightsDiagnostic_severity(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "code":
+
+			out.Values[i] = ec._InsightsDiagnostic_code(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "message":
+
+			out.Values[i] = ec._InsightsDiagnostic_message(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsDiagnosticPositionImplementors = []string{"InsightsDiagnosticPosition"}
+
+func (ec *executionContext) _InsightsDiagnosticPosition(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsDiagnosticPosition) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsDiagnosticPositionImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsDiagnosticPosition")
+		case "line":
+
+			out.Values[i] = ec._InsightsDiagnosticPosition_line(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "column":
+
+			out.Values[i] = ec._InsightsDiagnosticPosition_column(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsPathHintImplementors = []string{"InsightsPathHint"}
+
+func (ec *executionContext) _InsightsPathHint(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsPathHint) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsPathHintImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsPathHint")
+		case "path":
+
+			out.Values[i] = ec._InsightsPathHint_path(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "hint":
+
+			out.Values[i] = ec._InsightsPathHint_hint(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsPathSegmentImplementors = []string{"InsightsPathSegment"}
+
+func (ec *executionContext) _InsightsPathSegment(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsPathSegment) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsPathSegmentImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsPathSegment")
+		case "key":
+
+			out.Values[i] = ec._InsightsPathSegment_key(ctx, field, obj)
+
+		case "wildcard":
+
+			out.Values[i] = ec._InsightsPathSegment_wildcard(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsQueryColumnImplementors = []string{"InsightsQueryColumn"}
+
+func (ec *executionContext) _InsightsQueryColumn(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsQueryColumn) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsQueryColumnImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsQueryColumn")
+		case "name":
+
+			out.Values[i] = ec._InsightsQueryColumn_name(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "type":
+
+			out.Values[i] = ec._InsightsQueryColumn_type(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "pathHints":
+
+			out.Values[i] = ec._InsightsQueryColumn_pathHints(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsQueryInfoImplementors = []string{"InsightsQueryInfo"}
+
+func (ec *executionContext) _InsightsQueryInfo(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsQueryInfo) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsQueryInfoImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsQueryInfo")
+		case "primaryTable":
+
+			out.Values[i] = ec._InsightsQueryInfo_primaryTable(ctx, field, obj)
+
+		case "tables":
+
+			out.Values[i] = ec._InsightsQueryInfo_tables(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "limited":
+
+			out.Values[i] = ec._InsightsQueryInfo_limited(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var insightsQueryResultImplementors = []string{"InsightsQueryResult"}
+
+func (ec *executionContext) _InsightsQueryResult(ctx context.Context, sel ast.SelectionSet, obj *models.InsightsQueryResult) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, insightsQueryResultImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("InsightsQueryResult")
+		case "columns":
+
+			out.Values[i] = ec._InsightsQueryResult_columns(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "rows":
+
+			out.Values[i] = ec._InsightsQueryResult_rows(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "info":
+
+			out.Values[i] = ec._InsightsQueryResult_info(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "diagnostics":
+
+			out.Values[i] = ec._InsightsQueryResult_diagnostics(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
 var invokeStepInfoImplementors = []string{"InvokeStepInfo", "StepInfo"}
 
 func (ec *executionContext) _InvokeStepInfo(ctx context.Context, sel ast.SelectionSet, obj *models.InvokeStepInfo) graphql.Marshaler {
@@ -28042,15 +32432,6 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 
 			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
 				return ec._Mutation_rerun(ctx, field)
-			})
-
-			if out.Values[i] == graphql.Null {
-				invalids++
-			}
-		case "createDebugSession":
-
-			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
-				return ec._Mutation_createDebugSession(ctx, field)
 			})
 
 			if out.Values[i] == graphql.Null {
@@ -28453,7 +32834,7 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 			out.Concurrently(i, func() graphql.Marshaler {
 				return rrm(innerCtx)
 			})
-		case "debugRun":
+		case "insights":
 			field := field
 
 			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
@@ -28462,7 +32843,10 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 						ec.Error(ctx, ec.Recover(ctx, r))
 					}
 				}()
-				res = ec._Query_debugRun(ctx, field)
+				res = ec._Query_insights(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
 				return res
 			}
 
@@ -28473,7 +32857,7 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 			out.Concurrently(i, func() graphql.Marshaler {
 				return rrm(innerCtx)
 			})
-		case "debugSession":
+		case "sessionKeys":
 			field := field
 
 			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
@@ -28482,7 +32866,102 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 						ec.Error(ctx, ec.Recover(ctx, r))
 					}
 				}()
-				res = ec._Query_debugSession(ctx, field)
+				res = ec._Query_sessionKeys(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
+		case "sessions":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_sessions(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
+		case "sessionRuns":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_sessionRuns(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
+		case "scoreNames":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_scoreNames(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx, innerFunc)
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return rrm(innerCtx)
+			})
+		case "scoreTimeSeries":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_scoreTimeSeries(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
 				return res
 			}
 
@@ -29224,6 +33703,62 @@ func (ec *executionContext) _RunStepInfo(ctx context.Context, sel ast.SelectionS
 	return out
 }
 
+var runTraceConcurrencyKeyImplementors = []string{"RunTraceConcurrencyKey"}
+
+func (ec *executionContext) _RunTraceConcurrencyKey(ctx context.Context, sel ast.SelectionSet, obj *meta.CustomConcurrencyKey) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, runTraceConcurrencyKeyImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("RunTraceConcurrencyKey")
+		case "scope":
+
+			out.Values[i] = ec._RunTraceConcurrencyKey_scope(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "expression":
+
+			out.Values[i] = ec._RunTraceConcurrencyKey_expression(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "value":
+
+			out.Values[i] = ec._RunTraceConcurrencyKey_value(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "expressionTruncated":
+
+			out.Values[i] = ec._RunTraceConcurrencyKey_expressionTruncated(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "valueTruncated":
+
+			out.Values[i] = ec._RunTraceConcurrencyKey_valueTruncated(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
 var runTraceSpanImplementors = []string{"RunTraceSpan"}
 
 func (ec *executionContext) _RunTraceSpan(ctx context.Context, sel ast.SelectionSet, obj *models.RunTraceSpan) graphql.Marshaler {
@@ -29351,6 +33886,14 @@ func (ec *executionContext) _RunTraceSpan(ctx context.Context, sel ast.Selection
 			if out.Values[i] == graphql.Null {
 				invalids++
 			}
+		case "groupKind":
+
+			out.Values[i] = ec._RunTraceSpan_groupKind(ctx, field, obj)
+
+		case "origin":
+
+			out.Values[i] = ec._RunTraceSpan_origin(ctx, field, obj)
+
 		case "isRoot":
 
 			out.Values[i] = ec._RunTraceSpan_isRoot(ctx, field, obj)
@@ -29400,9 +33943,23 @@ func (ec *executionContext) _RunTraceSpan(ctx context.Context, sel ast.Selection
 
 			out.Values[i] = ec._RunTraceSpan_skipExistingRunID(ctx, field, obj)
 
+		case "customConcurrencyKeys":
+
+			out.Values[i] = ec._RunTraceSpan_customConcurrencyKeys(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
 		case "metadata":
 
 			out.Values[i] = ec._RunTraceSpan_metadata(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "ticks":
+
+			out.Values[i] = ec._RunTraceSpan_ticks(ctx, field, obj)
 
 			if out.Values[i] == graphql.Null {
 				invalids++
@@ -29606,6 +34163,540 @@ func (ec *executionContext) _RunsV2Connection(ctx context.Context, sel ast.Selec
 	return out
 }
 
+var sDKFeatureReadinessImplementors = []string{"SDKFeatureReadiness"}
+
+func (ec *executionContext) _SDKFeatureReadiness(ctx context.Context, sel ast.SelectionSet, obj *models.SDKFeatureReadiness) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sDKFeatureReadinessImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SDKFeatureReadiness")
+		case "aiMetadataExtraction":
+
+			out.Values[i] = ec._SDKFeatureReadiness_aiMetadataExtraction(ctx, field, obj)
+
+		case "extendedTraces":
+
+			out.Values[i] = ec._SDKFeatureReadiness_extendedTraces(ctx, field, obj)
+
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sDKFeatureStatusImplementors = []string{"SDKFeatureStatus"}
+
+func (ec *executionContext) _SDKFeatureStatus(ctx context.Context, sel ast.SelectionSet, obj *models.SDKFeatureStatus) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sDKFeatureStatusImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SDKFeatureStatus")
+		case "ready":
+
+			out.Values[i] = ec._SDKFeatureStatus_ready(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "reason":
+
+			out.Values[i] = ec._SDKFeatureStatus_reason(ctx, field, obj)
+
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreImplementors = []string{"Score"}
+
+func (ec *executionContext) _Score(ctx context.Context, sel ast.SelectionSet, obj *models.Score) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("Score")
+		case "name":
+
+			out.Values[i] = ec._Score_name(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "kind":
+
+			out.Values[i] = ec._Score_kind(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreBucketImplementors = []string{"ScoreBucket"}
+
+func (ec *executionContext) _ScoreBucket(ctx context.Context, sel ast.SelectionSet, obj *models.ScoreBucket) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreBucketImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ScoreBucket")
+		case "bucketStart":
+
+			out.Values[i] = ec._ScoreBucket_bucketStart(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "runCount":
+
+			out.Values[i] = ec._ScoreBucket_runCount(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "avg":
+
+			out.Values[i] = ec._ScoreBucket_avg(ctx, field, obj)
+
+		case "max":
+
+			out.Values[i] = ec._ScoreBucket_max(ctx, field, obj)
+
+		case "p50":
+
+			out.Values[i] = ec._ScoreBucket_p50(ctx, field, obj)
+
+		case "p90":
+
+			out.Values[i] = ec._ScoreBucket_p90(ctx, field, obj)
+
+		case "p99":
+
+			out.Values[i] = ec._ScoreBucket_p99(ctx, field, obj)
+
+		case "trueCount":
+
+			out.Values[i] = ec._ScoreBucket_trueCount(ctx, field, obj)
+
+		case "falseCount":
+
+			out.Values[i] = ec._ScoreBucket_falseCount(ctx, field, obj)
+
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var scoreSeriesImplementors = []string{"ScoreSeries"}
+
+func (ec *executionContext) _ScoreSeries(ctx context.Context, sel ast.SelectionSet, obj *models.ScoreSeries) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, scoreSeriesImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ScoreSeries")
+		case "scoreName":
+
+			out.Values[i] = ec._ScoreSeries_scoreName(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "kind":
+
+			out.Values[i] = ec._ScoreSeries_kind(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "bucketSeconds":
+
+			out.Values[i] = ec._ScoreSeries_bucketSeconds(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "buckets":
+
+			out.Values[i] = ec._ScoreSeries_buckets(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionFunctionImplementors = []string{"SessionFunction"}
+
+func (ec *executionContext) _SessionFunction(ctx context.Context, sel ast.SelectionSet, obj *models.SessionFunction) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionFunctionImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionFunction")
+		case "slug":
+
+			out.Values[i] = ec._SessionFunction_slug(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "name":
+
+			out.Values[i] = ec._SessionFunction_name(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionGroupImplementors = []string{"SessionGroup"}
+
+func (ec *executionContext) _SessionGroup(ctx context.Context, sel ast.SelectionSet, obj *models.SessionGroup) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionGroupImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionGroup")
+		case "sessionKey":
+
+			out.Values[i] = ec._SessionGroup_sessionKey(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "sessionId":
+
+			out.Values[i] = ec._SessionGroup_sessionId(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "runCount":
+
+			out.Values[i] = ec._SessionGroup_runCount(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "failedRunCount":
+
+			out.Values[i] = ec._SessionGroup_failedRunCount(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "failureRate":
+
+			out.Values[i] = ec._SessionGroup_failureRate(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "lastActiveAt":
+
+			out.Values[i] = ec._SessionGroup_lastActiveAt(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "functions":
+
+			out.Values[i] = ec._SessionGroup_functions(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionGroupsConnectionImplementors = []string{"SessionGroupsConnection"}
+
+func (ec *executionContext) _SessionGroupsConnection(ctx context.Context, sel ast.SelectionSet, obj *models.SessionGroupsConnection) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionGroupsConnectionImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionGroupsConnection")
+		case "nodes":
+
+			out.Values[i] = ec._SessionGroupsConnection_nodes(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "pageInfo":
+
+			out.Values[i] = ec._SessionGroupsConnection_pageInfo(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionKeyImplementors = []string{"SessionKey"}
+
+func (ec *executionContext) _SessionKey(ctx context.Context, sel ast.SelectionSet, obj *models.SessionKey) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionKeyImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionKey")
+		case "sessionKey":
+
+			out.Values[i] = ec._SessionKey_sessionKey(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "createdAt":
+
+			out.Values[i] = ec._SessionKey_createdAt(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionKeysConnectionImplementors = []string{"SessionKeysConnection"}
+
+func (ec *executionContext) _SessionKeysConnection(ctx context.Context, sel ast.SelectionSet, obj *models.SessionKeysConnection) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionKeysConnectionImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionKeysConnection")
+		case "nodes":
+
+			out.Values[i] = ec._SessionKeysConnection_nodes(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "pageInfo":
+
+			out.Values[i] = ec._SessionKeysConnection_pageInfo(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionRunImplementors = []string{"SessionRun"}
+
+func (ec *executionContext) _SessionRun(ctx context.Context, sel ast.SelectionSet, obj *models.SessionRun) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionRunImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionRun")
+		case "id":
+
+			out.Values[i] = ec._SessionRun_id(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "functionSlug":
+
+			out.Values[i] = ec._SessionRun_functionSlug(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "eventName":
+
+			out.Values[i] = ec._SessionRun_eventName(ctx, field, obj)
+
+		case "status":
+
+			out.Values[i] = ec._SessionRun_status(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "queuedAt":
+
+			out.Values[i] = ec._SessionRun_queuedAt(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "startedAt":
+
+			out.Values[i] = ec._SessionRun_startedAt(ctx, field, obj)
+
+		case "endedAt":
+
+			out.Values[i] = ec._SessionRun_endedAt(ctx, field, obj)
+
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var sessionRunsConnectionImplementors = []string{"SessionRunsConnection"}
+
+func (ec *executionContext) _SessionRunsConnection(ctx context.Context, sel ast.SelectionSet, obj *models.SessionRunsConnection) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, sessionRunsConnectionImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SessionRunsConnection")
+		case "nodes":
+
+			out.Values[i] = ec._SessionRunsConnection_nodes(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&invalids, 1)
+			}
+		case "pageInfo":
+
+			out.Values[i] = ec._SessionRunsConnection_pageInfo(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&invalids, 1)
+			}
+		case "totalCount":
+			field := field
+
+			innerFunc := func(ctx context.Context) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._SessionRunsConnection_totalCount(ctx, field, obj)
+				if res == graphql.Null {
+					atomic.AddUint32(&invalids, 1)
+				}
+				return res
+			}
+
+			out.Concurrently(i, func() graphql.Marshaler {
+				return innerFunc(ctx)
+
+			})
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
 var singletonConfigurationImplementors = []string{"SingletonConfiguration"}
 
 func (ec *executionContext) _SingletonConfiguration(ctx context.Context, sel ast.SelectionSet, obj *models.SingletonConfiguration) graphql.Marshaler {
@@ -29690,6 +34781,13 @@ func (ec *executionContext) _SpanMetadata(ctx context.Context, sel ast.Selection
 			if out.Values[i] == graphql.Null {
 				invalids++
 			}
+		case "isUser":
+
+			out.Values[i] = ec._SpanMetadata_isUser(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
 		case "values":
 
 			out.Values[i] = ec._SpanMetadata_values(ctx, field, obj)
@@ -29704,6 +34802,52 @@ func (ec *executionContext) _SpanMetadata(ctx context.Context, sel ast.Selection
 			if out.Values[i] == graphql.Null {
 				invalids++
 			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalids > 0 {
+		return graphql.Null
+	}
+	return out
+}
+
+var spanTickImplementors = []string{"SpanTick"}
+
+func (ec *executionContext) _SpanTick(ctx context.Context, sel ast.SelectionSet, obj *models.SpanTick) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, spanTickImplementors)
+	out := graphql.NewFieldSet(fields)
+	var invalids uint32
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("SpanTick")
+		case "id":
+
+			out.Values[i] = ec._SpanTick_id(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "sources":
+
+			out.Values[i] = ec._SpanTick_sources(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "at":
+
+			out.Values[i] = ec._SpanTick_at(ctx, field, obj)
+
+			if out.Values[i] == graphql.Null {
+				invalids++
+			}
+		case "readAt":
+
+			out.Values[i] = ec._SpanTick_readAt(ctx, field, obj)
+
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -30842,45 +35986,6 @@ func (ec *executionContext) unmarshalNCreateAppInput2githubᚗcomᚋinngestᚋin
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) unmarshalNCreateDebugSessionInput2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateDebugSessionInput(ctx context.Context, v interface{}) (models.CreateDebugSessionInput, error) {
-	res, err := ec.unmarshalInputCreateDebugSessionInput(ctx, v)
-	return res, graphql.ErrorOnPath(ctx, err)
-}
-
-func (ec *executionContext) marshalNCreateDebugSessionResponse2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateDebugSessionResponse(ctx context.Context, sel ast.SelectionSet, v models.CreateDebugSessionResponse) graphql.Marshaler {
-	return ec._CreateDebugSessionResponse(ctx, sel, &v)
-}
-
-func (ec *executionContext) marshalNCreateDebugSessionResponse2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐCreateDebugSessionResponse(ctx context.Context, sel ast.SelectionSet, v *models.CreateDebugSessionResponse) graphql.Marshaler {
-	if v == nil {
-		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
-			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
-		}
-		return graphql.Null
-	}
-	return ec._CreateDebugSessionResponse(ctx, sel, v)
-}
-
-func (ec *executionContext) unmarshalNDebugRunQuery2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugRunQuery(ctx context.Context, v interface{}) (models.DebugRunQuery, error) {
-	res, err := ec.unmarshalInputDebugRunQuery(ctx, v)
-	return res, graphql.ErrorOnPath(ctx, err)
-}
-
-func (ec *executionContext) unmarshalNDebugSessionQuery2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionQuery(ctx context.Context, v interface{}) (models.DebugSessionQuery, error) {
-	res, err := ec.unmarshalInputDebugSessionQuery(ctx, v)
-	return res, graphql.ErrorOnPath(ctx, err)
-}
-
-func (ec *executionContext) marshalNDebugSessionRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionRun(ctx context.Context, sel ast.SelectionSet, v *models.DebugSessionRun) graphql.Marshaler {
-	if v == nil {
-		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
-			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
-		}
-		return graphql.Null
-	}
-	return ec._DebugSessionRun(ctx, sel, v)
-}
-
 func (ec *executionContext) marshalNEvent2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐEventᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Event) graphql.Marshaler {
 	ret := make(graphql.Array, len(v))
 	var wg sync.WaitGroup
@@ -31030,6 +36135,21 @@ func (ec *executionContext) unmarshalNEventsFilter2githubᚗcomᚋinngestᚋinng
 func (ec *executionContext) unmarshalNEventsQuery2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐEventsQuery(ctx context.Context, v interface{}) (models.EventsQuery, error) {
 	res, err := ec.unmarshalInputEventsQuery(ctx, v)
 	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) unmarshalNFloat2float64(ctx context.Context, v interface{}) (float64, error) {
+	res, err := graphql.UnmarshalFloatContext(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNFloat2float64(ctx context.Context, sel ast.SelectionSet, v float64) graphql.Marshaler {
+	res := graphql.MarshalFloatContext(v)
+	if res == graphql.Null {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+	}
+	return graphql.WrapContextMarshaler(ctx, res)
 }
 
 func (ec *executionContext) marshalNFunction2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐFunction(ctx context.Context, sel ast.SelectionSet, v models.Function) graphql.Marshaler {
@@ -31303,6 +36423,286 @@ func (ec *executionContext) marshalNID2string(ctx context.Context, sel ast.Selec
 	return res
 }
 
+func (ec *executionContext) unmarshalNInsightsColumnHint2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnHint(ctx context.Context, v interface{}) (models.InsightsColumnHint, error) {
+	var res models.InsightsColumnHint
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNInsightsColumnHint2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnHint(ctx context.Context, sel ast.SelectionSet, v models.InsightsColumnHint) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) unmarshalNInsightsColumnType2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnType(ctx context.Context, v interface{}) (models.InsightsColumnType, error) {
+	var res models.InsightsColumnType
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNInsightsColumnType2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsColumnType(ctx context.Context, sel ast.SelectionSet, v models.InsightsColumnType) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNInsightsDiagnostic2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.InsightsDiagnostic) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNInsightsDiagnostic2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnostic(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNInsightsDiagnostic2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnostic(ctx context.Context, sel ast.SelectionSet, v *models.InsightsDiagnostic) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsDiagnostic(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNInsightsDiagnosticPosition2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticPosition(ctx context.Context, sel ast.SelectionSet, v *models.InsightsDiagnosticPosition) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsDiagnosticPosition(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNInsightsDiagnosticSeverity2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticSeverity(ctx context.Context, v interface{}) (models.InsightsDiagnosticSeverity, error) {
+	var res models.InsightsDiagnosticSeverity
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNInsightsDiagnosticSeverity2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsDiagnosticSeverity(ctx context.Context, sel ast.SelectionSet, v models.InsightsDiagnosticSeverity) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNInsightsPathHint2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathHintᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.InsightsPathHint) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNInsightsPathHint2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathHint(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNInsightsPathHint2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathHint(ctx context.Context, sel ast.SelectionSet, v *models.InsightsPathHint) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsPathHint(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNInsightsPathSegment2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathSegmentᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.InsightsPathSegment) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNInsightsPathSegment2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathSegment(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNInsightsPathSegment2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsPathSegment(ctx context.Context, sel ast.SelectionSet, v *models.InsightsPathSegment) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsPathSegment(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNInsightsQueryColumn2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryColumnᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.InsightsQueryColumn) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNInsightsQueryColumn2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryColumn(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNInsightsQueryColumn2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryColumn(ctx context.Context, sel ast.SelectionSet, v *models.InsightsQueryColumn) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsQueryColumn(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNInsightsQueryInfo2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryInfo(ctx context.Context, sel ast.SelectionSet, v *models.InsightsQueryInfo) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsQueryInfo(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNInsightsQueryResult2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryResult(ctx context.Context, sel ast.SelectionSet, v models.InsightsQueryResult) graphql.Marshaler {
+	return ec._InsightsQueryResult(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNInsightsQueryResult2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐInsightsQueryResult(ctx context.Context, sel ast.SelectionSet, v *models.InsightsQueryResult) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._InsightsQueryResult(ctx, sel, v)
+}
+
 func (ec *executionContext) unmarshalNInt2int(ctx context.Context, v interface{}) (int, error) {
 	res, err := graphql.UnmarshalInt(v)
 	return res, graphql.ErrorOnPath(ctx, err)
@@ -31540,6 +36940,54 @@ func (ec *executionContext) marshalNRunHistoryItem2ᚖgithubᚗcomᚋinngestᚋi
 	return ec._RunHistoryItem(ctx, sel, v)
 }
 
+func (ec *executionContext) marshalNRunTraceConcurrencyKey2githubᚗcomᚋinngestᚋinngestᚋpkgᚋtracingᚋmetaᚐCustomConcurrencyKey(ctx context.Context, sel ast.SelectionSet, v meta.CustomConcurrencyKey) graphql.Marshaler {
+	return ec._RunTraceConcurrencyKey(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNRunTraceConcurrencyKey2ᚕgithubᚗcomᚋinngestᚋinngestᚋpkgᚋtracingᚋmetaᚐCustomConcurrencyKeyᚄ(ctx context.Context, sel ast.SelectionSet, v []meta.CustomConcurrencyKey) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNRunTraceConcurrencyKey2githubᚗcomᚋinngestᚋinngestᚋpkgᚋtracingᚋmetaᚐCustomConcurrencyKey(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
 func (ec *executionContext) marshalNRunTraceSpan2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpan(ctx context.Context, sel ast.SelectionSet, v models.RunTraceSpan) graphql.Marshaler {
 	return ec._RunTraceSpan(ctx, sel, &v)
 }
@@ -31697,6 +37145,455 @@ func (ec *executionContext) marshalNRunsV2OrderByField2githubᚗcomᚋinngestᚋ
 	return v
 }
 
+func (ec *executionContext) marshalNSDKFeatureReadiness2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureReadiness(ctx context.Context, sel ast.SelectionSet, v models.SDKFeatureReadiness) graphql.Marshaler {
+	return ec._SDKFeatureReadiness(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNSDKFeatureReadiness2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureReadiness(ctx context.Context, sel ast.SelectionSet, v *models.SDKFeatureReadiness) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SDKFeatureReadiness(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNScore2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Score) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScore2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScore(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScore2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScore(ctx context.Context, sel ast.SelectionSet, v *models.Score) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._Score(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNScoreBucket2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucketᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.ScoreBucket) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScoreBucket2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucket(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScoreBucket2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreBucket(ctx context.Context, sel ast.SelectionSet, v *models.ScoreBucket) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._ScoreBucket(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNScoreFilter2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreFilter(ctx context.Context, v interface{}) (models.ScoreFilter, error) {
+	res, err := ec.unmarshalInputScoreFilter(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) unmarshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx context.Context, v interface{}) (models.ScoreKind, error) {
+	var res models.ScoreKind
+	err := res.UnmarshalGQL(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNScoreKind2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreKind(ctx context.Context, sel ast.SelectionSet, v models.ScoreKind) graphql.Marshaler {
+	return v
+}
+
+func (ec *executionContext) marshalNScoreSeries2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeriesᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.ScoreSeries) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNScoreSeries2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeries(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNScoreSeries2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐScoreSeries(ctx context.Context, sel ast.SelectionSet, v *models.ScoreSeries) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._ScoreSeries(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionFunction2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionFunctionᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SessionFunction) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNSessionFunction2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionFunction(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNSessionFunction2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionFunction(ctx context.Context, sel ast.SelectionSet, v *models.SessionFunction) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionFunction(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionGroup2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroupᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SessionGroup) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNSessionGroup2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroup(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNSessionGroup2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroup(ctx context.Context, sel ast.SelectionSet, v *models.SessionGroup) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionGroup(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionGroupsConnection2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroupsConnection(ctx context.Context, sel ast.SelectionSet, v models.SessionGroupsConnection) graphql.Marshaler {
+	return ec._SessionGroupsConnection(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNSessionGroupsConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionGroupsConnection(ctx context.Context, sel ast.SelectionSet, v *models.SessionGroupsConnection) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionGroupsConnection(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionKey2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKeyᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SessionKey) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNSessionKey2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKey(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNSessionKey2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKey(ctx context.Context, sel ast.SelectionSet, v *models.SessionKey) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionKey(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionKeysConnection2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKeysConnection(ctx context.Context, sel ast.SelectionSet, v models.SessionKeysConnection) graphql.Marshaler {
+	return ec._SessionKeysConnection(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNSessionKeysConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionKeysConnection(ctx context.Context, sel ast.SelectionSet, v *models.SessionKeysConnection) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionKeysConnection(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionRun2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRunᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SessionRun) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNSessionRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRun(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNSessionRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRun(ctx context.Context, sel ast.SelectionSet, v *models.SessionRun) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionRun(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNSessionRunsConnection2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRunsConnection(ctx context.Context, sel ast.SelectionSet, v models.SessionRunsConnection) graphql.Marshaler {
+	return ec._SessionRunsConnection(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNSessionRunsConnection2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSessionRunsConnection(ctx context.Context, sel ast.SelectionSet, v *models.SessionRunsConnection) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SessionRunsConnection(ctx, sel, v)
+}
+
 func (ec *executionContext) unmarshalNSingletonMode2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSingletonMode(ctx context.Context, v interface{}) (models.SingletonMode, error) {
 	var res models.SingletonMode
 	err := res.UnmarshalGQL(v)
@@ -31803,6 +37700,60 @@ func (ec *executionContext) marshalNSpanMetadataValues2githubᚗcomᚋinngestᚋ
 	return graphql.WrapContextMarshaler(ctx, v)
 }
 
+func (ec *executionContext) marshalNSpanTick2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSpanTickᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.SpanTick) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNSpanTick2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSpanTick(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNSpanTick2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSpanTick(ctx context.Context, sel ast.SelectionSet, v *models.SpanTick) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._SpanTick(ctx, sel, v)
+}
+
 func (ec *executionContext) marshalNStreamItem2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐStreamItemᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.StreamItem) graphql.Marshaler {
 	ret := make(graphql.Array, len(v))
 	var wg sync.WaitGroup
@@ -31887,6 +37838,38 @@ func (ec *executionContext) marshalNString2string(ctx context.Context, sel ast.S
 	return res
 }
 
+func (ec *executionContext) unmarshalNString2ᚕstringᚄ(ctx context.Context, v interface{}) ([]string, error) {
+	var vSlice []interface{}
+	if v != nil {
+		vSlice = graphql.CoerceList(v)
+	}
+	var err error
+	res := make([]string, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalNString2string(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalNString2ᚕstringᚄ(ctx context.Context, sel ast.SelectionSet, v []string) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalNString2string(ctx, sel, v[i])
+	}
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
 func (ec *executionContext) unmarshalNTime2timeᚐTime(ctx context.Context, v interface{}) (time.Time, error) {
 	res, err := graphql.UnmarshalTime(v)
 	return res, graphql.ErrorOnPath(ctx, err)
@@ -31900,6 +37883,11 @@ func (ec *executionContext) marshalNTime2timeᚐTime(ctx context.Context, sel as
 		}
 	}
 	return res
+}
+
+func (ec *executionContext) unmarshalNTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx context.Context, v interface{}) (*models.TimeRangeInput, error) {
+	res, err := ec.unmarshalInputTimeRangeInput(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) unmarshalNULID2githubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx context.Context, v interface{}) (ulid.ULID, error) {
@@ -31977,6 +37965,64 @@ func (ec *executionContext) marshalNUint2uint(ctx context.Context, sel ast.Selec
 		}
 	}
 	return res
+}
+
+func (ec *executionContext) unmarshalNUnknown2ᚕinterface(ctx context.Context, v interface{}) ([]interface{}, error) {
+	var vSlice []interface{}
+	if v != nil {
+		vSlice = graphql.CoerceList(v)
+	}
+	var err error
+	res := make([]interface{}, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalOUnknown2interface(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalNUnknown2ᚕinterface(ctx context.Context, sel ast.SelectionSet, v []interface{}) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalOUnknown2interface(ctx, sel, v[i])
+	}
+
+	return ret
+}
+
+func (ec *executionContext) unmarshalNUnknown2ᚕᚕinterfaceᚄ(ctx context.Context, v interface{}) ([][]interface{}, error) {
+	var vSlice []interface{}
+	if v != nil {
+		vSlice = graphql.CoerceList(v)
+	}
+	var err error
+	res := make([][]interface{}, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalNUnknown2ᚕinterface(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalNUnknown2ᚕᚕinterfaceᚄ(ctx context.Context, sel ast.SelectionSet, v [][]interface{}) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalNUnknown2ᚕinterface(ctx, sel, v[i])
+	}
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
 }
 
 func (ec *executionContext) unmarshalNUpdateAppInput2githubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐUpdateAppInput(ctx context.Context, v interface{}) (models.UpdateAppInput, error) {
@@ -32407,67 +38453,6 @@ func (ec *executionContext) marshalODebounceConfiguration2ᚖgithubᚗcomᚋinng
 	return ec._DebounceConfiguration(ctx, sel, v)
 }
 
-func (ec *executionContext) marshalODebugRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugRun(ctx context.Context, sel ast.SelectionSet, v *models.DebugRun) graphql.Marshaler {
-	if v == nil {
-		return graphql.Null
-	}
-	return ec._DebugRun(ctx, sel, v)
-}
-
-func (ec *executionContext) marshalODebugSession2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSession(ctx context.Context, sel ast.SelectionSet, v *models.DebugSession) graphql.Marshaler {
-	if v == nil {
-		return graphql.Null
-	}
-	return ec._DebugSession(ctx, sel, v)
-}
-
-func (ec *executionContext) marshalODebugSessionRun2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionRunᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.DebugSessionRun) graphql.Marshaler {
-	if v == nil {
-		return graphql.Null
-	}
-	ret := make(graphql.Array, len(v))
-	var wg sync.WaitGroup
-	isLen1 := len(v) == 1
-	if !isLen1 {
-		wg.Add(len(v))
-	}
-	for i := range v {
-		i := i
-		fc := &graphql.FieldContext{
-			Index:  &i,
-			Result: &v[i],
-		}
-		ctx := graphql.WithFieldContext(ctx, fc)
-		f := func(i int) {
-			defer func() {
-				if r := recover(); r != nil {
-					ec.Error(ctx, ec.Recover(ctx, r))
-					ret = nil
-				}
-			}()
-			if !isLen1 {
-				defer wg.Done()
-			}
-			ret[i] = ec.marshalNDebugSessionRun2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐDebugSessionRun(ctx, sel, v[i])
-		}
-		if isLen1 {
-			f(i)
-		} else {
-			go f(i)
-		}
-
-	}
-	wg.Wait()
-
-	for _, e := range ret {
-		if e == graphql.Null {
-			return graphql.Null
-		}
-	}
-
-	return ret
-}
-
 func (ec *executionContext) marshalOEvent2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐEventᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Event) graphql.Marshaler {
 	if v == nil {
 		return graphql.Null
@@ -32550,6 +38535,22 @@ func (ec *executionContext) marshalOEventsBatchConfiguration2ᚖgithubᚗcomᚋi
 		return graphql.Null
 	}
 	return ec._EventsBatchConfiguration(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalOFloat2ᚖfloat64(ctx context.Context, v interface{}) (*float64, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := graphql.UnmarshalFloatContext(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalOFloat2ᚖfloat64(ctx context.Context, sel ast.SelectionSet, v *float64) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	res := graphql.MarshalFloatContext(*v)
+	return graphql.WrapContextMarshaler(ctx, res)
 }
 
 func (ec *executionContext) marshalOFunction2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐFunctionᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.Function) graphql.Marshaler {
@@ -32982,53 +38983,6 @@ func (ec *executionContext) marshalORunHistoryWaitResult2ᚖgithubᚗcomᚋinnge
 	return ec._RunHistoryWaitResult(ctx, sel, v)
 }
 
-func (ec *executionContext) marshalORunTraceSpan2ᚕᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpanᚄ(ctx context.Context, sel ast.SelectionSet, v []*models.RunTraceSpan) graphql.Marshaler {
-	if v == nil {
-		return graphql.Null
-	}
-	ret := make(graphql.Array, len(v))
-	var wg sync.WaitGroup
-	isLen1 := len(v) == 1
-	if !isLen1 {
-		wg.Add(len(v))
-	}
-	for i := range v {
-		i := i
-		fc := &graphql.FieldContext{
-			Index:  &i,
-			Result: &v[i],
-		}
-		ctx := graphql.WithFieldContext(ctx, fc)
-		f := func(i int) {
-			defer func() {
-				if r := recover(); r != nil {
-					ec.Error(ctx, ec.Recover(ctx, r))
-					ret = nil
-				}
-			}()
-			if !isLen1 {
-				defer wg.Done()
-			}
-			ret[i] = ec.marshalNRunTraceSpan2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpan(ctx, sel, v[i])
-		}
-		if isLen1 {
-			f(i)
-		} else {
-			go f(i)
-		}
-
-	}
-	wg.Wait()
-
-	for _, e := range ret {
-		if e == graphql.Null {
-			return graphql.Null
-		}
-	}
-
-	return ret
-}
-
 func (ec *executionContext) marshalORunTraceSpan2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐRunTraceSpan(ctx context.Context, sel ast.SelectionSet, v *models.RunTraceSpan) graphql.Marshaler {
 	if v == nil {
 		return graphql.Null
@@ -33057,6 +39011,13 @@ func (ec *executionContext) marshalORunsV2OrderByField2ᚖgithubᚗcomᚋinngest
 		return graphql.Null
 	}
 	return v
+}
+
+func (ec *executionContext) marshalOSDKFeatureStatus2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSDKFeatureStatus(ctx context.Context, sel ast.SelectionSet, v *models.SDKFeatureStatus) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._SDKFeatureStatus(ctx, sel, v)
 }
 
 func (ec *executionContext) marshalOSingletonConfiguration2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐSingletonConfiguration(ctx context.Context, sel ast.SelectionSet, v *models.SingletonConfiguration) graphql.Marshaler {
@@ -33204,6 +39165,14 @@ func (ec *executionContext) marshalOTime2ᚖtimeᚐTime(ctx context.Context, sel
 	}
 	res := graphql.MarshalTime(*v)
 	return res
+}
+
+func (ec *executionContext) unmarshalOTimeRangeInput2ᚖgithubᚗcomᚋinngestᚋinngestᚋpkgᚋcoreapiᚋgraphᚋmodelsᚐTimeRangeInput(ctx context.Context, v interface{}) (*models.TimeRangeInput, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := ec.unmarshalInputTimeRangeInput(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) unmarshalOULID2ᚖgithubᚗcomᚋoklogᚋulidᚋv2ᚐULID(ctx context.Context, v interface{}) (*ulid.ULID, error) {

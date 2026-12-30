@@ -13,7 +13,7 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -49,11 +49,8 @@ var (
 		InBandSync: types.InBandSyncV1,
 		TrustProbe: types.TrustProbeV1,
 		Connect:    types.ConnectV1,
+		Object:     types.ObjectV1,
 	}
-)
-
-const (
-	envKeyAllowInBandSync = "INNGEST_ALLOW_IN_BAND_SYNC"
 )
 
 type handlerOpts struct {
@@ -111,9 +108,10 @@ type handlerOpts struct {
 	// differs from true streaming in that we don't support server-sent events.
 	UseStreaming bool
 
-	// AllowInBandSync allows in-band syncs to occur. If nil, in-band syncs are
-	// disallowed.
-	AllowInBandSync *bool
+	// EnableUnauthedSync allows unsigned sync requests in cloud mode.  Dev mode
+	// always allows unsigned sync requests because the Dev Server does not sign
+	// them.
+	EnableUnauthedSync *bool
 
 	Dev *bool
 }
@@ -225,25 +223,23 @@ func (h handlerOpts) GetRegisterURL() string {
 	return *h.RegisterURL
 }
 
-func (h handlerOpts) IsInBandSyncAllowed() bool {
-	if h.AllowInBandSync != nil {
-		return *h.AllowInBandSync
-	}
-
-	// TODO: Default to true once in-band syncing is stable
-	if isTrue(os.Getenv(envKeyAllowInBandSync)) {
-		return true
-	}
-
-	return false
-}
-
 func (h handlerOpts) isDev() bool {
 	if h.Dev != nil {
 		return *h.Dev
 	}
 
 	return env.IsDev()
+}
+
+func (h handlerOpts) isUnauthedSyncEnabled() bool {
+	if h.isDev() {
+		return true
+	}
+	if h.EnableUnauthedSync != nil {
+		return *h.EnableUnauthedSync
+	}
+	enabled, _ := strconv.ParseBool(os.Getenv("INNGEST_ENABLE_UNAUTHED_SYNC"))
+	return enabled
 }
 
 // newHandler returns a new Handler for serving Inngest functions.
@@ -347,6 +343,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if probe == "trust" {
 			err := h.trust(r.Context(), w, r)
 			if err != nil {
+				if errors.Is(err, errUnauthorized) {
+					writeUnauthorizedResponse(w)
+					return
+				}
+
 				var perr publicerr.Error
 				if !errors.As(err, &perr) {
 					perr = publicerr.Error{
@@ -375,7 +376,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else if errors.Is(err, errBadRequest) {
 				status = http.StatusBadRequest
 			} else if errors.Is(err, errUnauthorized) {
-				status = http.StatusUnauthorized
+				writeUnauthorizedResponse(w)
+				return
 			}
 			w.WriteHeader(status)
 			w.Header().Set("content-type", "application/json")
@@ -387,6 +389,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		if err := h.register(w, r); err != nil {
 			h.Logger.Error("error registering functions", "error", err.Error())
+			if errors.Is(err, errUnauthorized) {
+				writeUnauthorizedResponse(w)
+				return
+			}
 
 			code := syscode.CodeUnknown
 			status := http.StatusInternalServerError
@@ -406,7 +412,31 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		return
+	default:
+		writeMethodNotAllowedResponse(w)
+		return
 	}
+}
+
+func writeUnauthorizedResponse(w http.ResponseWriter) {
+	w.Header().Del(HeaderKeyReqVersion)
+	w.Header().Del(HeaderKeySDK)
+	w.Header().Del(HeaderKeyUserAgent)
+	w.Header().Set(HeaderKeyContentType, "application/json")
+	w.Header().Set(HeaderKeySDKHandled, "true")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"message": "Unauthorized",
+	})
+}
+
+func writeMethodNotAllowedResponse(w http.ResponseWriter) {
+	w.Header().Del(HeaderKeyContentType)
+	w.Header().Del(HeaderKeyReqVersion)
+	w.Header().Del(HeaderKeySDK)
+	w.Header().Del(HeaderKeyUserAgent)
+	w.Header().Set(HeaderKeySDKHandled, "true")
+	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 // register self-registers the handler's functions with Inngest.  This upserts
@@ -415,12 +445,18 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) register(w http.ResponseWriter, r *http.Request) error {
 	var syncKind string
 	var err error
-	if r.Header.Get(HeaderKeySyncKind) == SyncKindInBand && h.IsInBandSyncAllowed() {
+	// Signed registration requests carry the in-band sync payload. Validate the
+	// signature inside inBandSync after reading the body.
+	if r.Header.Get(HeaderKeySignature) != "" {
 		syncKind = SyncKindInBand
 		err = h.inBandSync(w, r)
 	} else {
 		syncKind = SyncKindOutOfBand
-		err = h.outOfBandSync(w, r)
+		if !h.isUnauthedSyncEnabled() {
+			err = errUnauthorized
+		} else {
+			err = h.outOfBandSync(w, r)
+		}
 	}
 
 	if err != nil {
@@ -466,17 +502,9 @@ func (h *handler) inBandSync(
 		_ = r.Body.Close()
 	}()
 
-	var sig string
-	if !h.isDev() {
-		if sig = r.Header.Get(HeaderKeySignature); sig == "" {
-			return publicerr.Error{
-				Err: syscode.Error{
-					Code:    syscode.CodeHTTPMissingHeader,
-					Message: fmt.Sprintf("missing %s header", HeaderKeySignature),
-				},
-				Status: 401,
-			}
-		}
+	sig := r.Header.Get(HeaderKeySignature)
+	if sig == "" {
+		return errUnauthorized
 	}
 
 	max := h.MaxBodySize
@@ -497,25 +525,13 @@ func (h *handler) inBandSync(
 		h.GetSigningKey(),
 		h.GetSigningKeyFallback(),
 		reqByt,
-		h.isDev(),
+		false,
 	)
 	if err != nil {
-		return publicerr.Error{
-			Err: syscode.Error{
-				Code:    syscode.CodeSigVerificationFailed,
-				Message: "error validating signature",
-			},
-			Status: 401,
-		}
+		return errUnauthorized
 	}
 	if !valid {
-		return publicerr.Error{
-			Err: syscode.Error{
-				Code:    syscode.CodeSigVerificationFailed,
-				Message: "invalid signature",
-			},
-			Status: 401,
-		}
+		return errUnauthorized
 	}
 
 	var reqBody inBandSynchronizeRequest
@@ -694,7 +710,13 @@ func (h *handler) outOfBandSync(w http.ResponseWriter, r *http.Request) error {
 		return req, nil
 	}
 
+	httpClient := http.DefaultClient
+	if cImpl, ok := h.client.(*apiClient); ok && cImpl.HTTPClient != nil {
+		httpClient = cImpl.HTTPClient
+	}
+
 	resp, err := fetchWithAuthFallback(
+		httpClient,
 		createRequest,
 		h.GetSigningKey(),
 		h.GetSigningKeyFallback(),
@@ -702,6 +724,7 @@ func (h *handler) outOfBandSync(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return fmt.Errorf("error performing registration request: %w", err)
 	}
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode > 299 {
 		body := map[string]any{}
 		byt, _ := io.ReadAll(resp.Body)
@@ -792,12 +815,24 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) error {
 	request.CallCtx.RequestID = r.Header.Get(HeaderKeyRequestID)
 	request.CallCtx.JobID = r.Header.Get(HeaderKeyJobID)
 
-	if request.UseAPI {
-		// TODO: implement this
-		// retrieve data from API
-		// request.Steps =
-		// request.Events =
-		_ = 0 // no-op to avoid linter error
+	if request.UsesAPI() {
+		authToken, err := hashSigningKeyForAuth(h.GetSigningKey())
+		if err != nil {
+			return fmt.Errorf("error hashing signing key for API request: %w", err)
+		}
+		authTokenFallback, err := hashSigningKeyForAuth(h.GetSigningKeyFallback())
+		if err != nil {
+			return fmt.Errorf("error hashing fallback signing key for API request: %w", err)
+		}
+
+		if err := sdkrequest.LoadFromAPI(r.Context(), request, sdkrequest.LoadFromAPIOpts{
+			APIBaseURL:        h.GetAPIBaseURL(),
+			AuthToken:         authToken,
+			AuthTokenFallback: authTokenFallback,
+			HTTPClient:        cImpl.HTTPClient,
+		}); err != nil {
+			return fmt.Errorf("error loading function state from API: %w", err)
+		}
 	}
 
 	h.l.RLock()
@@ -850,6 +885,7 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) error {
 			resp, ops, err := invoke(
 				r.Context(),
 				h.client,
+				h.GetAPIBaseURL(),
 				mw,
 				fn,
 				h.GetSigningKey(),
@@ -883,6 +919,7 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) error {
 		resp, ops, invokeErr = invoke(
 			r.Context(),
 			h.client,
+			h.GetAPIBaseURL(),
 			mw,
 			fn,
 			h.GetSigningKey(),
@@ -970,6 +1007,18 @@ func (h *handler) invoke(w http.ResponseWriter, r *http.Request) error {
 
 	// Return the function response.
 	return json.NewEncoder(w).Encode(resp)
+}
+
+func hashSigningKeyForAuth(signingKey string) (string, error) {
+	if signingKey == "" {
+		return "", nil
+	}
+
+	hashed, err := hashedSigningKey([]byte(signingKey))
+	if err != nil {
+		return "", err
+	}
+	return string(hashed), nil
 }
 
 type insecureInspection struct {
@@ -1110,6 +1159,10 @@ func (h *handler) inspect(w http.ResponseWriter, r *http.Request) error {
 			return json.NewEncoder(w).Encode(inspection)
 		}
 	}
+	if !h.isDev() {
+		writeUnauthorizedResponse(w)
+		return nil
+	}
 
 	var authenticationSucceeded *bool
 	if sig != "" {
@@ -1143,10 +1196,7 @@ func (h *handler) trust(
 	w.Header().Add("Content-Type", "application/json")
 	sig := r.Header.Get(HeaderKeySignature)
 	if sig == "" {
-		return publicerr.Error{
-			Message: fmt.Sprintf("missing %s header", HeaderKeySignature),
-			Status:  401,
-		}
+		return errUnauthorized
 	}
 
 	max := h.MaxBodySize
@@ -1171,16 +1221,10 @@ func (h *handler) trust(
 		h.isDev(),
 	)
 	if err != nil {
-		return publicerr.Error{
-			Message: fmt.Sprintf("error validating signature: %s", err),
-			Status:  401,
-		}
+		return errUnauthorized
 	}
 	if !valid {
-		return publicerr.Error{
-			Message: "invalid signature",
-			Status:  401,
-		}
+		return errUnauthorized
 	}
 
 	byt, err = json.Marshal(trustProbeResponse{})
@@ -1219,6 +1263,7 @@ type StreamResponse struct {
 func invoke(
 	ctx context.Context,
 	client Client,
+	apiBaseURL string,
 	mw *middleware.MiddlewareManager,
 	sf ServableFunction,
 	signingKey string,
@@ -1245,6 +1290,11 @@ func invoke(
 		fCtx = step.SetTargetStepID(fCtx, *stepID)
 	}
 
+	var httpClient *http.Client
+	if cImpl, ok := client.(*apiClient); ok {
+		httpClient = cImpl.HTTPClient
+	}
+
 	// This must be a pointer so that it can be mutated from within function tools.
 	mgr := sdkrequest.NewManager(sdkrequest.Opts{
 		Fn:                 sf,
@@ -1254,7 +1304,8 @@ func invoke(
 		SigningKey:         signingKey,
 		SigningKeyFallback: signingKeyFallback,
 		Mode:               sdkrequest.StepModeYield,
-		APIBaseURL:         env.APIServerURL(client.Options().APIBaseURL),
+		APIBaseURL:         apiBaseURL,
+		HTTPClient:         httpClient,
 	})
 	defer mgr.CloseCheckpointer()
 	fCtx = sdkrequest.SetManager(fCtx, mgr)
@@ -1287,9 +1338,26 @@ func invoke(
 	}
 	inputVal.FieldByName("InputCtx").Set(reflect.ValueOf(callCtx))
 
+	isObject := sf.Config().Object != nil
+	// stateVal is the *STATE an object handler gets as its third argument.
+	// it is the zero Value for a normal function.
+	var stateVal reflect.Value
+	if isObject {
+		var err error
+		stateVal, err = objectState(sf, fVal.Type().In(2).Elem(), inputVal, input)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	var (
 		res      []reflect.Value
 		panicErr error
+
+		// hijacked is set whenever the panic value is ControlHijack,
+		// whatever raised it.  a hijack that appended no op and set no
+		// error still ends an object run without an ObjectReturn.
+		hijacked bool
 
 		// fnResponse is the actual response from the fn
 		fnResponse any
@@ -1306,6 +1374,7 @@ func invoke(
 				//
 				// XXX: I'm not very happy with using this;  it is dirty
 				if _, ok := r.(sdkrequest.ControlHijack); ok {
+					hijacked = true
 					// Step attempt ended (completed or errored).
 					//
 					// Note that if this is a step.Run, middleware has already been invoked
@@ -1369,19 +1438,31 @@ func invoke(
 		}
 
 		// Call the defined function with the input data.
-		res = fVal.Call([]reflect.Value{
+		args := []reflect.Value{
 			reflect.ValueOf(fCtx),
 			inputVal,
-		})
-
-		// Set the function response.
-		if len(res) >= 1 {
-			fnResponse = res[0].Interface()
 		}
+		if isObject {
+			args = append(args, stateVal)
+		}
+		res = fVal.Call(args)
 
-		// Function ended.  Get the types for the middleare call.
-		if len(res) >= 2 && !res[1].IsNil() {
-			fnError = res[1].Interface().(error)
+		if isObject {
+			// an object handler returns one value, the error.  the state is
+			// read through stateVal after the call.
+			if len(res) >= 1 && !res[0].IsNil() {
+				fnError = res[0].Interface().(error)
+			}
+		} else {
+			// Set the function response.
+			if len(res) >= 1 {
+				fnResponse = res[0].Interface()
+			}
+
+			// Function ended.  Get the types for the middleare call.
+			if len(res) >= 2 && !res[1].IsNil() {
+				fnError = res[1].Interface().(error)
+			}
 		}
 
 		mw.AfterExecution(ctx, mgr.CallContext(), fnResponse, fnError)
@@ -1407,7 +1488,79 @@ func invoke(
 		fnError = mgr.Err()
 	}
 
-	return fnResponse, mgr.Ops(), fnError
+	ops := mgr.Ops()
+	if isObject && fnError == nil && !hijacked {
+		// the handler returned nil and no step hijacked the run.  checkpointed
+		// steps are already saved and are not in ops.  a step op left in ops
+		// is a step that was not sent yet.  it goes to the executor first and
+		// the ObjectReturn goes last, so the executor saves the step and the
+		// next request does not run it again.
+		op, err := objectReturnOp(mgr, stateVal)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, append(ops, op), nil
+	}
+	if isObject && hijacked && len(ops) == 0 && fnError == nil {
+		// a hijack with no op and no error has no state to commit and no
+		// step for the executor to run.  the executor retries the run.
+		return nil, nil, fmt.Errorf("object run ended without an ObjectReturn")
+	}
+
+	return fnResponse, ops, fnError
+}
+
+// objectState allocates a STATE from the request's object block and fills the
+// Object field of the ObjectInput.  it returns the *STATE the handler gets as
+// its third argument.  a null or absent state gets the function's initial
+// state.
+func objectState(sf ServableFunction, stateType reflect.Type, inputVal reflect.Value, input *sdkrequest.Request) (reflect.Value, error) {
+	if input.Object == nil {
+		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("object function %s was invoked without an object block", sf.ID()))
+	}
+
+	state := input.Object.State
+	if len(state) == 0 || string(state) == "null" {
+		stateful, ok := sf.(fn.StatefulFunction)
+		if !ok {
+			return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("object function %s has no initial state", sf.ID()))
+		}
+		state = stateful.InitialState()
+	}
+
+	stateVal := reflect.New(stateType)
+	if err := json.Unmarshal(state, stateVal.Interface()); err != nil {
+		return reflect.Value{}, sdkerrors.NoRetryError(fmt.Errorf("error unmarshalling object state for function %s: %w", sf.ID(), err))
+	}
+
+	inputVal.FieldByName("Object").Set(reflect.ValueOf(fn.ObjectCtx{
+		Kind:    fn.ObjectInputKind(input.Object.Input.Kind),
+		ID:      input.Object.Input.ID,
+		Key:     input.Object.Key,
+		Version: input.Object.Version,
+	}))
+	return stateVal, nil
+}
+
+// objectReturnOp marshals the handler's state pointer and wraps the
+// collector's result as the ObjectReturn opcode.
+func objectReturnOp(mgr sdkrequest.InvocationManager, stateVal reflect.Value) (sdkrequest.GeneratorOpcode, error) {
+	// marshal the pointer so a pointer receiver MarshalJSON on STATE is
+	// used.
+	state, err := json.Marshal(stateVal.Interface())
+	if err != nil {
+		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling object state: %w", err))
+	}
+	data, err := json.Marshal(mgr.Object().Result(state, mgr.Request().Object.Version))
+	if err != nil {
+		return sdkrequest.GeneratorOpcode{}, sdkerrors.NoRetryError(fmt.Errorf("error marshalling object return: %w", err))
+	}
+	return sdkrequest.GeneratorOpcode{
+		Op:   enums.OpcodeObjectReturn,
+		ID:   mgr.NewOp(enums.OpcodeObjectReturn, "object").MustHash(),
+		Name: "object",
+		Data: data,
+	}, nil
 }
 
 // updateInput applies the middleware input to the function input.
@@ -1497,12 +1650,4 @@ func updateInput(
 	}
 
 	return nil
-}
-
-func isTrue(val string) bool {
-	val = strings.ToLower(val)
-	if val == "true" || val == "1" {
-		return true
-	}
-	return false
 }

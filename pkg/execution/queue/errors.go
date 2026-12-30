@@ -63,12 +63,14 @@ var (
 	ErrQueueItemAlreadyLeased        = fmt.Errorf("queue item already leased")
 	ErrQueueItemLeaseMismatch        = fmt.Errorf("item lease does not match")
 	ErrQueueItemNotLeased            = fmt.Errorf("queue item is not leased")
+	ErrConditionalRequeueUnsupported = fmt.Errorf("conditional requeue requires a direct Redis shard")
 	ErrQueuePeekMaxExceedsLimits     = fmt.Errorf("peek exceeded the maximum limit of %d", AbsoluteQueuePeekMax)
 	ErrQueueItemSingletonExists      = fmt.Errorf("singleton item already exists")
 	ErrPriorityTooLow                = fmt.Errorf("priority is too low")
 	ErrPriorityTooHigh               = fmt.Errorf("priority is too high")
 	ErrPartitionNotFound             = fmt.Errorf("partition not found")
 	ErrPartitionAlreadyLeased        = fmt.Errorf("partition already leased")
+	ErrPartitionLeaseMismatch        = fmt.Errorf("partition lease no longer owned")
 	ErrPartitionPeekMaxExceedsLimits = fmt.Errorf("peek exceeded the maximum limit of %d", PartitionPeekMax)
 	ErrAccountPeekMaxExceedsLimits   = fmt.Errorf("account peek exceeded the maximum limit of %d", AccountPeekMax)
 	ErrPartitionGarbageCollected     = fmt.Errorf("partition garbage collected")
@@ -92,8 +94,9 @@ var (
 	ErrConcurrencyLimitCustomKey = fmt.Errorf("at concurrency limit")
 
 	// ErrSemaphoreLimit represents a semaphore capacity limit for a specific queue item.
-	// Unlike partition/account limits, this is per-item (only start jobs carry semaphores),
-	// so the iterator should skip the item and continue scanning.
+	// app semaphores are on every item of a connect app, so the iterator stops on the
+	// first hit.  fn and fnkey semaphores are only on start items, so the iterator skips
+	// the item and keeps scanning.
 	ErrSemaphoreLimit = fmt.Errorf("at semaphore capacity limit")
 )
 
@@ -109,6 +112,8 @@ var (
 
 var (
 	ErrProcessNoCapacity               = fmt.Errorf("no capacity")
+	ErrProcessMissingDispatch          = fmt.Errorf("missing dispatch function")
+	ErrQueueScannerMissingLeaser       = fmt.Errorf("missing queue scanner leaser")
 	ErrProcessStopIterator             = fmt.Errorf("stop iterator")
 	ErrProcessNoUserConstraintCapacity = fmt.Errorf("no user constraint capacity: %w", ErrProcessStopIterator)
 )
@@ -119,6 +124,11 @@ var (
 )
 
 var ErrQueueShardNotFound = fmt.Errorf("could not find queue shard for the specified name")
+
+// ErrQueueShardUnavailable is returned for a queue shard that is configured
+// but not connected.  the shard connects again in the background, so the
+// caller must retry the work later and must not drop it.
+var ErrQueueShardUnavailable = fmt.Errorf("queue shard unavailable")
 
 func ShardLeaseRenewalRetryableError(err error) bool {
 	switch {

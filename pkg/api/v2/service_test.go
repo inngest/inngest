@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
@@ -251,22 +253,6 @@ func TestService_Metadata_Timestamp(t *testing.T) {
 	})
 }
 
-func boolPtr(value bool) *bool {
-	return &value
-}
-
-func strPtr(value string) *string {
-	return &value
-}
-
-func intPtr(value int) *int {
-	return &value
-}
-
-func int32Ptr(value int32) *int32 {
-	return &value
-}
-
 func TestService_GetApp(t *testing.T) {
 	appID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 	createdAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -358,6 +344,23 @@ func TestService_GetApp(t *testing.T) {
 		require.Equal(t, archivedAt.UTC().Truncate(time.Microsecond), resp.Data.ArchivedAt.AsTime().Truncate(time.Microsecond))
 	})
 
+	t.Run("omits future archive time", func(t *testing.T) {
+		scheduled := app
+		scheduled.ArchivedAt = time.Now().Add(time.Hour)
+		apps := &mockAppProvider{}
+		apps.On("GetApp", mock.Anything, "my-app").Return(scheduled, nil).Once()
+		t.Cleanup(func() {
+			apps.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{Apps: apps})
+		resp, err := service.GetApp(context.Background(), &apiv2.GetAppRequest{AppId: "my-app"})
+
+		require.NoError(t, err)
+		require.False(t, resp.Data.IsArchived)
+		require.Nil(t, resp.Data.ArchivedAt)
+	})
+
 	t.Run("falls back to internal uuid when external id is missing", func(t *testing.T) {
 		apps := &mockAppProvider{}
 		apps.On("GetApp", mock.Anything, appID.String()).Return(App{InternalID: appID}, nil).Once()
@@ -419,6 +422,121 @@ func TestService_GetApp(t *testing.T) {
 	})
 }
 
+func TestService_GetApps(t *testing.T) {
+	firstID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	secondID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	first := App{ID: "first", InternalID: firstID, Name: "First"}
+	second := App{ID: "second", InternalID: secondID, Name: "Second"}
+
+	t.Run("returns mapped app data and page", func(t *testing.T) {
+		apps := &mockAppProvider{}
+		apps.On("GetApps", mock.Anything, GetAppsOpts{
+			Limit: defaultAppsLimit,
+		}).Return(&GetAppsResult{
+			Apps: []App{first, second},
+		}, nil).Once()
+		t.Cleanup(func() {
+			apps.AssertExpectations(t)
+		})
+
+		resp, err := NewService(ServiceOptions{Apps: apps}).GetApps(context.Background(), &apiv2.GetAppsRequest{})
+
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 2)
+		require.Equal(t, "first", resp.Data[0].Id)
+		require.Equal(t, "First", resp.Data[0].Name)
+		require.False(t, resp.Page.HasMore)
+		require.Equal(t, int32(defaultAppsLimit), resp.Page.Limit)
+		require.Nil(t, resp.Page.Cursor)
+	})
+
+	t.Run("uses cursor and limit", func(t *testing.T) {
+		apps := &mockAppProvider{}
+		apps.On("GetApps", mock.Anything, GetAppsOpts{
+			Cursor: firstID,
+			Limit:  1,
+		}).Return(&GetAppsResult{
+			Apps:    []App{second},
+			HasMore: true,
+		}, nil).Once()
+		t.Cleanup(func() {
+			apps.AssertExpectations(t)
+		})
+
+		resp, err := NewService(ServiceOptions{Apps: apps}).GetApps(context.Background(), &apiv2.GetAppsRequest{
+			Cursor: new(firstID.String()),
+			Limit:  new(int32(1)),
+		})
+
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		require.True(t, resp.Page.HasMore)
+		require.Equal(t, secondID.String(), resp.Page.GetCursor())
+	})
+
+	t.Run("requests archived apps", func(t *testing.T) {
+		apps := &mockAppProvider{}
+		apps.On("GetApps", mock.Anything, GetAppsOpts{
+			Limit:    defaultAppsLimit,
+			Archived: true,
+		}).Return(&GetAppsResult{}, nil).Once()
+		t.Cleanup(func() {
+			apps.AssertExpectations(t)
+		})
+
+		resp, err := NewService(ServiceOptions{Apps: apps}).GetApps(context.Background(), &apiv2.GetAppsRequest{
+			Archived: new(true),
+		})
+
+		require.NoError(t, err)
+		require.Empty(t, resp.Data)
+	})
+
+	t.Run("requires valid cursor", func(t *testing.T) {
+		resp, err := NewService(ServiceOptions{Apps: &mockAppProvider{}}).GetApps(
+			context.Background(),
+			&apiv2.GetAppsRequest{Cursor: new("not-a-uuid")},
+		)
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Cursor is invalid")
+	})
+
+	t.Run("validates limit", func(t *testing.T) {
+		resp, err := NewService(ServiceOptions{Apps: &mockAppProvider{}}).GetApps(
+			context.Background(),
+			&apiv2.GetAppsRequest{Limit: new(int32(maxAppsLimit + 1))},
+		)
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Limit cannot exceed")
+	})
+
+	t.Run("returns not implemented without app provider", func(t *testing.T) {
+		resp, err := NewService(ServiceOptions{}).GetApps(context.Background(), &apiv2.GetAppsRequest{})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Get apps is not yet implemented")
+	})
+
+	t.Run("applies rate limiting", func(t *testing.T) {
+		rateLimiter := &mockRateLimitProvider{}
+		rateLimiter.On("CheckRateLimit", mock.Anything, apiv2.V2_GetApps_FullMethodName).
+			Return(RateLimitResult{Limited: true}).Once()
+		t.Cleanup(func() {
+			rateLimiter.AssertExpectations(t)
+		})
+
+		resp, err := NewService(ServiceOptions{
+			Apps:              &mockAppProvider{},
+			RateLimitProvider: rateLimiter,
+		}).GetApps(context.Background(), &apiv2.GetAppsRequest{})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	})
+}
+
 func TestService_GetFunction(t *testing.T) {
 	functionID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
 	appID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
@@ -443,7 +561,7 @@ func TestService_GetFunction(t *testing.T) {
 			Slug: "my-app-test-fn",
 			Steps: []inngest.Step{{
 				ID:      "step",
-				Retries: intPtr(retries),
+				Retries: new(retries),
 			}},
 			Triggers: inngest.MultipleTriggers{
 				{EventTrigger: &inngest.EventTrigger{Event: "user.created", Expression: &condition}},
@@ -671,8 +789,8 @@ func TestService_GetFunctions(t *testing.T) {
 		service := NewService(ServiceOptions{Functions: functions})
 		resp, err := service.GetFunctions(context.Background(), &apiv2.GetFunctionsRequest{
 			AppId:  "my-app",
-			Cursor: strPtr(firstID.String()),
-			Limit:  int32Ptr(1),
+			Cursor: new(firstID.String()),
+			Limit:  new(int32(1)),
 		})
 
 		require.NoError(t, err)
@@ -685,7 +803,7 @@ func TestService_GetFunctions(t *testing.T) {
 		service := NewService(ServiceOptions{Functions: &mockFunctionProvider{}})
 		resp, err := service.GetFunctions(context.Background(), &apiv2.GetFunctionsRequest{
 			AppId:  "my-app",
-			Cursor: strPtr("not-a-uuid"),
+			Cursor: new("not-a-uuid"),
 		})
 
 		require.Nil(t, resp)
@@ -696,7 +814,7 @@ func TestService_GetFunctions(t *testing.T) {
 		service := NewService(ServiceOptions{Functions: &mockFunctionProvider{}})
 		resp, err := service.GetFunctions(context.Background(), &apiv2.GetFunctionsRequest{
 			AppId: "my-app",
-			Limit: int32Ptr(maxFunctionsLimit + 1),
+			Limit: new(int32(maxFunctionsLimit + 1)),
 		})
 
 		require.Nil(t, resp)
@@ -745,9 +863,9 @@ func TestService_GetFunctionRun(t *testing.T) {
 		EndedAt:      &endedAt,
 	}
 	functions := &mockFunctionProvider{}
-	functions.On("GetFunction", mock.Anything, functionID.String()).Return(fn, nil).Once()
+	functions.On("GetFunction", mock.Anything, functionID.String()).Return(fn, nil).Twice()
 	runs := &mockRunProvider{}
-	runs.On("GetRun", mock.Anything, runID, GetRunOpts{IncludeOutput: true}).Return(run, nil).Once()
+	runs.On("GetRun", mock.Anything, runID, GetRunOpts{IncludeOutput: true}).Return(run, nil).Twice()
 
 	service := NewService(ServiceOptions{
 		Functions: functions,
@@ -758,23 +876,25 @@ func TestService_GetFunctionRun(t *testing.T) {
 		runs.AssertExpectations(t)
 	})
 
-	t.Run("returns mapped run data", func(t *testing.T) {
-		resp, err := service.GetFunctionRun(context.Background(), &apiv2.GetFunctionRunRequest{
-			RunId:         runID.String(),
-			IncludeOutput: boolPtr(true),
+	for name, req := range map[string]*apiv2.GetFunctionRunRequest{
+		"include selector":     {RunId: runID.String(), Include: []string{"output"}},
+		"legacy includeOutput": {RunId: runID.String(), IncludeOutput: new(true)},
+	} {
+		t.Run("returns mapped run data/"+name, func(t *testing.T) {
+			resp, err := service.GetFunctionRun(context.Background(), req)
+			require.NoError(t, err)
+			require.Equal(t, runID.String(), resp.Data.Id)
+			require.Equal(t, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED, resp.Data.Status)
+			require.Equal(t, ulid.Time(runID.Time()).UTC(), resp.Data.QueuedAt.AsTime())
+			require.Equal(t, startedAt, resp.Data.StartedAt.AsTime())
+			require.Equal(t, "test-fn", resp.Data.Function.Id)
+			require.Equal(t, "Test function", resp.Data.Function.Name)
+			require.Equal(t, "my-app", resp.Data.App.Id)
+			require.Nil(t, resp.Data.Output)
+			require.NotNil(t, resp.Data.DurationMs)
+			require.Equal(t, uint64(2000), *resp.Data.DurationMs)
 		})
-		require.NoError(t, err)
-		require.Equal(t, runID.String(), resp.Data.Id)
-		require.Equal(t, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED, resp.Data.Status)
-		require.Equal(t, ulid.Time(runID.Time()).UTC(), resp.Data.QueuedAt.AsTime())
-		require.Equal(t, startedAt, resp.Data.StartedAt.AsTime())
-		require.Equal(t, "test-fn", resp.Data.Function.Id)
-		require.Equal(t, "Test function", resp.Data.Function.Name)
-		require.Equal(t, "my-app", resp.Data.App.Id)
-		require.Nil(t, resp.Data.Output)
-		require.NotNil(t, resp.Data.DurationMs)
-		require.Equal(t, uint64(2000), *resp.Data.DurationMs)
-	})
+	}
 
 	t.Run("requires run id", func(t *testing.T) {
 		resp, err := service.GetFunctionRun(context.Background(), &apiv2.GetFunctionRunRequest{})
@@ -790,6 +910,17 @@ func TestService_GetFunctionRun(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, resp)
 		require.Contains(t, err.Error(), "Run ID must be a valid ULID")
+	})
+
+	t.Run("rejects unsupported include", func(t *testing.T) {
+		service := NewService(ServiceOptions{Functions: &mockFunctionProvider{}, Runs: &mockRunProvider{}})
+		resp, err := service.GetFunctionRun(context.Background(), &apiv2.GetFunctionRunRequest{
+			RunId:   runID.String(),
+			Include: []string{"deferredFrom"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "deferredFrom")
 	})
 
 	t.Run("returns not found when run is missing", func(t *testing.T) {
@@ -840,7 +971,7 @@ func TestService_GetFunctionRun(t *testing.T) {
 		outputIdentifier := cqrs.SpanIdentifier{
 			SpanID:      "output-span",
 			InputSpanID: &inputSpanID,
-			Preview:     boolPtr(true),
+			Preview:     new(true),
 		}
 		outputID, err := outputIdentifier.Encode()
 		require.NoError(t, err)
@@ -879,7 +1010,7 @@ func TestService_GetFunctionRun(t *testing.T) {
 
 		resp, err := service.GetFunctionRun(context.Background(), &apiv2.GetFunctionRunRequest{
 			RunId:         runID.String(),
-			IncludeOutput: boolPtr(true),
+			IncludeOutput: new(true),
 		})
 
 		require.NoError(t, err)
@@ -912,12 +1043,425 @@ func TestService_GetFunctionRun(t *testing.T) {
 
 		resp, err := service.GetFunctionRun(context.Background(), &apiv2.GetFunctionRunRequest{
 			RunId:         runID.String(),
-			IncludeOutput: boolPtr(true),
+			IncludeOutput: new(true),
 		})
 
 		require.NoError(t, err)
 		require.Nil(t, resp.Data.Output)
 	})
+}
+
+func TestService_ListRuns(t *testing.T) {
+	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+	eventID := ulid.MustParse("01hp1zyb8p2nb5kvm2a6x1h9ae")
+	startedAt := time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC)
+	queuedAt := startedAt.Add(-1500 * time.Millisecond)
+	endedAt := startedAt.Add(5 * time.Second)
+	from := startedAt.Add(-time.Hour)
+	until := startedAt.Add(time.Hour)
+	isDeferred := false
+	limit := int32(1)
+	pageCursor, err := (&cqrs.TracePageCursor{
+		ID: runID.String(),
+		Cursors: map[string]cqrs.TraceCursor{
+			"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+		},
+	}).Encode()
+	require.NoError(t, err)
+
+	run := &RunListItem{
+		RunID:        runID,
+		Cursor:       "opaque-cursor",
+		QueuedAt:     queuedAt,
+		RunStartedAt: startedAt,
+		EventID:      eventID,
+		Status:       enums.RunStatusCompleted,
+		EndedAt:      &endedAt,
+		FunctionID:   "test-fn",
+		FunctionName: "Test function",
+		FunctionSlug: "test-fn-slug",
+		AppID:        "my-app",
+		EventName:    "app/tested",
+		IsDeferred:   &isDeferred,
+		DeferredFrom: &RunDeferredFrom{
+			FunctionSlug: "parent-function",
+			FunctionName: "Parent function",
+		},
+	}
+
+	t.Run("returns mapped runs with filters", func(t *testing.T) {
+		reader := &mockRunProvider{}
+		reader.On("GetRuns", mock.Anything, GetRunsOpts{
+			Cursor:        pageCursor,
+			Limit:         1,
+			IncludeOutput: true,
+			From:          &from,
+			Until:         &until,
+			TimeField:     RunTimeFieldStartedAt,
+			Status:        []apiv2.FunctionRunStatus{apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED},
+			AppIDs:        []string{"my-app"},
+			FunctionIDs:   []string{"test-fn"},
+			IsDeferred:    &isDeferred,
+			Order:         OrderDirectionAsc,
+			CEL:           `event.data.userId == "123"`,
+			Include:       []RunListInclude{RunListIncludeDeferredFrom},
+		}).Return(&GetRunsResult{Runs: []*RunListItem{run}, Cursor: pageCursor, HasMore: true}, nil).Once()
+		t.Cleanup(func() {
+			reader.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{Runs: reader})
+		resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+			Cursor:     new(pageCursor),
+			Limit:      &limit,
+			From:       timestamppb.New(from),
+			Until:      timestamppb.New(until),
+			TimeField:  "startedAt",
+			Status:     []string{"COMPLETED"},
+			AppId:      []string{"my-app"},
+			FunctionId: []string{"test-fn"},
+			IsDeferred: &isDeferred,
+			Order:      "asc",
+			Query:      new(`event.data.userId == "123"`),
+			Include:    []string{"output", "deferredFrom"},
+		})
+
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, runID.String(), resp.Data[0].Id)
+		require.Equal(t, "test-fn", resp.Data[0].Function.Id)
+		require.Equal(t, "test-fn-slug", resp.Data[0].Function.GetSlug())
+		require.Equal(t, "my-app", resp.Data[0].App.Id)
+		require.Equal(t, "app/tested", resp.Data[0].Trigger.GetEventName())
+		require.False(t, resp.Data[0].GetIsDeferred())
+		require.Equal(t, "parent-function", resp.Data[0].DeferredFrom.FunctionSlug)
+		require.Equal(t, "Parent function", resp.Data[0].DeferredFrom.GetFunctionName())
+		require.Equal(t, apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED, resp.Data[0].Status)
+		require.Equal(t, queuedAt, resp.Data[0].QueuedAt.AsTime())
+		require.Equal(t, startedAt, resp.Data[0].StartedAt.AsTime())
+		require.Equal(t, endedAt, resp.Data[0].EndedAt.AsTime())
+		require.Equal(t, uint64(5000), resp.Data[0].GetDurationMs())
+		require.NotNil(t, resp.Metadata.TimeRange)
+		require.Equal(t, from, resp.Metadata.TimeRange.From.AsTime())
+		require.Equal(t, until, resp.Metadata.TimeRange.Until.AsTime())
+		require.True(t, resp.Page.HasMore)
+		require.Equal(t, pageCursor, resp.Page.GetCursor())
+		require.Equal(t, int32(1), resp.Page.Limit)
+	})
+
+	t.Run("omits timing fields for a queued run", func(t *testing.T) {
+		reader := &mockRunProvider{}
+		reader.On("GetRuns", mock.Anything, mock.Anything).Return(&GetRunsResult{
+			Runs: []*RunListItem{{
+				RunID:   runID,
+				EventID: eventID,
+				Status:  enums.RunStatusScheduled,
+				EndedAt: &endedAt,
+			}},
+		}, nil).Once()
+		t.Cleanup(func() {
+			reader.AssertExpectations(t)
+		})
+
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListRuns(t.Context(), &apiv2.ListRunsRequest{})
+
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		require.Equal(t, ulid.Time(runID.Time()).UTC(), resp.Data[0].QueuedAt.AsTime())
+		require.Nil(t, resp.Data[0].StartedAt)
+		require.Nil(t, resp.Data[0].DurationMs)
+	})
+
+	t.Run("validates time range", func(t *testing.T) {
+		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+		resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+			From:  timestamppb.New(until),
+			Until: timestamppb.New(from),
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "from must be before until")
+	})
+
+	t.Run("validates status", func(t *testing.T) {
+		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+		resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+			Status: []string{"FUNCTION_RUN_STATUS_UNSPECIFIED"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Status is invalid")
+	})
+
+	t.Run("requires app filter with function filter", func(t *testing.T) {
+		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+		resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+			FunctionId: []string{"test-fn"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "appId is required when filtering by functionId")
+	})
+
+	t.Run("validates cursor", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name   string
+			cursor string
+		}{
+			{name: "malformed", cursor: "not-a-cursor"},
+			{name: "non-ULID SQLi cursor ID", cursor: sqliCursor},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reader := &mockRunProvider{}
+				service := NewService(ServiceOptions{Runs: reader})
+				resp, err := service.ListRuns(context.Background(), &apiv2.ListRunsRequest{
+					Cursor: new(tc.cursor),
+				})
+
+				require.Nil(t, resp)
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+				require.ErrorContains(t, err, "Cursor is invalid")
+				reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+			})
+		}
+	})
+
+	t.Run("uses a provider cursor for an empty continuing page", func(t *testing.T) {
+		reader := &mockRunProvider{}
+		reader.On("GetRuns", mock.Anything, mock.Anything).Return(&GetRunsResult{
+			Cursor:  "provider-cursor",
+			HasMore: true,
+		}, nil).Once()
+
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListRuns(t.Context(), &apiv2.ListRunsRequest{
+			Query: new(`event.name == "app/test"`),
+		})
+
+		require.NoError(t, err)
+		require.Empty(t, resp.Data)
+		require.True(t, resp.Page.HasMore)
+		require.Equal(t, "provider-cursor", resp.Page.GetCursor())
+	})
+
+	t.Run("maps expression errors", func(t *testing.T) {
+		reader := &mockRunProvider{}
+		reader.On("GetRuns", mock.Anything, mock.Anything).Return(nil, fmt.Errorf("compile CEL: %w", ErrExpressionInvalid)).Once()
+
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListRuns(t.Context(), &apiv2.ListRunsRequest{
+			Query: new("not valid"),
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, apiv2base.ErrorExpressionInvalid)
+	})
+
+	t.Run("maps unsupported paused status errors", func(t *testing.T) {
+		reader := &mockRunProvider{}
+		reader.On("GetRuns", mock.Anything, mock.Anything).Return(nil, ErrPausedRunStatusNotSupported).Once()
+
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListRuns(t.Context(), &apiv2.ListRunsRequest{
+			Status: []string{"PAUSED"},
+		})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+		require.ErrorContains(t, err, apiv2base.ErrorNotImplemented)
+		require.ErrorContains(t, err, "Filtering runs by PAUSED status is not implemented")
+	})
+
+	t.Run("rejects queries over 2048 bytes", func(t *testing.T) {
+		resp, err := NewService(ServiceOptions{Runs: &mockRunProvider{}}).ListRuns(t.Context(), &apiv2.ListRunsRequest{
+			Query: new(strings.Repeat("é", maxRunsCELBytes/2+1)),
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, apiv2base.ErrorQueryTooLong)
+	})
+}
+
+func TestService_ListFunctionRuns(t *testing.T) {
+	runID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cy")
+	eventID := ulid.MustParse("01hp1zyb8p2nb5kvm2a6x1h9ae")
+	startedAt := time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC)
+	limit := int32(20)
+	run := &RunListItem{
+		RunID:        runID,
+		Cursor:       "next-cursor",
+		RunStartedAt: startedAt,
+		EventID:      eventID,
+		Status:       enums.RunStatusCompleted,
+		FunctionID:   "hello-world",
+		FunctionName: "Hello world",
+		AppID:        "inngest-ai",
+	}
+
+	reader := &mockRunProvider{}
+	reader.On("GetRuns", mock.Anything, GetRunsOpts{
+		Cursor:      "",
+		Limit:       20,
+		TimeField:   RunTimeFieldQueuedAt,
+		Status:      []apiv2.FunctionRunStatus{},
+		AppIDs:      []string{"inngest ai"},
+		FunctionIDs: []string{"hello/world"},
+		Order:       OrderDirectionDesc,
+		CEL:         `output.status == "sent"`,
+	}).Return(&GetRunsResult{Runs: []*RunListItem{run}}, nil).Once()
+	t.Cleanup(func() {
+		reader.AssertExpectations(t)
+	})
+
+	service := NewService(ServiceOptions{Runs: reader})
+	resp, err := service.ListFunctionRuns(context.Background(), &apiv2.ListFunctionRunsRequest{
+		AppId:      "inngest%20ai",
+		FunctionId: "hello%2Fworld",
+		Limit:      &limit,
+		Query:      new(`output.status == "sent"`),
+	})
+
+	require.NoError(t, err)
+	require.Len(t, resp.Data, 1)
+	require.Equal(t, runID.String(), resp.Data[0].Id)
+	require.Equal(t, "hello-world", resp.Data[0].Function.Id)
+	require.Equal(t, "inngest-ai", resp.Data[0].App.Id)
+
+	t.Run("rejects queries over 2048 bytes", func(t *testing.T) {
+		resp, err := NewService(ServiceOptions{Runs: &mockRunProvider{}}).ListFunctionRuns(t.Context(), &apiv2.ListFunctionRunsRequest{
+			AppId:      "my-app",
+			FunctionId: "test-fn",
+			Query:      new(strings.Repeat("é", maxRunsCELBytes/2+1)),
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, apiv2base.ErrorQueryTooLong)
+	})
+
+	t.Run("rejects cursor with non-ULID ID", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		reader := &mockRunProvider{}
+		resp, err := NewService(ServiceOptions{Runs: reader}).ListFunctionRuns(t.Context(), &apiv2.ListFunctionRunsRequest{
+			AppId:      "my-app",
+			FunctionId: "test-fn",
+			Cursor:     new(sqliCursor),
+		})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+		require.ErrorContains(t, err, "Cursor is invalid")
+		reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+	})
+}
+
+func TestListRunsIncludeFromAPI(t *testing.T) {
+	for value, expected := range map[string]ListRunsInclude{
+		"deferredFrom":  ListRunsIncludeDeferredFrom,
+		"deferred_from": ListRunsIncludeDeferredFrom,
+		"output":        ListRunsIncludeOutput,
+	} {
+		t.Run(value, func(t *testing.T) {
+			got, err := ParseListRunsInclude(value)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		})
+	}
+
+	_, err := ParseListRunsInclude("unknown")
+	require.ErrorContains(t, err, `unsupported include value "unknown"`)
+
+	_, err = ParseListRunsInclude("id")
+	require.ErrorContains(t, err, `unsupported include value "id"`)
+}
+
+func TestParseGetFunctionTraceInclude(t *testing.T) {
+	got, err := ParseGetFunctionTraceInclude("output")
+	require.NoError(t, err)
+	require.Equal(t, GetFunctionTraceIncludeOutput, got)
+
+	_, err = ParseGetFunctionTraceInclude("deferredFrom")
+	require.ErrorContains(t, err, `unsupported include value "deferredFrom"`)
+}
+
+func TestRunStatusesFromAPI(t *testing.T) {
+	got, err := runStatusesFromAPI([]string{"COMPLETED", "failed", "PAUSED", "RUNNING", " queued ", "SKIPPED"})
+
+	require.NoError(t, err)
+	require.Equal(t, []apiv2.FunctionRunStatus{
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED,
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_FAILED,
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED,
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_RUNNING,
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_QUEUED,
+		apiv2.FunctionRunStatus_FUNCTION_RUN_STATUS_SKIPPED,
+	}, got)
+
+	_, err = runStatusesFromAPI([]string{"FUNCTION_RUN_STATUS_COMPLETED"})
+	require.ErrorContains(t, err, "Status is invalid")
+
+	_, err = runStatusesFromAPI([]string{"UNKNOWN"})
+	require.ErrorContains(t, err, "Status is invalid")
+}
+
+func TestRunTimeFieldFromAPI(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  RunTimeField
+	}{
+		{name: "default", value: "", want: RunTimeFieldQueuedAt},
+		{name: "camel queued", value: "queuedAt", want: RunTimeFieldQueuedAt},
+		{name: "snake started", value: "started_at", want: RunTimeFieldStartedAt},
+		{name: "camel ended", value: "endedAt", want: RunTimeFieldEndedAt},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runTimeFieldFromAPI(tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err := runTimeFieldFromAPI("FUNCTION_RUN_TIME_FIELD_STARTED_AT")
+	require.ErrorContains(t, err, "timeField is invalid")
+}
+
+func TestOrderDirectionFromAPI(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  OrderDirection
+	}{
+		{name: "default", value: "", want: OrderDirectionDesc},
+		{name: "lower asc", value: "asc", want: OrderDirectionAsc},
+		{name: "upper desc", value: "DESC", want: OrderDirectionDesc},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := orderDirectionFromAPI(tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err := orderDirectionFromAPI("ORDER_DIRECTION_ASC")
+	require.ErrorContains(t, err, "order is invalid")
 }
 
 func TestService_GetEventRuns(t *testing.T) {
@@ -926,9 +1470,17 @@ func TestService_GetEventRuns(t *testing.T) {
 	nextRunID := ulid.MustParse("01hp1zx8m3ng9vp6qn0xk7j4cz")
 	startedAt := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
 	endedAt := startedAt.Add(2 * time.Second)
+	pageCursor, err := (&cqrs.TracePageCursor{
+		ID: runID.String(),
+		Cursors: map[string]cqrs.TraceCursor{
+			"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+		},
+	}).Encode()
+	require.NoError(t, err)
 
 	run := &RunListItem{
 		RunID:        runID,
+		Cursor:       pageCursor,
 		RunStartedAt: startedAt,
 		EventID:      eventID,
 		Status:       enums.RunStatusCompleted,
@@ -948,36 +1500,38 @@ func TestService_GetEventRuns(t *testing.T) {
 		AppID:        "my-app",
 	}
 
-	t.Run("returns mapped event runs", func(t *testing.T) {
-		reader := &mockRunProvider{}
-		reader.On("GetRuns", mock.Anything, GetRunsOpts{
-			EventID:       eventID,
-			Limit:         defaultEventRunsLimit,
-			IncludeOutput: true,
-		}).Return(&GetRunsResult{Runs: []*RunListItem{run}}, nil).Once()
-		t.Cleanup(func() {
-			reader.AssertExpectations(t)
-		})
+	for name, req := range map[string]*apiv2.GetEventRunsRequest{
+		"include selector":     {EventId: eventID.String(), Include: []string{"output"}},
+		"legacy includeOutput": {EventId: eventID.String(), IncludeOutput: new(true)},
+	} {
+		t.Run("returns mapped event runs/"+name, func(t *testing.T) {
+			reader := &mockRunProvider{}
+			reader.On("GetRuns", mock.Anything, GetRunsOpts{
+				EventID:       eventID,
+				Limit:         defaultEventRunsLimit,
+				IncludeOutput: true,
+			}).Return(&GetRunsResult{Runs: []*RunListItem{run}}, nil).Once()
+			t.Cleanup(func() {
+				reader.AssertExpectations(t)
+			})
 
-		service := NewService(ServiceOptions{Runs: reader})
-		resp, err := service.GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
-			EventId:       eventID.String(),
-			IncludeOutput: boolPtr(true),
-		})
+			service := NewService(ServiceOptions{Runs: reader})
+			resp, err := service.GetEventRuns(context.Background(), req)
 
-		require.NoError(t, err)
-		require.Len(t, resp.Data, 1)
-		require.Equal(t, runID.String(), resp.Data[0].Id)
-		require.Equal(t, "test-fn", resp.Data[0].Function.Id)
-		require.Equal(t, "Test function", resp.Data[0].Function.Name)
-		require.Equal(t, "my-app", resp.Data[0].App.Id)
-		require.Equal(t, []string{eventID.String()}, resp.Data[0].Trigger.EventIds)
-		require.NotNil(t, resp.Data[0].Output)
-		require.True(t, resp.Data[0].Output.Fields["ok"].GetBoolValue())
-		require.NotNil(t, resp.Page)
-		require.False(t, resp.Page.HasMore)
-		require.Equal(t, int32(defaultEventRunsLimit), resp.Page.Limit)
-	})
+			require.NoError(t, err)
+			require.Len(t, resp.Data, 1)
+			require.Equal(t, runID.String(), resp.Data[0].Id)
+			require.Equal(t, "test-fn", resp.Data[0].Function.Id)
+			require.Equal(t, "Test function", resp.Data[0].Function.Name)
+			require.Equal(t, "my-app", resp.Data[0].App.Id)
+			require.Equal(t, []string{eventID.String()}, resp.Data[0].Trigger.EventIds)
+			require.NotNil(t, resp.Data[0].Output)
+			require.True(t, resp.Data[0].Output.Fields["ok"].GetBoolValue())
+			require.NotNil(t, resp.Page)
+			require.False(t, resp.Page.HasMore)
+			require.Equal(t, int32(defaultEventRunsLimit), resp.Page.Limit)
+		})
+	}
 
 	t.Run("passes pagination to reader", func(t *testing.T) {
 		reader := &mockRunProvider{}
@@ -987,7 +1541,7 @@ func TestService_GetEventRuns(t *testing.T) {
 		}).Return(&GetRunsResult{Runs: []*RunListItem{run}, HasMore: true}, nil).Once()
 		reader.On("GetRuns", mock.Anything, GetRunsOpts{
 			EventID: eventID,
-			Cursor:  runID,
+			Cursor:  pageCursor,
 			Limit:   1,
 		}).Return(&GetRunsResult{Runs: []*RunListItem{nextRun}}, nil).Once()
 		t.Cleanup(func() {
@@ -1006,7 +1560,7 @@ func TestService_GetEventRuns(t *testing.T) {
 		require.Equal(t, runID.String(), first.Data[0].Id)
 		require.True(t, first.Page.HasMore)
 		require.NotNil(t, first.Page.Cursor)
-		require.Equal(t, runID.String(), first.Page.GetCursor())
+		require.Equal(t, pageCursor, first.Page.GetCursor())
 
 		second, err := service.GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
 			EventId: eventID.String(),
@@ -1036,6 +1590,17 @@ func TestService_GetEventRuns(t *testing.T) {
 
 		require.Nil(t, resp)
 		require.ErrorContains(t, err, "Event ID must be a valid ULID")
+	})
+
+	t.Run("rejects unsupported include", func(t *testing.T) {
+		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+		resp, err := service.GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
+			EventId: eventID.String(),
+			Include: []string{"deferredFrom"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "deferredFrom")
 	})
 
 	t.Run("returns internal error when reader fails", func(t *testing.T) {
@@ -1069,6 +1634,39 @@ func TestService_GetEventRuns(t *testing.T) {
 		require.Nil(t, resp)
 		require.ErrorContains(t, err, "Limit cannot exceed 40")
 	})
+
+	t.Run("rejects legacy run ID cursor", func(t *testing.T) {
+		service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+		resp, err := service.GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
+			EventId: eventID.String(),
+			Cursor:  new(runID.String()),
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Cursor is invalid")
+	})
+
+	t.Run("rejects cursor with non-ULID ID", func(t *testing.T) {
+		sqliCursor, err := (&cqrs.TracePageCursor{
+			ID: "x')))) UNION ALL SELECT 1 --",
+			Cursors: map[string]cqrs.TraceCursor{
+				"start_time": {Field: "start_time", Value: startedAt.UnixMicro()},
+			},
+		}).Encode()
+		require.NoError(t, err)
+
+		reader := &mockRunProvider{}
+		resp, err := NewService(ServiceOptions{Runs: reader}).GetEventRuns(context.Background(), &apiv2.GetEventRunsRequest{
+			EventId: eventID.String(),
+			Cursor:  new(sqliCursor),
+		})
+
+		require.Nil(t, resp)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, apiv2base.ErrorInvalidFieldFormat)
+		require.ErrorContains(t, err, "Cursor is invalid")
+		reader.AssertNotCalled(t, "GetRuns", mock.Anything, mock.Anything)
+	})
 }
 
 func TestService_Rerun(t *testing.T) {
@@ -1092,11 +1690,17 @@ func TestService_Rerun(t *testing.T) {
 		require.NotNil(t, resp.Metadata.FetchedAt)
 	})
 
-	t.Run("rejects from step opts", func(t *testing.T) {
+	t.Run("reruns from step", func(t *testing.T) {
 		input, err := structpb.NewList([]any{map[string]any{"foo": "bar"}})
 		require.NoError(t, err)
 
 		rerun := &mockRunProvider{}
+		rerun.On("Rerun", mock.Anything, runID, RerunOpts{
+			FromStep: &RerunFromStep{
+				StepID: "step-1",
+				Input:  json.RawMessage(`[{"foo":"bar"}]`),
+			},
+		}).Return(newRunID, nil).Once()
 		t.Cleanup(func() {
 			rerun.AssertExpectations(t)
 		})
@@ -1110,8 +1714,8 @@ func TestService_Rerun(t *testing.T) {
 			},
 		})
 
-		require.Nil(t, resp)
-		require.ErrorContains(t, err, "Rerun from step is not yet implemented")
+		require.NoError(t, err)
+		require.Equal(t, newRunID.String(), resp.Data.RunId)
 	})
 
 	t.Run("requires run id", func(t *testing.T) {
@@ -1140,7 +1744,7 @@ func TestService_Rerun(t *testing.T) {
 		})
 
 		require.Nil(t, resp)
-		require.ErrorContains(t, err, "Rerun from step is not yet implemented")
+		require.ErrorContains(t, err, "Step ID is required")
 	})
 
 	t.Run("maps missing run", func(t *testing.T) {
@@ -1175,6 +1779,42 @@ func TestService_Rerun(t *testing.T) {
 		require.ErrorContains(t, err, "Rerunning cron-triggered runs is not yet supported")
 	})
 
+	t.Run("maps missing rerun step", func(t *testing.T) {
+		opts := RerunOpts{FromStep: &RerunFromStep{StepID: "missing"}}
+		rerun := &mockRunProvider{}
+		rerun.On("Rerun", mock.Anything, runID, opts).Return(ulid.ULID{}, ErrRerunStepNotFound).Once()
+		t.Cleanup(func() {
+			rerun.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{Runs: rerun})
+		resp, err := service.Rerun(context.Background(), &apiv2.RerunRequest{
+			RunId:    runID.String(),
+			FromStep: &apiv2.RerunFromStep{StepId: "missing"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Step not found in original run")
+	})
+
+	t.Run("maps ambiguous rerun step", func(t *testing.T) {
+		opts := RerunOpts{FromStep: &RerunFromStep{StepID: "duplicate"}}
+		rerun := &mockRunProvider{}
+		rerun.On("Rerun", mock.Anything, runID, opts).Return(ulid.ULID{}, ErrRerunStepAmbiguous).Once()
+		t.Cleanup(func() {
+			rerun.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{Runs: rerun})
+		resp, err := service.Rerun(context.Background(), &apiv2.RerunRequest{
+			RunId:    runID.String(),
+			FromStep: &apiv2.RerunFromStep{StepId: "duplicate"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "Step name matches multiple steps in original run")
+	})
+
 	t.Run("applies rate limit", func(t *testing.T) {
 		rateLimiter := &mockRateLimitProvider{}
 		rateLimiter.On("CheckRateLimit", mock.Anything, apiv2.V2_Rerun_FullMethodName).
@@ -1190,6 +1830,95 @@ func TestService_Rerun(t *testing.T) {
 		resp, err := service.Rerun(context.Background(), &apiv2.RerunRequest{
 			RunId: runID.String(),
 		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "API rate limit exceeded")
+	})
+}
+
+func TestService_CancelRun(t *testing.T) {
+	runID := ulid.MustParse("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+
+	t.Run("cancels a run", func(t *testing.T) {
+		provider := &mockRunProvider{}
+		provider.On("Cancel", mock.Anything, runID).Return(nil).Once()
+		t.Cleanup(func() {
+			provider.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{Runs: provider})
+		resp, err := service.CancelRun(context.Background(), &apiv2.CancelRunRequest{
+			RunId: runID.String(),
+		})
+
+		require.NoError(t, err)
+		require.Equal(t, runID.String(), resp.Data.RunId)
+		require.NotNil(t, resp.Metadata.FetchedAt)
+	})
+
+	t.Run("validates run id", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			runID   string
+			message string
+		}{
+			{name: "missing", message: "Run ID is required"},
+			{name: "invalid", runID: "not-a-ulid", message: "Run ID must be a valid ULID"},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				service := NewService(ServiceOptions{Runs: &mockRunProvider{}})
+				resp, err := service.CancelRun(context.Background(), &apiv2.CancelRunRequest{RunId: test.runID})
+
+				require.Nil(t, resp)
+				require.ErrorContains(t, err, test.message)
+			})
+		}
+	})
+
+	t.Run("maps provider errors", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			err     error
+			message string
+		}{
+			{name: "missing run", err: ErrRunNotFound, message: "Run not found"},
+			{name: "already cancelled", err: ErrRunAlreadyCancelled, message: "Run is already cancelled"},
+			{name: "ended run", err: ErrRunEnded, message: "Cannot cancel an ended run"},
+			{name: "internal error", err: errors.New("failed"), message: "Unable to cancel run"},
+		}
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				provider := &mockRunProvider{}
+				provider.On("Cancel", mock.Anything, runID).Return(test.err).Once()
+				t.Cleanup(func() {
+					provider.AssertExpectations(t)
+				})
+
+				service := NewService(ServiceOptions{Runs: provider})
+				resp, err := service.CancelRun(context.Background(), &apiv2.CancelRunRequest{RunId: runID.String()})
+
+				require.Nil(t, resp)
+				require.ErrorContains(t, err, test.message)
+			})
+		}
+	})
+
+	t.Run("applies rate limit", func(t *testing.T) {
+		rateLimiter := &mockRateLimitProvider{}
+		rateLimiter.On("CheckRateLimit", mock.Anything, apiv2.V2_CancelRun_FullMethodName).
+			Return(RateLimitResult{Limited: true}).Once()
+		t.Cleanup(func() {
+			rateLimiter.AssertExpectations(t)
+		})
+
+		service := NewService(ServiceOptions{
+			Runs:              &mockRunProvider{},
+			RateLimitProvider: rateLimiter,
+		})
+		resp, err := service.CancelRun(context.Background(), &apiv2.CancelRunRequest{RunId: runID.String()})
 
 		require.Nil(t, resp)
 		require.ErrorContains(t, err, "API rate limit exceeded")
@@ -1220,8 +1949,8 @@ func TestService_GetFunctionTrace(t *testing.T) {
 	responseHeaders := headers.Compact{"content-type": {"application/json"}}
 	outputIdentifier := cqrs.SpanIdentifier{
 		SpanID:      "span-output",
-		InputSpanID: strPtr("span-input"),
-		Preview:     boolPtr(true),
+		InputSpanID: new("span-input"),
+		Preview:     new(true),
 	}
 	outputID := mustEncodeSpanIdentifier(t, outputIdentifier)
 
@@ -1305,36 +2034,38 @@ func TestService_GetFunctionTrace(t *testing.T) {
 		FunctionTraces: &mockFunctionTraceReader{},
 	})
 
-	t.Run("returns a nested trace response", func(t *testing.T) {
-		service := newService(t, true)
+	for name, req := range map[string]*apiv2.GetFunctionTraceRequest{
+		"include selector":     {RunId: runID.String(), Include: []string{"output"}},
+		"legacy includeOutput": {RunId: runID.String(), IncludeOutput: new(true)},
+	} {
+		t.Run("returns a nested trace response/"+name, func(t *testing.T) {
+			service := newService(t, true)
 
-		resp, err := service.GetFunctionTrace(context.Background(), &apiv2.GetFunctionTraceRequest{
-			RunId:         runID.String(),
-			IncludeOutput: boolPtr(true),
+			resp, err := service.GetFunctionTrace(context.Background(), req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.NotNil(t, resp.Data)
+			require.Equal(t, runID.String(), resp.Data.RunId)
+			require.NotNil(t, resp.Data.RootSpan)
+			require.Equal(t, "Run", resp.Data.RootSpan.Name)
+			require.Equal(t, "run-span", resp.Data.RootSpan.Id)
+			require.Equal(t, apiv2.TraceSpanStatus_TRACE_SPAN_STATUS_COMPLETED, resp.Data.RootSpan.Status)
+			require.Len(t, resp.Data.RootSpan.Children, 1)
+
+			child := resp.Data.RootSpan.Children[0]
+			require.Equal(t, "Fetch data", child.Name)
+			require.Equal(t, "step-span", child.Id)
+			require.Equal(t, apiv2.TraceSpanStatus_TRACE_SPAN_STATUS_COMPLETED, child.Status)
+			require.NotNil(t, child.StepOp)
+			require.Equal(t, apiv2.TraceStepOp_TRACE_STEP_OP_RUN, *child.StepOp)
+			require.NotNil(t, child.StepId)
+			require.Equal(t, "step-1", *child.StepId)
+			require.NotNil(t, child.Input)
+			require.Equal(t, "hello", child.Input.Fields["message"].GetStringValue())
+			require.NotNil(t, child.Output)
+			require.True(t, child.Output.Fields["ok"].GetBoolValue())
 		})
-		require.NoError(t, err)
-		require.NotNil(t, resp)
-		require.NotNil(t, resp.Data)
-		require.Equal(t, runID.String(), resp.Data.RunId)
-		require.NotNil(t, resp.Data.RootSpan)
-		require.Equal(t, "Run", resp.Data.RootSpan.Name)
-		require.Equal(t, "run-span", resp.Data.RootSpan.Id)
-		require.Equal(t, apiv2.TraceSpanStatus_TRACE_SPAN_STATUS_COMPLETED, resp.Data.RootSpan.Status)
-		require.Len(t, resp.Data.RootSpan.Children, 1)
-
-		child := resp.Data.RootSpan.Children[0]
-		require.Equal(t, "Fetch data", child.Name)
-		require.Equal(t, "step-span", child.Id)
-		require.Equal(t, apiv2.TraceSpanStatus_TRACE_SPAN_STATUS_COMPLETED, child.Status)
-		require.NotNil(t, child.StepOp)
-		require.Equal(t, apiv2.TraceStepOp_TRACE_STEP_OP_RUN, *child.StepOp)
-		require.NotNil(t, child.StepId)
-		require.Equal(t, "step-1", *child.StepId)
-		require.NotNil(t, child.Input)
-		require.Equal(t, "hello", child.Input.Fields["message"].GetStringValue())
-		require.NotNil(t, child.Output)
-		require.True(t, child.Output.Fields["ok"].GetBoolValue())
-	})
+	}
 
 	t.Run("validates missing run ID", func(t *testing.T) {
 		resp, err := validationService.GetFunctionTrace(context.Background(), &apiv2.GetFunctionTraceRequest{})
@@ -1350,12 +2081,22 @@ func TestService_GetFunctionTrace(t *testing.T) {
 		require.Contains(t, err.Error(), "Run ID must be a valid ULID")
 	})
 
+	t.Run("rejects unsupported include", func(t *testing.T) {
+		resp, err := validationService.GetFunctionTrace(context.Background(), &apiv2.GetFunctionTraceRequest{
+			RunId:   runID.String(),
+			Include: []string{"deferredFrom"},
+		})
+
+		require.Nil(t, resp)
+		require.ErrorContains(t, err, "deferredFrom")
+	})
+
 	t.Run("omits output when not requested", func(t *testing.T) {
 		service := newService(t, false)
 
 		resp, err := service.GetFunctionTrace(context.Background(), &apiv2.GetFunctionTraceRequest{
 			RunId:         runID.String(),
-			IncludeOutput: boolPtr(false),
+			IncludeOutput: new(false),
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
@@ -1425,7 +2166,7 @@ func TestService_GetFunctionTrace(t *testing.T) {
 
 		resp, err := service.GetFunctionTrace(context.Background(), &apiv2.GetFunctionTraceRequest{
 			RunId:         runID.String(),
-			IncludeOutput: boolPtr(true),
+			IncludeOutput: new(true),
 		})
 
 		require.Nil(t, resp)

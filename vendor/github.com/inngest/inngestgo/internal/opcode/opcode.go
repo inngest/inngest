@@ -82,6 +82,36 @@ type UserError struct {
 	Cause *UserError `json:"cause,omitempty"`
 }
 
+// ObjectReturn is the data of an OpcodeObjectReturn.  durations in Wake.After
+// and Subscribe[].TTL are str2duration strings such as "30s".
+type ObjectReturn struct {
+	// State is the object state to commit.  it is always present.
+	State json.RawMessage `json:"state"`
+	// Version is copied unchanged from the request's object block.
+	Version     int64             `json:"version"`
+	Wake        *ObjectWake       `json:"wake,omitempty"`
+	End         bool              `json:"end"`
+	Subscribe   []ObjectSubscribe `json:"subscribe,omitempty"`
+	Unsubscribe []string          `json:"unsubscribe,omitempty"`
+	// Read lists the inbox event ids this run read, per inbox.  the
+	// server removes them from the inbox after it commits the state.
+	Read map[string][]string `json:"read,omitempty"`
+}
+
+// ObjectWake schedules a wake of the run after the given duration.
+type ObjectWake struct {
+	ID    string `json:"id"`
+	After string `json:"after"`
+}
+
+// ObjectSubscribe waits for an event that matches If, for at most TTL.
+type ObjectSubscribe struct {
+	ID    string `json:"id"`
+	Event string `json:"event"`
+	If    string `json:"if,omitempty"`
+	TTL   string `json:"ttl,omitempty"`
+}
+
 // HasAsyncOps is a utility that checks whether the slice of GeneratorOpcdodes
 // has at least one async op.
 //

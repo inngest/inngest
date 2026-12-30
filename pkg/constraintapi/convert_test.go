@@ -714,16 +714,16 @@ func TestConstraintConfigConversion(t *testing.T) {
 				Throttle: []ThrottleConfig{},
 				Semaphores: []Semaphore{
 					{
-						ID:         "app:test-app",
-						UsageValue: "run-abc",
-						Weight:     2,
-						Release:    SemaphoreReleaseAuto,
+						ID:               "app:test-app",
+						EvaluatedKeyHash: "run-abc",
+						Weight:           2,
+						Release:          SemaphoreReleaseAuto,
 					},
 					{
-						ID:         "fn:test-fn",
-						UsageValue: "run-def",
-						Weight:     1,
-						Release:    SemaphoreReleaseManual,
+						ID:               "fn:test-fn",
+						EvaluatedKeyHash: "run-def",
+						Weight:           1,
+						Release:          SemaphoreReleaseManual,
 					},
 				},
 			},
@@ -881,10 +881,10 @@ func TestConstraintItemConversion(t *testing.T) {
 			input: ConstraintItem{
 				Kind: kindSemaphore,
 				Semaphore: &SemaphoreConstraint{
-					ID:         "app:test-id",
-					UsageValue: "run-123",
-					Weight:     3,
-					Release:    SemaphoreReleaseManual,
+					ID:               "app:test-id",
+					EvaluatedKeyHash: "run-123",
+					Weight:           3,
+					Release:          SemaphoreReleaseManual,
 				},
 			},
 			expected: &pb.ConstraintItem{
@@ -1934,6 +1934,27 @@ func TestCapacityReleaseRequestConversion(t *testing.T) {
 			},
 		},
 		{
+			name: "forced semaphore release",
+			input: &CapacityReleaseRequest{
+				IdempotencyKey:         "requeue-key",
+				AccountID:              accountID,
+				LeaseID:                leaseID,
+				ForceReleaseSemaphores: true,
+			},
+			expected: &pb.CapacityReleaseRequest{
+				IdempotencyKey:         "requeue-key",
+				AccountId:              accountID.String(),
+				LeaseId:                leaseID.String(),
+				LeaseIssuedAt:          nil,
+				ForceReleaseSemaphores: true,
+				Source: &pb.LeaseSource{
+					Service:           pb.ConstraintApiLeaseService_CONSTRAINT_API_LEASE_SERVICE_UNSPECIFIED,
+					Location:          pb.ConstraintApiCallerLocation_CONSTRAINT_API_CALLER_LOCATION_UNSPECIFIED,
+					RunProcessingMode: pb.ConstraintApiRunProcessingMode_CONSTRAINT_API_RUN_PROCESSING_MODE_BACKGROUND,
+				},
+			},
+		},
+		{
 			name:     "nil request",
 			input:    nil,
 			expected: nil,
@@ -1979,7 +2000,8 @@ func TestCapacityReleaseResponseConversion(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 
 			// Test round trip
-			backConverted := CapacityReleaseResponseFromProto(result)
+			backConverted, err := CapacityReleaseResponseFromProto(result)
+			require.NoError(t, err)
 			assert.Equal(t, tt.input, backConverted)
 		})
 	}

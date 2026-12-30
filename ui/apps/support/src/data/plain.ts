@@ -1,6 +1,7 @@
 import {
-  PlainClient,
   AttachmentType,
+  PlainClient,
+  ThreadStatus,
 } from "@team-plain/typescript-sdk/dist/index";
 import { createServerFn } from "@tanstack/react-start";
 import type {
@@ -685,6 +686,9 @@ type AttachmentDownloadUrl = {
   expiresAt: DateTime;
 };
 
+// Open tickets (TODO or SNOOZED) a customer may have before we refuse new ones.
+export const MAX_OPEN_TICKETS = 3;
+
 // Create ticket types
 export type CreateTicketInput = {
   user: {
@@ -697,7 +701,7 @@ export type CreateTicketInput = {
     type: string;
     body: string;
     severity?: string;
-    attachmentIds?: string[];
+    attachmentIds?: Array<string>;
   };
 };
 
@@ -770,6 +774,30 @@ export const createTicket = createServerFn({ method: "POST" })
         return {
           success: false,
           error: "Failed to create or find customer",
+        };
+      }
+
+      const openThreads = await plainClient.getThreads({
+        filters: {
+          customerIds: [customerId],
+          statuses: [ThreadStatus.Todo, ThreadStatus.Snoozed],
+        },
+        first: MAX_OPEN_TICKETS,
+      });
+      if (openThreads.error) {
+        console.error(
+          "Error counting open tickets:",
+          JSON.stringify(openThreads.error),
+        );
+        return {
+          success: false,
+          error: "Failed to create ticket",
+        };
+      }
+      if (openThreads.data.threads.length >= MAX_OPEN_TICKETS) {
+        return {
+          success: false,
+          error: `You already have ${MAX_OPEN_TICKETS} open support tickets. Please reply to an existing ticket or wait for one to be resolved.`,
         };
       }
 
@@ -1319,7 +1347,7 @@ export type ReplyToThreadInput = {
   /** @deprecated No longer used - email is derived from authenticated session */
   userEmail?: string;
   /** Optional attachment IDs to include with the reply */
-  attachmentIds?: string[];
+  attachmentIds?: Array<string>;
 };
 
 export type ReplyToThreadResult = {
@@ -1372,7 +1400,7 @@ export const replyToThread = createServerFn({ method: "POST" })
         threadId: string;
         textContent: string;
         markdownContent: string;
-        attachmentIds?: string[];
+        attachmentIds?: Array<string>;
         impersonation: {
           asCustomer: {
             customerIdentifier: {

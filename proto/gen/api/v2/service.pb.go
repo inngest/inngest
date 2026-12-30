@@ -9,6 +9,7 @@ package apiv2
 import (
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
+	httpbody "google.golang.org/genproto/googleapis/api/httpbody"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	structpb "google.golang.org/protobuf/types/known/structpb"
@@ -34,6 +35,11 @@ const (
 	FunctionRunStatus_FUNCTION_RUN_STATUS_COMPLETED   FunctionRunStatus = 3
 	FunctionRunStatus_FUNCTION_RUN_STATUS_FAILED      FunctionRunStatus = 4
 	FunctionRunStatus_FUNCTION_RUN_STATUS_CANCELLED   FunctionRunStatus = 5
+	FunctionRunStatus_FUNCTION_RUN_STATUS_SKIPPED     FunctionRunStatus = 6
+	// PAUSED is synthetic: the run is RUNNING, but its function is paused.
+	FunctionRunStatus_FUNCTION_RUN_STATUS_PAUSED FunctionRunStatus = 7
+	// UNKNOWN is returned when the persisted run status cannot be recognized.
+	FunctionRunStatus_FUNCTION_RUN_STATUS_UNKNOWN FunctionRunStatus = 8
 )
 
 // Enum value maps for FunctionRunStatus.
@@ -45,6 +51,9 @@ var (
 		3: "FUNCTION_RUN_STATUS_COMPLETED",
 		4: "FUNCTION_RUN_STATUS_FAILED",
 		5: "FUNCTION_RUN_STATUS_CANCELLED",
+		6: "FUNCTION_RUN_STATUS_SKIPPED",
+		7: "FUNCTION_RUN_STATUS_PAUSED",
+		8: "FUNCTION_RUN_STATUS_UNKNOWN",
 	}
 	FunctionRunStatus_value = map[string]int32{
 		"FUNCTION_RUN_STATUS_UNSPECIFIED": 0,
@@ -53,6 +62,9 @@ var (
 		"FUNCTION_RUN_STATUS_COMPLETED":   3,
 		"FUNCTION_RUN_STATUS_FAILED":      4,
 		"FUNCTION_RUN_STATUS_CANCELLED":   5,
+		"FUNCTION_RUN_STATUS_SKIPPED":     6,
+		"FUNCTION_RUN_STATUS_PAUSED":      7,
+		"FUNCTION_RUN_STATUS_UNKNOWN":     8,
 	}
 )
 
@@ -361,10 +373,11 @@ func (FunctionSingletonMode) EnumDescriptor() ([]byte, []int) {
 type AppMethod int32
 
 const (
-	AppMethod_APP_METHOD_UNSPECIFIED AppMethod = 0
-	AppMethod_APP_METHOD_SERVE       AppMethod = 1
-	AppMethod_APP_METHOD_CONNECT     AppMethod = 2
-	AppMethod_APP_METHOD_API         AppMethod = 3
+	AppMethod_APP_METHOD_UNSPECIFIED   AppMethod = 0
+	AppMethod_APP_METHOD_SERVE         AppMethod = 1
+	AppMethod_APP_METHOD_CONNECT       AppMethod = 2
+	AppMethod_APP_METHOD_API           AppMethod = 3
+	AppMethod_APP_METHOD_INNGEST_SERVE AppMethod = 4
 )
 
 // Enum value maps for AppMethod.
@@ -374,12 +387,14 @@ var (
 		1: "APP_METHOD_SERVE",
 		2: "APP_METHOD_CONNECT",
 		3: "APP_METHOD_API",
+		4: "APP_METHOD_INNGEST_SERVE",
 	}
 	AppMethod_value = map[string]int32{
-		"APP_METHOD_UNSPECIFIED": 0,
-		"APP_METHOD_SERVE":       1,
-		"APP_METHOD_CONNECT":     2,
-		"APP_METHOD_API":         3,
+		"APP_METHOD_UNSPECIFIED":   0,
+		"APP_METHOD_SERVE":         1,
+		"APP_METHOD_CONNECT":       2,
+		"APP_METHOD_API":           3,
+		"APP_METHOD_INNGEST_SERVE": 4,
 	}
 )
 
@@ -505,6 +520,65 @@ func (FilterType) EnumDescriptor() ([]byte, []int) {
 	return file_api_v2_service_proto_rawDescGZIP(), []int{8}
 }
 
+type InsightsColumnHint int32
+
+const (
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_UNSPECIFIED InsightsColumnHint = 0
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_APP_ID      InsightsColumnHint = 1
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_FUNCTION_ID InsightsColumnHint = 2
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_RUN_ID      InsightsColumnHint = 3
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_EVENT_ID    InsightsColumnHint = 4
+	// A session reference: a {key, id} object, not a bare ID string.
+	InsightsColumnHint_INSIGHTS_COLUMN_HINT_SESSION InsightsColumnHint = 5
+)
+
+// Enum value maps for InsightsColumnHint.
+var (
+	InsightsColumnHint_name = map[int32]string{
+		0: "INSIGHTS_COLUMN_HINT_UNSPECIFIED",
+		1: "INSIGHTS_COLUMN_HINT_APP_ID",
+		2: "INSIGHTS_COLUMN_HINT_FUNCTION_ID",
+		3: "INSIGHTS_COLUMN_HINT_RUN_ID",
+		4: "INSIGHTS_COLUMN_HINT_EVENT_ID",
+		5: "INSIGHTS_COLUMN_HINT_SESSION",
+	}
+	InsightsColumnHint_value = map[string]int32{
+		"INSIGHTS_COLUMN_HINT_UNSPECIFIED": 0,
+		"INSIGHTS_COLUMN_HINT_APP_ID":      1,
+		"INSIGHTS_COLUMN_HINT_FUNCTION_ID": 2,
+		"INSIGHTS_COLUMN_HINT_RUN_ID":      3,
+		"INSIGHTS_COLUMN_HINT_EVENT_ID":    4,
+		"INSIGHTS_COLUMN_HINT_SESSION":     5,
+	}
+)
+
+func (x InsightsColumnHint) Enum() *InsightsColumnHint {
+	p := new(InsightsColumnHint)
+	*p = x
+	return p
+}
+
+func (x InsightsColumnHint) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (InsightsColumnHint) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_v2_service_proto_enumTypes[9].Descriptor()
+}
+
+func (InsightsColumnHint) Type() protoreflect.EnumType {
+	return &file_api_v2_service_proto_enumTypes[9]
+}
+
+func (x InsightsColumnHint) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use InsightsColumnHint.Descriptor instead.
+func (InsightsColumnHint) EnumDescriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{9}
+}
+
 type InsightsOutputColumnType int32
 
 const (
@@ -547,11 +621,11 @@ func (x InsightsOutputColumnType) String() string {
 }
 
 func (InsightsOutputColumnType) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_v2_service_proto_enumTypes[9].Descriptor()
+	return file_api_v2_service_proto_enumTypes[10].Descriptor()
 }
 
 func (InsightsOutputColumnType) Type() protoreflect.EnumType {
-	return &file_api_v2_service_proto_enumTypes[9]
+	return &file_api_v2_service_proto_enumTypes[10]
 }
 
 func (x InsightsOutputColumnType) Number() protoreflect.EnumNumber {
@@ -560,7 +634,7 @@ func (x InsightsOutputColumnType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InsightsOutputColumnType.Descriptor instead.
 func (InsightsOutputColumnType) EnumDescriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{9}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{10}
 }
 
 type InsightsDiagnosticSeverity int32
@@ -599,11 +673,11 @@ func (x InsightsDiagnosticSeverity) String() string {
 }
 
 func (InsightsDiagnosticSeverity) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_v2_service_proto_enumTypes[10].Descriptor()
+	return file_api_v2_service_proto_enumTypes[11].Descriptor()
 }
 
 func (InsightsDiagnosticSeverity) Type() protoreflect.EnumType {
-	return &file_api_v2_service_proto_enumTypes[10]
+	return &file_api_v2_service_proto_enumTypes[11]
 }
 
 func (x InsightsDiagnosticSeverity) Number() protoreflect.EnumNumber {
@@ -612,7 +686,114 @@ func (x InsightsDiagnosticSeverity) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InsightsDiagnosticSeverity.Descriptor instead.
 func (InsightsDiagnosticSeverity) EnumDescriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{10}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{11}
+}
+
+type ComputeLogKind int32
+
+const (
+	ComputeLogKind_COMPUTE_LOG_KIND_UNSPECIFIED ComputeLogKind = 0
+	// A hosted app instance, serve or connect.
+	ComputeLogKind_COMPUTE_LOG_KIND_APP ComputeLogKind = 1
+	// The image build of an app.
+	ComputeLogKind_COMPUTE_LOG_KIND_BUILD ComputeLogKind = 2
+	// The sync that runs a new build once to register its functions.
+	ComputeLogKind_COMPUTE_LOG_KIND_DEPLOY  ComputeLogKind = 3
+	ComputeLogKind_COMPUTE_LOG_KIND_SANDBOX ComputeLogKind = 4
+)
+
+// Enum value maps for ComputeLogKind.
+var (
+	ComputeLogKind_name = map[int32]string{
+		0: "COMPUTE_LOG_KIND_UNSPECIFIED",
+		1: "COMPUTE_LOG_KIND_APP",
+		2: "COMPUTE_LOG_KIND_BUILD",
+		3: "COMPUTE_LOG_KIND_DEPLOY",
+		4: "COMPUTE_LOG_KIND_SANDBOX",
+	}
+	ComputeLogKind_value = map[string]int32{
+		"COMPUTE_LOG_KIND_UNSPECIFIED": 0,
+		"COMPUTE_LOG_KIND_APP":         1,
+		"COMPUTE_LOG_KIND_BUILD":       2,
+		"COMPUTE_LOG_KIND_DEPLOY":      3,
+		"COMPUTE_LOG_KIND_SANDBOX":     4,
+	}
+)
+
+func (x ComputeLogKind) Enum() *ComputeLogKind {
+	p := new(ComputeLogKind)
+	*p = x
+	return p
+}
+
+func (x ComputeLogKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ComputeLogKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_v2_service_proto_enumTypes[12].Descriptor()
+}
+
+func (ComputeLogKind) Type() protoreflect.EnumType {
+	return &file_api_v2_service_proto_enumTypes[12]
+}
+
+func (x ComputeLogKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ComputeLogKind.Descriptor instead.
+func (ComputeLogKind) EnumDescriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{12}
+}
+
+type ComputeLogStream int32
+
+const (
+	ComputeLogStream_COMPUTE_LOG_STREAM_UNSPECIFIED ComputeLogStream = 0
+	ComputeLogStream_COMPUTE_LOG_STREAM_STDOUT      ComputeLogStream = 1
+	ComputeLogStream_COMPUTE_LOG_STREAM_STDERR      ComputeLogStream = 2
+)
+
+// Enum value maps for ComputeLogStream.
+var (
+	ComputeLogStream_name = map[int32]string{
+		0: "COMPUTE_LOG_STREAM_UNSPECIFIED",
+		1: "COMPUTE_LOG_STREAM_STDOUT",
+		2: "COMPUTE_LOG_STREAM_STDERR",
+	}
+	ComputeLogStream_value = map[string]int32{
+		"COMPUTE_LOG_STREAM_UNSPECIFIED": 0,
+		"COMPUTE_LOG_STREAM_STDOUT":      1,
+		"COMPUTE_LOG_STREAM_STDERR":      2,
+	}
+)
+
+func (x ComputeLogStream) Enum() *ComputeLogStream {
+	p := new(ComputeLogStream)
+	*p = x
+	return p
+}
+
+func (x ComputeLogStream) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ComputeLogStream) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_v2_service_proto_enumTypes[13].Descriptor()
+}
+
+func (ComputeLogStream) Type() protoreflect.EnumType {
+	return &file_api_v2_service_proto_enumTypes[13]
+}
+
+func (x ComputeLogStream) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ComputeLogStream.Descriptor instead.
+func (ComputeLogStream) EnumDescriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{13}
 }
 
 type HealthRequest struct {
@@ -883,6 +1064,7 @@ type ResponseMetadata struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	FetchedAt     *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=fetched_at,json=fetchedAt,proto3" json:"fetched_at,omitempty"`
 	CachedUntil   *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=cached_until,json=cachedUntil,proto3" json:"cached_until,omitempty"`
+	TimeRange     *TimeRange             `protobuf:"bytes,3,opt,name=time_range,json=timeRange,proto3" json:"time_range,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -931,17 +1113,78 @@ func (x *ResponseMetadata) GetCachedUntil() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *ResponseMetadata) GetTimeRange() *TimeRange {
+	if x != nil {
+		return x.TimeRange
+	}
+	return nil
+}
+
+type TimeRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=until,proto3" json:"until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TimeRange) Reset() {
+	*x = TimeRange{}
+	mi := &file_api_v2_service_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TimeRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TimeRange) ProtoMessage() {}
+
+func (x *TimeRange) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TimeRange.ProtoReflect.Descriptor instead.
+func (*TimeRange) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *TimeRange) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *TimeRange) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
 type FunctionRef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	App           *AppRef                `protobuf:"bytes,3,opt,name=app,proto3" json:"app,omitempty"`
+	Slug          *string                `protobuf:"bytes,4,opt,name=slug,proto3,oneof" json:"slug,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FunctionRef) Reset() {
 	*x = FunctionRef{}
-	mi := &file_api_v2_service_proto_msgTypes[7]
+	mi := &file_api_v2_service_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -953,7 +1196,7 @@ func (x *FunctionRef) String() string {
 func (*FunctionRef) ProtoMessage() {}
 
 func (x *FunctionRef) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[7]
+	mi := &file_api_v2_service_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -966,7 +1209,7 @@ func (x *FunctionRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionRef.ProtoReflect.Descriptor instead.
 func (*FunctionRef) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{7}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *FunctionRef) GetId() string {
@@ -983,6 +1226,20 @@ func (x *FunctionRef) GetName() string {
 	return ""
 }
 
+func (x *FunctionRef) GetApp() *AppRef {
+	if x != nil {
+		return x.App
+	}
+	return nil
+}
+
+func (x *FunctionRef) GetSlug() string {
+	if x != nil && x.Slug != nil {
+		return *x.Slug
+	}
+	return ""
+}
+
 type AppRef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -992,7 +1249,7 @@ type AppRef struct {
 
 func (x *AppRef) Reset() {
 	*x = AppRef{}
-	mi := &file_api_v2_service_proto_msgTypes[8]
+	mi := &file_api_v2_service_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1004,7 +1261,7 @@ func (x *AppRef) String() string {
 func (*AppRef) ProtoMessage() {}
 
 func (x *AppRef) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[8]
+	mi := &file_api_v2_service_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1017,7 +1274,7 @@ func (x *AppRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppRef.ProtoReflect.Descriptor instead.
 func (*AppRef) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{8}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *AppRef) GetId() string {
@@ -1036,7 +1293,7 @@ type FunctionApp struct {
 
 func (x *FunctionApp) Reset() {
 	*x = FunctionApp{}
-	mi := &file_api_v2_service_proto_msgTypes[9]
+	mi := &file_api_v2_service_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1048,7 +1305,7 @@ func (x *FunctionApp) String() string {
 func (*FunctionApp) ProtoMessage() {}
 
 func (x *FunctionApp) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[9]
+	mi := &file_api_v2_service_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1061,7 +1318,7 @@ func (x *FunctionApp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionApp.ProtoReflect.Descriptor instead.
 func (*FunctionApp) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{9}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *FunctionApp) GetId() string {
@@ -1082,7 +1339,7 @@ type FunctionTrigger struct {
 
 func (x *FunctionTrigger) Reset() {
 	*x = FunctionTrigger{}
-	mi := &file_api_v2_service_proto_msgTypes[10]
+	mi := &file_api_v2_service_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1094,7 +1351,7 @@ func (x *FunctionTrigger) String() string {
 func (*FunctionTrigger) ProtoMessage() {}
 
 func (x *FunctionTrigger) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[10]
+	mi := &file_api_v2_service_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1107,7 +1364,7 @@ func (x *FunctionTrigger) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionTrigger.ProtoReflect.Descriptor instead.
 func (*FunctionTrigger) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{10}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *FunctionTrigger) GetType() FunctionTriggerType {
@@ -1141,7 +1398,7 @@ type FunctionFailureHandler struct {
 
 func (x *FunctionFailureHandler) Reset() {
 	*x = FunctionFailureHandler{}
-	mi := &file_api_v2_service_proto_msgTypes[11]
+	mi := &file_api_v2_service_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1153,7 +1410,7 @@ func (x *FunctionFailureHandler) String() string {
 func (*FunctionFailureHandler) ProtoMessage() {}
 
 func (x *FunctionFailureHandler) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[11]
+	mi := &file_api_v2_service_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1166,7 +1423,7 @@ func (x *FunctionFailureHandler) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionFailureHandler.ProtoReflect.Descriptor instead.
 func (*FunctionFailureHandler) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{11}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FunctionFailureHandler) GetSlug() string {
@@ -1194,7 +1451,7 @@ type FunctionCancellationConfiguration struct {
 
 func (x *FunctionCancellationConfiguration) Reset() {
 	*x = FunctionCancellationConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[12]
+	mi := &file_api_v2_service_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1206,7 +1463,7 @@ func (x *FunctionCancellationConfiguration) String() string {
 func (*FunctionCancellationConfiguration) ProtoMessage() {}
 
 func (x *FunctionCancellationConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[12]
+	mi := &file_api_v2_service_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1219,7 +1476,7 @@ func (x *FunctionCancellationConfiguration) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use FunctionCancellationConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionCancellationConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{12}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *FunctionCancellationConfiguration) GetEvent() string {
@@ -1253,7 +1510,7 @@ type FunctionRetryConfiguration struct {
 
 func (x *FunctionRetryConfiguration) Reset() {
 	*x = FunctionRetryConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[13]
+	mi := &file_api_v2_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1265,7 +1522,7 @@ func (x *FunctionRetryConfiguration) String() string {
 func (*FunctionRetryConfiguration) ProtoMessage() {}
 
 func (x *FunctionRetryConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[13]
+	mi := &file_api_v2_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1278,7 +1535,7 @@ func (x *FunctionRetryConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionRetryConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionRetryConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{13}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *FunctionRetryConfiguration) GetValue() int32 {
@@ -1306,7 +1563,7 @@ type FunctionEventsBatchConfiguration struct {
 
 func (x *FunctionEventsBatchConfiguration) Reset() {
 	*x = FunctionEventsBatchConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[14]
+	mi := &file_api_v2_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1318,7 +1575,7 @@ func (x *FunctionEventsBatchConfiguration) String() string {
 func (*FunctionEventsBatchConfiguration) ProtoMessage() {}
 
 func (x *FunctionEventsBatchConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[14]
+	mi := &file_api_v2_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1331,7 +1588,7 @@ func (x *FunctionEventsBatchConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionEventsBatchConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionEventsBatchConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{14}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *FunctionEventsBatchConfiguration) GetMaxSize() int32 {
@@ -1365,7 +1622,7 @@ type FunctionConcurrencyLimitConfiguration struct {
 
 func (x *FunctionConcurrencyLimitConfiguration) Reset() {
 	*x = FunctionConcurrencyLimitConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[15]
+	mi := &file_api_v2_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1377,7 +1634,7 @@ func (x *FunctionConcurrencyLimitConfiguration) String() string {
 func (*FunctionConcurrencyLimitConfiguration) ProtoMessage() {}
 
 func (x *FunctionConcurrencyLimitConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[15]
+	mi := &file_api_v2_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1390,7 +1647,7 @@ func (x *FunctionConcurrencyLimitConfiguration) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use FunctionConcurrencyLimitConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionConcurrencyLimitConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{15}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *FunctionConcurrencyLimitConfiguration) GetValue() int32 {
@@ -1418,7 +1675,7 @@ type FunctionConcurrencyConfiguration struct {
 
 func (x *FunctionConcurrencyConfiguration) Reset() {
 	*x = FunctionConcurrencyConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[16]
+	mi := &file_api_v2_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1430,7 +1687,7 @@ func (x *FunctionConcurrencyConfiguration) String() string {
 func (*FunctionConcurrencyConfiguration) ProtoMessage() {}
 
 func (x *FunctionConcurrencyConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[16]
+	mi := &file_api_v2_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1443,7 +1700,7 @@ func (x *FunctionConcurrencyConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionConcurrencyConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionConcurrencyConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{16}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *FunctionConcurrencyConfiguration) GetScope() FunctionConcurrencyScope {
@@ -1478,7 +1735,7 @@ type FunctionRateLimitConfiguration struct {
 
 func (x *FunctionRateLimitConfiguration) Reset() {
 	*x = FunctionRateLimitConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[17]
+	mi := &file_api_v2_service_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1490,7 +1747,7 @@ func (x *FunctionRateLimitConfiguration) String() string {
 func (*FunctionRateLimitConfiguration) ProtoMessage() {}
 
 func (x *FunctionRateLimitConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[17]
+	mi := &file_api_v2_service_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1503,7 +1760,7 @@ func (x *FunctionRateLimitConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionRateLimitConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionRateLimitConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{17}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *FunctionRateLimitConfiguration) GetLimit() int32 {
@@ -1537,7 +1794,7 @@ type FunctionDebounceConfiguration struct {
 
 func (x *FunctionDebounceConfiguration) Reset() {
 	*x = FunctionDebounceConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[18]
+	mi := &file_api_v2_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1549,7 +1806,7 @@ func (x *FunctionDebounceConfiguration) String() string {
 func (*FunctionDebounceConfiguration) ProtoMessage() {}
 
 func (x *FunctionDebounceConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[18]
+	mi := &file_api_v2_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1562,7 +1819,7 @@ func (x *FunctionDebounceConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionDebounceConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionDebounceConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{18}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *FunctionDebounceConfiguration) GetPeriod() string {
@@ -1591,7 +1848,7 @@ type FunctionThrottleConfiguration struct {
 
 func (x *FunctionThrottleConfiguration) Reset() {
 	*x = FunctionThrottleConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[19]
+	mi := &file_api_v2_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1603,7 +1860,7 @@ func (x *FunctionThrottleConfiguration) String() string {
 func (*FunctionThrottleConfiguration) ProtoMessage() {}
 
 func (x *FunctionThrottleConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[19]
+	mi := &file_api_v2_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1616,7 +1873,7 @@ func (x *FunctionThrottleConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionThrottleConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionThrottleConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{19}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *FunctionThrottleConfiguration) GetBurst() int32 {
@@ -1657,7 +1914,7 @@ type FunctionSingletonConfiguration struct {
 
 func (x *FunctionSingletonConfiguration) Reset() {
 	*x = FunctionSingletonConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[20]
+	mi := &file_api_v2_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1669,7 +1926,7 @@ func (x *FunctionSingletonConfiguration) String() string {
 func (*FunctionSingletonConfiguration) ProtoMessage() {}
 
 func (x *FunctionSingletonConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[20]
+	mi := &file_api_v2_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1682,7 +1939,7 @@ func (x *FunctionSingletonConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionSingletonConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionSingletonConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{20}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *FunctionSingletonConfiguration) GetMode() FunctionSingletonMode {
@@ -1716,7 +1973,7 @@ type FunctionConfiguration struct {
 
 func (x *FunctionConfiguration) Reset() {
 	*x = FunctionConfiguration{}
-	mi := &file_api_v2_service_proto_msgTypes[21]
+	mi := &file_api_v2_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1728,7 +1985,7 @@ func (x *FunctionConfiguration) String() string {
 func (*FunctionConfiguration) ProtoMessage() {}
 
 func (x *FunctionConfiguration) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[21]
+	mi := &file_api_v2_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1741,7 +1998,7 @@ func (x *FunctionConfiguration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionConfiguration.ProtoReflect.Descriptor instead.
 func (*FunctionConfiguration) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{21}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *FunctionConfiguration) GetCancellations() []*FunctionCancellationConfiguration {
@@ -1818,13 +2075,14 @@ type Function struct {
 	Triggers       []*FunctionTrigger      `protobuf:"bytes,7,rep,name=triggers,proto3" json:"triggers,omitempty"`
 	FailureHandler *FunctionFailureHandler `protobuf:"bytes,8,opt,name=failure_handler,json=failureHandler,proto3,oneof" json:"failure_handler,omitempty"`
 	Configuration  *FunctionConfiguration  `protobuf:"bytes,9,opt,name=configuration,proto3" json:"configuration,omitempty"`
+	Metadata       *structpb.Struct        `protobuf:"bytes,10,opt,name=metadata,proto3,oneof" json:"metadata,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Function) Reset() {
 	*x = Function{}
-	mi := &file_api_v2_service_proto_msgTypes[22]
+	mi := &file_api_v2_service_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1836,7 +2094,7 @@ func (x *Function) String() string {
 func (*Function) ProtoMessage() {}
 
 func (x *Function) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[22]
+	mi := &file_api_v2_service_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1849,7 +2107,7 @@ func (x *Function) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Function.ProtoReflect.Descriptor instead.
 func (*Function) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{22}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Function) GetId() string {
@@ -1915,6 +2173,13 @@ func (x *Function) GetConfiguration() *FunctionConfiguration {
 	return nil
 }
 
+func (x *Function) GetMetadata() *structpb.Struct {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
 type RunTrigger struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	EventIds      []string               `protobuf:"bytes,1,rep,name=event_ids,json=eventIds,proto3" json:"event_ids,omitempty"`
@@ -1928,7 +2193,7 @@ type RunTrigger struct {
 
 func (x *RunTrigger) Reset() {
 	*x = RunTrigger{}
-	mi := &file_api_v2_service_proto_msgTypes[23]
+	mi := &file_api_v2_service_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1940,7 +2205,7 @@ func (x *RunTrigger) String() string {
 func (*RunTrigger) ProtoMessage() {}
 
 func (x *RunTrigger) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[23]
+	mi := &file_api_v2_service_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1953,7 +2218,7 @@ func (x *RunTrigger) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunTrigger.ProtoReflect.Descriptor instead.
 func (*RunTrigger) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{23}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RunTrigger) GetEventIds() []string {
@@ -2003,13 +2268,15 @@ type FunctionRun struct {
 	DurationMs    *uint64                `protobuf:"varint,8,opt,name=duration_ms,json=durationMs,proto3,oneof" json:"duration_ms,omitempty"`
 	Trigger       *RunTrigger            `protobuf:"bytes,9,opt,name=trigger,proto3" json:"trigger,omitempty"`
 	Output        *structpb.Struct       `protobuf:"bytes,10,opt,name=output,proto3,oneof" json:"output,omitempty"`
+	IsDeferred    *bool                  `protobuf:"varint,11,opt,name=is_deferred,json=isDeferred,proto3,oneof" json:"is_deferred,omitempty"`
+	DeferredFrom  *RunDeferredFrom       `protobuf:"bytes,13,opt,name=deferred_from,json=deferredFrom,proto3" json:"deferred_from,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FunctionRun) Reset() {
 	*x = FunctionRun{}
-	mi := &file_api_v2_service_proto_msgTypes[24]
+	mi := &file_api_v2_service_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2021,7 +2288,7 @@ func (x *FunctionRun) String() string {
 func (*FunctionRun) ProtoMessage() {}
 
 func (x *FunctionRun) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[24]
+	mi := &file_api_v2_service_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2034,7 +2301,7 @@ func (x *FunctionRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionRun.ProtoReflect.Descriptor instead.
 func (*FunctionRun) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{24}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *FunctionRun) GetId() string {
@@ -2107,17 +2374,33 @@ func (x *FunctionRun) GetOutput() *structpb.Struct {
 	return nil
 }
 
+func (x *FunctionRun) GetIsDeferred() bool {
+	if x != nil && x.IsDeferred != nil {
+		return *x.IsDeferred
+	}
+	return false
+}
+
+func (x *FunctionRun) GetDeferredFrom() *RunDeferredFrom {
+	if x != nil {
+		return x.DeferredFrom
+	}
+	return nil
+}
+
 type GetFunctionRunRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	IncludeOutput *bool                  `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	RunId string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Deprecated: Marked as deprecated in api/v2/service.proto.
+	IncludeOutput *bool    `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	Include       []string `protobuf:"bytes,3,rep,name=include,proto3" json:"include,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetFunctionRunRequest) Reset() {
 	*x = GetFunctionRunRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[25]
+	mi := &file_api_v2_service_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2129,7 +2412,7 @@ func (x *GetFunctionRunRequest) String() string {
 func (*GetFunctionRunRequest) ProtoMessage() {}
 
 func (x *GetFunctionRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[25]
+	mi := &file_api_v2_service_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2142,7 +2425,7 @@ func (x *GetFunctionRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionRunRequest.ProtoReflect.Descriptor instead.
 func (*GetFunctionRunRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{25}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *GetFunctionRunRequest) GetRunId() string {
@@ -2152,11 +2435,19 @@ func (x *GetFunctionRunRequest) GetRunId() string {
 	return ""
 }
 
+// Deprecated: Marked as deprecated in api/v2/service.proto.
 func (x *GetFunctionRunRequest) GetIncludeOutput() bool {
 	if x != nil && x.IncludeOutput != nil {
 		return *x.IncludeOutput
 	}
 	return false
+}
+
+func (x *GetFunctionRunRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
 }
 
 type GetFunctionRunResponse struct {
@@ -2169,7 +2460,7 @@ type GetFunctionRunResponse struct {
 
 func (x *GetFunctionRunResponse) Reset() {
 	*x = GetFunctionRunResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[26]
+	mi := &file_api_v2_service_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2181,7 +2472,7 @@ func (x *GetFunctionRunResponse) String() string {
 func (*GetFunctionRunResponse) ProtoMessage() {}
 
 func (x *GetFunctionRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[26]
+	mi := &file_api_v2_service_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2194,7 +2485,7 @@ func (x *GetFunctionRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionRunResponse.ProtoReflect.Descriptor instead.
 func (*GetFunctionRunResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{26}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *GetFunctionRunResponse) GetData() *FunctionRun {
@@ -2212,18 +2503,20 @@ func (x *GetFunctionRunResponse) GetMetadata() *ResponseMetadata {
 }
 
 type GetEventRunsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
-	IncludeOutput *bool                  `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
-	Cursor        *string                `protobuf:"bytes,3,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
-	Limit         *int32                 `protobuf:"varint,4,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	EventId string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	// Deprecated: Marked as deprecated in api/v2/service.proto.
+	IncludeOutput *bool    `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	Cursor        *string  `protobuf:"bytes,3,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32   `protobuf:"varint,4,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	Include       []string `protobuf:"bytes,5,rep,name=include,proto3" json:"include,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetEventRunsRequest) Reset() {
 	*x = GetEventRunsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[27]
+	mi := &file_api_v2_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2235,7 +2528,7 @@ func (x *GetEventRunsRequest) String() string {
 func (*GetEventRunsRequest) ProtoMessage() {}
 
 func (x *GetEventRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[27]
+	mi := &file_api_v2_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2248,7 +2541,7 @@ func (x *GetEventRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventRunsRequest.ProtoReflect.Descriptor instead.
 func (*GetEventRunsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{27}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetEventRunsRequest) GetEventId() string {
@@ -2258,6 +2551,7 @@ func (x *GetEventRunsRequest) GetEventId() string {
 	return ""
 }
 
+// Deprecated: Marked as deprecated in api/v2/service.proto.
 func (x *GetEventRunsRequest) GetIncludeOutput() bool {
 	if x != nil && x.IncludeOutput != nil {
 		return *x.IncludeOutput
@@ -2279,6 +2573,13 @@ func (x *GetEventRunsRequest) GetLimit() int32 {
 	return 0
 }
 
+func (x *GetEventRunsRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
+}
+
 type GetEventRunsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Data          []*FunctionRun         `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
@@ -2290,7 +2591,7 @@ type GetEventRunsResponse struct {
 
 func (x *GetEventRunsResponse) Reset() {
 	*x = GetEventRunsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[28]
+	mi := &file_api_v2_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2302,7 +2603,7 @@ func (x *GetEventRunsResponse) String() string {
 func (*GetEventRunsResponse) ProtoMessage() {}
 
 func (x *GetEventRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[28]
+	mi := &file_api_v2_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2315,7 +2616,7 @@ func (x *GetEventRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventRunsResponse.ProtoReflect.Descriptor instead.
 func (*GetEventRunsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{28}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *GetEventRunsResponse) GetData() []*FunctionRun {
@@ -2349,7 +2650,7 @@ type RerunRequest struct {
 
 func (x *RerunRequest) Reset() {
 	*x = RerunRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[29]
+	mi := &file_api_v2_service_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2361,7 +2662,7 @@ func (x *RerunRequest) String() string {
 func (*RerunRequest) ProtoMessage() {}
 
 func (x *RerunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[29]
+	mi := &file_api_v2_service_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2374,7 +2675,7 @@ func (x *RerunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RerunRequest.ProtoReflect.Descriptor instead.
 func (*RerunRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{29}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *RerunRequest) GetRunId() string {
@@ -2401,7 +2702,7 @@ type RerunFromStep struct {
 
 func (x *RerunFromStep) Reset() {
 	*x = RerunFromStep{}
-	mi := &file_api_v2_service_proto_msgTypes[30]
+	mi := &file_api_v2_service_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2413,7 +2714,7 @@ func (x *RerunFromStep) String() string {
 func (*RerunFromStep) ProtoMessage() {}
 
 func (x *RerunFromStep) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[30]
+	mi := &file_api_v2_service_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2426,7 +2727,7 @@ func (x *RerunFromStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RerunFromStep.ProtoReflect.Descriptor instead.
 func (*RerunFromStep) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{30}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *RerunFromStep) GetStepId() string {
@@ -2453,7 +2754,7 @@ type RerunResponse struct {
 
 func (x *RerunResponse) Reset() {
 	*x = RerunResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[31]
+	mi := &file_api_v2_service_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2465,7 +2766,7 @@ func (x *RerunResponse) String() string {
 func (*RerunResponse) ProtoMessage() {}
 
 func (x *RerunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[31]
+	mi := &file_api_v2_service_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2478,7 +2779,7 @@ func (x *RerunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RerunResponse.ProtoReflect.Descriptor instead.
 func (*RerunResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{31}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *RerunResponse) GetData() *RerunData {
@@ -2504,7 +2805,7 @@ type RerunData struct {
 
 func (x *RerunData) Reset() {
 	*x = RerunData{}
-	mi := &file_api_v2_service_proto_msgTypes[32]
+	mi := &file_api_v2_service_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2516,7 +2817,7 @@ func (x *RerunData) String() string {
 func (*RerunData) ProtoMessage() {}
 
 func (x *RerunData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[32]
+	mi := &file_api_v2_service_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2529,7 +2830,7 @@ func (x *RerunData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RerunData.ProtoReflect.Descriptor instead.
 func (*RerunData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{32}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *RerunData) GetRunId() string {
@@ -2540,18 +2841,21 @@ func (x *RerunData) GetRunId() string {
 }
 
 type TraceSpanMetadata struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Scope         string                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`
-	Kind          string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
-	Values        map[string]string      `protobuf:"bytes,3,rep,name=values,proto3" json:"values,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Scope     string                 `protobuf:"bytes,1,opt,name=scope,proto3" json:"scope,omitempty"`
+	Kind      string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	Values    map[string]string      `protobuf:"bytes,3,rep,name=values,proto3" json:"values,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	UpdatedAt *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// Whether kind is user-defined. kind may be returned without its
+	// userland/inngest prefix, so this tells a user kind from an internal one.
+	IsUser        bool `protobuf:"varint,5,opt,name=is_user,json=isUser,proto3" json:"is_user,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TraceSpanMetadata) Reset() {
 	*x = TraceSpanMetadata{}
-	mi := &file_api_v2_service_proto_msgTypes[33]
+	mi := &file_api_v2_service_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2563,7 +2867,7 @@ func (x *TraceSpanMetadata) String() string {
 func (*TraceSpanMetadata) ProtoMessage() {}
 
 func (x *TraceSpanMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[33]
+	mi := &file_api_v2_service_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2576,7 +2880,7 @@ func (x *TraceSpanMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceSpanMetadata.ProtoReflect.Descriptor instead.
 func (*TraceSpanMetadata) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{33}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *TraceSpanMetadata) GetScope() string {
@@ -2607,28 +2911,44 @@ func (x *TraceSpanMetadata) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *TraceSpanMetadata) GetIsUser() bool {
+	if x != nil {
+		return x.IsUser
+	}
+	return false
+}
+
 type TraceSpan struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Status        TraceSpanStatus        `protobuf:"varint,3,opt,name=status,proto3,enum=api.v2.TraceSpanStatus" json:"status,omitempty"`
-	StepOp        *TraceStepOp           `protobuf:"varint,4,opt,name=step_op,json=stepOp,proto3,enum=api.v2.TraceStepOp,oneof" json:"step_op,omitempty"`
-	StepId        *string                `protobuf:"bytes,5,opt,name=step_id,json=stepId,proto3,oneof" json:"step_id,omitempty"`
-	DurationMs    *uint64                `protobuf:"varint,6,opt,name=duration_ms,json=durationMs,proto3,oneof" json:"duration_ms,omitempty"`
-	QueuedAt      *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=queued_at,json=queuedAt,proto3" json:"queued_at,omitempty"`
-	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=started_at,json=startedAt,proto3,oneof" json:"started_at,omitempty"`
-	EndedAt       *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=ended_at,json=endedAt,proto3,oneof" json:"ended_at,omitempty"`
-	Input         *structpb.Struct       `protobuf:"bytes,10,opt,name=input,proto3,oneof" json:"input,omitempty"`
-	Output        *structpb.Struct       `protobuf:"bytes,11,opt,name=output,proto3,oneof" json:"output,omitempty"`
-	Metadata      []*TraceSpanMetadata   `protobuf:"bytes,12,rep,name=metadata,proto3" json:"metadata,omitempty"`
-	Children      []*TraceSpan           `protobuf:"bytes,13,rep,name=children,proto3" json:"children,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name       string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Status     TraceSpanStatus        `protobuf:"varint,3,opt,name=status,proto3,enum=api.v2.TraceSpanStatus" json:"status,omitempty"`
+	StepOp     *TraceStepOp           `protobuf:"varint,4,opt,name=step_op,json=stepOp,proto3,enum=api.v2.TraceStepOp,oneof" json:"step_op,omitempty"`
+	StepId     *string                `protobuf:"bytes,5,opt,name=step_id,json=stepId,proto3,oneof" json:"step_id,omitempty"`
+	DurationMs *uint64                `protobuf:"varint,6,opt,name=duration_ms,json=durationMs,proto3,oneof" json:"duration_ms,omitempty"`
+	QueuedAt   *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=queued_at,json=queuedAt,proto3" json:"queued_at,omitempty"`
+	StartedAt  *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=started_at,json=startedAt,proto3,oneof" json:"started_at,omitempty"`
+	EndedAt    *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=ended_at,json=endedAt,proto3,oneof" json:"ended_at,omitempty"`
+	Input      *structpb.Struct       `protobuf:"bytes,10,opt,name=input,proto3,oneof" json:"input,omitempty"`
+	Output     *structpb.Struct       `protobuf:"bytes,11,opt,name=output,proto3,oneof" json:"output,omitempty"`
+	Metadata   []*TraceSpanMetadata   `protobuf:"bytes,12,rep,name=metadata,proto3" json:"metadata,omitempty"`
+	Children   []*TraceSpan           `protobuf:"bytes,13,rep,name=children,proto3" json:"children,omitempty"`
+	// The kind of step this span is, such as "RUN" or "SLEEP". "SPAN_GROUP"
+	// marks a virtual span grouping the steps called inside an SDK span group.
+	StepType *string `protobuf:"bytes,14,opt,name=step_type,json=stepType,proto3,oneof" json:"step_type,omitempty"`
+	// The kind its caller gave a span group, such as "job" or "agent". Absent
+	// for steps and for groups without one.
+	GroupKind *string `protobuf:"bytes,15,opt,name=group_kind,json=groupKind,proto3,oneof" json:"group_kind,omitempty"`
+	// The library that created this step or span group on the user's behalf,
+	// as "<package>@<version>", such as "@inngest/ci@0.1.0". Absent otherwise.
+	Origin        *string `protobuf:"bytes,16,opt,name=origin,proto3,oneof" json:"origin,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TraceSpan) Reset() {
 	*x = TraceSpan{}
-	mi := &file_api_v2_service_proto_msgTypes[34]
+	mi := &file_api_v2_service_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2640,7 +2960,7 @@ func (x *TraceSpan) String() string {
 func (*TraceSpan) ProtoMessage() {}
 
 func (x *TraceSpan) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[34]
+	mi := &file_api_v2_service_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2653,7 +2973,7 @@ func (x *TraceSpan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TraceSpan.ProtoReflect.Descriptor instead.
 func (*TraceSpan) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{34}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *TraceSpan) GetId() string {
@@ -2747,6 +3067,27 @@ func (x *TraceSpan) GetChildren() []*TraceSpan {
 	return nil
 }
 
+func (x *TraceSpan) GetStepType() string {
+	if x != nil && x.StepType != nil {
+		return *x.StepType
+	}
+	return ""
+}
+
+func (x *TraceSpan) GetGroupKind() string {
+	if x != nil && x.GroupKind != nil {
+		return *x.GroupKind
+	}
+	return ""
+}
+
+func (x *TraceSpan) GetOrigin() string {
+	if x != nil && x.Origin != nil {
+		return *x.Origin
+	}
+	return ""
+}
+
 type FunctionTrace struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -2757,7 +3098,7 @@ type FunctionTrace struct {
 
 func (x *FunctionTrace) Reset() {
 	*x = FunctionTrace{}
-	mi := &file_api_v2_service_proto_msgTypes[35]
+	mi := &file_api_v2_service_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2769,7 +3110,7 @@ func (x *FunctionTrace) String() string {
 func (*FunctionTrace) ProtoMessage() {}
 
 func (x *FunctionTrace) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[35]
+	mi := &file_api_v2_service_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2782,7 +3123,7 @@ func (x *FunctionTrace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionTrace.ProtoReflect.Descriptor instead.
 func (*FunctionTrace) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{35}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *FunctionTrace) GetRunId() string {
@@ -2800,16 +3141,18 @@ func (x *FunctionTrace) GetRootSpan() *TraceSpan {
 }
 
 type GetFunctionTraceRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	IncludeOutput *bool                  `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	RunId string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Deprecated: Marked as deprecated in api/v2/service.proto.
+	IncludeOutput *bool    `protobuf:"varint,2,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	Include       []string `protobuf:"bytes,3,rep,name=include,proto3" json:"include,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetFunctionTraceRequest) Reset() {
 	*x = GetFunctionTraceRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[36]
+	mi := &file_api_v2_service_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2821,7 +3164,7 @@ func (x *GetFunctionTraceRequest) String() string {
 func (*GetFunctionTraceRequest) ProtoMessage() {}
 
 func (x *GetFunctionTraceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[36]
+	mi := &file_api_v2_service_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2834,7 +3177,7 @@ func (x *GetFunctionTraceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionTraceRequest.ProtoReflect.Descriptor instead.
 func (*GetFunctionTraceRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{36}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *GetFunctionTraceRequest) GetRunId() string {
@@ -2844,11 +3187,19 @@ func (x *GetFunctionTraceRequest) GetRunId() string {
 	return ""
 }
 
+// Deprecated: Marked as deprecated in api/v2/service.proto.
 func (x *GetFunctionTraceRequest) GetIncludeOutput() bool {
 	if x != nil && x.IncludeOutput != nil {
 		return *x.IncludeOutput
 	}
 	return false
+}
+
+func (x *GetFunctionTraceRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
 }
 
 type GetFunctionTraceResponse struct {
@@ -2861,7 +3212,7 @@ type GetFunctionTraceResponse struct {
 
 func (x *GetFunctionTraceResponse) Reset() {
 	*x = GetFunctionTraceResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[37]
+	mi := &file_api_v2_service_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2873,7 +3224,7 @@ func (x *GetFunctionTraceResponse) String() string {
 func (*GetFunctionTraceResponse) ProtoMessage() {}
 
 func (x *GetFunctionTraceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[37]
+	mi := &file_api_v2_service_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2886,7 +3237,7 @@ func (x *GetFunctionTraceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionTraceResponse.ProtoReflect.Descriptor instead.
 func (*GetFunctionTraceResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{37}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *GetFunctionTraceResponse) GetData() *FunctionTrace {
@@ -2913,7 +3264,7 @@ type GetFunctionRequest struct {
 
 func (x *GetFunctionRequest) Reset() {
 	*x = GetFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[38]
+	mi := &file_api_v2_service_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2925,7 +3276,7 @@ func (x *GetFunctionRequest) String() string {
 func (*GetFunctionRequest) ProtoMessage() {}
 
 func (x *GetFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[38]
+	mi := &file_api_v2_service_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2938,7 +3289,7 @@ func (x *GetFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionRequest.ProtoReflect.Descriptor instead.
 func (*GetFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{38}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *GetFunctionRequest) GetAppId() string {
@@ -2965,7 +3316,7 @@ type GetFunctionResponse struct {
 
 func (x *GetFunctionResponse) Reset() {
 	*x = GetFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[39]
+	mi := &file_api_v2_service_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2977,7 +3328,7 @@ func (x *GetFunctionResponse) String() string {
 func (*GetFunctionResponse) ProtoMessage() {}
 
 func (x *GetFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[39]
+	mi := &file_api_v2_service_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2990,7 +3341,7 @@ func (x *GetFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionResponse.ProtoReflect.Descriptor instead.
 func (*GetFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{39}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *GetFunctionResponse) GetData() *Function {
@@ -3024,7 +3375,7 @@ type App struct {
 
 func (x *App) Reset() {
 	*x = App{}
-	mi := &file_api_v2_service_proto_msgTypes[40]
+	mi := &file_api_v2_service_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3036,7 +3387,7 @@ func (x *App) String() string {
 func (*App) ProtoMessage() {}
 
 func (x *App) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[40]
+	mi := &file_api_v2_service_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3049,7 +3400,7 @@ func (x *App) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use App.ProtoReflect.Descriptor instead.
 func (*App) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{40}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *App) GetId() string {
@@ -3131,7 +3482,7 @@ type AppSync struct {
 
 func (x *AppSync) Reset() {
 	*x = AppSync{}
-	mi := &file_api_v2_service_proto_msgTypes[41]
+	mi := &file_api_v2_service_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3143,7 +3494,7 @@ func (x *AppSync) String() string {
 func (*AppSync) ProtoMessage() {}
 
 func (x *AppSync) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[41]
+	mi := &file_api_v2_service_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3156,7 +3507,7 @@ func (x *AppSync) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppSync.ProtoReflect.Descriptor instead.
 func (*AppSync) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{41}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *AppSync) GetStatus() string {
@@ -3224,7 +3575,7 @@ type GetAppRequest struct {
 
 func (x *GetAppRequest) Reset() {
 	*x = GetAppRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[42]
+	mi := &file_api_v2_service_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3236,7 +3587,7 @@ func (x *GetAppRequest) String() string {
 func (*GetAppRequest) ProtoMessage() {}
 
 func (x *GetAppRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[42]
+	mi := &file_api_v2_service_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3249,7 +3600,7 @@ func (x *GetAppRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAppRequest.ProtoReflect.Descriptor instead.
 func (*GetAppRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{42}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *GetAppRequest) GetAppId() string {
@@ -3269,7 +3620,7 @@ type GetAppResponse struct {
 
 func (x *GetAppResponse) Reset() {
 	*x = GetAppResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[43]
+	mi := &file_api_v2_service_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3281,7 +3632,7 @@ func (x *GetAppResponse) String() string {
 func (*GetAppResponse) ProtoMessage() {}
 
 func (x *GetAppResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[43]
+	mi := &file_api_v2_service_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3294,7 +3645,7 @@ func (x *GetAppResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAppResponse.ProtoReflect.Descriptor instead.
 func (*GetAppResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{43}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *GetAppResponse) GetData() *App {
@@ -3311,6 +3662,222 @@ func (x *GetAppResponse) GetMetadata() *ResponseMetadata {
 	return nil
 }
 
+type DeleteAppRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteAppRequest) Reset() {
+	*x = DeleteAppRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteAppRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteAppRequest) ProtoMessage() {}
+
+func (x *DeleteAppRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteAppRequest.ProtoReflect.Descriptor instead.
+func (*DeleteAppRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *DeleteAppRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+type DeleteAppResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *App                   `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteAppResponse) Reset() {
+	*x = DeleteAppResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteAppResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteAppResponse) ProtoMessage() {}
+
+func (x *DeleteAppResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteAppResponse.ProtoReflect.Descriptor instead.
+func (*DeleteAppResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *DeleteAppResponse) GetData() *App {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *DeleteAppResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type GetAppsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	Archived      *bool                  `protobuf:"varint,3,opt,name=archived,proto3,oneof" json:"archived,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppsRequest) Reset() {
+	*x = GetAppsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppsRequest) ProtoMessage() {}
+
+func (x *GetAppsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppsRequest.ProtoReflect.Descriptor instead.
+func (*GetAppsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *GetAppsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *GetAppsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *GetAppsRequest) GetArchived() bool {
+	if x != nil && x.Archived != nil {
+		return *x.Archived
+	}
+	return false
+}
+
+type GetAppsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*App                 `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppsResponse) Reset() {
+	*x = GetAppsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppsResponse) ProtoMessage() {}
+
+func (x *GetAppsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppsResponse.ProtoReflect.Descriptor instead.
+func (*GetAppsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *GetAppsResponse) GetData() []*App {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetAppsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *GetAppsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
 type GetFunctionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
@@ -3322,7 +3889,7 @@ type GetFunctionsRequest struct {
 
 func (x *GetFunctionsRequest) Reset() {
 	*x = GetFunctionsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[44]
+	mi := &file_api_v2_service_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3334,7 +3901,7 @@ func (x *GetFunctionsRequest) String() string {
 func (*GetFunctionsRequest) ProtoMessage() {}
 
 func (x *GetFunctionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[44]
+	mi := &file_api_v2_service_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3347,7 +3914,7 @@ func (x *GetFunctionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionsRequest.ProtoReflect.Descriptor instead.
 func (*GetFunctionsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{44}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *GetFunctionsRequest) GetAppId() string {
@@ -3382,7 +3949,7 @@ type GetFunctionsResponse struct {
 
 func (x *GetFunctionsResponse) Reset() {
 	*x = GetFunctionsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[45]
+	mi := &file_api_v2_service_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3394,7 +3961,7 @@ func (x *GetFunctionsResponse) String() string {
 func (*GetFunctionsResponse) ProtoMessage() {}
 
 func (x *GetFunctionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[45]
+	mi := &file_api_v2_service_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3407,7 +3974,7 @@ func (x *GetFunctionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetFunctionsResponse.ProtoReflect.Descriptor instead.
 func (*GetFunctionsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{45}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *GetFunctionsResponse) GetData() []*Function {
@@ -3431,6 +3998,134 @@ func (x *GetFunctionsResponse) GetPage() *Page {
 	return nil
 }
 
+type ListFunctionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	MetadataType  *string                `protobuf:"bytes,3,opt,name=metadata_type,json=metadataType,proto3,oneof" json:"metadata_type,omitempty"`
+	Archived      *bool                  `protobuf:"varint,4,opt,name=archived,proto3,oneof" json:"archived,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListFunctionsRequest) Reset() {
+	*x = ListFunctionsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListFunctionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListFunctionsRequest) ProtoMessage() {}
+
+func (x *ListFunctionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListFunctionsRequest.ProtoReflect.Descriptor instead.
+func (*ListFunctionsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *ListFunctionsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListFunctionsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListFunctionsRequest) GetMetadataType() string {
+	if x != nil && x.MetadataType != nil {
+		return *x.MetadataType
+	}
+	return ""
+}
+
+func (x *ListFunctionsRequest) GetArchived() bool {
+	if x != nil && x.Archived != nil {
+		return *x.Archived
+	}
+	return false
+}
+
+type ListFunctionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*Function            `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListFunctionsResponse) Reset() {
+	*x = ListFunctionsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListFunctionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListFunctionsResponse) ProtoMessage() {}
+
+func (x *ListFunctionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListFunctionsResponse.ProtoReflect.Descriptor instead.
+func (*ListFunctionsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *ListFunctionsResponse) GetData() []*Function {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListFunctionsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListFunctionsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
 type CreateAccountRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Email         string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`
@@ -3441,7 +4136,7 @@ type CreateAccountRequest struct {
 
 func (x *CreateAccountRequest) Reset() {
 	*x = CreateAccountRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[46]
+	mi := &file_api_v2_service_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3453,7 +4148,7 @@ func (x *CreateAccountRequest) String() string {
 func (*CreateAccountRequest) ProtoMessage() {}
 
 func (x *CreateAccountRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[46]
+	mi := &file_api_v2_service_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3466,7 +4161,7 @@ func (x *CreateAccountRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateAccountRequest.ProtoReflect.Descriptor instead.
 func (*CreateAccountRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{46}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *CreateAccountRequest) GetEmail() string {
@@ -3493,7 +4188,7 @@ type CreateAccountResponse struct {
 
 func (x *CreateAccountResponse) Reset() {
 	*x = CreateAccountResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[47]
+	mi := &file_api_v2_service_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3505,7 +4200,7 @@ func (x *CreateAccountResponse) String() string {
 func (*CreateAccountResponse) ProtoMessage() {}
 
 func (x *CreateAccountResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[47]
+	mi := &file_api_v2_service_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3518,7 +4213,7 @@ func (x *CreateAccountResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateAccountResponse.ProtoReflect.Descriptor instead.
 func (*CreateAccountResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{47}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *CreateAccountResponse) GetData() *CreateAccountData {
@@ -3545,7 +4240,7 @@ type CreateEnvRequest struct {
 
 func (x *CreateEnvRequest) Reset() {
 	*x = CreateEnvRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[48]
+	mi := &file_api_v2_service_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3557,7 +4252,7 @@ func (x *CreateEnvRequest) String() string {
 func (*CreateEnvRequest) ProtoMessage() {}
 
 func (x *CreateEnvRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[48]
+	mi := &file_api_v2_service_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3570,7 +4265,7 @@ func (x *CreateEnvRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateEnvRequest.ProtoReflect.Descriptor instead.
 func (*CreateEnvRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{48}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *CreateEnvRequest) GetName() string {
@@ -3597,7 +4292,7 @@ type CreateEnvResponse struct {
 
 func (x *CreateEnvResponse) Reset() {
 	*x = CreateEnvResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[49]
+	mi := &file_api_v2_service_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3609,7 +4304,7 @@ func (x *CreateEnvResponse) String() string {
 func (*CreateEnvResponse) ProtoMessage() {}
 
 func (x *CreateEnvResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[49]
+	mi := &file_api_v2_service_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3622,7 +4317,7 @@ func (x *CreateEnvResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateEnvResponse.ProtoReflect.Descriptor instead.
 func (*CreateEnvResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{49}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *CreateEnvResponse) GetData() *Env {
@@ -3652,7 +4347,7 @@ type Env struct {
 
 func (x *Env) Reset() {
 	*x = Env{}
-	mi := &file_api_v2_service_proto_msgTypes[50]
+	mi := &file_api_v2_service_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3664,7 +4359,7 @@ func (x *Env) String() string {
 func (*Env) ProtoMessage() {}
 
 func (x *Env) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[50]
+	mi := &file_api_v2_service_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3677,7 +4372,7 @@ func (x *Env) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Env.ProtoReflect.Descriptor instead.
 func (*Env) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{50}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *Env) GetId() string {
@@ -3729,7 +4424,7 @@ type CreateAccountData struct {
 
 func (x *CreateAccountData) Reset() {
 	*x = CreateAccountData{}
-	mi := &file_api_v2_service_proto_msgTypes[51]
+	mi := &file_api_v2_service_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3741,7 +4436,7 @@ func (x *CreateAccountData) String() string {
 func (*CreateAccountData) ProtoMessage() {}
 
 func (x *CreateAccountData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[51]
+	mi := &file_api_v2_service_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3754,7 +4449,7 @@ func (x *CreateAccountData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateAccountData.ProtoReflect.Descriptor instead.
 func (*CreateAccountData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{51}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *CreateAccountData) GetId() string {
@@ -3809,7 +4504,7 @@ type FetchAccountsRequest struct {
 
 func (x *FetchAccountsRequest) Reset() {
 	*x = FetchAccountsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[52]
+	mi := &file_api_v2_service_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3821,7 +4516,7 @@ func (x *FetchAccountsRequest) String() string {
 func (*FetchAccountsRequest) ProtoMessage() {}
 
 func (x *FetchAccountsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[52]
+	mi := &file_api_v2_service_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3834,7 +4529,7 @@ func (x *FetchAccountsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountsRequest.ProtoReflect.Descriptor instead.
 func (*FetchAccountsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{52}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *FetchAccountsRequest) GetCursor() string {
@@ -3862,7 +4557,7 @@ type FetchAccountsResponse struct {
 
 func (x *FetchAccountsResponse) Reset() {
 	*x = FetchAccountsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[53]
+	mi := &file_api_v2_service_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3874,7 +4569,7 @@ func (x *FetchAccountsResponse) String() string {
 func (*FetchAccountsResponse) ProtoMessage() {}
 
 func (x *FetchAccountsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[53]
+	mi := &file_api_v2_service_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3887,7 +4582,7 @@ func (x *FetchAccountsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountsResponse.ProtoReflect.Descriptor instead.
 func (*FetchAccountsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{53}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *FetchAccountsResponse) GetData() []*Account {
@@ -3921,7 +4616,7 @@ type FetchAccountResponse struct {
 
 func (x *FetchAccountResponse) Reset() {
 	*x = FetchAccountResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[54]
+	mi := &file_api_v2_service_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3933,7 +4628,7 @@ func (x *FetchAccountResponse) String() string {
 func (*FetchAccountResponse) ProtoMessage() {}
 
 func (x *FetchAccountResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[54]
+	mi := &file_api_v2_service_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3946,7 +4641,7 @@ func (x *FetchAccountResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountResponse.ProtoReflect.Descriptor instead.
 func (*FetchAccountResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{54}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *FetchAccountResponse) GetData() *Account {
@@ -3957,6 +4652,342 @@ func (x *FetchAccountResponse) GetData() *Account {
 }
 
 func (x *FetchAccountResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type GetAccountUsageRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAccountUsageRequest) Reset() {
+	*x = GetAccountUsageRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[62]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAccountUsageRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAccountUsageRequest) ProtoMessage() {}
+
+func (x *GetAccountUsageRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[62]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAccountUsageRequest.ProtoReflect.Descriptor instead.
+func (*GetAccountUsageRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{62}
+}
+
+type AccountUsage struct {
+	state           protoimpl.MessageState    `protogen:"open.v1"`
+	Executions      int64                     `protobuf:"varint,1,opt,name=executions,proto3" json:"executions,omitempty"`
+	ExecutionsLimit *int64                    `protobuf:"varint,2,opt,name=executions_limit,json=executionsLimit,proto3,oneof" json:"executions_limit,omitempty"`
+	PeriodStart     *timestamppb.Timestamp    `protobuf:"bytes,3,opt,name=period_start,json=periodStart,proto3" json:"period_start,omitempty"`
+	PeriodEnd       *timestamppb.Timestamp    `protobuf:"bytes,4,opt,name=period_end,json=periodEnd,proto3" json:"period_end,omitempty"`
+	ExecutionCap    *AccountUsageExecutionCap `protobuf:"bytes,5,opt,name=execution_cap,json=executionCap,proto3" json:"execution_cap,omitempty"`
+	Seats           *AccountUsageSeats        `protobuf:"bytes,6,opt,name=seats,proto3" json:"seats,omitempty"`
+	Limits          *AccountUsageLimits       `protobuf:"bytes,7,opt,name=limits,proto3" json:"limits,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *AccountUsage) Reset() {
+	*x = AccountUsage{}
+	mi := &file_api_v2_service_proto_msgTypes[63]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccountUsage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccountUsage) ProtoMessage() {}
+
+func (x *AccountUsage) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[63]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccountUsage.ProtoReflect.Descriptor instead.
+func (*AccountUsage) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{63}
+}
+
+func (x *AccountUsage) GetExecutions() int64 {
+	if x != nil {
+		return x.Executions
+	}
+	return 0
+}
+
+func (x *AccountUsage) GetExecutionsLimit() int64 {
+	if x != nil && x.ExecutionsLimit != nil {
+		return *x.ExecutionsLimit
+	}
+	return 0
+}
+
+func (x *AccountUsage) GetPeriodStart() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PeriodStart
+	}
+	return nil
+}
+
+func (x *AccountUsage) GetPeriodEnd() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PeriodEnd
+	}
+	return nil
+}
+
+func (x *AccountUsage) GetExecutionCap() *AccountUsageExecutionCap {
+	if x != nil {
+		return x.ExecutionCap
+	}
+	return nil
+}
+
+func (x *AccountUsage) GetSeats() *AccountUsageSeats {
+	if x != nil {
+		return x.Seats
+	}
+	return nil
+}
+
+func (x *AccountUsage) GetLimits() *AccountUsageLimits {
+	if x != nil {
+		return x.Limits
+	}
+	return nil
+}
+
+type AccountUsageExecutionCap struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Limit         int64                  `protobuf:"varint,1,opt,name=limit,proto3" json:"limit,omitempty"`
+	Enforced      bool                   `protobuf:"varint,2,opt,name=enforced,proto3" json:"enforced,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AccountUsageExecutionCap) Reset() {
+	*x = AccountUsageExecutionCap{}
+	mi := &file_api_v2_service_proto_msgTypes[64]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccountUsageExecutionCap) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccountUsageExecutionCap) ProtoMessage() {}
+
+func (x *AccountUsageExecutionCap) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[64]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccountUsageExecutionCap.ProtoReflect.Descriptor instead.
+func (*AccountUsageExecutionCap) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{64}
+}
+
+func (x *AccountUsageExecutionCap) GetLimit() int64 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *AccountUsageExecutionCap) GetEnforced() bool {
+	if x != nil {
+		return x.Enforced
+	}
+	return false
+}
+
+type AccountUsageSeats struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Used          int64                  `protobuf:"varint,1,opt,name=used,proto3" json:"used,omitempty"`
+	Limit         *int64                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AccountUsageSeats) Reset() {
+	*x = AccountUsageSeats{}
+	mi := &file_api_v2_service_proto_msgTypes[65]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccountUsageSeats) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccountUsageSeats) ProtoMessage() {}
+
+func (x *AccountUsageSeats) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[65]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccountUsageSeats.ProtoReflect.Descriptor instead.
+func (*AccountUsageSeats) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{65}
+}
+
+func (x *AccountUsageSeats) GetUsed() int64 {
+	if x != nil {
+		return x.Used
+	}
+	return 0
+}
+
+func (x *AccountUsageSeats) GetLimit() int64 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+type AccountUsageLimits struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ConcurrentSteps *int64                 `protobuf:"varint,1,opt,name=concurrent_steps,json=concurrentSteps,proto3,oneof" json:"concurrent_steps,omitempty"`
+	Workers         *int64                 `protobuf:"varint,2,opt,name=workers,proto3,oneof" json:"workers,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *AccountUsageLimits) Reset() {
+	*x = AccountUsageLimits{}
+	mi := &file_api_v2_service_proto_msgTypes[66]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccountUsageLimits) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccountUsageLimits) ProtoMessage() {}
+
+func (x *AccountUsageLimits) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[66]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccountUsageLimits.ProtoReflect.Descriptor instead.
+func (*AccountUsageLimits) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{66}
+}
+
+func (x *AccountUsageLimits) GetConcurrentSteps() int64 {
+	if x != nil && x.ConcurrentSteps != nil {
+		return *x.ConcurrentSteps
+	}
+	return 0
+}
+
+func (x *AccountUsageLimits) GetWorkers() int64 {
+	if x != nil && x.Workers != nil {
+		return *x.Workers
+	}
+	return 0
+}
+
+type GetAccountUsageResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *AccountUsage          `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAccountUsageResponse) Reset() {
+	*x = GetAccountUsageResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[67]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAccountUsageResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAccountUsageResponse) ProtoMessage() {}
+
+func (x *GetAccountUsageResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[67]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAccountUsageResponse.ProtoReflect.Descriptor instead.
+func (*GetAccountUsageResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{67}
+}
+
+func (x *GetAccountUsageResponse) GetData() *AccountUsage {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetAccountUsageResponse) GetMetadata() *ResponseMetadata {
 	if x != nil {
 		return x.Metadata
 	}
@@ -3976,7 +5007,7 @@ type Account struct {
 
 func (x *Account) Reset() {
 	*x = Account{}
-	mi := &file_api_v2_service_proto_msgTypes[55]
+	mi := &file_api_v2_service_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3988,7 +5019,7 @@ func (x *Account) String() string {
 func (*Account) ProtoMessage() {}
 
 func (x *Account) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[55]
+	mi := &file_api_v2_service_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4001,7 +5032,7 @@ func (x *Account) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Account.ProtoReflect.Descriptor instead.
 func (*Account) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{55}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *Account) GetId() string {
@@ -4050,7 +5081,7 @@ type Page struct {
 
 func (x *Page) Reset() {
 	*x = Page{}
-	mi := &file_api_v2_service_proto_msgTypes[56]
+	mi := &file_api_v2_service_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4062,7 +5093,7 @@ func (x *Page) String() string {
 func (*Page) ProtoMessage() {}
 
 func (x *Page) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[56]
+	mi := &file_api_v2_service_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4075,7 +5106,7 @@ func (x *Page) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Page.ProtoReflect.Descriptor instead.
 func (*Page) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{56}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *Page) GetCursor() string {
@@ -4109,7 +5140,7 @@ type FetchAccountEventKeysRequest struct {
 
 func (x *FetchAccountEventKeysRequest) Reset() {
 	*x = FetchAccountEventKeysRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[57]
+	mi := &file_api_v2_service_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4121,7 +5152,7 @@ func (x *FetchAccountEventKeysRequest) String() string {
 func (*FetchAccountEventKeysRequest) ProtoMessage() {}
 
 func (x *FetchAccountEventKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[57]
+	mi := &file_api_v2_service_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4134,7 +5165,7 @@ func (x *FetchAccountEventKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountEventKeysRequest.ProtoReflect.Descriptor instead.
 func (*FetchAccountEventKeysRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{57}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *FetchAccountEventKeysRequest) GetCursor() string {
@@ -4162,7 +5193,7 @@ type FetchAccountEventKeysResponse struct {
 
 func (x *FetchAccountEventKeysResponse) Reset() {
 	*x = FetchAccountEventKeysResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[58]
+	mi := &file_api_v2_service_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4174,7 +5205,7 @@ func (x *FetchAccountEventKeysResponse) String() string {
 func (*FetchAccountEventKeysResponse) ProtoMessage() {}
 
 func (x *FetchAccountEventKeysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[58]
+	mi := &file_api_v2_service_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4187,7 +5218,7 @@ func (x *FetchAccountEventKeysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountEventKeysResponse.ProtoReflect.Descriptor instead.
 func (*FetchAccountEventKeysResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{58}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *FetchAccountEventKeysResponse) GetData() []*EventKey {
@@ -4224,7 +5255,7 @@ type EventKey struct {
 
 func (x *EventKey) Reset() {
 	*x = EventKey{}
-	mi := &file_api_v2_service_proto_msgTypes[59]
+	mi := &file_api_v2_service_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4236,7 +5267,7 @@ func (x *EventKey) String() string {
 func (*EventKey) ProtoMessage() {}
 
 func (x *EventKey) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[59]
+	mi := &file_api_v2_service_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4249,7 +5280,7 @@ func (x *EventKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventKey.ProtoReflect.Descriptor instead.
 func (*EventKey) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{59}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *EventKey) GetId() string {
@@ -4297,7 +5328,7 @@ type FetchAccountEnvsRequest struct {
 
 func (x *FetchAccountEnvsRequest) Reset() {
 	*x = FetchAccountEnvsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[60]
+	mi := &file_api_v2_service_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4309,7 +5340,7 @@ func (x *FetchAccountEnvsRequest) String() string {
 func (*FetchAccountEnvsRequest) ProtoMessage() {}
 
 func (x *FetchAccountEnvsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[60]
+	mi := &file_api_v2_service_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4322,7 +5353,7 @@ func (x *FetchAccountEnvsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountEnvsRequest.ProtoReflect.Descriptor instead.
 func (*FetchAccountEnvsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{60}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *FetchAccountEnvsRequest) GetCursor() string {
@@ -4350,7 +5381,7 @@ type FetchAccountEnvsResponse struct {
 
 func (x *FetchAccountEnvsResponse) Reset() {
 	*x = FetchAccountEnvsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[61]
+	mi := &file_api_v2_service_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4362,7 +5393,7 @@ func (x *FetchAccountEnvsResponse) String() string {
 func (*FetchAccountEnvsResponse) ProtoMessage() {}
 
 func (x *FetchAccountEnvsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[61]
+	mi := &file_api_v2_service_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4375,7 +5406,7 @@ func (x *FetchAccountEnvsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountEnvsResponse.ProtoReflect.Descriptor instead.
 func (*FetchAccountEnvsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{61}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *FetchAccountEnvsResponse) GetData() []*Env {
@@ -4409,7 +5440,7 @@ type FetchAccountSigningKeysRequest struct {
 
 func (x *FetchAccountSigningKeysRequest) Reset() {
 	*x = FetchAccountSigningKeysRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[62]
+	mi := &file_api_v2_service_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4421,7 +5452,7 @@ func (x *FetchAccountSigningKeysRequest) String() string {
 func (*FetchAccountSigningKeysRequest) ProtoMessage() {}
 
 func (x *FetchAccountSigningKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[62]
+	mi := &file_api_v2_service_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4434,7 +5465,7 @@ func (x *FetchAccountSigningKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountSigningKeysRequest.ProtoReflect.Descriptor instead.
 func (*FetchAccountSigningKeysRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{62}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *FetchAccountSigningKeysRequest) GetCursor() string {
@@ -4462,7 +5493,7 @@ type FetchAccountSigningKeysResponse struct {
 
 func (x *FetchAccountSigningKeysResponse) Reset() {
 	*x = FetchAccountSigningKeysResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[63]
+	mi := &file_api_v2_service_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4474,7 +5505,7 @@ func (x *FetchAccountSigningKeysResponse) String() string {
 func (*FetchAccountSigningKeysResponse) ProtoMessage() {}
 
 func (x *FetchAccountSigningKeysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[63]
+	mi := &file_api_v2_service_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4487,7 +5518,7 @@ func (x *FetchAccountSigningKeysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchAccountSigningKeysResponse.ProtoReflect.Descriptor instead.
 func (*FetchAccountSigningKeysResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{63}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *FetchAccountSigningKeysResponse) GetData() []*SigningKey {
@@ -4524,7 +5555,7 @@ type SigningKey struct {
 
 func (x *SigningKey) Reset() {
 	*x = SigningKey{}
-	mi := &file_api_v2_service_proto_msgTypes[64]
+	mi := &file_api_v2_service_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4536,7 +5567,7 @@ func (x *SigningKey) String() string {
 func (*SigningKey) ProtoMessage() {}
 
 func (x *SigningKey) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[64]
+	mi := &file_api_v2_service_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4549,7 +5580,7 @@ func (x *SigningKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SigningKey.ProtoReflect.Descriptor instead.
 func (*SigningKey) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{64}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *SigningKey) GetId() string {
@@ -4599,7 +5630,7 @@ type CreateWebhookRequest struct {
 
 func (x *CreateWebhookRequest) Reset() {
 	*x = CreateWebhookRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[65]
+	mi := &file_api_v2_service_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4611,7 +5642,7 @@ func (x *CreateWebhookRequest) String() string {
 func (*CreateWebhookRequest) ProtoMessage() {}
 
 func (x *CreateWebhookRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[65]
+	mi := &file_api_v2_service_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4624,7 +5655,7 @@ func (x *CreateWebhookRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateWebhookRequest.ProtoReflect.Descriptor instead.
 func (*CreateWebhookRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{65}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *CreateWebhookRequest) GetName() string {
@@ -4665,7 +5696,7 @@ type CreateWebhookResponse struct {
 
 func (x *CreateWebhookResponse) Reset() {
 	*x = CreateWebhookResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[66]
+	mi := &file_api_v2_service_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4677,7 +5708,7 @@ func (x *CreateWebhookResponse) String() string {
 func (*CreateWebhookResponse) ProtoMessage() {}
 
 func (x *CreateWebhookResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[66]
+	mi := &file_api_v2_service_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4690,7 +5721,7 @@ func (x *CreateWebhookResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateWebhookResponse.ProtoReflect.Descriptor instead.
 func (*CreateWebhookResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{66}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *CreateWebhookResponse) GetData() *Webhook {
@@ -4717,7 +5748,7 @@ type EventFilter struct {
 
 func (x *EventFilter) Reset() {
 	*x = EventFilter{}
-	mi := &file_api_v2_service_proto_msgTypes[67]
+	mi := &file_api_v2_service_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4729,7 +5760,7 @@ func (x *EventFilter) String() string {
 func (*EventFilter) ProtoMessage() {}
 
 func (x *EventFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[67]
+	mi := &file_api_v2_service_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4742,7 +5773,7 @@ func (x *EventFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventFilter.ProtoReflect.Descriptor instead.
 func (*EventFilter) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{67}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *EventFilter) GetEvents() []string {
@@ -4769,7 +5800,7 @@ type ListWebhooksRequest struct {
 
 func (x *ListWebhooksRequest) Reset() {
 	*x = ListWebhooksRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[68]
+	mi := &file_api_v2_service_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4781,7 +5812,7 @@ func (x *ListWebhooksRequest) String() string {
 func (*ListWebhooksRequest) ProtoMessage() {}
 
 func (x *ListWebhooksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[68]
+	mi := &file_api_v2_service_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4794,7 +5825,7 @@ func (x *ListWebhooksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWebhooksRequest.ProtoReflect.Descriptor instead.
 func (*ListWebhooksRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{68}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *ListWebhooksRequest) GetCursor() string {
@@ -4822,7 +5853,7 @@ type ListWebhooksResponse struct {
 
 func (x *ListWebhooksResponse) Reset() {
 	*x = ListWebhooksResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[69]
+	mi := &file_api_v2_service_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4834,7 +5865,7 @@ func (x *ListWebhooksResponse) String() string {
 func (*ListWebhooksResponse) ProtoMessage() {}
 
 func (x *ListWebhooksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[69]
+	mi := &file_api_v2_service_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4847,7 +5878,7 @@ func (x *ListWebhooksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWebhooksResponse.ProtoReflect.Descriptor instead.
 func (*ListWebhooksResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{69}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *ListWebhooksResponse) GetData() []*Webhook {
@@ -4871,6 +5902,126 @@ func (x *ListWebhooksResponse) GetPage() *Page {
 	return nil
 }
 
+type UpdateWebhookRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          *string                `protobuf:"bytes,2,opt,name=name,proto3,oneof" json:"name,omitempty"`
+	Transform     *string                `protobuf:"bytes,3,opt,name=transform,proto3,oneof" json:"transform,omitempty"`
+	Response      *string                `protobuf:"bytes,4,opt,name=response,proto3,oneof" json:"response,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateWebhookRequest) Reset() {
+	*x = UpdateWebhookRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[83]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateWebhookRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateWebhookRequest) ProtoMessage() {}
+
+func (x *UpdateWebhookRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[83]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateWebhookRequest.ProtoReflect.Descriptor instead.
+func (*UpdateWebhookRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{83}
+}
+
+func (x *UpdateWebhookRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *UpdateWebhookRequest) GetName() string {
+	if x != nil && x.Name != nil {
+		return *x.Name
+	}
+	return ""
+}
+
+func (x *UpdateWebhookRequest) GetTransform() string {
+	if x != nil && x.Transform != nil {
+		return *x.Transform
+	}
+	return ""
+}
+
+func (x *UpdateWebhookRequest) GetResponse() string {
+	if x != nil && x.Response != nil {
+		return *x.Response
+	}
+	return ""
+}
+
+type UpdateWebhookResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Webhook               `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateWebhookResponse) Reset() {
+	*x = UpdateWebhookResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[84]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateWebhookResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateWebhookResponse) ProtoMessage() {}
+
+func (x *UpdateWebhookResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[84]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateWebhookResponse.ProtoReflect.Descriptor instead.
+func (*UpdateWebhookResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{84}
+}
+
+func (x *UpdateWebhookResponse) GetData() *Webhook {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *UpdateWebhookResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
 type Webhook struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -4888,7 +6039,7 @@ type Webhook struct {
 
 func (x *Webhook) Reset() {
 	*x = Webhook{}
-	mi := &file_api_v2_service_proto_msgTypes[70]
+	mi := &file_api_v2_service_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4900,7 +6051,7 @@ func (x *Webhook) String() string {
 func (*Webhook) ProtoMessage() {}
 
 func (x *Webhook) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[70]
+	mi := &file_api_v2_service_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4913,7 +6064,7 @@ func (x *Webhook) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Webhook.ProtoReflect.Descriptor instead.
 func (*Webhook) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{70}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *Webhook) GetId() string {
@@ -4989,7 +6140,7 @@ type PatchEnvRequest struct {
 
 func (x *PatchEnvRequest) Reset() {
 	*x = PatchEnvRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[71]
+	mi := &file_api_v2_service_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5001,7 +6152,7 @@ func (x *PatchEnvRequest) String() string {
 func (*PatchEnvRequest) ProtoMessage() {}
 
 func (x *PatchEnvRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[71]
+	mi := &file_api_v2_service_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5014,7 +6165,7 @@ func (x *PatchEnvRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchEnvRequest.ProtoReflect.Descriptor instead.
 func (*PatchEnvRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{71}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *PatchEnvRequest) GetId() string {
@@ -5041,7 +6192,7 @@ type PatchEnvsResponse struct {
 
 func (x *PatchEnvsResponse) Reset() {
 	*x = PatchEnvsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[72]
+	mi := &file_api_v2_service_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5053,7 +6204,7 @@ func (x *PatchEnvsResponse) String() string {
 func (*PatchEnvsResponse) ProtoMessage() {}
 
 func (x *PatchEnvsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[72]
+	mi := &file_api_v2_service_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5066,7 +6217,7 @@ func (x *PatchEnvsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PatchEnvsResponse.ProtoReflect.Descriptor instead.
 func (*PatchEnvsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{72}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *PatchEnvsResponse) GetData() *Env {
@@ -5083,6 +6234,178 @@ func (x *PatchEnvsResponse) GetMetadata() *ResponseMetadata {
 	return nil
 }
 
+type SendEventRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Data          *structpb.Struct       `protobuf:"bytes,2,opt,name=data,proto3,oneof" json:"data,omitempty"`
+	User          *structpb.Struct       `protobuf:"bytes,3,opt,name=user,proto3,oneof" json:"user,omitempty"`
+	Id            *string                `protobuf:"bytes,4,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	Ts            *int64                 `protobuf:"varint,5,opt,name=ts,proto3,oneof" json:"ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendEventRequest) Reset() {
+	*x = SendEventRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[88]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendEventRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendEventRequest) ProtoMessage() {}
+
+func (x *SendEventRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[88]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendEventRequest.ProtoReflect.Descriptor instead.
+func (*SendEventRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{88}
+}
+
+func (x *SendEventRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SendEventRequest) GetData() *structpb.Struct {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SendEventRequest) GetUser() *structpb.Struct {
+	if x != nil {
+		return x.User
+	}
+	return nil
+}
+
+func (x *SendEventRequest) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+func (x *SendEventRequest) GetTs() int64 {
+	if x != nil && x.Ts != nil {
+		return *x.Ts
+	}
+	return 0
+}
+
+type SendEventResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *SendEventData         `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendEventResponse) Reset() {
+	*x = SendEventResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[89]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendEventResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendEventResponse) ProtoMessage() {}
+
+func (x *SendEventResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[89]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendEventResponse.ProtoReflect.Descriptor instead.
+func (*SendEventResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{89}
+}
+
+func (x *SendEventResponse) GetData() *SendEventData {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SendEventResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type SendEventData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendEventData) Reset() {
+	*x = SendEventData{}
+	mi := &file_api_v2_service_proto_msgTypes[90]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendEventData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendEventData) ProtoMessage() {}
+
+func (x *SendEventData) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[90]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendEventData.ProtoReflect.Descriptor instead.
+func (*SendEventData) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{90}
+}
+
+func (x *SendEventData) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
 type InvokeFunctionRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	FunctionId     string                 `protobuf:"bytes,1,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
@@ -5095,7 +6418,7 @@ type InvokeFunctionRequest struct {
 
 func (x *InvokeFunctionRequest) Reset() {
 	*x = InvokeFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[73]
+	mi := &file_api_v2_service_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5107,7 +6430,7 @@ func (x *InvokeFunctionRequest) String() string {
 func (*InvokeFunctionRequest) ProtoMessage() {}
 
 func (x *InvokeFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[73]
+	mi := &file_api_v2_service_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5120,7 +6443,7 @@ func (x *InvokeFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeFunctionRequest.ProtoReflect.Descriptor instead.
 func (*InvokeFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{73}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *InvokeFunctionRequest) GetFunctionId() string {
@@ -5161,7 +6484,7 @@ type InvokeFunctionResponse struct {
 
 func (x *InvokeFunctionResponse) Reset() {
 	*x = InvokeFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[74]
+	mi := &file_api_v2_service_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5173,7 +6496,7 @@ func (x *InvokeFunctionResponse) String() string {
 func (*InvokeFunctionResponse) ProtoMessage() {}
 
 func (x *InvokeFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[74]
+	mi := &file_api_v2_service_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5186,7 +6509,7 @@ func (x *InvokeFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeFunctionResponse.ProtoReflect.Descriptor instead.
 func (*InvokeFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{74}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *InvokeFunctionResponse) GetData() *InvokeFunctionData {
@@ -5217,7 +6540,7 @@ type InvokeFunctionData struct {
 
 func (x *InvokeFunctionData) Reset() {
 	*x = InvokeFunctionData{}
-	mi := &file_api_v2_service_proto_msgTypes[75]
+	mi := &file_api_v2_service_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5229,7 +6552,7 @@ func (x *InvokeFunctionData) String() string {
 func (*InvokeFunctionData) ProtoMessage() {}
 
 func (x *InvokeFunctionData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[75]
+	mi := &file_api_v2_service_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5242,7 +6565,7 @@ func (x *InvokeFunctionData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InvokeFunctionData.ProtoReflect.Descriptor instead.
 func (*InvokeFunctionData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{75}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *InvokeFunctionData) GetRunId() string {
@@ -5287,6 +6610,306 @@ func (x *InvokeFunctionData) GetError() string {
 	return ""
 }
 
+type CreateScoreRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	Scores        []*CreateScoreInput    `protobuf:"bytes,2,rep,name=scores,proto3" json:"scores,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateScoreRequest) Reset() {
+	*x = CreateScoreRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[94]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateScoreRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateScoreRequest) ProtoMessage() {}
+
+func (x *CreateScoreRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[94]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateScoreRequest.ProtoReflect.Descriptor instead.
+func (*CreateScoreRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{94}
+}
+
+func (x *CreateScoreRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *CreateScoreRequest) GetScores() []*CreateScoreInput {
+	if x != nil {
+		return x.Scores
+	}
+	return nil
+}
+
+type CreateScoreInput struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Value         *structpb.Value        `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	StepId        *string                `protobuf:"bytes,3,opt,name=step_id,json=stepId,proto3,oneof" json:"step_id,omitempty"`
+	Experiment    *ScoreExperiment       `protobuf:"bytes,4,opt,name=experiment,proto3,oneof" json:"experiment,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateScoreInput) Reset() {
+	*x = CreateScoreInput{}
+	mi := &file_api_v2_service_proto_msgTypes[95]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateScoreInput) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateScoreInput) ProtoMessage() {}
+
+func (x *CreateScoreInput) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[95]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateScoreInput.ProtoReflect.Descriptor instead.
+func (*CreateScoreInput) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{95}
+}
+
+func (x *CreateScoreInput) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CreateScoreInput) GetValue() *structpb.Value {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *CreateScoreInput) GetStepId() string {
+	if x != nil && x.StepId != nil {
+		return *x.StepId
+	}
+	return ""
+}
+
+func (x *CreateScoreInput) GetExperiment() *ScoreExperiment {
+	if x != nil {
+		return x.Experiment
+	}
+	return nil
+}
+
+type ScoreExperiment struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Variant       string                 `protobuf:"bytes,2,opt,name=variant,proto3" json:"variant,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ScoreExperiment) Reset() {
+	*x = ScoreExperiment{}
+	mi := &file_api_v2_service_proto_msgTypes[96]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScoreExperiment) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScoreExperiment) ProtoMessage() {}
+
+func (x *ScoreExperiment) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[96]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScoreExperiment.ProtoReflect.Descriptor instead.
+func (*ScoreExperiment) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{96}
+}
+
+func (x *ScoreExperiment) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ScoreExperiment) GetVariant() string {
+	if x != nil {
+		return x.Variant
+	}
+	return ""
+}
+
+type CreateScoreResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*Score               `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateScoreResponse) Reset() {
+	*x = CreateScoreResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[97]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateScoreResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateScoreResponse) ProtoMessage() {}
+
+func (x *CreateScoreResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[97]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateScoreResponse.ProtoReflect.Descriptor instead.
+func (*CreateScoreResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{97}
+}
+
+func (x *CreateScoreResponse) GetData() []*Score {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *CreateScoreResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type Score struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Value         *structpb.Value        `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	StepId        *string                `protobuf:"bytes,4,opt,name=step_id,json=stepId,proto3,oneof" json:"step_id,omitempty"`
+	Experiment    *ScoreExperiment       `protobuf:"bytes,5,opt,name=experiment,proto3,oneof" json:"experiment,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Score) Reset() {
+	*x = Score{}
+	mi := &file_api_v2_service_proto_msgTypes[98]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Score) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Score) ProtoMessage() {}
+
+func (x *Score) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[98]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Score.ProtoReflect.Descriptor instead.
+func (*Score) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{98}
+}
+
+func (x *Score) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *Score) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Score) GetValue() *structpb.Value {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *Score) GetStepId() string {
+	if x != nil && x.StepId != nil {
+		return *x.StepId
+	}
+	return ""
+}
+
+func (x *Score) GetExperiment() *ScoreExperiment {
+	if x != nil {
+		return x.Experiment
+	}
+	return nil
+}
+
 type SyncAppRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
@@ -5297,7 +6920,7 @@ type SyncAppRequest struct {
 
 func (x *SyncAppRequest) Reset() {
 	*x = SyncAppRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[76]
+	mi := &file_api_v2_service_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5309,7 +6932,7 @@ func (x *SyncAppRequest) String() string {
 func (*SyncAppRequest) ProtoMessage() {}
 
 func (x *SyncAppRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[76]
+	mi := &file_api_v2_service_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5322,7 +6945,7 @@ func (x *SyncAppRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncAppRequest.ProtoReflect.Descriptor instead.
 func (*SyncAppRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{76}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *SyncAppRequest) GetAppId() string {
@@ -5349,7 +6972,7 @@ type SyncAppResponse struct {
 
 func (x *SyncAppResponse) Reset() {
 	*x = SyncAppResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[77]
+	mi := &file_api_v2_service_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5361,7 +6984,7 @@ func (x *SyncAppResponse) String() string {
 func (*SyncAppResponse) ProtoMessage() {}
 
 func (x *SyncAppResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[77]
+	mi := &file_api_v2_service_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5374,7 +6997,7 @@ func (x *SyncAppResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncAppResponse.ProtoReflect.Descriptor instead.
 func (*SyncAppResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{77}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *SyncAppResponse) GetData() *SyncAppData {
@@ -5403,7 +7026,7 @@ type SyncAppData struct {
 
 func (x *SyncAppData) Reset() {
 	*x = SyncAppData{}
-	mi := &file_api_v2_service_proto_msgTypes[78]
+	mi := &file_api_v2_service_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5415,7 +7038,7 @@ func (x *SyncAppData) String() string {
 func (*SyncAppData) ProtoMessage() {}
 
 func (x *SyncAppData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[78]
+	mi := &file_api_v2_service_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5428,7 +7051,7 @@ func (x *SyncAppData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncAppData.ProtoReflect.Descriptor instead.
 func (*SyncAppData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{78}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *SyncAppData) GetId() string {
@@ -5469,7 +7092,7 @@ type SyncAppError struct {
 
 func (x *SyncAppError) Reset() {
 	*x = SyncAppError{}
-	mi := &file_api_v2_service_proto_msgTypes[79]
+	mi := &file_api_v2_service_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5481,7 +7104,7 @@ func (x *SyncAppError) String() string {
 func (*SyncAppError) ProtoMessage() {}
 
 func (x *SyncAppError) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[79]
+	mi := &file_api_v2_service_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5494,7 +7117,7 @@ func (x *SyncAppError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncAppError.ProtoReflect.Descriptor instead.
 func (*SyncAppError) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{79}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *SyncAppError) GetCode() string {
@@ -5511,6 +7134,346 @@ func (x *SyncAppError) GetMessage() string {
 	return ""
 }
 
+type ListAppSyncsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	Cursor        *string                `protobuf:"bytes,2,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,3,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAppSyncsRequest) Reset() {
+	*x = ListAppSyncsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[103]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAppSyncsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAppSyncsRequest) ProtoMessage() {}
+
+func (x *ListAppSyncsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[103]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAppSyncsRequest.ProtoReflect.Descriptor instead.
+func (*ListAppSyncsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{103}
+}
+
+func (x *ListAppSyncsRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ListAppSyncsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListAppSyncsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+type ListAppSyncsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*Sync                `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAppSyncsResponse) Reset() {
+	*x = ListAppSyncsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[104]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAppSyncsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAppSyncsResponse) ProtoMessage() {}
+
+func (x *ListAppSyncsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[104]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAppSyncsResponse.ProtoReflect.Descriptor instead.
+func (*ListAppSyncsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{104}
+}
+
+func (x *ListAppSyncsResponse) GetData() []*Sync {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListAppSyncsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListAppSyncsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type GetAppSyncRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	SyncId        string                 `protobuf:"bytes,2,opt,name=sync_id,json=syncId,proto3" json:"sync_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppSyncRequest) Reset() {
+	*x = GetAppSyncRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[105]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppSyncRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppSyncRequest) ProtoMessage() {}
+
+func (x *GetAppSyncRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[105]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppSyncRequest.ProtoReflect.Descriptor instead.
+func (*GetAppSyncRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{105}
+}
+
+func (x *GetAppSyncRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *GetAppSyncRequest) GetSyncId() string {
+	if x != nil {
+		return x.SyncId
+	}
+	return ""
+}
+
+type GetAppSyncResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Sync                  `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAppSyncResponse) Reset() {
+	*x = GetAppSyncResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[106]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAppSyncResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAppSyncResponse) ProtoMessage() {}
+
+func (x *GetAppSyncResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[106]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAppSyncResponse.ProtoReflect.Descriptor instead.
+func (*GetAppSyncResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{106}
+}
+
+func (x *GetAppSyncResponse) GetData() *Sync {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetAppSyncResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type Sync struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	AppId         string                 `protobuf:"bytes,2,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	Status        string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
+	Url           *string                `protobuf:"bytes,4,opt,name=url,proto3,oneof" json:"url,omitempty"`
+	SdkLanguage   *string                `protobuf:"bytes,5,opt,name=sdk_language,json=sdkLanguage,proto3,oneof" json:"sdk_language,omitempty"`
+	SdkVersion    *string                `protobuf:"bytes,6,opt,name=sdk_version,json=sdkVersion,proto3,oneof" json:"sdk_version,omitempty"`
+	Framework     *string                `protobuf:"bytes,7,opt,name=framework,proto3,oneof" json:"framework,omitempty"`
+	AppVersion    *string                `protobuf:"bytes,8,opt,name=app_version,json=appVersion,proto3,oneof" json:"app_version,omitempty"`
+	Error         *SyncAppError          `protobuf:"bytes,9,opt,name=error,proto3,oneof" json:"error,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Sync) Reset() {
+	*x = Sync{}
+	mi := &file_api_v2_service_proto_msgTypes[107]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Sync) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Sync) ProtoMessage() {}
+
+func (x *Sync) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[107]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Sync.ProtoReflect.Descriptor instead.
+func (*Sync) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{107}
+}
+
+func (x *Sync) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Sync) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *Sync) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *Sync) GetUrl() string {
+	if x != nil && x.Url != nil {
+		return *x.Url
+	}
+	return ""
+}
+
+func (x *Sync) GetSdkLanguage() string {
+	if x != nil && x.SdkLanguage != nil {
+		return *x.SdkLanguage
+	}
+	return ""
+}
+
+func (x *Sync) GetSdkVersion() string {
+	if x != nil && x.SdkVersion != nil {
+		return *x.SdkVersion
+	}
+	return ""
+}
+
+func (x *Sync) GetFramework() string {
+	if x != nil && x.Framework != nil {
+		return *x.Framework
+	}
+	return ""
+}
+
+func (x *Sync) GetAppVersion() string {
+	if x != nil && x.AppVersion != nil {
+		return *x.AppVersion
+	}
+	return ""
+}
+
+func (x *Sync) GetError() *SyncAppError {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
+func (x *Sync) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
 type QueryInsightsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Query         string                 `protobuf:"bytes,1,opt,name=query,proto3" json:"query,omitempty"`
@@ -5520,7 +7483,7 @@ type QueryInsightsRequest struct {
 
 func (x *QueryInsightsRequest) Reset() {
 	*x = QueryInsightsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[80]
+	mi := &file_api_v2_service_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5532,7 +7495,7 @@ func (x *QueryInsightsRequest) String() string {
 func (*QueryInsightsRequest) ProtoMessage() {}
 
 func (x *QueryInsightsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[80]
+	mi := &file_api_v2_service_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5545,7 +7508,7 @@ func (x *QueryInsightsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryInsightsRequest.ProtoReflect.Descriptor instead.
 func (*QueryInsightsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{80}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *QueryInsightsRequest) GetQuery() string {
@@ -5565,7 +7528,7 @@ type QueryInsightsResponse struct {
 
 func (x *QueryInsightsResponse) Reset() {
 	*x = QueryInsightsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[81]
+	mi := &file_api_v2_service_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5577,7 +7540,7 @@ func (x *QueryInsightsResponse) String() string {
 func (*QueryInsightsResponse) ProtoMessage() {}
 
 func (x *QueryInsightsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[81]
+	mi := &file_api_v2_service_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5590,7 +7553,7 @@ func (x *QueryInsightsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryInsightsResponse.ProtoReflect.Descriptor instead.
 func (*QueryInsightsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{81}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *QueryInsightsResponse) GetData() *QueryInsightsData {
@@ -5612,13 +7575,14 @@ type QueryInsightsData struct {
 	Columns       []*InsightsOutputColumn `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"`
 	Rows          []*InsightsRow          `protobuf:"bytes,2,rep,name=rows,proto3" json:"rows,omitempty"`
 	Diagnostics   []*InsightsDiagnostic   `protobuf:"bytes,3,rep,name=diagnostics,proto3" json:"diagnostics,omitempty"`
+	Info          *InsightsQueryInfo      `protobuf:"bytes,4,opt,name=info,proto3" json:"info,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *QueryInsightsData) Reset() {
 	*x = QueryInsightsData{}
-	mi := &file_api_v2_service_proto_msgTypes[82]
+	mi := &file_api_v2_service_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5630,7 +7594,7 @@ func (x *QueryInsightsData) String() string {
 func (*QueryInsightsData) ProtoMessage() {}
 
 func (x *QueryInsightsData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[82]
+	mi := &file_api_v2_service_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5643,7 +7607,7 @@ func (x *QueryInsightsData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryInsightsData.ProtoReflect.Descriptor instead.
 func (*QueryInsightsData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{82}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *QueryInsightsData) GetColumns() []*InsightsOutputColumn {
@@ -5667,17 +7631,85 @@ func (x *QueryInsightsData) GetDiagnostics() []*InsightsDiagnostic {
 	return nil
 }
 
+func (x *QueryInsightsData) GetInfo() *InsightsQueryInfo {
+	if x != nil {
+		return x.Info
+	}
+	return nil
+}
+
+type InsightsQueryInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PrimaryTable  *string                `protobuf:"bytes,1,opt,name=primary_table,json=primaryTable,proto3,oneof" json:"primary_table,omitempty"`
+	Tables        []string               `protobuf:"bytes,2,rep,name=tables,proto3" json:"tables,omitempty"`
+	Limited       bool                   `protobuf:"varint,3,opt,name=limited,proto3" json:"limited,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InsightsQueryInfo) Reset() {
+	*x = InsightsQueryInfo{}
+	mi := &file_api_v2_service_proto_msgTypes[111]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InsightsQueryInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InsightsQueryInfo) ProtoMessage() {}
+
+func (x *InsightsQueryInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[111]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InsightsQueryInfo.ProtoReflect.Descriptor instead.
+func (*InsightsQueryInfo) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{111}
+}
+
+func (x *InsightsQueryInfo) GetPrimaryTable() string {
+	if x != nil && x.PrimaryTable != nil {
+		return *x.PrimaryTable
+	}
+	return ""
+}
+
+func (x *InsightsQueryInfo) GetTables() []string {
+	if x != nil {
+		return x.Tables
+	}
+	return nil
+}
+
+func (x *InsightsQueryInfo) GetLimited() bool {
+	if x != nil {
+		return x.Limited
+	}
+	return false
+}
+
 type InsightsOutputColumn struct {
 	state         protoimpl.MessageState   `protogen:"open.v1"`
 	Name          string                   `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Type          InsightsOutputColumnType `protobuf:"varint,2,opt,name=type,proto3,enum=api.v2.InsightsOutputColumnType" json:"type,omitempty"`
+	PathHints     []*InsightsPathHint      `protobuf:"bytes,3,rep,name=path_hints,json=pathHints,proto3" json:"path_hints,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *InsightsOutputColumn) Reset() {
 	*x = InsightsOutputColumn{}
-	mi := &file_api_v2_service_proto_msgTypes[83]
+	mi := &file_api_v2_service_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5689,7 +7721,7 @@ func (x *InsightsOutputColumn) String() string {
 func (*InsightsOutputColumn) ProtoMessage() {}
 
 func (x *InsightsOutputColumn) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[83]
+	mi := &file_api_v2_service_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5702,7 +7734,7 @@ func (x *InsightsOutputColumn) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsOutputColumn.ProtoReflect.Descriptor instead.
 func (*InsightsOutputColumn) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{83}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *InsightsOutputColumn) GetName() string {
@@ -5719,6 +7751,117 @@ func (x *InsightsOutputColumn) GetType() InsightsOutputColumnType {
 	return InsightsOutputColumnType_VALUE_TYPE_UNSPECIFIED
 }
 
+func (x *InsightsOutputColumn) GetPathHints() []*InsightsPathHint {
+	if x != nil {
+		return x.PathHints
+	}
+	return nil
+}
+
+type InsightsPathHint struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          []*InsightsPathSegment `protobuf:"bytes,1,rep,name=path,proto3" json:"path,omitempty"`
+	Hint          InsightsColumnHint     `protobuf:"varint,2,opt,name=hint,proto3,enum=api.v2.InsightsColumnHint" json:"hint,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InsightsPathHint) Reset() {
+	*x = InsightsPathHint{}
+	mi := &file_api_v2_service_proto_msgTypes[113]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InsightsPathHint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InsightsPathHint) ProtoMessage() {}
+
+func (x *InsightsPathHint) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[113]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InsightsPathHint.ProtoReflect.Descriptor instead.
+func (*InsightsPathHint) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{113}
+}
+
+func (x *InsightsPathHint) GetPath() []*InsightsPathSegment {
+	if x != nil {
+		return x.Path
+	}
+	return nil
+}
+
+func (x *InsightsPathHint) GetHint() InsightsColumnHint {
+	if x != nil {
+		return x.Hint
+	}
+	return InsightsColumnHint_INSIGHTS_COLUMN_HINT_UNSPECIFIED
+}
+
+type InsightsPathSegment struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           *string                `protobuf:"bytes,1,opt,name=key,proto3,oneof" json:"key,omitempty"`
+	Wildcard      bool                   `protobuf:"varint,2,opt,name=wildcard,proto3" json:"wildcard,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InsightsPathSegment) Reset() {
+	*x = InsightsPathSegment{}
+	mi := &file_api_v2_service_proto_msgTypes[114]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InsightsPathSegment) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InsightsPathSegment) ProtoMessage() {}
+
+func (x *InsightsPathSegment) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[114]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InsightsPathSegment.ProtoReflect.Descriptor instead.
+func (*InsightsPathSegment) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{114}
+}
+
+func (x *InsightsPathSegment) GetKey() string {
+	if x != nil && x.Key != nil {
+		return *x.Key
+	}
+	return ""
+}
+
+func (x *InsightsPathSegment) GetWildcard() bool {
+	if x != nil {
+		return x.Wildcard
+	}
+	return false
+}
+
 type InsightsRow struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Values        []*structpb.Value      `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
@@ -5728,7 +7871,7 @@ type InsightsRow struct {
 
 func (x *InsightsRow) Reset() {
 	*x = InsightsRow{}
-	mi := &file_api_v2_service_proto_msgTypes[84]
+	mi := &file_api_v2_service_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5740,7 +7883,7 @@ func (x *InsightsRow) String() string {
 func (*InsightsRow) ProtoMessage() {}
 
 func (x *InsightsRow) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[84]
+	mi := &file_api_v2_service_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5753,7 +7896,7 @@ func (x *InsightsRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsRow.ProtoReflect.Descriptor instead.
 func (*InsightsRow) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{84}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *InsightsRow) GetValues() []*structpb.Value {
@@ -5775,7 +7918,7 @@ type InsightsDiagnostic struct {
 
 func (x *InsightsDiagnostic) Reset() {
 	*x = InsightsDiagnostic{}
-	mi := &file_api_v2_service_proto_msgTypes[85]
+	mi := &file_api_v2_service_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5787,7 +7930,7 @@ func (x *InsightsDiagnostic) String() string {
 func (*InsightsDiagnostic) ProtoMessage() {}
 
 func (x *InsightsDiagnostic) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[85]
+	mi := &file_api_v2_service_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5800,7 +7943,7 @@ func (x *InsightsDiagnostic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsDiagnostic.ProtoReflect.Descriptor instead.
 func (*InsightsDiagnostic) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{85}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *InsightsDiagnostic) GetSeverity() InsightsDiagnosticSeverity {
@@ -5842,7 +7985,7 @@ type InsightsDiagnosticPosition struct {
 
 func (x *InsightsDiagnosticPosition) Reset() {
 	*x = InsightsDiagnosticPosition{}
-	mi := &file_api_v2_service_proto_msgTypes[86]
+	mi := &file_api_v2_service_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5854,7 +7997,7 @@ func (x *InsightsDiagnosticPosition) String() string {
 func (*InsightsDiagnosticPosition) ProtoMessage() {}
 
 func (x *InsightsDiagnosticPosition) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[86]
+	mi := &file_api_v2_service_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5867,7 +8010,7 @@ func (x *InsightsDiagnosticPosition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsDiagnosticPosition.ProtoReflect.Descriptor instead.
 func (*InsightsDiagnosticPosition) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{86}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *InsightsDiagnosticPosition) GetStart() int32 {
@@ -5899,7 +8042,7 @@ type ListInsightsTablesRequest struct {
 
 func (x *ListInsightsTablesRequest) Reset() {
 	*x = ListInsightsTablesRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[87]
+	mi := &file_api_v2_service_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5911,7 +8054,7 @@ func (x *ListInsightsTablesRequest) String() string {
 func (*ListInsightsTablesRequest) ProtoMessage() {}
 
 func (x *ListInsightsTablesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[87]
+	mi := &file_api_v2_service_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5924,7 +8067,7 @@ func (x *ListInsightsTablesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsTablesRequest.ProtoReflect.Descriptor instead.
 func (*ListInsightsTablesRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{87}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{118}
 }
 
 type ListInsightsTablesResponse struct {
@@ -5937,7 +8080,7 @@ type ListInsightsTablesResponse struct {
 
 func (x *ListInsightsTablesResponse) Reset() {
 	*x = ListInsightsTablesResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[88]
+	mi := &file_api_v2_service_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5949,7 +8092,7 @@ func (x *ListInsightsTablesResponse) String() string {
 func (*ListInsightsTablesResponse) ProtoMessage() {}
 
 func (x *ListInsightsTablesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[88]
+	mi := &file_api_v2_service_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5962,7 +8105,7 @@ func (x *ListInsightsTablesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsTablesResponse.ProtoReflect.Descriptor instead.
 func (*ListInsightsTablesResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{88}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *ListInsightsTablesResponse) GetData() []*InsightsTable {
@@ -5990,7 +8133,7 @@ type InsightsTable struct {
 
 func (x *InsightsTable) Reset() {
 	*x = InsightsTable{}
-	mi := &file_api_v2_service_proto_msgTypes[89]
+	mi := &file_api_v2_service_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6002,7 +8145,7 @@ func (x *InsightsTable) String() string {
 func (*InsightsTable) ProtoMessage() {}
 
 func (x *InsightsTable) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[89]
+	mi := &file_api_v2_service_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6015,7 +8158,7 @@ func (x *InsightsTable) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsTable.ProtoReflect.Descriptor instead.
 func (*InsightsTable) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{89}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *InsightsTable) GetName() string {
@@ -6050,7 +8193,7 @@ type InsightsTableColumn struct {
 
 func (x *InsightsTableColumn) Reset() {
 	*x = InsightsTableColumn{}
-	mi := &file_api_v2_service_proto_msgTypes[90]
+	mi := &file_api_v2_service_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6062,7 +8205,7 @@ func (x *InsightsTableColumn) String() string {
 func (*InsightsTableColumn) ProtoMessage() {}
 
 func (x *InsightsTableColumn) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[90]
+	mi := &file_api_v2_service_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6075,7 +8218,7 @@ func (x *InsightsTableColumn) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsTableColumn.ProtoReflect.Descriptor instead.
 func (*InsightsTableColumn) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{90}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *InsightsTableColumn) GetName() string {
@@ -6099,154 +8242,6 @@ func (x *InsightsTableColumn) GetType() string {
 	return ""
 }
 
-type QueryInsightsPromptRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Prompt        string                 `protobuf:"bytes,1,opt,name=prompt,proto3" json:"prompt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptRequest) Reset() {
-	*x = QueryInsightsPromptRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[91]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptRequest) ProtoMessage() {}
-
-func (x *QueryInsightsPromptRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[91]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptRequest.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{91}
-}
-
-func (x *QueryInsightsPromptRequest) GetPrompt() string {
-	if x != nil {
-		return x.Prompt
-	}
-	return ""
-}
-
-type QueryInsightsPromptResponse struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	Data          *QueryInsightsPromptData `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
-	Metadata      *ResponseMetadata        `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptResponse) Reset() {
-	*x = QueryInsightsPromptResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[92]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptResponse) ProtoMessage() {}
-
-func (x *QueryInsightsPromptResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[92]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptResponse.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{92}
-}
-
-func (x *QueryInsightsPromptResponse) GetData() *QueryInsightsPromptData {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *QueryInsightsPromptResponse) GetMetadata() *ResponseMetadata {
-	if x != nil {
-		return x.Metadata
-	}
-	return nil
-}
-
-type QueryInsightsPromptData struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sql           string                 `protobuf:"bytes,1,opt,name=sql,proto3" json:"sql,omitempty"`
-	Summary       string                 `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptData) Reset() {
-	*x = QueryInsightsPromptData{}
-	mi := &file_api_v2_service_proto_msgTypes[93]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptData) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptData) ProtoMessage() {}
-
-func (x *QueryInsightsPromptData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[93]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptData.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{93}
-}
-
-func (x *QueryInsightsPromptData) GetSql() string {
-	if x != nil {
-		return x.Sql
-	}
-	return ""
-}
-
-func (x *QueryInsightsPromptData) GetSummary() string {
-	if x != nil {
-		return x.Summary
-	}
-	return ""
-}
-
 type ListInsightsEventSchemasRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
@@ -6257,7 +8252,7 @@ type ListInsightsEventSchemasRequest struct {
 
 func (x *ListInsightsEventSchemasRequest) Reset() {
 	*x = ListInsightsEventSchemasRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[94]
+	mi := &file_api_v2_service_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6269,7 +8264,7 @@ func (x *ListInsightsEventSchemasRequest) String() string {
 func (*ListInsightsEventSchemasRequest) ProtoMessage() {}
 
 func (x *ListInsightsEventSchemasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[94]
+	mi := &file_api_v2_service_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6282,7 +8277,7 @@ func (x *ListInsightsEventSchemasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsEventSchemasRequest.ProtoReflect.Descriptor instead.
 func (*ListInsightsEventSchemasRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{94}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *ListInsightsEventSchemasRequest) GetCursor() string {
@@ -6310,7 +8305,7 @@ type ListInsightsEventSchemasResponse struct {
 
 func (x *ListInsightsEventSchemasResponse) Reset() {
 	*x = ListInsightsEventSchemasResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[95]
+	mi := &file_api_v2_service_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6322,7 +8317,7 @@ func (x *ListInsightsEventSchemasResponse) String() string {
 func (*ListInsightsEventSchemasResponse) ProtoMessage() {}
 
 func (x *ListInsightsEventSchemasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[95]
+	mi := &file_api_v2_service_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6335,7 +8330,7 @@ func (x *ListInsightsEventSchemasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsEventSchemasResponse.ProtoReflect.Descriptor instead.
 func (*ListInsightsEventSchemasResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{95}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *ListInsightsEventSchemasResponse) GetData() []*InsightsEventSchema {
@@ -6369,7 +8364,7 @@ type InsightsEventSchema struct {
 
 func (x *InsightsEventSchema) Reset() {
 	*x = InsightsEventSchema{}
-	mi := &file_api_v2_service_proto_msgTypes[96]
+	mi := &file_api_v2_service_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6381,7 +8376,7 @@ func (x *InsightsEventSchema) String() string {
 func (*InsightsEventSchema) ProtoMessage() {}
 
 func (x *InsightsEventSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[96]
+	mi := &file_api_v2_service_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6394,7 +8389,7 @@ func (x *InsightsEventSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsEventSchema.ProtoReflect.Descriptor instead.
 func (*InsightsEventSchema) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{96}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *InsightsEventSchema) GetName() string {
@@ -6411,11 +8406,4242 @@ func (x *InsightsEventSchema) GetSchema() *structpb.Struct {
 	return nil
 }
 
+type ListExperimentsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	AppId         string                 `protobuf:"bytes,3,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,4,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListExperimentsRequest) Reset() {
+	*x = ListExperimentsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[125]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListExperimentsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListExperimentsRequest) ProtoMessage() {}
+
+func (x *ListExperimentsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[125]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListExperimentsRequest.ProtoReflect.Descriptor instead.
+func (*ListExperimentsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{125}
+}
+
+func (x *ListExperimentsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListExperimentsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListExperimentsRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ListExperimentsRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *ListExperimentsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListExperimentsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+type ListExperimentsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*Experiment          `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListExperimentsResponse) Reset() {
+	*x = ListExperimentsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[126]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListExperimentsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListExperimentsResponse) ProtoMessage() {}
+
+func (x *ListExperimentsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[126]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListExperimentsResponse.ProtoReflect.Descriptor instead.
+func (*ListExperimentsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{126}
+}
+
+func (x *ListExperimentsResponse) GetData() []*Experiment {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListExperimentsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListExperimentsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type Experiment struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Id                string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Function          *FunctionRef           `protobuf:"bytes,2,opt,name=function,proto3" json:"function,omitempty"`
+	SelectionStrategy string                 `protobuf:"bytes,3,opt,name=selection_strategy,json=selectionStrategy,proto3" json:"selection_strategy,omitempty"`
+	Variants          []string               `protobuf:"bytes,4,rep,name=variants,proto3" json:"variants,omitempty"`
+	VariantCount      int32                  `protobuf:"varint,5,opt,name=variant_count,json=variantCount,proto3" json:"variant_count,omitempty"`
+	TotalRuns         int32                  `protobuf:"varint,6,opt,name=total_runs,json=totalRuns,proto3" json:"total_runs,omitempty"`
+	FirstSeen         *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=first_seen,json=firstSeen,proto3" json:"first_seen,omitempty"`
+	LastSeen          *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *Experiment) Reset() {
+	*x = Experiment{}
+	mi := &file_api_v2_service_proto_msgTypes[127]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Experiment) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Experiment) ProtoMessage() {}
+
+func (x *Experiment) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[127]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Experiment.ProtoReflect.Descriptor instead.
+func (*Experiment) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{127}
+}
+
+func (x *Experiment) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Experiment) GetFunction() *FunctionRef {
+	if x != nil {
+		return x.Function
+	}
+	return nil
+}
+
+func (x *Experiment) GetSelectionStrategy() string {
+	if x != nil {
+		return x.SelectionStrategy
+	}
+	return ""
+}
+
+func (x *Experiment) GetVariants() []string {
+	if x != nil {
+		return x.Variants
+	}
+	return nil
+}
+
+func (x *Experiment) GetVariantCount() int32 {
+	if x != nil {
+		return x.VariantCount
+	}
+	return 0
+}
+
+func (x *Experiment) GetTotalRuns() int32 {
+	if x != nil {
+		return x.TotalRuns
+	}
+	return 0
+}
+
+func (x *Experiment) GetFirstSeen() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FirstSeen
+	}
+	return nil
+}
+
+func (x *Experiment) GetLastSeen() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastSeen
+	}
+	return nil
+}
+
+type GetExperimentRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FunctionId    string                 `protobuf:"bytes,1,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	ExperimentId  string                 `protobuf:"bytes,2,opt,name=experiment_id,json=experimentId,proto3" json:"experiment_id,omitempty"`
+	Variant       *string                `protobuf:"bytes,3,opt,name=variant,proto3,oneof" json:"variant,omitempty"`
+	AppId         string                 `protobuf:"bytes,4,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetExperimentRequest) Reset() {
+	*x = GetExperimentRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[128]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetExperimentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetExperimentRequest) ProtoMessage() {}
+
+func (x *GetExperimentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[128]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetExperimentRequest.ProtoReflect.Descriptor instead.
+func (*GetExperimentRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{128}
+}
+
+func (x *GetExperimentRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *GetExperimentRequest) GetExperimentId() string {
+	if x != nil {
+		return x.ExperimentId
+	}
+	return ""
+}
+
+func (x *GetExperimentRequest) GetVariant() string {
+	if x != nil && x.Variant != nil {
+		return *x.Variant
+	}
+	return ""
+}
+
+func (x *GetExperimentRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *GetExperimentRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *GetExperimentRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+type GetExperimentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *ExperimentDetail      `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetExperimentResponse) Reset() {
+	*x = GetExperimentResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[129]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetExperimentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetExperimentResponse) ProtoMessage() {}
+
+func (x *GetExperimentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[129]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetExperimentResponse.ProtoReflect.Descriptor instead.
+func (*GetExperimentResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{129}
+}
+
+func (x *GetExperimentResponse) GetData() *ExperimentDetail {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetExperimentResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type ExperimentDetail struct {
+	state             protoimpl.MessageState      `protogen:"open.v1"`
+	Id                string                      `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Variants          []*ExperimentVariantMetrics `protobuf:"bytes,2,rep,name=variants,proto3" json:"variants,omitempty"`
+	VariantWeights    []*ExperimentVariantWeight  `protobuf:"bytes,3,rep,name=variant_weights,json=variantWeights,proto3" json:"variant_weights,omitempty"`
+	FirstSeen         *timestamppb.Timestamp      `protobuf:"bytes,4,opt,name=first_seen,json=firstSeen,proto3" json:"first_seen,omitempty"`
+	LastSeen          *timestamppb.Timestamp      `protobuf:"bytes,5,opt,name=last_seen,json=lastSeen,proto3" json:"last_seen,omitempty"`
+	SelectionStrategy string                      `protobuf:"bytes,6,opt,name=selection_strategy,json=selectionStrategy,proto3" json:"selection_strategy,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ExperimentDetail) Reset() {
+	*x = ExperimentDetail{}
+	mi := &file_api_v2_service_proto_msgTypes[130]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExperimentDetail) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExperimentDetail) ProtoMessage() {}
+
+func (x *ExperimentDetail) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[130]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExperimentDetail.ProtoReflect.Descriptor instead.
+func (*ExperimentDetail) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{130}
+}
+
+func (x *ExperimentDetail) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ExperimentDetail) GetVariants() []*ExperimentVariantMetrics {
+	if x != nil {
+		return x.Variants
+	}
+	return nil
+}
+
+func (x *ExperimentDetail) GetVariantWeights() []*ExperimentVariantWeight {
+	if x != nil {
+		return x.VariantWeights
+	}
+	return nil
+}
+
+func (x *ExperimentDetail) GetFirstSeen() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FirstSeen
+	}
+	return nil
+}
+
+func (x *ExperimentDetail) GetLastSeen() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastSeen
+	}
+	return nil
+}
+
+func (x *ExperimentDetail) GetSelectionStrategy() string {
+	if x != nil {
+		return x.SelectionStrategy
+	}
+	return ""
+}
+
+type ExperimentVariantMetrics struct {
+	state         protoimpl.MessageState     `protogen:"open.v1"`
+	VariantName   string                     `protobuf:"bytes,1,opt,name=variant_name,json=variantName,proto3" json:"variant_name,omitempty"`
+	RunCount      int32                      `protobuf:"varint,2,opt,name=run_count,json=runCount,proto3" json:"run_count,omitempty"`
+	Metrics       []*ExperimentVariantMetric `protobuf:"bytes,3,rep,name=metrics,proto3" json:"metrics,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExperimentVariantMetrics) Reset() {
+	*x = ExperimentVariantMetrics{}
+	mi := &file_api_v2_service_proto_msgTypes[131]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExperimentVariantMetrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExperimentVariantMetrics) ProtoMessage() {}
+
+func (x *ExperimentVariantMetrics) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[131]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExperimentVariantMetrics.ProtoReflect.Descriptor instead.
+func (*ExperimentVariantMetrics) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{131}
+}
+
+func (x *ExperimentVariantMetrics) GetVariantName() string {
+	if x != nil {
+		return x.VariantName
+	}
+	return ""
+}
+
+func (x *ExperimentVariantMetrics) GetRunCount() int32 {
+	if x != nil {
+		return x.RunCount
+	}
+	return 0
+}
+
+func (x *ExperimentVariantMetrics) GetMetrics() []*ExperimentVariantMetric {
+	if x != nil {
+		return x.Metrics
+	}
+	return nil
+}
+
+type ExperimentVariantMetric struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Avg           float64                `protobuf:"fixed64,2,opt,name=avg,proto3" json:"avg,omitempty"`
+	Min           float64                `protobuf:"fixed64,3,opt,name=min,proto3" json:"min,omitempty"`
+	Max           float64                `protobuf:"fixed64,4,opt,name=max,proto3" json:"max,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExperimentVariantMetric) Reset() {
+	*x = ExperimentVariantMetric{}
+	mi := &file_api_v2_service_proto_msgTypes[132]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExperimentVariantMetric) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExperimentVariantMetric) ProtoMessage() {}
+
+func (x *ExperimentVariantMetric) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[132]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExperimentVariantMetric.ProtoReflect.Descriptor instead.
+func (*ExperimentVariantMetric) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{132}
+}
+
+func (x *ExperimentVariantMetric) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ExperimentVariantMetric) GetAvg() float64 {
+	if x != nil {
+		return x.Avg
+	}
+	return 0
+}
+
+func (x *ExperimentVariantMetric) GetMin() float64 {
+	if x != nil {
+		return x.Min
+	}
+	return 0
+}
+
+func (x *ExperimentVariantMetric) GetMax() float64 {
+	if x != nil {
+		return x.Max
+	}
+	return 0
+}
+
+type ExperimentVariantWeight struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	VariantName   string                 `protobuf:"bytes,1,opt,name=variant_name,json=variantName,proto3" json:"variant_name,omitempty"`
+	Weight        float64                `protobuf:"fixed64,2,opt,name=weight,proto3" json:"weight,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExperimentVariantWeight) Reset() {
+	*x = ExperimentVariantWeight{}
+	mi := &file_api_v2_service_proto_msgTypes[133]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExperimentVariantWeight) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExperimentVariantWeight) ProtoMessage() {}
+
+func (x *ExperimentVariantWeight) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[133]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExperimentVariantWeight.ProtoReflect.Descriptor instead.
+func (*ExperimentVariantWeight) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{133}
+}
+
+func (x *ExperimentVariantWeight) GetVariantName() string {
+	if x != nil {
+		return x.VariantName
+	}
+	return ""
+}
+
+func (x *ExperimentVariantWeight) GetWeight() float64 {
+	if x != nil {
+		return x.Weight
+	}
+	return 0
+}
+
+type ListSessionKeysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Search        *string                `protobuf:"bytes,1,opt,name=search,proto3,oneof" json:"search,omitempty"`
+	Cursor        *string                `protobuf:"bytes,2,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,3,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionKeysRequest) Reset() {
+	*x = ListSessionKeysRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[134]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionKeysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionKeysRequest) ProtoMessage() {}
+
+func (x *ListSessionKeysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[134]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionKeysRequest.ProtoReflect.Descriptor instead.
+func (*ListSessionKeysRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{134}
+}
+
+func (x *ListSessionKeysRequest) GetSearch() string {
+	if x != nil && x.Search != nil {
+		return *x.Search
+	}
+	return ""
+}
+
+func (x *ListSessionKeysRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListSessionKeysRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+type ListSessionKeysResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*SessionKey          `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionKeysResponse) Reset() {
+	*x = ListSessionKeysResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[135]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionKeysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionKeysResponse) ProtoMessage() {}
+
+func (x *ListSessionKeysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[135]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionKeysResponse.ProtoReflect.Descriptor instead.
+func (*ListSessionKeysResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{135}
+}
+
+func (x *ListSessionKeysResponse) GetData() []*SessionKey {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListSessionKeysResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListSessionKeysResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type SessionKey struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionKey) Reset() {
+	*x = SessionKey{}
+	mi := &file_api_v2_service_proto_msgTypes[136]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionKey) ProtoMessage() {}
+
+func (x *SessionKey) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[136]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionKey.ProtoReflect.Descriptor instead.
+func (*SessionKey) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{136}
+}
+
+func (x *SessionKey) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SessionKey) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+type ListSessionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionKey    string                 `protobuf:"bytes,1,opt,name=session_key,json=sessionKey,proto3" json:"session_key,omitempty"`
+	Search        *string                `protobuf:"bytes,2,opt,name=search,proto3,oneof" json:"search,omitempty"`
+	Cursor        *string                `protobuf:"bytes,3,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,4,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionsRequest) Reset() {
+	*x = ListSessionsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[137]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionsRequest) ProtoMessage() {}
+
+func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[137]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
+func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{137}
+}
+
+func (x *ListSessionsRequest) GetSessionKey() string {
+	if x != nil {
+		return x.SessionKey
+	}
+	return ""
+}
+
+func (x *ListSessionsRequest) GetSearch() string {
+	if x != nil && x.Search != nil {
+		return *x.Search
+	}
+	return ""
+}
+
+func (x *ListSessionsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListSessionsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListSessionsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListSessionsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+type ListSessionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*SessionGroup        `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionsResponse) Reset() {
+	*x = ListSessionsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[138]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionsResponse) ProtoMessage() {}
+
+func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[138]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionsResponse.ProtoReflect.Descriptor instead.
+func (*ListSessionsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{138}
+}
+
+func (x *ListSessionsResponse) GetData() []*SessionGroup {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListSessionsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListSessionsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type SessionGroup struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	RunCount       int32                  `protobuf:"varint,2,opt,name=run_count,json=runCount,proto3" json:"run_count,omitempty"`
+	FailedRunCount int32                  `protobuf:"varint,3,opt,name=failed_run_count,json=failedRunCount,proto3" json:"failed_run_count,omitempty"`
+	FailureRate    float64                `protobuf:"fixed64,4,opt,name=failure_rate,json=failureRate,proto3" json:"failure_rate,omitempty"`
+	LastActiveAt   *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=last_active_at,json=lastActiveAt,proto3" json:"last_active_at,omitempty"`
+	Functions      []*FunctionRef         `protobuf:"bytes,6,rep,name=functions,proto3" json:"functions,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SessionGroup) Reset() {
+	*x = SessionGroup{}
+	mi := &file_api_v2_service_proto_msgTypes[139]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionGroup) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionGroup) ProtoMessage() {}
+
+func (x *SessionGroup) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[139]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionGroup.ProtoReflect.Descriptor instead.
+func (*SessionGroup) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{139}
+}
+
+func (x *SessionGroup) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SessionGroup) GetRunCount() int32 {
+	if x != nil {
+		return x.RunCount
+	}
+	return 0
+}
+
+func (x *SessionGroup) GetFailedRunCount() int32 {
+	if x != nil {
+		return x.FailedRunCount
+	}
+	return 0
+}
+
+func (x *SessionGroup) GetFailureRate() float64 {
+	if x != nil {
+		return x.FailureRate
+	}
+	return 0
+}
+
+func (x *SessionGroup) GetLastActiveAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastActiveAt
+	}
+	return nil
+}
+
+func (x *SessionGroup) GetFunctions() []*FunctionRef {
+	if x != nil {
+		return x.Functions
+	}
+	return nil
+}
+
+type ListSessionRunsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionKey    string                 `protobuf:"bytes,1,opt,name=session_key,json=sessionKey,proto3" json:"session_key,omitempty"`
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Cursor        *string                `protobuf:"bytes,3,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,4,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionRunsRequest) Reset() {
+	*x = ListSessionRunsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[140]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionRunsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionRunsRequest) ProtoMessage() {}
+
+func (x *ListSessionRunsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[140]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionRunsRequest.ProtoReflect.Descriptor instead.
+func (*ListSessionRunsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{140}
+}
+
+func (x *ListSessionRunsRequest) GetSessionKey() string {
+	if x != nil {
+		return x.SessionKey
+	}
+	return ""
+}
+
+func (x *ListSessionRunsRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ListSessionRunsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListSessionRunsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListSessionRunsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListSessionRunsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+type ListSessionRunsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*SessionRun          `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionRunsResponse) Reset() {
+	*x = ListSessionRunsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[141]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionRunsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionRunsResponse) ProtoMessage() {}
+
+func (x *ListSessionRunsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[141]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionRunsResponse.ProtoReflect.Descriptor instead.
+func (*ListSessionRunsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{141}
+}
+
+func (x *ListSessionRunsResponse) GetData() []*SessionRun {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListSessionRunsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListSessionRunsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type SessionRun struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Function      *FunctionRef           `protobuf:"bytes,2,opt,name=function,proto3" json:"function,omitempty"`
+	EventName     *string                `protobuf:"bytes,3,opt,name=event_name,json=eventName,proto3,oneof" json:"event_name,omitempty"`
+	Status        FunctionRunStatus      `protobuf:"varint,4,opt,name=status,proto3,enum=api.v2.FunctionRunStatus" json:"status,omitempty"`
+	QueuedAt      *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=queued_at,json=queuedAt,proto3" json:"queued_at,omitempty"`
+	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=started_at,json=startedAt,proto3,oneof" json:"started_at,omitempty"`
+	EndedAt       *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=ended_at,json=endedAt,proto3,oneof" json:"ended_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SessionRun) Reset() {
+	*x = SessionRun{}
+	mi := &file_api_v2_service_proto_msgTypes[142]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SessionRun) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SessionRun) ProtoMessage() {}
+
+func (x *SessionRun) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[142]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SessionRun.ProtoReflect.Descriptor instead.
+func (*SessionRun) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{142}
+}
+
+func (x *SessionRun) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *SessionRun) GetFunction() *FunctionRef {
+	if x != nil {
+		return x.Function
+	}
+	return nil
+}
+
+func (x *SessionRun) GetEventName() string {
+	if x != nil && x.EventName != nil {
+		return *x.EventName
+	}
+	return ""
+}
+
+func (x *SessionRun) GetStatus() FunctionRunStatus {
+	if x != nil {
+		return x.Status
+	}
+	return FunctionRunStatus_FUNCTION_RUN_STATUS_UNSPECIFIED
+}
+
+func (x *SessionRun) GetQueuedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.QueuedAt
+	}
+	return nil
+}
+
+func (x *SessionRun) GetStartedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartedAt
+	}
+	return nil
+}
+
+func (x *SessionRun) GetEndedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.EndedAt
+	}
+	return nil
+}
+
+type ListRunsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Deprecated: Marked as deprecated in api/v2/service.proto.
+	IncludeOutput *bool                  `protobuf:"varint,1,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	Cursor        *string                `protobuf:"bytes,2,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,3,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	TimeField     string                 `protobuf:"bytes,6,opt,name=time_field,json=timeField,proto3" json:"time_field,omitempty"`
+	Status        []string               `protobuf:"bytes,7,rep,name=status,proto3" json:"status,omitempty"`
+	AppId         []string               `protobuf:"bytes,8,rep,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    []string               `protobuf:"bytes,9,rep,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	IsDeferred    *bool                  `protobuf:"varint,10,opt,name=is_deferred,json=isDeferred,proto3,oneof" json:"is_deferred,omitempty"`
+	Order         string                 `protobuf:"bytes,11,opt,name=order,proto3" json:"order,omitempty"`
+	Query         *string                `protobuf:"bytes,12,opt,name=query,proto3,oneof" json:"query,omitempty"`
+	Include       []string               `protobuf:"bytes,13,rep,name=include,proto3" json:"include,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRunsRequest) Reset() {
+	*x = ListRunsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[143]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRunsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRunsRequest) ProtoMessage() {}
+
+func (x *ListRunsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[143]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRunsRequest.ProtoReflect.Descriptor instead.
+func (*ListRunsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{143}
+}
+
+// Deprecated: Marked as deprecated in api/v2/service.proto.
+func (x *ListRunsRequest) GetIncludeOutput() bool {
+	if x != nil && x.IncludeOutput != nil {
+		return *x.IncludeOutput
+	}
+	return false
+}
+
+func (x *ListRunsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListRunsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListRunsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListRunsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *ListRunsRequest) GetTimeField() string {
+	if x != nil {
+		return x.TimeField
+	}
+	return ""
+}
+
+func (x *ListRunsRequest) GetStatus() []string {
+	if x != nil {
+		return x.Status
+	}
+	return nil
+}
+
+func (x *ListRunsRequest) GetAppId() []string {
+	if x != nil {
+		return x.AppId
+	}
+	return nil
+}
+
+func (x *ListRunsRequest) GetFunctionId() []string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return nil
+}
+
+func (x *ListRunsRequest) GetIsDeferred() bool {
+	if x != nil && x.IsDeferred != nil {
+		return *x.IsDeferred
+	}
+	return false
+}
+
+func (x *ListRunsRequest) GetOrder() string {
+	if x != nil {
+		return x.Order
+	}
+	return ""
+}
+
+func (x *ListRunsRequest) GetQuery() string {
+	if x != nil && x.Query != nil {
+		return *x.Query
+	}
+	return ""
+}
+
+func (x *ListRunsRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
+}
+
+type ListFunctionRunsRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	AppId      string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	// Deprecated: Marked as deprecated in api/v2/service.proto.
+	IncludeOutput *bool                  `protobuf:"varint,3,opt,name=include_output,json=includeOutput,proto3,oneof" json:"include_output,omitempty"`
+	Cursor        *string                `protobuf:"bytes,4,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,5,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	TimeField     string                 `protobuf:"bytes,8,opt,name=time_field,json=timeField,proto3" json:"time_field,omitempty"`
+	Status        []string               `protobuf:"bytes,9,rep,name=status,proto3" json:"status,omitempty"`
+	IsDeferred    *bool                  `protobuf:"varint,10,opt,name=is_deferred,json=isDeferred,proto3,oneof" json:"is_deferred,omitempty"`
+	Order         string                 `protobuf:"bytes,11,opt,name=order,proto3" json:"order,omitempty"`
+	Query         *string                `protobuf:"bytes,12,opt,name=query,proto3,oneof" json:"query,omitempty"`
+	Include       []string               `protobuf:"bytes,13,rep,name=include,proto3" json:"include,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListFunctionRunsRequest) Reset() {
+	*x = ListFunctionRunsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[144]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListFunctionRunsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListFunctionRunsRequest) ProtoMessage() {}
+
+func (x *ListFunctionRunsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[144]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListFunctionRunsRequest.ProtoReflect.Descriptor instead.
+func (*ListFunctionRunsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{144}
+}
+
+func (x *ListFunctionRunsRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ListFunctionRunsRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+// Deprecated: Marked as deprecated in api/v2/service.proto.
+func (x *ListFunctionRunsRequest) GetIncludeOutput() bool {
+	if x != nil && x.IncludeOutput != nil {
+		return *x.IncludeOutput
+	}
+	return false
+}
+
+func (x *ListFunctionRunsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListFunctionRunsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListFunctionRunsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListFunctionRunsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *ListFunctionRunsRequest) GetTimeField() string {
+	if x != nil {
+		return x.TimeField
+	}
+	return ""
+}
+
+func (x *ListFunctionRunsRequest) GetStatus() []string {
+	if x != nil {
+		return x.Status
+	}
+	return nil
+}
+
+func (x *ListFunctionRunsRequest) GetIsDeferred() bool {
+	if x != nil && x.IsDeferred != nil {
+		return *x.IsDeferred
+	}
+	return false
+}
+
+func (x *ListFunctionRunsRequest) GetOrder() string {
+	if x != nil {
+		return x.Order
+	}
+	return ""
+}
+
+func (x *ListFunctionRunsRequest) GetQuery() string {
+	if x != nil && x.Query != nil {
+		return *x.Query
+	}
+	return ""
+}
+
+func (x *ListFunctionRunsRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
+}
+
+type ListRunsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*FunctionRun         `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRunsResponse) Reset() {
+	*x = ListRunsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[145]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRunsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRunsResponse) ProtoMessage() {}
+
+func (x *ListRunsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[145]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRunsResponse.ProtoReflect.Descriptor instead.
+func (*ListRunsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{145}
+}
+
+func (x *ListRunsResponse) GetData() []*FunctionRun {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListRunsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListRunsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type ListFunctionRunsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*FunctionRun         `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListFunctionRunsResponse) Reset() {
+	*x = ListFunctionRunsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[146]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListFunctionRunsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListFunctionRunsResponse) ProtoMessage() {}
+
+func (x *ListFunctionRunsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[146]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListFunctionRunsResponse.ProtoReflect.Descriptor instead.
+func (*ListFunctionRunsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{146}
+}
+
+func (x *ListFunctionRunsResponse) GetData() []*FunctionRun {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListFunctionRunsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListFunctionRunsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type CancelRunRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelRunRequest) Reset() {
+	*x = CancelRunRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[147]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelRunRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelRunRequest) ProtoMessage() {}
+
+func (x *CancelRunRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[147]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelRunRequest.ProtoReflect.Descriptor instead.
+func (*CancelRunRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{147}
+}
+
+func (x *CancelRunRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+type CancelRunResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *CancelRunData         `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelRunResponse) Reset() {
+	*x = CancelRunResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[148]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelRunResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelRunResponse) ProtoMessage() {}
+
+func (x *CancelRunResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[148]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelRunResponse.ProtoReflect.Descriptor instead.
+func (*CancelRunResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{148}
+}
+
+func (x *CancelRunResponse) GetData() *CancelRunData {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *CancelRunResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type CancelRunData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelRunData) Reset() {
+	*x = CancelRunData{}
+	mi := &file_api_v2_service_proto_msgTypes[149]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelRunData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelRunData) ProtoMessage() {}
+
+func (x *CancelRunData) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[149]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelRunData.ProtoReflect.Descriptor instead.
+func (*CancelRunData) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{149}
+}
+
+func (x *CancelRunData) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+type RunDeferredFrom struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FunctionSlug  string                 `protobuf:"bytes,1,opt,name=function_slug,json=functionSlug,proto3" json:"function_slug,omitempty"`
+	FunctionName  *string                `protobuf:"bytes,2,opt,name=function_name,json=functionName,proto3,oneof" json:"function_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunDeferredFrom) Reset() {
+	*x = RunDeferredFrom{}
+	mi := &file_api_v2_service_proto_msgTypes[150]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunDeferredFrom) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunDeferredFrom) ProtoMessage() {}
+
+func (x *RunDeferredFrom) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[150]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunDeferredFrom.ProtoReflect.Descriptor instead.
+func (*RunDeferredFrom) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{150}
+}
+
+func (x *RunDeferredFrom) GetFunctionSlug() string {
+	if x != nil {
+		return x.FunctionSlug
+	}
+	return ""
+}
+
+func (x *RunDeferredFrom) GetFunctionName() string {
+	if x != nil && x.FunctionName != nil {
+		return *x.FunctionName
+	}
+	return ""
+}
+
+type PauseFunctionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// App ID.
+	AppId string `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	// Function ID.
+	FunctionId    string `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseFunctionRequest) Reset() {
+	*x = PauseFunctionRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[151]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseFunctionRequest) ProtoMessage() {}
+
+func (x *PauseFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[151]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseFunctionRequest.ProtoReflect.Descriptor instead.
+func (*PauseFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{151}
+}
+
+func (x *PauseFunctionRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *PauseFunctionRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+type PauseFunctionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Function              `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseFunctionResponse) Reset() {
+	*x = PauseFunctionResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[152]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseFunctionResponse) ProtoMessage() {}
+
+func (x *PauseFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[152]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseFunctionResponse.ProtoReflect.Descriptor instead.
+func (*PauseFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{152}
+}
+
+func (x *PauseFunctionResponse) GetData() *Function {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *PauseFunctionResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type ResumeFunctionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// App ID.
+	AppId string `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	// Function ID.
+	FunctionId    string `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeFunctionRequest) Reset() {
+	*x = ResumeFunctionRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[153]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeFunctionRequest) ProtoMessage() {}
+
+func (x *ResumeFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[153]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeFunctionRequest.ProtoReflect.Descriptor instead.
+func (*ResumeFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{153}
+}
+
+func (x *ResumeFunctionRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ResumeFunctionRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+type ResumeFunctionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Function              `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeFunctionResponse) Reset() {
+	*x = ResumeFunctionResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[154]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeFunctionResponse) ProtoMessage() {}
+
+func (x *ResumeFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[154]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeFunctionResponse.ProtoReflect.Descriptor instead.
+func (*ResumeFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{154}
+}
+
+func (x *ResumeFunctionResponse) GetData() *Function {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ResumeFunctionResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type ArchiveFunctionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ArchiveFunctionRequest) Reset() {
+	*x = ArchiveFunctionRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[155]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ArchiveFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ArchiveFunctionRequest) ProtoMessage() {}
+
+func (x *ArchiveFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[155]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ArchiveFunctionRequest.ProtoReflect.Descriptor instead.
+func (*ArchiveFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{155}
+}
+
+func (x *ArchiveFunctionRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ArchiveFunctionRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+type ArchiveFunctionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Function              `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ArchiveFunctionResponse) Reset() {
+	*x = ArchiveFunctionResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[156]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ArchiveFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ArchiveFunctionResponse) ProtoMessage() {}
+
+func (x *ArchiveFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[156]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ArchiveFunctionResponse.ProtoReflect.Descriptor instead.
+func (*ArchiveFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{156}
+}
+
+func (x *ArchiveFunctionResponse) GetData() *Function {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ArchiveFunctionResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type UnarchiveFunctionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnarchiveFunctionRequest) Reset() {
+	*x = UnarchiveFunctionRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[157]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnarchiveFunctionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnarchiveFunctionRequest) ProtoMessage() {}
+
+func (x *UnarchiveFunctionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[157]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnarchiveFunctionRequest.ProtoReflect.Descriptor instead.
+func (*UnarchiveFunctionRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{157}
+}
+
+func (x *UnarchiveFunctionRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *UnarchiveFunctionRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+type UnarchiveFunctionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Function              `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnarchiveFunctionResponse) Reset() {
+	*x = UnarchiveFunctionResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[158]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnarchiveFunctionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnarchiveFunctionResponse) ProtoMessage() {}
+
+func (x *UnarchiveFunctionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[158]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnarchiveFunctionResponse.ProtoReflect.Descriptor instead.
+func (*UnarchiveFunctionResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{158}
+}
+
+func (x *UnarchiveFunctionResponse) GetData() *Function {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *UnarchiveFunctionResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type PauseFunctionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionIds   []string               `protobuf:"bytes,2,rep,name=function_ids,json=functionIds,proto3" json:"function_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseFunctionsRequest) Reset() {
+	*x = PauseFunctionsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[159]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseFunctionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseFunctionsRequest) ProtoMessage() {}
+
+func (x *PauseFunctionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[159]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseFunctionsRequest.ProtoReflect.Descriptor instead.
+func (*PauseFunctionsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{159}
+}
+
+func (x *PauseFunctionsRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *PauseFunctionsRequest) GetFunctionIds() []string {
+	if x != nil {
+		return x.FunctionIds
+	}
+	return nil
+}
+
+type PauseFunctionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*FunctionPauseResult `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseFunctionsResponse) Reset() {
+	*x = PauseFunctionsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[160]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseFunctionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseFunctionsResponse) ProtoMessage() {}
+
+func (x *PauseFunctionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[160]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseFunctionsResponse.ProtoReflect.Descriptor instead.
+func (*PauseFunctionsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{160}
+}
+
+func (x *PauseFunctionsResponse) GetData() []*FunctionPauseResult {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *PauseFunctionsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type ResumeFunctionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionIds   []string               `protobuf:"bytes,2,rep,name=function_ids,json=functionIds,proto3" json:"function_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeFunctionsRequest) Reset() {
+	*x = ResumeFunctionsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[161]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeFunctionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeFunctionsRequest) ProtoMessage() {}
+
+func (x *ResumeFunctionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[161]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeFunctionsRequest.ProtoReflect.Descriptor instead.
+func (*ResumeFunctionsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{161}
+}
+
+func (x *ResumeFunctionsRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *ResumeFunctionsRequest) GetFunctionIds() []string {
+	if x != nil {
+		return x.FunctionIds
+	}
+	return nil
+}
+
+type ResumeFunctionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*FunctionPauseResult `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeFunctionsResponse) Reset() {
+	*x = ResumeFunctionsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[162]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeFunctionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeFunctionsResponse) ProtoMessage() {}
+
+func (x *ResumeFunctionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[162]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeFunctionsResponse.ProtoReflect.Descriptor instead.
+func (*ResumeFunctionsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{162}
+}
+
+func (x *ResumeFunctionsResponse) GetData() []*FunctionPauseResult {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ResumeFunctionsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type FunctionPauseResult struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	FunctionId string                 `protobuf:"bytes,1,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*FunctionPauseResult_Function
+	//	*FunctionPauseResult_Error
+	Result        isFunctionPauseResult_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FunctionPauseResult) Reset() {
+	*x = FunctionPauseResult{}
+	mi := &file_api_v2_service_proto_msgTypes[163]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FunctionPauseResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FunctionPauseResult) ProtoMessage() {}
+
+func (x *FunctionPauseResult) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[163]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FunctionPauseResult.ProtoReflect.Descriptor instead.
+func (*FunctionPauseResult) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{163}
+}
+
+func (x *FunctionPauseResult) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *FunctionPauseResult) GetResult() isFunctionPauseResult_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *FunctionPauseResult) GetFunction() *Function {
+	if x != nil {
+		if x, ok := x.Result.(*FunctionPauseResult_Function); ok {
+			return x.Function
+		}
+	}
+	return nil
+}
+
+func (x *FunctionPauseResult) GetError() *Error {
+	if x != nil {
+		if x, ok := x.Result.(*FunctionPauseResult_Error); ok {
+			return x.Error
+		}
+	}
+	return nil
+}
+
+type isFunctionPauseResult_Result interface {
+	isFunctionPauseResult_Result()
+}
+
+type FunctionPauseResult_Function struct {
+	Function *Function `protobuf:"bytes,2,opt,name=function,proto3,oneof"`
+}
+
+type FunctionPauseResult_Error struct {
+	Error *Error `protobuf:"bytes,3,opt,name=error,proto3,oneof"`
+}
+
+func (*FunctionPauseResult_Function) isFunctionPauseResult_Result() {}
+
+func (*FunctionPauseResult_Error) isFunctionPauseResult_Result() {}
+
+type ListComputeLogsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	Kind          []string               `protobuf:"bytes,5,rep,name=kind,proto3" json:"kind,omitempty"`
+	Stream        *string                `protobuf:"bytes,6,opt,name=stream,proto3,oneof" json:"stream,omitempty"`
+	InstanceId    *string                `protobuf:"bytes,7,opt,name=instance_id,json=instanceId,proto3,oneof" json:"instance_id,omitempty"`
+	BuildId       *string                `protobuf:"bytes,8,opt,name=build_id,json=buildId,proto3,oneof" json:"build_id,omitempty"`
+	Search        *string                `protobuf:"bytes,9,opt,name=search,proto3,oneof" json:"search,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListComputeLogsRequest) Reset() {
+	*x = ListComputeLogsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[164]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListComputeLogsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListComputeLogsRequest) ProtoMessage() {}
+
+func (x *ListComputeLogsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[164]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListComputeLogsRequest.ProtoReflect.Descriptor instead.
+func (*ListComputeLogsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{164}
+}
+
+func (x *ListComputeLogsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListComputeLogsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListComputeLogsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListComputeLogsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *ListComputeLogsRequest) GetKind() []string {
+	if x != nil {
+		return x.Kind
+	}
+	return nil
+}
+
+func (x *ListComputeLogsRequest) GetStream() string {
+	if x != nil && x.Stream != nil {
+		return *x.Stream
+	}
+	return ""
+}
+
+func (x *ListComputeLogsRequest) GetInstanceId() string {
+	if x != nil && x.InstanceId != nil {
+		return *x.InstanceId
+	}
+	return ""
+}
+
+func (x *ListComputeLogsRequest) GetBuildId() string {
+	if x != nil && x.BuildId != nil {
+		return *x.BuildId
+	}
+	return ""
+}
+
+func (x *ListComputeLogsRequest) GetSearch() string {
+	if x != nil && x.Search != nil {
+		return *x.Search
+	}
+	return ""
+}
+
+type ComputeLogLine struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Timestamp *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	Kind      ComputeLogKind         `protobuf:"varint,2,opt,name=kind,proto3,enum=api.v2.ComputeLogKind" json:"kind,omitempty"`
+	Stream    ComputeLogStream       `protobuf:"varint,3,opt,name=stream,proto3,enum=api.v2.ComputeLogStream" json:"stream,omitempty"`
+	// body is the raw line, without its newline.
+	Body string `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"`
+	// instance_id is the workload that printed the line.
+	InstanceId string `protobuf:"bytes,5,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// partial is true when the line continues in the next line from the same
+	// instance and stream: the node split a line longer than 16 KiB, and this
+	// is not its last piece, or flushed it without a newline.
+	Partial       bool `protobuf:"varint,6,opt,name=partial,proto3" json:"partial,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ComputeLogLine) Reset() {
+	*x = ComputeLogLine{}
+	mi := &file_api_v2_service_proto_msgTypes[165]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ComputeLogLine) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ComputeLogLine) ProtoMessage() {}
+
+func (x *ComputeLogLine) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[165]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ComputeLogLine.ProtoReflect.Descriptor instead.
+func (*ComputeLogLine) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{165}
+}
+
+func (x *ComputeLogLine) GetTimestamp() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Timestamp
+	}
+	return nil
+}
+
+func (x *ComputeLogLine) GetKind() ComputeLogKind {
+	if x != nil {
+		return x.Kind
+	}
+	return ComputeLogKind_COMPUTE_LOG_KIND_UNSPECIFIED
+}
+
+func (x *ComputeLogLine) GetStream() ComputeLogStream {
+	if x != nil {
+		return x.Stream
+	}
+	return ComputeLogStream_COMPUTE_LOG_STREAM_UNSPECIFIED
+}
+
+func (x *ComputeLogLine) GetBody() string {
+	if x != nil {
+		return x.Body
+	}
+	return ""
+}
+
+func (x *ComputeLogLine) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *ComputeLogLine) GetPartial() bool {
+	if x != nil {
+		return x.Partial
+	}
+	return false
+}
+
+type ListComputeLogsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*ComputeLogLine      `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListComputeLogsResponse) Reset() {
+	*x = ListComputeLogsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[166]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListComputeLogsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListComputeLogsResponse) ProtoMessage() {}
+
+func (x *ListComputeLogsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[166]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListComputeLogsResponse.ProtoReflect.Descriptor instead.
+func (*ListComputeLogsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{166}
+}
+
+func (x *ListComputeLogsResponse) GetData() []*ComputeLogLine {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListComputeLogsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListComputeLogsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type ListEventsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
+	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=from,proto3,oneof" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=until,proto3,oneof" json:"until,omitempty"`
+	Name          []string               `protobuf:"bytes,5,rep,name=name,proto3" json:"name,omitempty"`
+	Include       []string               `protobuf:"bytes,6,rep,name=include,proto3" json:"include,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEventsRequest) Reset() {
+	*x = ListEventsRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[167]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEventsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEventsRequest) ProtoMessage() {}
+
+func (x *ListEventsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[167]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEventsRequest.ProtoReflect.Descriptor instead.
+func (*ListEventsRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{167}
+}
+
+func (x *ListEventsRequest) GetCursor() string {
+	if x != nil && x.Cursor != nil {
+		return *x.Cursor
+	}
+	return ""
+}
+
+func (x *ListEventsRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListEventsRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ListEventsRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *ListEventsRequest) GetName() []string {
+	if x != nil {
+		return x.Name
+	}
+	return nil
+}
+
+func (x *ListEventsRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
+}
+
+type GetEventRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	Include       []string               `protobuf:"bytes,2,rep,name=include,proto3" json:"include,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetEventRequest) Reset() {
+	*x = GetEventRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[168]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetEventRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetEventRequest) ProtoMessage() {}
+
+func (x *GetEventRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[168]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetEventRequest.ProtoReflect.Descriptor instead.
+func (*GetEventRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{168}
+}
+
+func (x *GetEventRequest) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
+func (x *GetEventRequest) GetInclude() []string {
+	if x != nil {
+		return x.Include
+	}
+	return nil
+}
+
+type ListEventsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*Event               `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Page          *Page                  `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEventsResponse) Reset() {
+	*x = ListEventsResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[169]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEventsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEventsResponse) ProtoMessage() {}
+
+func (x *ListEventsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[169]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEventsResponse.ProtoReflect.Descriptor instead.
+func (*ListEventsResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{169}
+}
+
+func (x *ListEventsResponse) GetData() []*Event {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListEventsResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *ListEventsResponse) GetPage() *Page {
+	if x != nil {
+		return x.Page
+	}
+	return nil
+}
+
+type GetEventResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Event                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetEventResponse) Reset() {
+	*x = GetEventResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[170]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetEventResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetEventResponse) ProtoMessage() {}
+
+func (x *GetEventResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[170]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetEventResponse.ProtoReflect.Descriptor instead.
+func (*GetEventResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{170}
+}
+
+func (x *GetEventResponse) GetData() *Event {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetEventResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type Event struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name           string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	ReceivedAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=received_at,json=receivedAt,proto3" json:"received_at,omitempty"`
+	OccurredAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=occurred_at,json=occurredAt,proto3" json:"occurred_at,omitempty"`
+	Source         *EventSource           `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
+	IdempotencyKey string                 `protobuf:"bytes,6,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	Version        *string                `protobuf:"bytes,7,opt,name=version,proto3,oneof" json:"version,omitempty"`
+	Payload        *structpb.Struct       `protobuf:"bytes,8,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *Event) Reset() {
+	*x = Event{}
+	mi := &file_api_v2_service_proto_msgTypes[171]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Event) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Event) ProtoMessage() {}
+
+func (x *Event) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[171]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Event.ProtoReflect.Descriptor instead.
+func (*Event) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{171}
+}
+
+func (x *Event) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Event) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Event) GetReceivedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ReceivedAt
+	}
+	return nil
+}
+
+func (x *Event) GetOccurredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.OccurredAt
+	}
+	return nil
+}
+
+func (x *Event) GetSource() *EventSource {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *Event) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+func (x *Event) GetVersion() string {
+	if x != nil && x.Version != nil {
+		return *x.Version
+	}
+	return ""
+}
+
+func (x *Event) GetPayload() *structpb.Struct {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+type EventSource struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *string                `protobuf:"bytes,1,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	Name          *string                `protobuf:"bytes,2,opt,name=name,proto3,oneof" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EventSource) Reset() {
+	*x = EventSource{}
+	mi := &file_api_v2_service_proto_msgTypes[172]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EventSource) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EventSource) ProtoMessage() {}
+
+func (x *EventSource) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[172]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EventSource.ProtoReflect.Descriptor instead.
+func (*EventSource) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{172}
+}
+
+func (x *EventSource) GetId() string {
+	if x != nil && x.Id != nil {
+		return *x.Id
+	}
+	return ""
+}
+
+func (x *EventSource) GetName() string {
+	if x != nil && x.Name != nil {
+		return *x.Name
+	}
+	return ""
+}
+
+type CreateReplayRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,6,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=until,proto3" json:"until,omitempty"`
+	Statuses      []string               `protobuf:"bytes,5,rep,name=statuses,proto3" json:"statuses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateReplayRequest) Reset() {
+	*x = CreateReplayRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[173]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateReplayRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateReplayRequest) ProtoMessage() {}
+
+func (x *CreateReplayRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[173]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateReplayRequest.ProtoReflect.Descriptor instead.
+func (*CreateReplayRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{173}
+}
+
+func (x *CreateReplayRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *CreateReplayRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CreateReplayRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *CreateReplayRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *CreateReplayRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *CreateReplayRequest) GetStatuses() []string {
+	if x != nil {
+		return x.Statuses
+	}
+	return nil
+}
+
+type CreateReplayResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Replay                `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateReplayResponse) Reset() {
+	*x = CreateReplayResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[174]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateReplayResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateReplayResponse) ProtoMessage() {}
+
+func (x *CreateReplayResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[174]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateReplayResponse.ProtoReflect.Descriptor instead.
+func (*CreateReplayResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{174}
+}
+
+func (x *CreateReplayResponse) GetData() *Replay {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *CreateReplayResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type Replay struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,4,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3" json:"until,omitempty"`
+	Statuses      []string               `protobuf:"bytes,7,rep,name=statuses,proto3" json:"statuses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Replay) Reset() {
+	*x = Replay{}
+	mi := &file_api_v2_service_proto_msgTypes[175]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Replay) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Replay) ProtoMessage() {}
+
+func (x *Replay) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[175]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Replay.ProtoReflect.Descriptor instead.
+func (*Replay) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{175}
+}
+
+func (x *Replay) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Replay) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *Replay) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Replay) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *Replay) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *Replay) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *Replay) GetStatuses() []string {
+	if x != nil {
+		return x.Statuses
+	}
+	return nil
+}
+
+type CreateCancellationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=until,proto3" json:"until,omitempty"`
+	If            *string                `protobuf:"bytes,5,opt,name=if,proto3,oneof" json:"if,omitempty"`
+	Name          *string                `protobuf:"bytes,6,opt,name=name,proto3,oneof" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateCancellationRequest) Reset() {
+	*x = CreateCancellationRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[176]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateCancellationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateCancellationRequest) ProtoMessage() {}
+
+func (x *CreateCancellationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[176]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateCancellationRequest.ProtoReflect.Descriptor instead.
+func (*CreateCancellationRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{176}
+}
+
+func (x *CreateCancellationRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *CreateCancellationRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *CreateCancellationRequest) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *CreateCancellationRequest) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *CreateCancellationRequest) GetIf() string {
+	if x != nil && x.If != nil {
+		return *x.If
+	}
+	return ""
+}
+
+func (x *CreateCancellationRequest) GetName() string {
+	if x != nil && x.Name != nil {
+		return *x.Name
+	}
+	return ""
+}
+
+type CreateCancellationResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *Cancellation          `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateCancellationResponse) Reset() {
+	*x = CreateCancellationResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[177]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateCancellationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateCancellationResponse) ProtoMessage() {}
+
+func (x *CreateCancellationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[177]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateCancellationResponse.ProtoReflect.Descriptor instead.
+func (*CreateCancellationResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{177}
+}
+
+func (x *CreateCancellationResponse) GetData() *Cancellation {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *CreateCancellationResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type Cancellation struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	AppId         string                 `protobuf:"bytes,2,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,3,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	Name          *string                `protobuf:"bytes,4,opt,name=name,proto3,oneof" json:"name,omitempty"`
+	From          *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=from,proto3" json:"from,omitempty"`
+	Until         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=until,proto3" json:"until,omitempty"`
+	If            *string                `protobuf:"bytes,7,opt,name=if,proto3,oneof" json:"if,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Cancellation) Reset() {
+	*x = Cancellation{}
+	mi := &file_api_v2_service_proto_msgTypes[178]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Cancellation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Cancellation) ProtoMessage() {}
+
+func (x *Cancellation) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[178]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Cancellation.ProtoReflect.Descriptor instead.
+func (*Cancellation) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{178}
+}
+
+func (x *Cancellation) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Cancellation) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *Cancellation) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *Cancellation) GetName() string {
+	if x != nil && x.Name != nil {
+		return *x.Name
+	}
+	return ""
+}
+
+func (x *Cancellation) GetFrom() *timestamppb.Timestamp {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *Cancellation) GetUntil() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Until
+	}
+	return nil
+}
+
+func (x *Cancellation) GetIf() string {
+	if x != nil && x.If != nil {
+		return *x.If
+	}
+	return ""
+}
+
+func (x *Cancellation) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+type SubmitFeedbackRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Feedback      string                 `protobuf:"bytes,1,opt,name=feedback,proto3" json:"feedback,omitempty"`
+	Operation     *string                `protobuf:"bytes,2,opt,name=operation,proto3,oneof" json:"operation,omitempty"`
+	Email         *string                `protobuf:"bytes,3,opt,name=email,proto3,oneof" json:"email,omitempty"`
+	Name          *string                `protobuf:"bytes,4,opt,name=name,proto3,oneof" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitFeedbackRequest) Reset() {
+	*x = SubmitFeedbackRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[179]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitFeedbackRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitFeedbackRequest) ProtoMessage() {}
+
+func (x *SubmitFeedbackRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[179]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitFeedbackRequest.ProtoReflect.Descriptor instead.
+func (*SubmitFeedbackRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{179}
+}
+
+func (x *SubmitFeedbackRequest) GetFeedback() string {
+	if x != nil {
+		return x.Feedback
+	}
+	return ""
+}
+
+func (x *SubmitFeedbackRequest) GetOperation() string {
+	if x != nil && x.Operation != nil {
+		return *x.Operation
+	}
+	return ""
+}
+
+func (x *SubmitFeedbackRequest) GetEmail() string {
+	if x != nil && x.Email != nil {
+		return *x.Email
+	}
+	return ""
+}
+
+func (x *SubmitFeedbackRequest) GetName() string {
+	if x != nil && x.Name != nil {
+		return *x.Name
+	}
+	return ""
+}
+
+type SubmitFeedbackResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *FeedbackData          `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitFeedbackResponse) Reset() {
+	*x = SubmitFeedbackResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[180]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitFeedbackResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitFeedbackResponse) ProtoMessage() {}
+
+func (x *SubmitFeedbackResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[180]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitFeedbackResponse.ProtoReflect.Descriptor instead.
+func (*SubmitFeedbackResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{180}
+}
+
+func (x *SubmitFeedbackResponse) GetData() *FeedbackData {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SubmitFeedbackResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type FeedbackData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FeedbackData) Reset() {
+	*x = FeedbackData{}
+	mi := &file_api_v2_service_proto_msgTypes[181]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FeedbackData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FeedbackData) ProtoMessage() {}
+
+func (x *FeedbackData) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[181]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FeedbackData.ProtoReflect.Descriptor instead.
+func (*FeedbackData) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{181}
+}
+
+func (x *FeedbackData) GetAccepted() bool {
+	if x != nil {
+		return x.Accepted
+	}
+	return false
+}
+
+type GetObjectInboxRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	Inbox         string                 `protobuf:"bytes,2,opt,name=inbox,proto3" json:"inbox,omitempty"`
+	Limit         *int32                 `protobuf:"varint,3,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetObjectInboxRequest) Reset() {
+	*x = GetObjectInboxRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[182]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetObjectInboxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetObjectInboxRequest) ProtoMessage() {}
+
+func (x *GetObjectInboxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[182]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetObjectInboxRequest.ProtoReflect.Descriptor instead.
+func (*GetObjectInboxRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{182}
+}
+
+func (x *GetObjectInboxRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *GetObjectInboxRequest) GetInbox() string {
+	if x != nil {
+		return x.Inbox
+	}
+	return ""
+}
+
+func (x *GetObjectInboxRequest) GetLimit() int32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+type ObjectInboxEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Event         *structpb.Struct       `protobuf:"bytes,2,opt,name=event,proto3" json:"event,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ObjectInboxEvent) Reset() {
+	*x = ObjectInboxEvent{}
+	mi := &file_api_v2_service_proto_msgTypes[183]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ObjectInboxEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ObjectInboxEvent) ProtoMessage() {}
+
+func (x *ObjectInboxEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[183]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ObjectInboxEvent.ProtoReflect.Descriptor instead.
+func (*ObjectInboxEvent) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{183}
+}
+
+func (x *ObjectInboxEvent) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ObjectInboxEvent) GetEvent() *structpb.Struct {
+	if x != nil {
+		return x.Event
+	}
+	return nil
+}
+
+type GetObjectInboxResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []*ObjectInboxEvent    `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetObjectInboxResponse) Reset() {
+	*x = GetObjectInboxResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[184]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetObjectInboxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetObjectInboxResponse) ProtoMessage() {}
+
+func (x *GetObjectInboxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[184]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetObjectInboxResponse.ProtoReflect.Descriptor instead.
+func (*GetObjectInboxResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{184}
+}
+
+func (x *GetObjectInboxResponse) GetData() []*ObjectInboxEvent {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetObjectInboxResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+type GetObjectStateRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	FunctionId    string                 `protobuf:"bytes,2,opt,name=function_id,json=functionId,proto3" json:"function_id,omitempty"`
+	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
+	Version       *string                `protobuf:"bytes,4,opt,name=version,proto3,oneof" json:"version,omitempty"`
+	Scope         *string                `protobuf:"bytes,5,opt,name=scope,proto3,oneof" json:"scope,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetObjectStateRequest) Reset() {
+	*x = GetObjectStateRequest{}
+	mi := &file_api_v2_service_proto_msgTypes[185]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetObjectStateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetObjectStateRequest) ProtoMessage() {}
+
+func (x *GetObjectStateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[185]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetObjectStateRequest.ProtoReflect.Descriptor instead.
+func (*GetObjectStateRequest) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{185}
+}
+
+func (x *GetObjectStateRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *GetObjectStateRequest) GetFunctionId() string {
+	if x != nil {
+		return x.FunctionId
+	}
+	return ""
+}
+
+func (x *GetObjectStateRequest) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *GetObjectStateRequest) GetVersion() string {
+	if x != nil && x.Version != nil {
+		return *x.Version
+	}
+	return ""
+}
+
+func (x *GetObjectStateRequest) GetScope() string {
+	if x != nil && x.Scope != nil {
+		return *x.Scope
+	}
+	return ""
+}
+
+type ObjectState struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	State         *structpb.Value        `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	Unchanged     bool                   `protobuf:"varint,3,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ObjectState) Reset() {
+	*x = ObjectState{}
+	mi := &file_api_v2_service_proto_msgTypes[186]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ObjectState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ObjectState) ProtoMessage() {}
+
+func (x *ObjectState) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[186]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ObjectState.ProtoReflect.Descriptor instead.
+func (*ObjectState) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{186}
+}
+
+func (x *ObjectState) GetState() *structpb.Value {
+	if x != nil {
+		return x.State
+	}
+	return nil
+}
+
+func (x *ObjectState) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *ObjectState) GetUnchanged() bool {
+	if x != nil {
+		return x.Unchanged
+	}
+	return false
+}
+
+type GetObjectStateResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          *ObjectState           `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	Metadata      *ResponseMetadata      `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetObjectStateResponse) Reset() {
+	*x = GetObjectStateResponse{}
+	mi := &file_api_v2_service_proto_msgTypes[187]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetObjectStateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetObjectStateResponse) ProtoMessage() {}
+
+func (x *GetObjectStateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_v2_service_proto_msgTypes[187]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetObjectStateResponse.ProtoReflect.Descriptor instead.
+func (*GetObjectStateResponse) Descriptor() ([]byte, []int) {
+	return file_api_v2_service_proto_rawDescGZIP(), []int{187}
+}
+
+func (x *GetObjectStateResponse) GetData() *ObjectState {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GetObjectStateResponse) GetMetadata() *ResponseMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
 var File_api_v2_service_proto protoreflect.FileDescriptor
 
 const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
-	"\x14api/v2/service.proto\x12\x06api.v2\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a(third_party/google/api/annotations.proto\x1a\x14api/v2/options.proto\x1a:third_party/protoc-gen-openapiv2/options/annotations.proto\"\x0f\n" +
+	"\x14api/v2/service.proto\x12\x06api.v2\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a%third_party/google/api/httpbody.proto\x1a\x14api/v2/sandbox.proto\x1a\x12api/v2/image.proto\x1a\x13api/v2/deploy.proto\x1a(third_party/google/api/annotations.proto\x1a+third_party/google/api/field_behavior.proto\x1a\x14api/v2/options.proto\x1a:third_party/protoc-gen-openapiv2/options/annotations.proto\"\x0f\n" +
 	"\rHealthRequest\"\x15\n" +
 	"\x13FetchAccountRequest\"n\n" +
 	"\x0eHealthResponse\x12&\n" +
@@ -6428,14 +12654,22 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"6\n" +
 	"\rErrorResponse\x12%\n" +
-	"\x06errors\x18\x01 \x03(\v2\r.api.v2.ErrorR\x06errors\"\x8c\x01\n" +
+	"\x06errors\x18\x01 \x03(\v2\r.api.v2.ErrorR\x06errors\"\xbe\x01\n" +
 	"\x10ResponseMetadata\x129\n" +
 	"\n" +
 	"fetched_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\tfetchedAt\x12=\n" +
-	"\fcached_until\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\vcachedUntil\"1\n" +
+	"\fcached_until\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\vcachedUntil\x120\n" +
+	"\n" +
+	"time_range\x18\x03 \x01(\v2\x11.api.v2.TimeRangeR\ttimeRange\"m\n" +
+	"\tTimeRange\x12.\n" +
+	"\x04from\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x04from\x120\n" +
+	"\x05until\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x05until\"u\n" +
 	"\vFunctionRef\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x18\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
+	"\x03app\x18\x03 \x01(\v2\x0e.api.v2.AppRefR\x03app\x12\x17\n" +
+	"\x04slug\x18\x04 \x01(\tH\x00R\x04slug\x88\x01\x01B\a\n" +
+	"\x05_slug\"\x18\n" +
 	"\x06AppRef\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"O\n" +
 	"\vFunctionApp\x12\x0e\n" +
@@ -6511,7 +12745,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\t_debounceB\v\n" +
 	"\t_throttleB\f\n" +
 	"\n" +
-	"_singleton\"\x83\x03\n" +
+	"_singleton\"\xfd\x04\n" +
 	"\bFunction\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -6522,8 +12756,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x03app\x18\x06 \x01(\v2\x13.api.v2.FunctionAppR\x03app\x123\n" +
 	"\btriggers\x18\a \x03(\v2\x17.api.v2.FunctionTriggerR\btriggers\x12L\n" +
 	"\x0ffailure_handler\x18\b \x01(\v2\x1e.api.v2.FunctionFailureHandlerH\x00R\x0efailureHandler\x88\x01\x01\x12C\n" +
-	"\rconfiguration\x18\t \x01(\v2\x1d.api.v2.FunctionConfigurationR\rconfigurationB\x12\n" +
-	"\x10_failure_handler\"\xe0\x01\n" +
+	"\rconfiguration\x18\t \x01(\v2\x1d.api.v2.FunctionConfigurationR\rconfiguration\x12\xea\x01\n" +
+	"\bmetadata\x18\n" +
+	" \x01(\v2\x17.google.protobuf.StructB\xaf\x01\x92A\xab\x012\xa8\x01Free-form JSON the SDK attached to the function at sync. For example, agents set type to agent and put their card under card. Omitted when the function has no metadata.H\x01R\bmetadata\x88\x01\x01B\x12\n" +
+	"\x10_failure_handlerB\v\n" +
+	"\t_metadata\"\xe0\x01\n" +
 	"\n" +
 	"RunTrigger\x12\x1b\n" +
 	"\tevent_ids\x18\x01 \x03(\tR\beventIds\x12\"\n" +
@@ -6534,7 +12771,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\rcron_schedule\x18\x05 \x01(\tH\x02R\fcronSchedule\x88\x01\x01B\r\n" +
 	"\v_event_nameB\v\n" +
 	"\t_batch_idB\x10\n" +
-	"\x0e_cron_schedule\"\x99\x04\n" +
+	"\x0e_cron_schedule\"\xf9\x05\n" +
 	"\vFunctionRun\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12/\n" +
 	"\bfunction\x18\x02 \x01(\v2\x13.api.v2.FunctionRefR\bfunction\x12 \n" +
@@ -6548,53 +12785,60 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"durationMs\x88\x01\x01\x12,\n" +
 	"\atrigger\x18\t \x01(\v2\x12.api.v2.RunTriggerR\atrigger\x124\n" +
 	"\x06output\x18\n" +
-	" \x01(\v2\x17.google.protobuf.StructH\x03R\x06output\x88\x01\x01B\r\n" +
+	" \x01(\v2\x17.google.protobuf.StructH\x03R\x06output\x88\x01\x01\x12$\n" +
+	"\vis_deferred\x18\v \x01(\bH\x04R\n" +
+	"isDeferred\x88\x01\x01\x12\x99\x01\n" +
+	"\rdeferred_from\x18\r \x01(\v2\x17.api.v2.RunDeferredFromB[\x92AX2VThe function that deferred this run. Present when requested with include=deferredFrom.R\fdeferredFromB\r\n" +
 	"\v_started_atB\v\n" +
 	"\t_ended_atB\x0e\n" +
 	"\f_duration_msB\t\n" +
-	"\a_output\"m\n" +
+	"\a_outputB\x0e\n" +
+	"\f_is_deferredJ\x04\b\f\x10\rR\x06has_ai\"\x82\x02\n" +
 	"\x15GetFunctionRunRequest\x12\x15\n" +
-	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12*\n" +
-	"\x0einclude_output\x18\x02 \x01(\bH\x00R\rincludeOutput\x88\x01\x01B\x11\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12R\n" +
+	"\x0einclude_output\x18\x02 \x01(\bB&\x92A!2\x1fDeprecated. Use include=output.\x18\x01H\x00R\rincludeOutput\x88\x01\x01\x12k\n" +
+	"\ainclude\x18\x03 \x03(\tBQ\x92AN2COptional run expansions selected by their lowerCamelCase API names.\xf2\x02\x06outputR\aincludeB\x11\n" +
 	"\x0f_include_output\"w\n" +
 	"\x16GetFunctionRunResponse\x12'\n" +
 	"\x04data\x18\x01 \x01(\v2\x13.api.v2.FunctionRunR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xa9\x02\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xbe\x03\n" +
 	"\x13GetEventRunsRequest\x12\x19\n" +
-	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12*\n" +
-	"\x0einclude_output\x18\x02 \x01(\bH\x00R\rincludeOutput\x88\x01\x01\x12J\n" +
+	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12R\n" +
+	"\x0einclude_output\x18\x02 \x01(\bB&\x92A!2\x1fDeprecated. Use include=output.\x18\x01H\x00R\rincludeOutput\x88\x01\x01\x12J\n" +
 	"\x06cursor\x18\x03 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x01R\x06cursor\x88\x01\x01\x12W\n" +
-	"\x05limit\x18\x04 \x01(\x05B<\x92A923Number of runs to return per page (min: 1, max: 40):\x0220H\x02R\x05limit\x88\x01\x01B\x11\n" +
+	"\x05limit\x18\x04 \x01(\x05B<\x92A923Number of runs to return per page (min: 1, max: 40):\x0220H\x02R\x05limit\x88\x01\x01\x12k\n" +
+	"\ainclude\x18\x05 \x03(\tBQ\x92AN2COptional run expansions selected by their lowerCamelCase API names.\xf2\x02\x06outputR\aincludeB\x11\n" +
 	"\x0f_include_outputB\t\n" +
 	"\a_cursorB\b\n" +
 	"\x06_limit\"\x97\x01\n" +
 	"\x14GetEventRunsResponse\x12'\n" +
 	"\x04data\x18\x01 \x03(\v2\x13.api.v2.FunctionRunR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
-	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"l\n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xd8\x01\n" +
 	"\fRerunRequest\x12\x15\n" +
-	"\x06run_id\x18\x01 \x01(\tR\x05runId\x127\n" +
-	"\tfrom_step\x18\x02 \x01(\v2\x15.api.v2.RerunFromStepH\x00R\bfromStep\x88\x01\x01B\f\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\xa2\x01\n" +
+	"\tfrom_step\x18\x02 \x01(\v2\x15.api.v2.RerunFromStepBi\x92Af2dStep rerun options. stepId is the user-defined step name. The optional input field must be an array.H\x00R\bfromStep\x88\x01\x01B\f\n" +
 	"\n" +
-	"_from_step\"\xd7\x01\n" +
-	"\rRerunFromStep\x12=\n" +
-	"\astep_id\x18\x01 \x01(\tB$\x92A!2\x15Step ID to rerun fromJ\b\"step-1\"R\x06stepId\x12}\n" +
+	"_from_step\"\xe6\x01\n" +
+	"\rRerunFromStep\x12L\n" +
+	"\astep_id\x18\x01 \x01(\tB3\x92A02$User-defined step name to rerun fromJ\b\"step-1\"R\x06stepId\x12}\n" +
 	"\x05input\x18\x02 \x01(\v2\x1a.google.protobuf.ListValueBF\x92AC2/Optional replacement step input as a JSON arrayJ\x10[{\"foo\": \"bar\"}]H\x00R\x05input\x88\x01\x01B\b\n" +
 	"\x06_input\"l\n" +
 	"\rRerunResponse\x12%\n" +
 	"\x04data\x18\x01 \x01(\v2\x11.api.v2.RerunDataR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"f\n" +
 	"\tRerunData\x12Y\n" +
-	"\x06run_id\x18\x01 \x01(\tBB\x92A?2\x1fNew run ID created by the rerunJ\x1c\"01hp1zx8m3ng9vp6qn0xk7j4cy\"R\x05runId\"\xf2\x01\n" +
+	"\x06run_id\x18\x01 \x01(\tBB\x92A?2\x1fNew run ID created by the rerunJ\x1c\"01hp1zx8m3ng9vp6qn0xk7j4cy\"R\x05runId\"\x8b\x02\n" +
 	"\x11TraceSpanMetadata\x12\x14\n" +
 	"\x05scope\x18\x01 \x01(\tR\x05scope\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12=\n" +
 	"\x06values\x18\x03 \x03(\v2%.api.v2.TraceSpanMetadata.ValuesEntryR\x06values\x129\n" +
 	"\n" +
-	"updated_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a9\n" +
+	"updated_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x17\n" +
+	"\ais_user\x18\x05 \x01(\bR\x06isUser\x1a9\n" +
 	"\vValuesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb5\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc0\x06\n" +
 	"\tTraceSpan\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12/\n" +
@@ -6611,7 +12855,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	" \x01(\v2\x17.google.protobuf.StructH\x05R\x05input\x88\x01\x01\x124\n" +
 	"\x06output\x18\v \x01(\v2\x17.google.protobuf.StructH\x06R\x06output\x88\x01\x01\x125\n" +
 	"\bmetadata\x18\f \x03(\v2\x19.api.v2.TraceSpanMetadataR\bmetadata\x12-\n" +
-	"\bchildren\x18\r \x03(\v2\x11.api.v2.TraceSpanR\bchildrenB\n" +
+	"\bchildren\x18\r \x03(\v2\x11.api.v2.TraceSpanR\bchildren\x12 \n" +
+	"\tstep_type\x18\x0e \x01(\tH\aR\bstepType\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"group_kind\x18\x0f \x01(\tH\bR\tgroupKind\x88\x01\x01\x12\x1b\n" +
+	"\x06origin\x18\x10 \x01(\tH\tR\x06origin\x88\x01\x01B\n" +
 	"\n" +
 	"\b_step_opB\n" +
 	"\n" +
@@ -6620,13 +12868,18 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\v_started_atB\v\n" +
 	"\t_ended_atB\b\n" +
 	"\x06_inputB\t\n" +
-	"\a_output\"V\n" +
+	"\a_outputB\f\n" +
+	"\n" +
+	"_step_typeB\r\n" +
+	"\v_group_kindB\t\n" +
+	"\a_origin\"V\n" +
 	"\rFunctionTrace\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12.\n" +
-	"\troot_span\x18\x02 \x01(\v2\x11.api.v2.TraceSpanR\brootSpan\"o\n" +
+	"\troot_span\x18\x02 \x01(\v2\x11.api.v2.TraceSpanR\brootSpan\"\x86\x02\n" +
 	"\x17GetFunctionTraceRequest\x12\x15\n" +
-	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12*\n" +
-	"\x0einclude_output\x18\x02 \x01(\bH\x00R\rincludeOutput\x88\x01\x01B\x11\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12R\n" +
+	"\x0einclude_output\x18\x02 \x01(\bB&\x92A!2\x1fDeprecated. Use include=output.\x18\x01H\x00R\rincludeOutput\x88\x01\x01\x12m\n" +
+	"\ainclude\x18\x03 \x03(\tBS\x92AP2EOptional trace expansions selected by their lowerCamelCase API names.\xf2\x02\x06outputR\aincludeB\x11\n" +
 	"\x0f_include_output\"{\n" +
 	"\x18GetFunctionTraceResponse\x12)\n" +
 	"\x04data\x18\x01 \x01(\v2\x15.api.v2.FunctionTraceR\x04data\x124\n" +
@@ -6656,9 +12909,9 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"latestSync\x88\x01\x01B\x0e\n" +
 	"\f_app_versionB\x0e\n" +
 	"\f_archived_atB\x0e\n" +
-	"\f_latest_syncJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\r\x10\x0eR\fsdk_languageR\vsdk_versionR\tframeworkR\x03urlR\x05error\"\xb4\a\n" +
-	"\aAppSync\x12;\n" +
-	"\x06status\x18\x01 \x01(\tB\x1e\x92A\x1b2\x19Status of the latest syncH\x00R\x06status\x88\x01\x01\x12n\n" +
+	"\f_latest_syncJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\r\x10\x0eR\fsdk_languageR\vsdk_versionR\tframeworkR\x03urlR\x05error\"\xee\t\n" +
+	"\aAppSync\x12\xf4\x02\n" +
+	"\x06status\x18\x01 \x01(\tB\xd6\x02\x92A\xd2\x022\xa7\x02Status of the latest sync. `success` and `duplicate` are successful terminal states. `duplicate` means the sync payload matched the previous successful sync, so no function configuration changes were applied. `error` is a failed terminal state, and `pending` means the sync is still in progress.\xf2\x02\apending\xf2\x02\asuccess\xf2\x02\x05error\xf2\x02\tduplicateH\x00R\x06status\x88\x01\x01\x12n\n" +
 	"\tsynced_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampB0\x92A-2+Timestamp for the latest sync, if availableH\x01R\bsyncedAt\x88\x01\x01\x12b\n" +
 	"\fsdk_language\x18\x04 \x01(\tB:\x92A72'Language of the SDK that synced the appJ\f\"typescript\"H\x02R\vsdkLanguage\x88\x01\x01\x12[\n" +
 	"\vsdk_version\x18\x05 \x01(\tB5\x92A22&Version of the SDK that synced the appJ\b\"3.22.0\"H\x03R\n" +
@@ -6684,7 +12937,23 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x06app_id\x18\x01 \x01(\tB&\x92A#2\x17The user-defined app IDJ\b\"my-app\"R\x05appId\"g\n" +
 	"\x0eGetAppResponse\x12\x1f\n" +
 	"\x04data\x18\x01 \x01(\v2\v.api.v2.AppR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xec\x01\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"Q\n" +
+	"\x10DeleteAppRequest\x12=\n" +
+	"\x06app_id\x18\x01 \x01(\tB&\x92A#2\x17The user-defined app IDJ\b\"my-app\"R\x05appId\"j\n" +
+	"\x11DeleteAppResponse\x12\x1f\n" +
+	"\x04data\x18\x01 \x01(\v2\v.api.v2.AppR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xbd\x02\n" +
+	"\x0eGetAppsRequest\x12J\n" +
+	"\x06cursor\x18\x01 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12X\n" +
+	"\x05limit\x18\x02 \x01(\x05B=\x92A:24Number of apps to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01\x12c\n" +
+	"\barchived\x18\x03 \x01(\bBB\x92A?26Whether to return archived apps instead of active apps:\x05falseH\x02R\barchived\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\v\n" +
+	"\t_archived\"\x8a\x01\n" +
+	"\x0fGetAppsResponse\x12\x1f\n" +
+	"\x04data\x18\x01 \x03(\v2\v.api.v2.AppR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xec\x01\n" +
 	"\x13GetFunctionsRequest\x12\x15\n" +
 	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12J\n" +
 	"\x06cursor\x18\x02 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12]\n" +
@@ -6692,6 +12961,19 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\a_cursorB\b\n" +
 	"\x06_limit\"\x94\x01\n" +
 	"\x14GetFunctionsResponse\x12$\n" +
+	"\x04data\x18\x01 \x03(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xd9\x04\n" +
+	"\x14ListFunctionsRequest\x12\x89\x01\n" +
+	"\x06cursor\x18\x01 \x01(\tBl\x92Ai2gPagination cursor from previous response. Reuse the same metadataType and archived on subsequent pages.H\x00R\x06cursor\x88\x01\x01\x12]\n" +
+	"\x05limit\x18\x02 \x01(\x05BB\x92A?29Number of functions to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01\x12\xb2\x01\n" +
+	"\rmetadata_type\x18\x03 \x01(\tB\x87\x01\x92A\x83\x012\x80\x01Only return functions whose metadata.type equals this value, for example agent. Up to 256 characters with no control characters.H\x02R\fmetadataType\x88\x01\x01\x12m\n" +
+	"\barchived\x18\x04 \x01(\bBL\x92AI2@Whether to return archived functions instead of active functions:\x05falseH\x03R\barchived\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\x10\n" +
+	"\x0e_metadata_typeB\v\n" +
+	"\t_archived\"\x95\x01\n" +
+	"\x15ListFunctionsResponse\x12$\n" +
 	"\x04data\x18\x01 \x03(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
 	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"N\n" +
@@ -6735,6 +13017,35 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"q\n" +
 	"\x14FetchAccountResponse\x12#\n" +
 	"\x04data\x18\x01 \x01(\v2\x0f.api.v2.AccountR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x18\n" +
+	"\x16GetAccountUsageRequest\"\xce\a\n" +
+	"\fAccountUsage\x12\xeb\x01\n" +
+	"\n" +
+	"executions\x18\x01 \x01(\x03B\xca\x01\x92A\xc6\x012\xc3\x01Executions used in the current period: function runs plus steps, across all environments. May lag recent activity; accounts without a finite execution cap may use counts cached for up to 24 hoursR\n" +
+	"executions\x12\xae\x01\n" +
+	"\x10executions_limit\x18\x02 \x01(\x03B~\x92A{2yExecutions included in the plan for the period. Usage can go past it when the plan allows overage. Omitted when unlimitedH\x00R\x0fexecutionsLimit\x88\x01\x01\x12j\n" +
+	"\fperiod_start\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampB+\x92A(2&Start of the current period, inclusiveR\vperiodStart\x12d\n" +
+	"\n" +
+	"period_end\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB)\x92A&2$End of the current period, exclusiveR\tperiodEnd\x12\xd2\x01\n" +
+	"\rexecution_cap\x18\x05 \x01(\v2 .api.v2.AccountUsageExecutionCapB\x8a\x01\x92A\x86\x012\x83\x01Configured execution-cap policy. Omitted when no finite cap is configured. Does not report whether the account is currently blockedR\fexecutionCap\x12/\n" +
+	"\x05seats\x18\x06 \x01(\v2\x19.api.v2.AccountUsageSeatsR\x05seats\x122\n" +
+	"\x06limits\x18\a \x01(\v2\x1a.api.v2.AccountUsageLimitsR\x06limitsB\x13\n" +
+	"\x11_executions_limit\"\x94\x02\n" +
+	"\x18AccountUsageExecutionCap\x12\x98\x01\n" +
+	"\x05limit\x18\x01 \x01(\x03B\x81\x01\x92A~2|Execution threshold for refusing new runs when enforcement is enabled: included allowance plus the configured overage bufferR\x05limit\x12]\n" +
+	"\benforced\x18\x02 \x01(\bBA\x92A>2<Whether execution-cap enforcement is enabled for the accountR\benforced\"\xe8\x01\n" +
+	"\x11AccountUsageSeats\x12N\n" +
+	"\x04used\x18\x01 \x01(\x03B:\x92A725Current account membership count, not a monthly totalR\x04used\x12y\n" +
+	"\x05limit\x18\x02 \x01(\x03B^\x92A[2YEffective seat allowance, including add-ons and account overrides. Omitted when unlimitedH\x00R\x05limit\x88\x01\x01B\b\n" +
+	"\x06_limit\"\x9b\x03\n" +
+	"\x12AccountUsageLimits\x12\xbe\x01\n" +
+	"\x10concurrent_steps\x18\x01 \x01(\x03B\x8d\x01\x92A\x89\x012\x86\x01Effective base concurrent-step limit, including the platform ceiling and excluding burst capacity. Does not report current utilizationH\x00R\x0fconcurrentSteps\x88\x01\x01\x12\xa2\x01\n" +
+	"\aworkers\x18\x02 \x01(\x03B\x82\x01\x92A\x7f2}Effective limit on concurrent Connect worker connections, including the platform ceiling. Does not report current utilizationH\x01R\aworkers\x88\x01\x01B\x13\n" +
+	"\x11_concurrent_stepsB\n" +
+	"\n" +
+	"\b_workers\"y\n" +
+	"\x17GetAccountUsageResponse\x12(\n" +
+	"\x04data\x18\x01 \x01(\v2\x14.api.v2.AccountUsageR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xb7\x01\n" +
 	"\aAccount\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
@@ -6786,11 +13097,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x10\n" +
 	"\x03key\x18\x04 \x01(\tR\x03key\x128\n" +
-	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\xb4\x05\n" +
-	"\x14CreateWebhookRequest\x12W\n" +
-	"\x04name\x18\x01 \x01(\tBC\x92A@2 Descriptive name for the webhookJ\x1c\"Payment Processing Webhook\"R\x04name\x12\xda\x01\n" +
-	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xdd\x01\n" +
-	"\bresponse\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x012FOptional inline JS function which is called to respond to GET requestsJm\"function respond(body, headers) { return { status: 200, headers: {}, body: JSON.parse(body)?.challenge } };\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
+	"\tcreatedAt\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x9c\b\n" +
+	"\x14CreateWebhookRequest\x12l\n" +
+	"\x04name\x18\x01 \x01(\tBX\x92AU25Descriptive name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"R\x04name\x12\xda\x01\n" +
+	"\ttransform\x18\x02 \x01(\tB\xbb\x01\x92A\xb7\x0124The inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"R\ttransform\x12\xb0\x04\n" +
+	"\bresponse\x18\x03 \x01(\tB\x8e\x04\x92A\x8a\x042OOptional inline JS function which is called to respond to GET and POST requestsJ\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x00R\bresponse\x88\x01\x01\x12h\n" +
 	"\fevent_filter\x18\x04 \x01(\v2\x13.api.v2.EventFilterB+\x92A(2&Optional event filtering configurationH\x01R\veventFilter\x88\x01\x01B\v\n" +
 	"\t_responseB\x0f\n" +
 	"\r_event_filter\"r\n" +
@@ -6808,7 +13119,19 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14ListWebhooksResponse\x12#\n" +
 	"\x04data\x18\x01 \x03(\v2\x0f.api.v2.WebhookR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
-	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xef\x02\n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x8f\b\n" +
+	"\x14UpdateWebhookRequest\x124\n" +
+	"\x02id\x18\x01 \x01(\tB$\x92A!2\x1fThe ID of the webhook to updateR\x02id\x12i\n" +
+	"\x04name\x18\x02 \x01(\tBP\x92AM2-New name for the webhook (max 128 characters)J\x1c\"Payment Processing Webhook\"H\x00R\x04name\x88\x01\x01\x12\xdf\x01\n" +
+	"\ttransform\x18\x03 \x01(\tB\xbb\x01\x92A\xb7\x0124New inline JS transform function for incoming eventsJ\x7f\"function transform(evt, headers = {}, queryParams = {}, raw = '') { return { name: 'webhook/request.received', data: evt }; }\"H\x01R\ttransform\x88\x01\x01\x12\xcf\x04\n" +
+	"\bresponse\x18\x04 \x01(\tB\xad\x04\x92A\xa9\x042nNew inline JS response function for GET and POST requests. Pass an empty string to remove the custom response.J\xb6\x03\"function respond(body, headers, queryParams, method) { if (method === 'GET') { if (queryParams['hub.mode']?.[0] === 'subscribe' && queryParams['hub.verify_token']?.[0] === 'YOUR_VERIFY_TOKEN') { return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: queryParams['hub.challenge']?.[0] ?? '' }; } return { status: 403, body: 'Forbidden' }; } return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'OK' }; }\"H\x02R\bresponse\x88\x01\x01B\a\n" +
+	"\x05_nameB\f\n" +
+	"\n" +
+	"_transformB\v\n" +
+	"\t_response\"r\n" +
+	"\x15UpdateWebhookResponse\x12#\n" +
+	"\x04data\x18\x01 \x01(\v2\x0f.api.v2.WebhookR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xef\x02\n" +
 	"\aWebhook\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x10\n" +
@@ -6829,7 +13152,23 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\v_isArchived\"j\n" +
 	"\x11PatchEnvsResponse\x12\x1f\n" +
 	"\x04data\x18\x01 \x01(\v2\v.api.v2.EnvR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x84\x04\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xba\x05\n" +
+	"\x10SendEventRequest\x12:\n" +
+	"\x04name\x18\x01 \x01(\tB&\x92A 2\n" +
+	"Event nameJ\x12\"app/user.created\"\xe0A\x02R\x04name\x12\x82\x01\n" +
+	"\x04data\x18\x02 \x01(\v2\x17.google.protobuf.StructBP\x92AM2!JSON object containing event dataJ({\"userId\": \"01H08WQHKQ9H8S7F7NQGQ0M1NZ\"}H\x00R\x04data\x88\x01\x01\x12\xb9\x01\n" +
+	"\x04user\x18\x03 \x01(\v2\x17.google.protobuf.StructB\x86\x01\x92A\x82\x012>Deprecated user data. Put user data in the data field instead.J@{\"id\": \"01H08WQHKQ9H8S7F7NQGQ0M1NZ\", \"email\": \"ada@example.com\"}H\x01R\x04user\x88\x01\x01\x12\x89\x01\n" +
+	"\x02id\x18\x04 \x01(\tBt\x92Aq2DOptional event ID used for idempotency when scheduling function runsJ)\"user-created-01H08WQHKQ9H8S7F7NQGQ0M1NZ\"H\x02R\x02id\x88\x01\x01\x12}\n" +
+	"\x02ts\x18\x05 \x01(\x03Bh\x92Ae2TOptional event timestamp as Unix time in milliseconds. Defaults to the current time.J\r1754496000000H\x03R\x02ts\x88\x01\x01B\a\n" +
+	"\x05_dataB\a\n" +
+	"\x05_userB\x05\n" +
+	"\x03_idB\x05\n" +
+	"\x03_ts\"t\n" +
+	"\x11SendEventResponse\x12)\n" +
+	"\x04data\x18\x01 \x01(\v2\x15.api.v2.SendEventDataR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"t\n" +
+	"\rSendEventData\x12c\n" +
+	"\bevent_id\x18\x01 \x01(\tBH\x92AE2%Internal event ID assigned by InngestJ\x1c\"01K1QQ3VQ8R3M8QX4D51J8G7XH\"R\aeventId\"\x84\x04\n" +
 	"\x15InvokeFunctionRequest\x12\\\n" +
 	"\vfunction_id\x18\x01 \x01(\tB;\x92A82 The ID of the function to invokeJ\x14\"my-app-hello-world\"R\n" +
 	"functionId\x12\x86\x01\n" +
@@ -6851,36 +13190,121 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\v_started_atB\x0f\n" +
 	"\r_completed_atB\t\n" +
 	"\a_resultB\b\n" +
-	"\x06_error\"\xa1\x01\n" +
+	"\x06_error\"\x97\x04\n" +
+	"\x12CreateScoreRequest\x12d\n" +
+	"\x06run_id\x18\x01 \x01(\tBM\x92AJ2*Run ID (ULID) of the function run to scoreJ\x1c\"01JLW1NNJ69KCD1KMJEXAMPLE0\"R\x05runId\x12\x9a\x03\n" +
+	"\x06scores\x18\x02 \x03(\v2\x18.api.v2.CreateScoreInputB\xe7\x02\x92A\xe3\x022\xe0\x02Scores to record for the run. The REST request body is this array. Writes are applied in order and are not atomic; if a later score fails, earlier scores may already be recorded. Score writes are best-effort: run and step targets are not validated before writing, and scores for targets that do not exist may not surface in queries. Maximum 100 scores.R\x06scores\"\xe9\x05\n" +
+	"\x10CreateScoreInput\x12P\n" +
+	"\x04name\x18\x01 \x01(\tB<\x92A92+Score name; must be at most 128 UTF-8 bytesJ\n" +
+	"\"accuracy\"R\x04name\x12j\n" +
+	"\x05value\x18\x02 \x01(\v2\x16.google.protobuf.ValueB<\x92A921Score value; must be a finite number or a booleanJ\x040.95R\x05value\x12\xd5\x01\n" +
+	"\astep_id\x18\x03 \x01(\tB\xb6\x01\x92A\xb2\x012\x9b\x01Optional SDK step ID; attaches the score to a specific step instead of the run. Step targets are recorded best-effort and are not validated before writing.J\x12\"generate-summary\"H\x00R\x06stepId\x88\x01\x01\x12\xa3\x02\n" +
+	"\n" +
+	"experiment\x18\x04 \x01(\v2\x17.api.v2.ScoreExperimentB\xe4\x01\x92A\xe0\x012\xdd\x01Optional experiment context. When provided, the score is recorded with the same experiment metadata emitted by the SDK's score.experiment API. Experiment scores must be run-scoped for experiment aggregate and detail APIs.H\x01R\n" +
+	"experiment\x88\x01\x01B\n" +
+	"\n" +
+	"\b_step_idB\r\n" +
+	"\v_experiment\"\x85\x01\n" +
+	"\x0fScoreExperiment\x123\n" +
+	"\x02id\x18\x01 \x01(\tB#\x92A 2\rExperiment IDJ\x0f\"model-routing\"R\x02id\x12=\n" +
+	"\avariant\x18\x02 \x01(\tB#\x92A 2\x12Experiment variantJ\n" +
+	"\"baseline\"R\avariant\"n\n" +
+	"\x13CreateScoreResponse\x12!\n" +
+	"\x04data\x18\x01 \x03(\v2\r.api.v2.ScoreR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xa9\x03\n" +
+	"\x05Score\x12A\n" +
+	"\x06run_id\x18\x01 \x01(\tB*\x92A'2%Run ID the score was recorded againstR\x05runId\x12#\n" +
+	"\x04name\x18\x02 \x01(\tB\x0f\x92A\f2\n" +
+	"Score nameR\x04name\x12>\n" +
+	"\x05value\x18\x03 \x01(\v2\x16.google.protobuf.ValueB\x10\x92A\r2\vScore valueR\x05value\x12Y\n" +
+	"\astep_id\x18\x04 \x01(\tB;\x92A826Step ID the score was recorded against, if step-scopedH\x00R\x06stepId\x88\x01\x01\x12\x81\x01\n" +
+	"\n" +
+	"experiment\x18\x05 \x01(\v2\x17.api.v2.ScoreExperimentBC\x92A@2>Experiment context the score was recorded against, if providedH\x01R\n" +
+	"experiment\x88\x01\x01B\n" +
+	"\n" +
+	"\b_step_idB\r\n" +
+	"\v_experiment\"\xa1\x01\n" +
 	"\x0eSyncAppRequest\x12,\n" +
 	"\x06app_id\x18\x01 \x01(\tB\x15\x92A\x122\x06App IDJ\b\"my-app\"R\x05appId\x12a\n" +
 	"\x03url\x18\x02 \x01(\tBO\x92AL2'URL for the Inngest endpoint in the appJ!\"https://example.com/api/inngest\"R\x03url\"p\n" +
 	"\x0fSyncAppResponse\x12'\n" +
 	"\x04data\x18\x01 \x01(\v2\x13.api.v2.SyncAppDataR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xd4\x01\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x9a\x04\n" +
 	"\vSyncAppData\x12\x17\n" +
-	"\x02id\x18\x01 \x01(\tB\a\x92A\x042\x02IDR\x02id\x12#\n" +
-	"\x06status\x18\x02 \x01(\tB\v\x92A\b2\x06StatusR\x06status\x12\"\n" +
+	"\x02id\x18\x01 \x01(\tB\a\x92A\x042\x02IDR\x02id\x12\xe8\x02\n" +
+	"\x06status\x18\x02 \x01(\tB\xcf\x02\x92A\xcb\x022\xa0\x02Status of the sync. `success` and `duplicate` are successful terminal states. `duplicate` means the sync payload matched the previous successful sync, so no function configuration changes were applied. `error` is a failed terminal state, and `pending` means the sync is still in progress.\xf2\x02\apending\xf2\x02\asuccess\xf2\x02\x05error\xf2\x02\tduplicateR\x06status\x12\"\n" +
 	"\x06app_id\x18\x03 \x01(\tB\v\x92A\b2\x06App IDR\x05appId\x12Y\n" +
 	"\x05error\x18\x04 \x01(\v2\x14.api.v2.SyncAppErrorB(\x92A%2#Error, including a code and messageH\x00R\x05error\x88\x01\x01B\b\n" +
 	"\x06_error\"<\n" +
 	"\fSyncAppError\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"t\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xb4\x02\n" +
+	"\x13ListAppSyncsRequest\x123\n" +
+	"\x06app_id\x18\x01 \x01(\tB\x1c\x92A\x192\x17The user-defined app IDR\x05appId\x12n\n" +
+	"\x06cursor\x18\x02 \x01(\tBQ\x92AN2LPagination cursor from previous response: the UUID of the last returned syncH\x00R\x06cursor\x88\x01\x01\x12c\n" +
+	"\x05limit\x18\x03 \x01(\x05BH\x92AE2?Number of syncs to return per page: 1-100; 0 or omitted uses 20:\x0220H\x01R\x05limit\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limit\"\x90\x01\n" +
+	"\x14ListAppSyncsResponse\x12 \n" +
+	"\x04data\x18\x01 \x03(\v2\f.api.v2.SyncR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"q\n" +
+	"\x11GetAppSyncRequest\x123\n" +
+	"\x06app_id\x18\x01 \x01(\tB\x1c\x92A\x192\x17The user-defined app IDR\x05appId\x12'\n" +
+	"\async_id\x18\x02 \x01(\tB\x0e\x92A\v2\tSync UUIDR\x06syncId\"l\n" +
+	"\x12GetAppSyncResponse\x12 \n" +
+	"\x04data\x18\x01 \x01(\v2\f.api.v2.SyncR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xed\b\n" +
+	"\x04Sync\x12C\n" +
+	"\x02id\x18\x01 \x01(\tB3\x92A02.Sync UUID, matching the ID returned by SyncAppR\x02id\x123\n" +
+	"\x06app_id\x18\x02 \x01(\tB\x1c\x92A\x192\x17The user-defined app IDR\x05appId\x12\xe8\x02\n" +
+	"\x06status\x18\x03 \x01(\tB\xcf\x02\x92A\xcb\x022\xa0\x02Status of the sync. `success` and `duplicate` are successful terminal states. `duplicate` means the sync payload matched the previous successful sync, so no function configuration changes were applied. `error` is a failed terminal state, and `pending` means the sync is still in progress.\xf2\x02\apending\xf2\x02\asuccess\xf2\x02\x05error\xf2\x02\tduplicateR\x06status\x12C\n" +
+	"\x03url\x18\x04 \x01(\tB,\x92A)2'URL for the Inngest endpoint in the appH\x00R\x03url\x88\x01\x01\x12O\n" +
+	"\fsdk_language\x18\x05 \x01(\tB'\x92A$2\"SDK language reported by this syncH\x01R\vsdkLanguage\x88\x01\x01\x12L\n" +
+	"\vsdk_version\x18\x06 \x01(\tB&\x92A#2!SDK version reported by this syncH\x02R\n" +
+	"sdkVersion\x88\x01\x01\x12G\n" +
+	"\tframework\x18\a \x01(\tB$\x92A!2\x1fFramework reported by this syncH\x03R\tframework\x88\x01\x01\x12L\n" +
+	"\vapp_version\x18\b \x01(\tB&\x92A#2!App version reported by this syncH\x04R\n" +
+	"appVersion\x88\x01\x01\x12Y\n" +
+	"\x05error\x18\t \x01(\v2\x14.api.v2.SyncAppErrorB(\x92A%2#Error, including a code and messageH\x05R\x05error\x88\x01\x01\x12Y\n" +
+	"\n" +
+	"created_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampB\x1e\x92A\x1b2\x19When the sync was createdR\tcreatedAtB\x06\n" +
+	"\x04_urlB\x0f\n" +
+	"\r_sdk_languageB\x0e\n" +
+	"\f_sdk_versionB\f\n" +
+	"\n" +
+	"_frameworkB\x0e\n" +
+	"\f_app_versionB\b\n" +
+	"\x06_error\"t\n" +
 	"\x14QueryInsightsRequest\x12\\\n" +
 	"\x05query\x18\x01 \x01(\tBF\x92AC2AThe insights query to execute, written in modified ClickHouse SQLR\x05query\"|\n" +
 	"\x15QueryInsightsResponse\x12-\n" +
 	"\x04data\x18\x01 \x01(\v2\x19.api.v2.QueryInsightsDataR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x9f\x03\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xac\x04\n" +
 	"\x11QueryInsightsData\x12j\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1c.api.v2.InsightsOutputColumnB2\x92A/2-Column metadata for the insights query resultR\acolumns\x12\x96\x01\n" +
 	"\x04rows\x18\x02 \x03(\v2\x13.api.v2.InsightsRowBm\x92Aj2hRows of the insights query result, where each row contains a list of values corresponding to the columnsR\x04rows\x12\x84\x01\n" +
-	"\vdiagnostics\x18\x03 \x03(\v2\x1a.api.v2.InsightsDiagnosticBF\x92AC2AAny non-fatal diagnostics related to the insights query executionR\vdiagnostics\"\xda\x01\n" +
+	"\vdiagnostics\x18\x03 \x03(\v2\x1a.api.v2.InsightsDiagnosticBF\x92AC2AAny non-fatal diagnostics related to the insights query executionR\vdiagnostics\x12\x8a\x01\n" +
+	"\x04info\x18\x04 \x01(\v2\x19.api.v2.InsightsQueryInfoB[\x92AX2VWhich tables the query read and whether its result was capped by the default row limitR\x04info\"\xd0\x02\n" +
+	"\x11InsightsQueryInfo\x12r\n" +
+	"\rprimary_table\x18\x01 \x01(\tBH\x92AE2CThe table the query's outermost FROM reads, if there is exactly oneH\x00R\fprimaryTable\x88\x01\x01\x128\n" +
+	"\x06tables\x18\x02 \x03(\tB \x92A\x1d2\x1bEvery table the query readsR\x06tables\x12{\n" +
+	"\alimited\x18\x03 \x01(\bBa\x92A^2\\Whether the server applied the default row limit or reduced an explicit LIMIT to the maximumR\alimitedB\x10\n" +
+	"\x0e_primary_table\"\xf5\x03\n" +
 	"\x14InsightsOutputColumn\x12H\n" +
 	"\x04name\x18\x01 \x01(\tB4\x92A12/Name of the column in the insights query resultR\x04name\x12x\n" +
-	"\x04type\x18\x02 \x01(\x0e2 .api.v2.InsightsOutputColumnTypeBB\x92A?2=Data type of the column (e.g., 'string', 'number', 'boolean')R\x04type\"\x94\x02\n" +
-	"\vInsightsRow\x12\x84\x02\n" +
-	"\x06values\x18\x01 \x03(\v2\x16.google.protobuf.ValueB\xd3\x01\x92A\xcf\x012\xcc\x01Values for a single row of the insights query result, where each value corresponds to a column. The value is represented as a JSON object to allow for flexible typing (e.g., string, number, boolean, etc.)R\x06values\"\xa7\x04\n" +
+	"\x04type\x18\x02 \x01(\x0e2 .api.v2.InsightsOutputColumnTypeBB\x92A?2=Data type of the column (e.g., 'string', 'number', 'boolean')R\x04type\x12\x98\x02\n" +
+	"\n" +
+	"path_hints\x18\x03 \x03(\v2\x18.api.v2.InsightsPathHintB\xde\x01\x92A\xda\x012\xd7\x01What kind of ID each JSON path into this column's values holds (an empty path is the column's own value), e.g. runs.inputs' [*].id path holds event IDs. Empty when the column isn't traceable to a known table column.R\tpathHints\"\xdb\x01\n" +
+	"\x10InsightsPathHint\x12t\n" +
+	"\x04path\x18\x01 \x03(\v2\x1b.api.v2.InsightsPathSegmentBC\x92A@2>Path into the column's value; empty for the column's own valueR\x04path\x12Q\n" +
+	"\x04hint\x18\x02 \x01(\x0e2\x1a.api.v2.InsightsColumnHintB!\x92A\x1e2\x1cWhat the value at path holdsR\x04hint\"\x9e\x01\n" +
+	"\x13InsightsPathSegment\x12C\n" +
+	"\x03key\x18\x01 \x01(\tB,\x92A)2'Object key, unset when wildcard is trueH\x00R\x03key\x88\x01\x01\x12:\n" +
+	"\bwildcard\x18\x02 \x01(\bB\x1e\x92A\x1b2\x19Every element of an arrayR\bwildcardB\x06\n" +
+	"\x04_key\"\x95\x02\n" +
+	"\vInsightsRow\x12\x85\x02\n" +
+	"\x06values\x18\x01 \x03(\v2\x16.google.protobuf.ValueB\xd4\x01\x92A\xd0\x012\xcd\x01Values for a single row of the insights query result, where each value corresponds to a column. The value is represented as a JSON object to allow for flexible typing (e.g., string, number, boolean, etc.).R\x06values\"\xa7\x04\n" +
 	"\x12InsightsDiagnostic\x12\x88\x01\n" +
 	"\bseverity\x18\x01 \x01(\x0e2\".api.v2.InsightsDiagnosticSeverityBH\x92AE2CSeverity level of the diagnostic (e.g., 'error', 'warning', 'info')R\bseverity\x12R\n" +
 	"\x04code\x18\x02 \x01(\tB>\x92A;29Machine-readable code representing the type of diagnosticR\x04code\x12O\n" +
@@ -6902,15 +13326,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x13InsightsTableColumn\x12A\n" +
 	"\x04name\x18\x01 \x01(\tB-\x92A*2(Name of the column in the insights tableR\x04name\x12h\n" +
 	"\vdescription\x18\x02 \x01(\tBF\x92AC2AHuman-readable description of the column and the data it containsR\vdescription\x12a\n" +
-	"\x04type\x18\x03 \x01(\tBM\x92AJ2HData type of the column (e.g., 'String', 'Int64', 'Array(String)', etc.)R\x04type\"\xb4\x01\n" +
-	"\x1aQueryInsightsPromptRequest\x12\x95\x01\n" +
-	"\x06prompt\x18\x01 \x01(\tB}\x92Az25Natural language description of the query to generateJA\"Show me the top 10 functions by failure rate in the last 7 days\"R\x06prompt\"\x88\x01\n" +
-	"\x1bQueryInsightsPromptResponse\x123\n" +
-	"\x04data\x18\x01 \x01(\v2\x1f.api.v2.QueryInsightsPromptDataR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x8e\x05\n" +
-	"\x17QueryInsightsPromptData\x12\xa4\x02\n" +
-	"\x03sql\x18\x01 \x01(\tB\x91\x02\x92A\x8d\x022 The generated Insights SQL queryJ\xe8\x01\"SELECT function_id, COUNT(*) AS total, countIf(status = 'Failed') AS failures, failures / total AS failure_rate FROM function_runs WHERE started_at >= now() - INTERVAL 7 DAY GROUP BY function_id ORDER BY failure_rate DESC LIMIT 10\"R\x03sql\x12\xcb\x02\n" +
-	"\asummary\x18\x02 \x01(\tB\xb0\x02\x92A\xac\x022eA natural language summary of the generated query, useful for explaining the query's intent to agentsJ\xc2\x01\"This query retrieves the top 10 functions with the highest failure rate over the past week, showing the total number of runs, number of failures, and calculated failure rate for each function.\"R\asummary\"\xe5\x01\n" +
+	"\x04type\x18\x03 \x01(\tBM\x92AJ2HData type of the column (e.g., 'String', 'Int64', 'Array(String)', etc.)R\x04type\"\xe5\x01\n" +
 	"\x1fListInsightsEventSchemasRequest\x12J\n" +
 	"\x06cursor\x18\x01 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12a\n" +
 	"\x05limit\x18\x02 \x01(\x05BF\x92AC2=Number of event schemas to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01B\t\n" +
@@ -6922,14 +13338,427 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xec\x01\n" +
 	"\x13InsightsEventSchema\x12B\n" +
 	"\x04name\x18\x01 \x01(\tB.\x92A+2\x0fEvent type nameJ\x18\"orders/payment.created\"R\x04name\x12\x90\x01\n" +
-	"\x06schema\x18\x02 \x01(\v2\x17.google.protobuf.StructB_\x92A\\2ZJSON Schema describing the shape of this event's data, represented as a nested JSON objectR\x06schema*\xdf\x01\n" +
+	"\x06schema\x18\x02 \x01(\v2\x17.google.protobuf.StructB_\x92A\\2ZJSON Schema describing the shape of this event's data, represented as a nested JSON objectR\x06schema\"\x91\x03\n" +
+	"\x16ListExperimentsRequest\x12J\n" +
+	"\x06cursor\x18\x01 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12_\n" +
+	"\x05limit\x18\x02 \x01(\x05BD\x92AA2;Number of experiments to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01\x12\x15\n" +
+	"\x06app_id\x18\x03 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x04 \x01(\tR\n" +
+	"functionId\x123\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampH\x02R\x04from\x88\x01\x01\x125\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampH\x03R\x05until\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_until\"\x99\x01\n" +
+	"\x17ListExperimentsResponse\x12&\n" +
+	"\x04data\x18\x01 \x03(\v2\x12.api.v2.ExperimentR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xd0\x02\n" +
+	"\n" +
+	"Experiment\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12/\n" +
+	"\bfunction\x18\x02 \x01(\v2\x13.api.v2.FunctionRefR\bfunction\x12-\n" +
+	"\x12selection_strategy\x18\x03 \x01(\tR\x11selectionStrategy\x12\x1a\n" +
+	"\bvariants\x18\x04 \x03(\tR\bvariants\x12#\n" +
+	"\rvariant_count\x18\x05 \x01(\x05R\fvariantCount\x12\x1d\n" +
+	"\n" +
+	"total_runs\x18\x06 \x01(\x05R\ttotalRuns\x129\n" +
+	"\n" +
+	"first_seen\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tfirstSeen\x127\n" +
+	"\tlast_seen\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\blastSeen\"\xdd\x02\n" +
+	"\x14GetExperimentRequest\x12\x1f\n" +
+	"\vfunction_id\x18\x01 \x01(\tR\n" +
+	"functionId\x12#\n" +
+	"\rexperiment_id\x18\x02 \x01(\tR\fexperimentId\x12]\n" +
+	"\avariant\x18\x03 \x01(\tB>\x92A;29Optional variant name to restrict the aggregate response.H\x00R\avariant\x88\x01\x01\x12\x15\n" +
+	"\x06app_id\x18\x04 \x01(\tR\x05appId\x123\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampH\x01R\x04from\x88\x01\x01\x125\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampH\x02R\x05until\x88\x01\x01B\n" +
+	"\n" +
+	"\b_variantB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_until\"{\n" +
+	"\x15GetExperimentResponse\x12,\n" +
+	"\x04data\x18\x01 \x01(\v2\x18.api.v2.ExperimentDetailR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xcd\x02\n" +
+	"\x10ExperimentDetail\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12<\n" +
+	"\bvariants\x18\x02 \x03(\v2 .api.v2.ExperimentVariantMetricsR\bvariants\x12H\n" +
+	"\x0fvariant_weights\x18\x03 \x03(\v2\x1f.api.v2.ExperimentVariantWeightR\x0evariantWeights\x129\n" +
+	"\n" +
+	"first_seen\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tfirstSeen\x127\n" +
+	"\tlast_seen\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\blastSeen\x12-\n" +
+	"\x12selection_strategy\x18\x06 \x01(\tR\x11selectionStrategy\"\x95\x01\n" +
+	"\x18ExperimentVariantMetrics\x12!\n" +
+	"\fvariant_name\x18\x01 \x01(\tR\vvariantName\x12\x1b\n" +
+	"\trun_count\x18\x02 \x01(\x05R\brunCount\x129\n" +
+	"\ametrics\x18\x03 \x03(\v2\x1f.api.v2.ExperimentVariantMetricR\ametrics\"a\n" +
+	"\x17ExperimentVariantMetric\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x10\n" +
+	"\x03avg\x18\x02 \x01(\x01R\x03avg\x12\x10\n" +
+	"\x03min\x18\x03 \x01(\x01R\x03min\x12\x10\n" +
+	"\x03max\x18\x04 \x01(\x01R\x03max\"T\n" +
+	"\x17ExperimentVariantWeight\x12!\n" +
+	"\fvariant_name\x18\x01 \x01(\tR\vvariantName\x12\x16\n" +
+	"\x06weight\x18\x02 \x01(\x01R\x06weight\"\xff\x01\n" +
+	"\x16ListSessionKeysRequest\x12\x1b\n" +
+	"\x06search\x18\x01 \x01(\tH\x00R\x06search\x88\x01\x01\x12J\n" +
+	"\x06cursor\x18\x02 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x01R\x06cursor\x88\x01\x01\x12\\\n" +
+	"\x05limit\x18\x03 \x01(\x05BA\x92A>28Number of sessions to return per page (min: 1, max: 100):\x0220H\x02R\x05limit\x88\x01\x01B\t\n" +
+	"\a_searchB\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limit\"\x99\x01\n" +
+	"\x17ListSessionKeysResponse\x12&\n" +
+	"\x04data\x18\x01 \x03(\v2\x12.api.v2.SessionKeyR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"W\n" +
+	"\n" +
+	"SessionKey\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x129\n" +
+	"\n" +
+	"created_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x9c\x03\n" +
+	"\x13ListSessionsRequest\x12\x1f\n" +
+	"\vsession_key\x18\x01 \x01(\tR\n" +
+	"sessionKey\x12\x1b\n" +
+	"\x06search\x18\x02 \x01(\tH\x00R\x06search\x88\x01\x01\x12J\n" +
+	"\x06cursor\x18\x03 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x01R\x06cursor\x88\x01\x01\x12\\\n" +
+	"\x05limit\x18\x04 \x01(\x05BA\x92A>28Number of sessions to return per page (min: 1, max: 100):\x0220H\x02R\x05limit\x88\x01\x01\x123\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampH\x03R\x04from\x88\x01\x01\x125\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampH\x04R\x05until\x88\x01\x01B\t\n" +
+	"\a_searchB\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_until\"\x98\x01\n" +
+	"\x14ListSessionsResponse\x12(\n" +
+	"\x04data\x18\x01 \x03(\v2\x14.api.v2.SessionGroupR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xfd\x01\n" +
+	"\fSessionGroup\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
+	"\trun_count\x18\x02 \x01(\x05R\brunCount\x12(\n" +
+	"\x10failed_run_count\x18\x03 \x01(\x05R\x0efailedRunCount\x12!\n" +
+	"\ffailure_rate\x18\x04 \x01(\x01R\vfailureRate\x12@\n" +
+	"\x0elast_active_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\flastActiveAt\x121\n" +
+	"\tfunctions\x18\x06 \x03(\v2\x13.api.v2.FunctionRefR\tfunctions\"\x9a\x03\n" +
+	"\x16ListSessionRunsRequest\x12\x1f\n" +
+	"\vsession_key\x18\x01 \x01(\tR\n" +
+	"sessionKey\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12J\n" +
+	"\x06cursor\x18\x03 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12`\n" +
+	"\x05limit\x18\x04 \x01(\x05BE\x92AB2<Number of session runs to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01\x123\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampH\x02R\x04from\x88\x01\x01\x125\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampH\x03R\x05until\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_until\"\x99\x01\n" +
+	"\x17ListSessionRunsResponse\x12&\n" +
+	"\x04data\x18\x01 \x03(\v2\x12.api.v2.SessionRunR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x84\x03\n" +
+	"\n" +
+	"SessionRun\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12/\n" +
+	"\bfunction\x18\x02 \x01(\v2\x13.api.v2.FunctionRefR\bfunction\x12\"\n" +
+	"\n" +
+	"event_name\x18\x03 \x01(\tH\x00R\teventName\x88\x01\x01\x121\n" +
+	"\x06status\x18\x04 \x01(\x0e2\x19.api.v2.FunctionRunStatusR\x06status\x127\n" +
+	"\tqueued_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\bqueuedAt\x12>\n" +
+	"\n" +
+	"started_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampH\x01R\tstartedAt\x88\x01\x01\x12:\n" +
+	"\bended_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampH\x02R\aendedAt\x88\x01\x01B\r\n" +
+	"\v_event_nameB\r\n" +
+	"\v_started_atB\v\n" +
+	"\t_ended_at\"\x99\v\n" +
+	"\x0fListRunsRequest\x12R\n" +
+	"\x0einclude_output\x18\x01 \x01(\bB&\x92A!2\x1fDeprecated. Use include=output.\x18\x01H\x00R\rincludeOutput\x88\x01\x01\x12J\n" +
+	"\x06cursor\x18\x02 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x01R\x06cursor\x88\x01\x01\x12X\n" +
+	"\x05limit\x18\x03 \x01(\x05B=\x92A:24Number of runs to return per page (min: 1, max: 100):\x0220H\x02R\x05limit\x88\x01\x01\x12_\n" +
+	"\x04from\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB*\x92A'2%Inclusive start of the run time rangeH\x03R\x04from\x88\x01\x01\x12_\n" +
+	"\x05until\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampB(\x92A%2#Inclusive end of the run time rangeH\x04R\x05until\x88\x01\x01\x12\xe0\x01\n" +
+	"\n" +
+	"time_field\x18\x06 \x01(\tB\xc0\x01\x92A\xbc\x012\xaf\x01Run timestamp field used for filtering and ordering. Accepts queuedAt, startedAt, or endedAt. Snake case aliases such as QUEUED_AT, STARTED_AT, and ENDED_AT are also accepted.:\bqueuedAtR\ttimeField\x12\x99\x01\n" +
+	"\x06status\x18\a \x03(\tB\x80\x01\x92A}2{Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, CANCELLED, SKIPPED, or PAUSEDR\x06status\x12.\n" +
+	"\x06app_id\x18\b \x03(\tB\x17\x92A\x142\x12App IDs to includeR\x05appId\x12=\n" +
+	"\vfunction_id\x18\t \x03(\tB\x1c\x92A\x192\x17Function IDs to includeR\n" +
+	"functionId\x12`\n" +
+	"\vis_deferred\x18\n" +
+	" \x01(\bB:\x92A725Whether to include only deferred or non-deferred runsH\x05R\n" +
+	"isDeferred\x88\x01\x01\x12E\n" +
+	"\x05order\x18\v \x01(\tB/\x92A,2$Sort direction. Accepts ASC or DESC.:\x04DESCR\x05order\x12b\n" +
+	"\x05query\x18\f \x01(\tBG\x92AD2BCEL expression used to filter runs by event, output, or error dataH\x06R\x05query\x88\x01\x01\x12z\n" +
+	"\ainclude\x18\r \x03(\tB`\x92A]2COptional run expansions selected by their lowerCamelCase API names.\xf2\x02\x06output\xf2\x02\fdeferredFromR\aincludeB\x11\n" +
+	"\x0f_include_outputB\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_untilB\x0e\n" +
+	"\f_is_deferredB\b\n" +
+	"\x06_query\"\xea\n" +
+	"\n" +
+	"\x17ListFunctionRunsRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x02 \x01(\tR\n" +
+	"functionId\x12R\n" +
+	"\x0einclude_output\x18\x03 \x01(\bB&\x92A!2\x1fDeprecated. Use include=output.\x18\x01H\x00R\rincludeOutput\x88\x01\x01\x12J\n" +
+	"\x06cursor\x18\x04 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x01R\x06cursor\x88\x01\x01\x12X\n" +
+	"\x05limit\x18\x05 \x01(\x05B=\x92A:24Number of runs to return per page (min: 1, max: 100):\x0220H\x02R\x05limit\x88\x01\x01\x12_\n" +
+	"\x04from\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampB*\x92A'2%Inclusive start of the run time rangeH\x03R\x04from\x88\x01\x01\x12_\n" +
+	"\x05until\x18\a \x01(\v2\x1a.google.protobuf.TimestampB(\x92A%2#Inclusive end of the run time rangeH\x04R\x05until\x88\x01\x01\x12\xe0\x01\n" +
+	"\n" +
+	"time_field\x18\b \x01(\tB\xc0\x01\x92A\xbc\x012\xaf\x01Run timestamp field used for filtering and ordering. Accepts queuedAt, startedAt, or endedAt. Snake case aliases such as QUEUED_AT, STARTED_AT, and ENDED_AT are also accepted.:\bqueuedAtR\ttimeField\x12\x99\x01\n" +
+	"\x06status\x18\t \x03(\tB\x80\x01\x92A}2{Statuses to include, using response status values such as COMPLETED, FAILED, RUNNING, QUEUED, CANCELLED, SKIPPED, or PAUSEDR\x06status\x12`\n" +
+	"\vis_deferred\x18\n" +
+	" \x01(\bB:\x92A725Whether to include only deferred or non-deferred runsH\x05R\n" +
+	"isDeferred\x88\x01\x01\x12E\n" +
+	"\x05order\x18\v \x01(\tB/\x92A,2$Sort direction. Accepts ASC or DESC.:\x04DESCR\x05order\x12b\n" +
+	"\x05query\x18\f \x01(\tBG\x92AD2BCEL expression used to filter runs by event, output, or error dataH\x06R\x05query\x88\x01\x01\x12z\n" +
+	"\ainclude\x18\r \x03(\tB`\x92A]2COptional run expansions selected by their lowerCamelCase API names.\xf2\x02\x06output\xf2\x02\fdeferredFromR\aincludeB\x11\n" +
+	"\x0f_include_outputB\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_untilB\x0e\n" +
+	"\f_is_deferredB\b\n" +
+	"\x06_query\"\x93\x01\n" +
+	"\x10ListRunsResponse\x12'\n" +
+	"\x04data\x18\x01 \x03(\v2\x13.api.v2.FunctionRunR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\x9b\x01\n" +
+	"\x18ListFunctionRunsResponse\x12'\n" +
+	"\x04data\x18\x01 \x03(\v2\x13.api.v2.FunctionRunR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\")\n" +
+	"\x10CancelRunRequest\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\"t\n" +
+	"\x11CancelRunResponse\x12)\n" +
+	"\x04data\x18\x01 \x01(\v2\x15.api.v2.CancelRunDataR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"[\n" +
+	"\rCancelRunData\x12J\n" +
+	"\x06run_id\x18\x01 \x01(\tB3\x92A02\x10Cancelled run IDJ\x1c\"01hp1zx8m3ng9vp6qn0xk7j4cy\"R\x05runId\"r\n" +
+	"\x0fRunDeferredFrom\x12#\n" +
+	"\rfunction_slug\x18\x01 \x01(\tR\ffunctionSlug\x12(\n" +
+	"\rfunction_name\x18\x02 \x01(\tH\x00R\ffunctionName\x88\x01\x01B\x10\n" +
+	"\x0e_function_name\"N\n" +
+	"\x14PauseFunctionRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x02 \x01(\tR\n" +
+	"functionId\"s\n" +
+	"\x15PauseFunctionResponse\x12$\n" +
+	"\x04data\x18\x01 \x01(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"O\n" +
+	"\x15ResumeFunctionRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x02 \x01(\tR\n" +
+	"functionId\"t\n" +
+	"\x16ResumeFunctionResponse\x12$\n" +
+	"\x04data\x18\x01 \x01(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"P\n" +
+	"\x16ArchiveFunctionRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x02 \x01(\tR\n" +
+	"functionId\"u\n" +
+	"\x17ArchiveFunctionResponse\x12$\n" +
+	"\x04data\x18\x01 \x01(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"R\n" +
+	"\x18UnarchiveFunctionRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x02 \x01(\tR\n" +
+	"functionId\"w\n" +
+	"\x19UnarchiveFunctionResponse\x12$\n" +
+	"\x04data\x18\x01 \x01(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xff\x01\n" +
+	"\x15PauseFunctionsRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\xce\x01\n" +
+	"\ffunction_ids\x18\x02 \x03(\tB\xaa\x01\x92A\xa3\x012uFunction IDs in the app. 1 to 500 unique strings, at most 256 bytes each. Send IDs as plain strings, not URL-encoded.J#[\"send-welcome-email\", \"sync-user\"]\xa0\x01\xf4\x03\xa8\x01\x01\xe0A\x02R\vfunctionIds\"\x7f\n" +
+	"\x16PauseFunctionsResponse\x12/\n" +
+	"\x04data\x18\x01 \x03(\v2\x1b.api.v2.FunctionPauseResultR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x80\x02\n" +
+	"\x16ResumeFunctionsRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\xce\x01\n" +
+	"\ffunction_ids\x18\x02 \x03(\tB\xaa\x01\x92A\xa3\x012uFunction IDs in the app. 1 to 500 unique strings, at most 256 bytes each. Send IDs as plain strings, not URL-encoded.J#[\"send-welcome-email\", \"sync-user\"]\xa0\x01\xf4\x03\xa8\x01\x01\xe0A\x02R\vfunctionIds\"\x80\x01\n" +
+	"\x17ResumeFunctionsResponse\x12/\n" +
+	"\x04data\x18\x01 \x03(\v2\x1b.api.v2.FunctionPauseResultR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x97\x01\n" +
+	"\x13FunctionPauseResult\x12\x1f\n" +
+	"\vfunction_id\x18\x01 \x01(\tR\n" +
+	"functionId\x12.\n" +
+	"\bfunction\x18\x02 \x01(\v2\x10.api.v2.FunctionH\x00R\bfunction\x12%\n" +
+	"\x05error\x18\x03 \x01(\v2\r.api.v2.ErrorH\x00R\x05errorB\b\n" +
+	"\x06result\"\x8f\n" +
+	"\n" +
+	"\x16ListComputeLogsRequest\x12a\n" +
+	"\x06cursor\x18\x01 \x01(\tBD\x92AA2?page.cursor from the previous response. Reuse the same filters.H\x00R\x06cursor\x88\x01\x01\x12i\n" +
+	"\x05limit\x18\x02 \x01(\x05BN\x92AK2DNumber of lines per page (min: 1, max: 1000). Zero uses the default.:\x03200H\x01R\x05limit\x88\x01\x01\x12\x81\x01\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampBQ\x92AK2IInclusive lower bound on the line timestamp. At most 7 days before until.\xe0A\x02R\x04from\x12\xc1\x01\n" +
+	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\x89\x01\x92A\x85\x012\x82\x01Exclusive upper bound on the line timestamp. Defaults to the current time. The effective window is returned in metadata.timeRange.H\x02R\x05until\x88\x01\x01\x12\xa8\x01\n" +
+	"\x04kind\x18\x05 \x03(\tB\x93\x01\x92A\x8f\x012\x8c\x01Only lines of these kinds, using response kind values: APP, BUILD, DEPLOY, or SANDBOX. Repeat to match any of them. Omit to read every kind.R\x04kind\x12n\n" +
+	"\x06stream\x18\x06 \x01(\tBQ\x92AN2LOnly lines from this stream, using response stream values: STDOUT or STDERR.H\x03R\x06stream\x88\x01\x01\x12a\n" +
+	"\vinstance_id\x18\a \x01(\tB;\x92A826Only lines from this workload, a UUID from instanceId.H\x04R\n" +
+	"instanceId\x88\x01\x01\x12\xa3\x01\n" +
+	"\bbuild_id\x18\b \x01(\tB\x82\x01\x92A\x7f2}Only lines from the workloads of this build: its builder (BUILD), its sync (DEPLOY), and the app instances that ran it (APP).H\x05R\abuildId\x88\x01\x01\x12i\n" +
+	"\x06search\x18\t \x01(\tBL\x92AI2GOnly lines that contain this text, ignoring case. Slow on wide windows.H\x06R\x06search\x88\x01\x01B\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\b\n" +
+	"\x06_untilB\t\n" +
+	"\a_streamB\x0e\n" +
+	"\f_instance_idB\v\n" +
+	"\t_build_idB\t\n" +
+	"\a_search\"\xf7\x01\n" +
+	"\x0eComputeLogLine\x128\n" +
+	"\ttimestamp\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12*\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\x16.api.v2.ComputeLogKindR\x04kind\x120\n" +
+	"\x06stream\x18\x03 \x01(\x0e2\x18.api.v2.ComputeLogStreamR\x06stream\x12\x12\n" +
+	"\x04body\x18\x04 \x01(\tR\x04body\x12\x1f\n" +
+	"\vinstance_id\x18\x05 \x01(\tR\n" +
+	"instanceId\x12\x18\n" +
+	"\apartial\x18\x06 \x01(\bR\apartial\"\x9d\x01\n" +
+	"\x17ListComputeLogsResponse\x12*\n" +
+	"\x04data\x18\x01 \x03(\v2\x16.api.v2.ComputeLogLineR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xad\v\n" +
+	"\x11ListEventsRequest\x12\x9f\x01\n" +
+	"\x06cursor\x18\x01 \x01(\tB\x81\x01\x92A~2|ID of the last returned event from the previous response. Reuse the same filters and metadata.timeRange on subsequent pages.H\x00R\x06cursor\x88\x01\x01\x12\xf5\x01\n" +
+	"\x05limit\x18\x02 \x01(\x05B\xd9\x01\x92A\xd5\x012\xce\x01Number of events per page (min: 1, max: 50). With include=payload the maximum and default are 5; otherwise the default is 40. Zero uses the default. Events can be up to 5 MiB in Cloud (less on lower plans).:\x0240H\x01R\x05limit\x88\x01\x01\x12\x8e\x02\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampB\xd8\x01\x92A\xd4\x012\xd1\x01Inclusive received-time lower bound. Defaults to one hour before until, or one hour before the current time if until is omitted. Must not be after until. The effective window is returned in metadata.timeRange.H\x02R\x04from\x88\x01\x01\x12\xfa\x01\n" +
+	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\xc2\x01\x92A\xbe\x012\xbb\x01Inclusive received-time upper bound. Defaults to the current time. When from is omitted, it defaults to one hour before this bound. The effective window is returned in metadata.timeRange.H\x03R\x05until\x88\x01\x01\x12\xa9\x01\n" +
+	"\x04name\x18\x05 \x03(\tB\x94\x01\x92A\x90\x012\x8d\x01Exact event names to include. Repeat to match any of up to 20 names, with up to 256 characters each and no backslashes or control characters.R\x04name\x12\x9b\x02\n" +
+	"\ainclude\x18\x06 \x03(\tB\x80\x02\x92A\xfc\x012\xef\x01Optional event expansions. Use payload to return the stored event JSON. Payloads can contain personal data and be large, so request them only when needed. Default CLI and MCP OAuth scopes include events:read:*, so agents can read payloads.\xf2\x02\apayloadR\aincludeB\t\n" +
+	"\a_cursorB\b\n" +
+	"\x06_limitB\a\n" +
+	"\x05_fromB\b\n" +
+	"\x06_until\"\xba\x03\n" +
+	"\x0fGetEventRequest\x12O\n" +
+	"\bevent_id\x18\x01 \x01(\tB4\x92A12/Internal event ULID, also used by GetEventRuns.R\aeventId\x12\xd5\x02\n" +
+	"\ainclude\x18\x02 \x03(\tB\xba\x02\x92A\xb6\x022\xa9\x02Optional event expansions. Use payload to return the stored event JSON. Payloads can contain personal data and be large, so request them only when needed. Default CLI and MCP OAuth scopes include events:read:*, so agents can read payloads. Events can be up to 5 MiB in Cloud (less on lower plans).\xf2\x02\apayloadR\ainclude\"\x8f\x01\n" +
+	"\x12ListEventsResponse\x12!\n" +
+	"\x04data\x18\x01 \x03(\v2\r.api.v2.EventR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"k\n" +
+	"\x10GetEventResponse\x12!\n" +
+	"\x04data\x18\x01 \x01(\v2\r.api.v2.EventR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xe6\x06\n" +
+	"\x05Event\x12D\n" +
+	"\x02id\x18\x01 \x01(\tB4\x92A12/Internal event ULID, also used by GetEventRuns.R\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12;\n" +
+	"\vreceived_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"receivedAt\x12\x94\x01\n" +
+	"\voccurred_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampBW\x92AT2REvent timestamp supplied by the sender. Omitted when the stored timestamp is zero.R\n" +
+	"occurredAt\x12q\n" +
+	"\x06source\x18\x05 \x01(\v2\x13.api.v2.EventSourceBD\x92AA2?Event source, when available. Usually absent in the dev server.R\x06source\x12\\\n" +
+	"\x0fidempotency_key\x18\x06 \x01(\tB3\x92A02.Sender-supplied event ID used for idempotency.R\x0eidempotencyKey\x12\x1d\n" +
+	"\aversion\x18\a \x01(\tH\x00R\aversion\x88\x01\x01\x12\xb2\x02\n" +
+	"\apayload\x18\b \x01(\v2\x17.google.protobuf.StructB\xfe\x01\x92A\xfa\x012\xf7\x01Stored event JSON (name, data, user, ts, id, v). Present only with include=payload. Payloads can contain personal data and be large, so request them only when needed. Numbers in payloads are JSON float64, so integers above 2^53 may lose precision.R\apayloadB\n" +
+	"\n" +
+	"\b_version\"K\n" +
+	"\vEventSource\x12\x13\n" +
+	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01\x12\x17\n" +
+	"\x04name\x18\x02 \x01(\tH\x01R\x04name\x88\x01\x01B\x05\n" +
+	"\x03_idB\a\n" +
+	"\x05_name\"\x81\b\n" +
+	"\x13CreateReplayRequest\x12K\n" +
+	"\x06app_id\x18\x06 \x01(\tB4\x92A.2\"SDK app ID containing the functionJ\b\"my-app\"\xe0A\x02R\x05appId\x12_\n" +
+	"\x04name\x18\x01 \x01(\tBK\x92AE2(Replay name, between 3 and 64 charactersJ\x19\"Replay cancelled orders\"\xe0A\x02R\x04name\x12\x90\x01\n" +
+	"\vfunction_id\x18\x02 \x01(\tBo\x92Ai2gSDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes).\xe0A\x02R\n" +
+	"functionId\x12c\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampB3\x92A-2+Inclusive start of the queued-at time range\xe0A\x02R\x04from\x12\xfe\x01\n" +
+	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\xcb\x01\x92A\xc4\x012\xc1\x01Inclusive end of the queued-at time range. May equal from. Values up to 5 seconds in the future are accepted for clock skew and clamped to the current server time; later values return HTTP 400.\xe0A\x02R\x05until\x12\xc2\x02\n" +
+	"\bstatuses\x18\x05 \x03(\tB\xa5\x02\x92A\x9e\x022\xe3\x01Run statuses to replay. Accepts ALL, COMPLETED, FAILED, CANCELLED, or SKIPPED_PAUSED. ALL cannot be combined with another status. Between 1 and 5 values are required, including duplicates; exceeding this limit returns HTTP 400.\xf2\x02\x03ALL\xf2\x02\tCOMPLETED\xf2\x02\x06FAILED\xf2\x02\tCANCELLED\xf2\x02\x0eSKIPPED_PAUSED\xe0A\x02R\bstatuses\"p\n" +
+	"\x14CreateReplayResponse\x12\"\n" +
+	"\x04data\x18\x01 \x01(\v2\x0e.api.v2.ReplayR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xc8\n" +
+	"\n" +
+	"\x06Replay\x12F\n" +
+	"\x02id\x18\x01 \x01(\tB6\x92A32\tReplay IDJ&\"550e8400-e29b-41d4-a716-446655440000\"R\x02id\x12[\n" +
+	"\n" +
+	"created_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB \x92A\x1d2\x1bTime the replay was createdR\tcreatedAt\x12|\n" +
+	"\x04name\x18\x03 \x01(\tBh\x92Ae2cReplay name, between 3 and 64 characters. Echoes the request after trimming surrounding whitespace.R\x04name\x12\x8d\x01\n" +
+	"\vfunction_id\x18\x04 \x01(\tBl\x92Ai2gSDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes).R\n" +
+	"functionId\x12\x91\x01\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampBa\x92A^2\\Inclusive start of the queued-at time range. Echoes the request timestamp normalized to UTC.R\x04from\x12\xc6\x02\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampB\x93\x02\x92A\x8f\x022\x8c\x02Inclusive end of the queued-at time range. May equal from. Values up to 5 seconds in the future are accepted for clock skew and clamped to the current server time; later values return HTTP 400. Echoes the request timestamp normalized to UTC and clamped when necessary.R\x05until\x12\xad\x03\n" +
+	"\bstatuses\x18\a \x03(\tB\x90\x03\x92A\x8c\x032\xd1\x02Run statuses to replay. Accepts ALL, COMPLETED, FAILED, CANCELLED, or SKIPPED_PAUSED. ALL cannot be combined with another status. Between 1 and 5 values are required, including duplicates; exceeding this limit returns HTTP 400. Echoes the normalized request with surrounding whitespace trimmed, values uppercased, and duplicates removed.\xf2\x02\x03ALL\xf2\x02\tCOMPLETED\xf2\x02\x06FAILED\xf2\x02\tCANCELLED\xf2\x02\x0eSKIPPED_PAUSEDR\bstatuses\"\xe2\x06\n" +
+	"\x19CreateCancellationRequest\x12K\n" +
+	"\x06app_id\x18\x01 \x01(\tB4\x92A.2\"SDK app ID containing the functionJ\b\"my-app\"\xe0A\x02R\x05appId\x12\x90\x01\n" +
+	"\vfunction_id\x18\x02 \x01(\tBo\x92Ai2gSDK function ID within the app. Legacy app-prefixed function IDs are also accepted (at most 256 bytes).\xe0A\x02R\n" +
+	"functionId\x12\x96\x01\n" +
+	"\x04from\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampBf\x92A`2^Inclusive lower bound on run queued time, with millisecond precision. No limit on range width.\xe0A\x02R\x04from\x12\xa3\x01\n" +
+	"\x05until\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampBq\x92Ak2iInclusive upper bound on run queued time, with millisecond precision. May be up to now plus five seconds.\xe0A\x02R\x05until\x12\x94\x01\n" +
+	"\x02if\x18\x05 \x01(\tB\x7f\x92A|2zCEL expression over event, the triggering event. Maximum 1024 characters; macros and non-logical functions are restricted.H\x00R\x02if\x88\x01\x01\x12\x7f\n" +
+	"\x04name\x18\x06 \x01(\tBf\x92Ac2aOptional name, trimmed of surrounding whitespace. Must contain 1 to 255 characters when provided.H\x01R\x04name\x88\x01\x01B\x05\n" +
+	"\x03_ifB\a\n" +
+	"\x05_name\"|\n" +
+	"\x1aCreateCancellationResponse\x12(\n" +
+	"\x04data\x18\x01 \x01(\v2\x14.api.v2.CancellationR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xb1\x02\n" +
+	"\fCancellation\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x15\n" +
+	"\x06app_id\x18\x02 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vfunction_id\x18\x03 \x01(\tR\n" +
+	"functionId\x12\x17\n" +
+	"\x04name\x18\x04 \x01(\tH\x00R\x04name\x88\x01\x01\x12.\n" +
+	"\x04from\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x04from\x120\n" +
+	"\x05until\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\x05until\x12\x13\n" +
+	"\x02if\x18\a \x01(\tH\x01R\x02if\x88\x01\x01\x129\n" +
+	"\n" +
+	"created_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAtB\a\n" +
+	"\x05_nameB\x05\n" +
+	"\x03_if\"\xec\x04\n" +
+	"\x15SubmitFeedbackRequest\x12\x91\x01\n" +
+	"\bfeedback\x18\x01 \x01(\tBu\x92Ao2mFeedback to share with Inngest support, up to 10000 characters. Do not include secrets or sensitive run data.\xe0A\x02R\bfeedback\x12\x86\x01\n" +
+	"\toperation\x18\x02 \x01(\tBc\x92A`2^Optional API operation, CLI command, or MCP tool this feedback concerns, up to 200 characters.H\x00R\toperation\x88\x01\x01\x12\x98\x01\n" +
+	"\x05email\x18\x03 \x01(\tB}\x92Az2xOptional reply-to email, up to 254 characters. Treated as unverified contact information, not as the submitter identity.H\x01R\x05email\x88\x01\x01\x12z\n" +
+	"\x04name\x18\x04 \x01(\tBa\x92A^2\\Optional contact name, up to 200 characters. Treated as caller-supplied contact information.H\x02R\x04name\x88\x01\x01B\f\n" +
+	"\n" +
+	"_operationB\b\n" +
+	"\x06_emailB\a\n" +
+	"\x05_name\"x\n" +
+	"\x16SubmitFeedbackResponse\x12(\n" +
+	"\x04data\x18\x01 \x01(\v2\x14.api.v2.FeedbackDataR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"`\n" +
+	"\fFeedbackData\x12P\n" +
+	"\baccepted\x18\x01 \x01(\bB4\x92A12/True only after the support ticket was created.R\baccepted\"\xd1\x01\n" +
+	"\x15GetObjectInboxRequest\x125\n" +
+	"\x06run_id\x18\x01 \x01(\tB\x1e\x92A\x182\x16ULID of the object run\xe0A\x02R\x05runId\x123\n" +
+	"\x05inbox\x18\x02 \x01(\tB\x1d\x92A\x172\x15Subscribed inbox name\xe0A\x02R\x05inbox\x12B\n" +
+	"\x05limit\x18\x03 \x01(\x05B'\x92A$2\"Maximum number of events to returnH\x00R\x05limit\x88\x01\x01B\b\n" +
+	"\x06_limit\"\xcd\x01\n" +
+	"\x10ObjectInboxEvent\x12^\n" +
+	"\x02id\x18\x01 \x01(\tBN\x92AK2IInternal ULID of the event in the inbox, echoed back in ObjectReturn.ReadR\x02id\x12Y\n" +
+	"\x05event\x18\x02 \x01(\v2\x17.google.protobuf.StructB*\x92A'2%Event payload as delivered to the SDKR\x05event\"|\n" +
+	"\x16GetObjectInboxResponse\x12,\n" +
+	"\x04data\x18\x01 \x03(\v2\x18.api.v2.ObjectInboxEventR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\xbe\x04\n" +
+	"\x15GetObjectStateRequest\x12:\n" +
+	"\x06app_id\x18\x01 \x01(\tB#\x92A\x1d2\x1bApp ID defined in user code\xe0A\x02R\x05appId\x12O\n" +
+	"\vfunction_id\x18\x02 \x01(\tB.\x92A(2&User-defined ID of the object function\xe0A\x02R\n" +
+	"functionId\x124\n" +
+	"\x03key\x18\x03 \x01(\tB\"\x92A\x1c2\x1aKey of the object instance\xe0A\x02R\x03key\x12\xb2\x01\n" +
+	"\aversion\x18\x04 \x01(\tB\x92\x01\x92A\x8e\x012\x8b\x01Version the caller already has, as an earlier read returned it. When it is the current version, the state is left out and unchanged is trueH\x00R\aversion\x88\x01\x01\x12\x96\x01\n" +
+	"\x05scope\x18\x05 \x01(\tB{\x92Ax2vScope of the object instance, for an object function that sets a scope expression. Leave it out for an unscoped objectH\x01R\x05scope\x88\x01\x01B\n" +
+	"\n" +
+	"\b_versionB\b\n" +
+	"\x06_scope\"\xb8\x03\n" +
+	"\vObjectState\x12\x90\x01\n" +
+	"\x05state\x18\x01 \x01(\v2\x16.google.protobuf.ValueBb\x92A_2]Committed state of the instance. Null when there is none, and left out when unchanged is trueR\x05state\x12\xbf\x01\n" +
+	"\aversion\x18\x02 \x01(\tB\xa4\x01\x92A\xa0\x012\x9d\x01Opaque version of the committed state. It changes on every commit and is never repeated by a later instance of the key. Empty when nothing has been committedR\aversion\x12T\n" +
+	"\tunchanged\x18\x03 \x01(\bB6\x92A321True when the caller's version is the current oneR\tunchanged\"w\n" +
+	"\x16GetObjectStateResponse\x12'\n" +
+	"\x04data\x18\x01 \x01(\v2\x13.api.v2.ObjectStateR\x04data\x124\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata*\xc1\x02\n" +
 	"\x11FunctionRunStatus\x12#\n" +
 	"\x1fFUNCTION_RUN_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aFUNCTION_RUN_STATUS_QUEUED\x10\x01\x12\x1f\n" +
 	"\x1bFUNCTION_RUN_STATUS_RUNNING\x10\x02\x12!\n" +
 	"\x1dFUNCTION_RUN_STATUS_COMPLETED\x10\x03\x12\x1e\n" +
 	"\x1aFUNCTION_RUN_STATUS_FAILED\x10\x04\x12!\n" +
-	"\x1dFUNCTION_RUN_STATUS_CANCELLED\x10\x05*\xed\x01\n" +
+	"\x1dFUNCTION_RUN_STATUS_CANCELLED\x10\x05\x12\x1f\n" +
+	"\x1bFUNCTION_RUN_STATUS_SKIPPED\x10\x06\x12\x1e\n" +
+	"\x1aFUNCTION_RUN_STATUS_PAUSED\x10\a\x12\x1f\n" +
+	"\x1bFUNCTION_RUN_STATUS_UNKNOWN\x10\b*\xed\x01\n" +
 	"\x0fTraceSpanStatus\x12\x1d\n" +
 	"\x19TRACE_SPAN_STATUS_UNKNOWN\x10\x00\x12\x1d\n" +
 	"\x19TRACE_SPAN_STATUS_RUNNING\x10\x01\x12\x1f\n" +
@@ -6959,12 +13788,13 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x15FunctionSingletonMode\x12'\n" +
 	"#FUNCTION_SINGLETON_MODE_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cFUNCTION_SINGLETON_MODE_SKIP\x10\x01\x12\"\n" +
-	"\x1eFUNCTION_SINGLETON_MODE_CANCEL\x10\x02*i\n" +
+	"\x1eFUNCTION_SINGLETON_MODE_CANCEL\x10\x02*\x87\x01\n" +
 	"\tAppMethod\x12\x1a\n" +
 	"\x16APP_METHOD_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10APP_METHOD_SERVE\x10\x01\x12\x16\n" +
 	"\x12APP_METHOD_CONNECT\x10\x02\x12\x12\n" +
-	"\x0eAPP_METHOD_API\x10\x03*/\n" +
+	"\x0eAPP_METHOD_API\x10\x03\x12\x1c\n" +
+	"\x18APP_METHOD_INNGEST_SERVE\x10\x04*/\n" +
 	"\aEnvType\x12\x0e\n" +
 	"\n" +
 	"PRODUCTION\x10\x00\x12\b\n" +
@@ -6974,7 +13804,14 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"FilterType\x12\t\n" +
 	"\x05ALLOW\x10\x00\x12\b\n" +
-	"\x04DENY\x10\x01*v\n" +
+	"\x04DENY\x10\x01*\xe7\x01\n" +
+	"\x12InsightsColumnHint\x12$\n" +
+	" INSIGHTS_COLUMN_HINT_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bINSIGHTS_COLUMN_HINT_APP_ID\x10\x01\x12$\n" +
+	" INSIGHTS_COLUMN_HINT_FUNCTION_ID\x10\x02\x12\x1f\n" +
+	"\x1bINSIGHTS_COLUMN_HINT_RUN_ID\x10\x03\x12!\n" +
+	"\x1dINSIGHTS_COLUMN_HINT_EVENT_ID\x10\x04\x12 \n" +
+	"\x1cINSIGHTS_COLUMN_HINT_SESSION\x10\x05*v\n" +
 	"\x18InsightsOutputColumnType\x12\x1a\n" +
 	"\x16VALUE_TYPE_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +
@@ -6988,7 +13825,17 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xd2r\n" +
+	"\x04INFO\x10\x03*\xa3\x01\n" +
+	"\x0eComputeLogKind\x12 \n" +
+	"\x1cCOMPUTE_LOG_KIND_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14COMPUTE_LOG_KIND_APP\x10\x01\x12\x1a\n" +
+	"\x16COMPUTE_LOG_KIND_BUILD\x10\x02\x12\x1b\n" +
+	"\x17COMPUTE_LOG_KIND_DEPLOY\x10\x03\x12\x1c\n" +
+	"\x18COMPUTE_LOG_KIND_SANDBOX\x10\x04*t\n" +
+	"\x10ComputeLogStream\x12\"\n" +
+	"\x1eCOMPUTE_LOG_STREAM_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19COMPUTE_LOG_STREAM_STDOUT\x10\x01\x12\x1d\n" +
+	"\x19COMPUTE_LOG_STREAM_STDERR\x10\x022\xa7\xdc\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -7001,8 +13848,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x0e\n" +
 	"\n" +
 	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\t\x12\a/health\x12[\n" +
-	"\v_SchemaOnly\x12\x15.api.v2.HealthRequest\x1a\x15.api.v2.ErrorResponse\"\x1e\x82\xd3\xe4\x93\x02\x18\x12\x16/_internal/schema-only\x12\xbf\x05\n" +
-	"\x14CreatePartnerAccount\x12\x1c.api.v2.CreateAccountRequest\x1a\x1d.api.v2.CreateAccountResponse\"\xe9\x04\x92A\xc3\x04\n" +
+	"\v_SchemaOnly\x12\x15.api.v2.HealthRequest\x1a\x15.api.v2.ErrorResponse\"\x1e\x82\xd3\xe4\x93\x02\x18\x12\x16/_internal/schema-only\x12\xde\x05\n" +
+	"\x14CreatePartnerAccount\x12\x1c.api.v2.CreateAccountRequest\x1a\x1d.api.v2.CreateAccountResponse\"\x88\x05\x92A\xc3\x04\n" +
 	"\vPartner API\x12\x16Create partner account\x1a2Creates a sub-account (if you have partner access)JP\n" +
 	"\x03201\x12I\n" +
 	"\x1cAccount successfully created\x12)\n" +
@@ -7024,8 +13871,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x02\b\x01\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/partner/accounts\x12\xf6\x04\n" +
-	"\tCreateEnv\x12\x18.api.v2.CreateEnvRequest\x1a\x19.api.v2.CreateEnvResponse\"\xb3\x04\x92A\x9f\x04\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18!\b\x01\x12\x1dpartners:write:create_account\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/partner/accounts\x12\x97\x05\n" +
+	"\tCreateEnv\x12\x18.api.v2.CreateEnvRequest\x1a\x19.api.v2.CreateEnvResponse\"\xd4\x04\x92A\x9f\x04\n" +
 	"\fEnvironments\x12\x12Create environment\x1a\x19Create custom environmentJH\n" +
 	"\x03201\x12A\n" +
 	"\x18Env successfully created\x12%\n" +
@@ -7047,9 +13894,9 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\n" +
-	":\x01*\"\x05/envs\x12\xe3\x04\n" +
-	"\x14FetchPartnerAccounts\x12\x1c.api.v2.FetchAccountsRequest\x1a\x1d.api.v2.FetchAccountsResponse\"\x8d\x04\x92A\xea\x03\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1d\b\x01\x12\x19environments:write:create\x82\xd3\xe4\x93\x02\n" +
+	":\x01*\"\x05/envs\x12\x80\x05\n" +
+	"\x14FetchPartnerAccounts\x12\x1c.api.v2.FetchAccountsRequest\x1a\x1d.api.v2.FetchAccountsResponse\"\xaa\x04\x92A\xea\x03\n" +
 	"\vPartner API\x12\x15List partner accounts\x1a/Lists sub-accounts (if you have partner access)JD\n" +
 	"\x03200\x12=\n" +
 	"\x10List of accounts\x12)\n" +
@@ -7068,8 +13915,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x02\b\x01\x82\xd3\xe4\x93\x02\x13\x12\x11/partner/accounts\x12\xdd\x03\n" +
-	"\fFetchAccount\x12\x1b.api.v2.FetchAccountRequest\x1a\x1c.api.v2.FetchAccountResponse\"\x91\x03\x92A\xfd\x02\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1f\b\x01\x12\x1bpartners:read:list_accounts\x82\xd3\xe4\x93\x02\x13\x12\x11/partner/accounts\x12\xf6\x03\n" +
+	"\fFetchAccount\x12\x1b.api.v2.FetchAccountRequest\x1a\x1c.api.v2.FetchAccountResponse\"\xaa\x03\x92A\xfd\x02\n" +
 	"\aAccount\x12\vGet account\x1a.Returns the account for the authenticated userJ:\n" +
 	"\x03200\x123\n" +
 	"\aAccount\x12(\n" +
@@ -7085,9 +13932,32 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\n" +
-	"\x12\b/account\x12\x9b\x05\n" +
-	"\x10FetchAccountEnvs\x12\x1f.api.v2.FetchAccountEnvsRequest\x1a .api.v2.FetchAccountEnvsResponse\"\xc3\x04\x92A\xb2\x04\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x15\b\x01\x12\x11accounts:read:get\x82\xd3\xe4\x93\x02\n" +
+	"\x12\b/account\x12\xcb\t\n" +
+	"\x0fGetAccountUsage\x12\x1e.api.v2.GetAccountUsageRequest\x1a\x1f.api.v2.GetAccountUsageResponse\"\xf6\b\x92A\xc1\b\n" +
+	"\aAccount\x12\x11Get account usage\x1a\x99\x04Returns the account's execution usage for the current UTC calendar month, plus current seat usage and effective capacity limits. For accounts with a finite execution cap, uses the same monthly execution total as the dashboard cap indicator. Other accounts use billing-page usage, which may be cached for up to 24 hours. Usage can lag recent activity. Includes configured execution-cap policy, not live blocked status. Only available in Inngest Cloud. The dev server returns 501 with guidance to run: inngest api --prod get-account-usage.JC\n" +
+	"\x03200\x12<\n" +
+	"\rAccount usage\x12+\n" +
+	")\x1a'#/definitions/v2GetAccountUsageResponseJR\n" +
+	"\x03401\x12K\n" +
+	"&Unauthorized - authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJP\n" +
+	"\x03403\x12I\n" +
+	"$Forbidden - Insufficient permissions\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJW\n" +
+	"\x03429\x12P\n" +
+	"+Too Many Requests - API rate limit exceeded\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJA\n" +
+	"\x03500\x12:\n" +
+	"\x15Internal Server Error\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJn\n" +
+	"\x03501\x12g\n" +
+	"BNot Implemented - account usage is only available in Inngest Cloud\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13accounts:read:usage\x82\xd3\xe4\x93\x02\x10\x12\x0e/account/usage\x12\xb9\x05\n" +
+	"\x10FetchAccountEnvs\x12\x1f.api.v2.FetchAccountEnvsRequest\x1a .api.v2.FetchAccountEnvsResponse\"\xe1\x04\x92A\xb2\x04\n" +
 	"\fEnvironments\x12\x11List environments\x1a List of all custom environments.JS\n" +
 	"\x03200\x12L\n" +
 	"\x1cList of account environments\x12,\n" +
@@ -7109,8 +13979,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\a\x12\x05/envs\x12\xa8\a\n" +
-	"\x15FetchAccountEventKeys\x12$.api.v2.FetchAccountEventKeysRequest\x1a%.api.v2.FetchAccountEventKeysResponse\"\xc1\x06\x92A\xa9\x06\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16environments:read:list\x82\xd3\xe4\x93\x02\a\x12\x05/envs\x12\xc4\a\n" +
+	"\x15FetchAccountEventKeys\x12$.api.v2.FetchAccountEventKeysRequest\x1a%.api.v2.FetchAccountEventKeysResponse\"\xdd\x06\x92A\xa9\x06\n" +
 	"\x04Keys\x12\x17List account event keys\x1a\xaf\x01Lists event keys for a specific account, optionally filtered by environment. If the environment header isn't specified, this returns the default production environment's keys.JV\n" +
 	"\x03200\x12O\n" +
 	"\x1aList of account event keys\x121\n" +
@@ -7134,8 +14004,8 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"BearerAuth\x12\x00rd\n" +
 	"b\n" +
-	"\rX-Inngest-Env\x12OFilter event keys by environment (e.g., 'production', 'staging', 'development')\x18\x01\x82\xd3\xe4\x93\x02\x0e\x12\f/keys/events\x12\xba\a\n" +
-	"\x17FetchAccountSigningKeys\x12&.api.v2.FetchAccountSigningKeysRequest\x1a'.api.v2.FetchAccountSigningKeysResponse\"\xcd\x06\x92A\xb4\x06\n" +
+	"\rX-Inngest-Env\x12OFilter event keys by environment (e.g., 'production', 'staging', 'development')\x18\x01\x8a\xb5\x18\x18\b\x01\x12\x14event_keys:read:list\x82\xd3\xe4\x93\x02\x0e\x12\f/keys/events\x12\xd8\a\n" +
+	"\x17FetchAccountSigningKeys\x12&.api.v2.FetchAccountSigningKeysRequest\x1a'.api.v2.FetchAccountSigningKeysResponse\"\xeb\x06\x92A\xb4\x06\n" +
 	"\x04Keys\x12\x19List account signing keys\x1a\xb2\x01Lists signing keys for a specific account, optionally filtered by environment.  If the environment header isn't specified, this returns the default production environment's keys.JZ\n" +
 	"\x03200\x12S\n" +
 	"\x1cList of account signing keys\x123\n" +
@@ -7159,9 +14029,9 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"BearerAuth\x12\x00rf\n" +
 	"d\n" +
-	"\rX-Inngest-Env\x12QFilter signing keys by environment (e.g., 'production', 'staging', 'development')\x18\x01\x82\xd3\xe4\x93\x02\x0f\x12\r/keys/signing\x12\xf8\x06\n" +
-	"\rCreateWebhook\x12\x1c.api.v2.CreateWebhookRequest\x1a\x1d.api.v2.CreateWebhookResponse\"\xa9\x06\x92A\x8d\x06\n" +
-	"\bWebhooks\x12\x0eCreate webhook\x1a*Creates a new webhook for receiving eventsJP\n" +
+	"\rX-Inngest-Env\x12QFilter signing keys by environment (e.g., 'production', 'staging', 'development')\x18\x01\x8a\xb5\x18\x1a\b\x01\x12\x16signing_keys:read:list\x82\xd3\xe4\x93\x02\x0f\x12\r/keys/signing\x12\xa1\b\n" +
+	"\rCreateWebhook\x12\x1c.api.v2.CreateWebhookRequest\x1a\x1d.api.v2.CreateWebhookResponse\"\xd2\a\x92A\x89\a\n" +
+	"\bWebhooks\x12\x0eCreate webhook\x1a\xa5\x01Creates a new webhook for receiving events. Prefer POST /v2/webhooks. The POST /v2/env/webhooks alias is deprecated but remains supported for backward compatibility.JP\n" +
 	"\x03201\x12I\n" +
 	"\x1cWebhook successfully created\x12)\n" +
 	"'\x1a%#/definitions/v2CreateWebhookResponseJL\n" +
@@ -7187,9 +14057,9 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"BearerAuth\x12\x00rh\n" +
 	"f\n" +
-	"\rX-Inngest-Env\x12QTarget environment for the webhook (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x82\xd3\xe4\x93\x02\x12:\x01*\"\r/env/webhooks\x12\xae\x05\n" +
-	"\fListWebhooks\x12\x1b.api.v2.ListWebhooksRequest\x1a\x1c.api.v2.ListWebhooksResponse\"\xe2\x04\x92A\xc9\x04\n" +
-	"\bWebhooks\x12\rList webhooks\x1a/Lists all webhooks in the specified environmentJC\n" +
+	"\rX-Inngest-Env\x12QTarget environment for the webhook (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x8a\xb5\x18\x19\b\x01\x12\x15webhooks:write:create\x82\xd3\xe4\x93\x02\":\x01*Z\x12:\x01*\"\r/env/webhooks\"\t/webhooks\x12\xcf\x06\n" +
+	"\fListWebhooks\x12\x1b.api.v2.ListWebhooksRequest\x1a\x1c.api.v2.ListWebhooksResponse\"\x83\x06\x92A\xc3\x05\n" +
+	"\bWebhooks\x12\rList webhooks\x1a\xa8\x01Lists all webhooks in the specified environment. Prefer GET /v2/webhooks. The GET /v2/env/webhooks alias is deprecated but remains supported for backward compatibility.JC\n" +
 	"\x03200\x12<\n" +
 	"\x10List of webhooks\x12(\n" +
 	"&\x1a$#/definitions/v2ListWebhooksResponseJR\n" +
@@ -7209,8 +14079,39 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\n" +
 	"BearerAuth\x12\x00ri\n" +
 	"g\n" +
-	"\rX-Inngest-Env\x12RTarget environment for the webhooks (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x82\xd3\xe4\x93\x02\x0f\x12\r/env/webhooks\x12\x99\x06\n" +
-	"\bPatchEnv\x12\x17.api.v2.PatchEnvRequest\x1a\x19.api.v2.PatchEnvsResponse\"\xd8\x05\x92A\xbf\x05\n" +
+	"\rX-Inngest-Env\x12RTarget environment for the webhooks (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x8a\xb5\x18\x16\b\x01\x12\x12webhooks:read:list\x82\xd3\xe4\x93\x02\x1cZ\x0f\x12\r/env/webhooks\x12\t/webhooks\x12\xe2\a\n" +
+	"\rUpdateWebhook\x12\x1c.api.v2.UpdateWebhookRequest\x1a\x1d.api.v2.UpdateWebhookResponse\"\x93\a\x92A\xd9\x06\n" +
+	"\bWebhooks\x12\x0eUpdate webhook\x1aTUpdates a webhook's name, transform, or response. Omitted fields are left unchanged.JP\n" +
+	"\x03200\x12I\n" +
+	"\x1cWebhook successfully updated\x12)\n" +
+	"'\x1a%#/definitions/v2UpdateWebhookResponseJL\n" +
+	"\x03400\x12E\n" +
+	" Bad Request - invalid input data\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJR\n" +
+	"\x03401\x12K\n" +
+	"&Unauthorized - authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJP\n" +
+	"\x03403\x12I\n" +
+	"$Forbidden - insufficient permissions\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ=\n" +
+	"\x03404\x126\n" +
+	"\x11Webhook not found\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJN\n" +
+	"\x03413\x12G\n" +
+	"\"Request body too large (max 16KiB)\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJS\n" +
+	"\x03429\x12L\n" +
+	"'Too Many Requests - rate limit exceeded\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJA\n" +
+	"\x03500\x12:\n" +
+	"\x15Internal Server Error\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00rh\n" +
+	"f\n" +
+	"\rX-Inngest-Env\x12QTarget environment for the webhook (e.g., 'production', 'staging', 'development')\x18\x01(\x01\x8a\xb5\x18\x19\b\x01\x12\x15webhooks:write:update\x82\xd3\xe4\x93\x02\x13:\x01*\"\x0e/webhooks/{id}\x12\xba\x06\n" +
+	"\bPatchEnv\x12\x17.api.v2.PatchEnvRequest\x1a\x19.api.v2.PatchEnvsResponse\"\xf9\x05\x92A\xbf\x05\n" +
 	"\fEnvironments\x12\x12Update environment\x1aLPartially updates an environment. Only the provided fields will be modified.JP\n" +
 	"\x03200\x12I\n" +
 	" Environment successfully updated\x12%\n" +
@@ -7235,37 +14136,286 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x0f:\x01*2\n" +
-	"/envs/{id}\x12\xd8\x01\n" +
-	"\x0eGetFunctionRun\x12\x1d.api.v2.GetFunctionRunRequest\x1a\x1e.api.v2.GetFunctionRunResponse\"\x86\x01\x92Am\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1d\b\x01\x12\x19environments:write:update\x82\xd3\xe4\x93\x02\x0f:\x01*2\n" +
+	"/envs/{id}\x12\xed\x01\n" +
+	"\x0eGetFunctionRun\x12\x1d.api.v2.GetFunctionRunRequest\x1a\x1e.api.v2.GetFunctionRunResponse\"\x9b\x01\x92Am\n" +
 	"\x04Runs\n" +
 	"\x04Beta\x12\x10Get function run\x1a;Fetches the canonical run summary for a single function runb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x10\x12\x0e/runs/{run_id}\x12\xcf\x01\n" +
-	"\fGetEventRuns\x12\x1b.api.v2.GetEventRunsRequest\x1a\x1c.api.v2.GetEventRunsResponse\"\x83\x01\x92Aa\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x02\x10\x12\x0e/runs/{run_id}\x12\xea\x01\n" +
+	"\bListRuns\x12\x17.api.v2.ListRunsRequest\x1a\x18.api.v2.ListRunsResponse\"\xaa\x01\x92A\x83\x01\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\tList runs\x1aXLists runs in the authenticated environment, optionally filtered by app and function IDsb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x12\b\x01\x12\x0eruns:read:list\x82\xd3\xe4\x93\x02\a\x12\x05/runs\x12\x9a\x02\n" +
+	"\x10ListFunctionRuns\x12\x1f.api.v2.ListFunctionRunsRequest\x1a .api.v2.ListFunctionRunsResponse\"\xc2\x01\x92Av\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\x18List runs for a function\x1a<Lists runs for one function in the authenticated environmentb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x12\b\x01\x12\x0eruns:read:list\x82\xd3\xe4\x93\x02-\x12+/apps/{app_id}/functions/{function_id}/runs\x12\xe5\x01\n" +
+	"\fGetEventRuns\x12\x1b.api.v2.GetEventRunsRequest\x1a\x1c.api.v2.GetEventRunsResponse\"\x99\x01\x92Aa\n" +
 	"\x04Runs\n" +
 	"\x04Beta\x12\x0eGet event runs\x1a1Lists function runs triggered by a specific eventb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x19\x12\x17/events/{event_id}/runs\x12\xcd\x01\n" +
-	"\x05Rerun\x12\x14.api.v2.RerunRequest\x1a\x15.api.v2.RerunResponse\"\x96\x01\x92At\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x12\b\x01\x12\x0eruns:read:list\x82\xd3\xe4\x93\x02\x19\x12\x17/events/{event_id}/runs\x12\xe1\x06\n" +
+	"\fCreateReplay\x12\x1b.api.v2.CreateReplayRequest\x1a\x1c.api.v2.CreateReplayResponse\"\x95\x06\x92A\xbf\x05\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\rCreate replay\x1a\xf1\x03Creates an asynchronous replay for matching runs of one function. Cloud bounds have millisecond precision: from rounds down; until includes the end of its millisecond. Dev server bounds are inclusive at stored timestamp precision. Dev server replays run in memory and are lost on restart. Requests are not idempotent: retrying creates another replay. In Inngest Cloud, replays are listed on the function's Replays page in the dashboard. Scheduling is best effort and does not preserve event order.JN\n" +
+	"\x03201\x12G\n" +
+	"\x1bReplay successfully created\x12(\n" +
+	"&\x1a$#/definitions/v2CreateReplayResponseJL\n" +
+	"\x03400\x12E\n" +
+	" Bad Request - invalid input data\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x15\b\x01\x12\x11runs:write:replay\x82\xd3\xe4\x93\x023:\x01*\"./apps/{app_id}/functions/{function_id}/replays\x12\xe5\x01\n" +
+	"\x05Rerun\x12\x14.api.v2.RerunRequest\x1a\x15.api.v2.RerunResponse\"\xae\x01\x92At\n" +
 	"\x04Runs\n" +
 	"\x04Beta\x12\x12Rerun function run\x1a@Creates a new run using the original run's triggering event datab\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/runs/{run_id}/rerun\x12\xc8\x01\n" +
-	"\x06GetApp\x12\x15.api.v2.GetAppRequest\x1a\x16.api.v2.GetAppResponse\"\x8e\x01\x92Au\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x14\b\x01\x12\x10runs:write:rerun\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/runs/{run_id}/rerun\x12\xd7\x01\n" +
+	"\tCancelRun\x12\x18.api.v2.CancelRunRequest\x1a\x19.api.v2.CancelRunResponse\"\x94\x01\x92AX\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\x13Cancel function run\x1a#Cancels an in-progress function runb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x15\b\x01\x12\x11runs:write:cancel\x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/runs/{run_id}/cancel\x12\xdd\x01\n" +
+	"\x06GetApp\x12\x15.api.v2.GetAppRequest\x1a\x16.api.v2.GetAppResponse\"\xa3\x01\x92Au\n" +
 	"\x04Apps\n" +
 	"\x04Beta\x12\aGet app\x1aLFetches details for a single app, including sync metadata and function countb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x10\x12\x0e/apps/{app_id}\x12\xca\x06\n" +
-	"\aSyncApp\x12\x16.api.v2.SyncAppRequest\x1a\x17.api.v2.SyncAppResponse\"\x8d\x06\x92A\xea\x05\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rapps:read:get\x82\xd3\xe4\x93\x02\x10\x12\x0e/apps/{app_id}\x12\xf5\x01\n" +
+	"\aGetApps\x12\x16.api.v2.GetAppsRequest\x1a\x17.api.v2.GetAppsResponse\"\xb8\x01\x92A\x91\x01\n" +
 	"\x04Apps\n" +
-	"\x04Beta\x12\bSync app\x1a Sync an app at the provided URL.JE\n" +
-	"\x03200\x12>\n" +
-	"\x17App synced successfully\x12#\n" +
+	"\x04Beta\x12\bGet apps\x1agLists active apps in the authenticated environment. Set archived to true to list archived apps instead.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x12\b\x01\x12\x0eapps:read:list\x82\xd3\xe4\x93\x02\a\x12\x05/apps\x12\xdf\x05\n" +
+	"\tDeleteApp\x12\x18.api.v2.DeleteAppRequest\x1a\x19.api.v2.DeleteAppResponse\"\x9c\x05\x92A\xe9\x04\n" +
+	"\x04Apps\n" +
+	"\x04Beta\x12\n" +
+	"Delete app\x1a\xbc\x04Deletes an app that Inngest compute runs as a connect app. The app is archived, which cancels its runs and stops new ones, and its workers stop within about a minute and stop counting toward compute usage. Unarchiving the app does not start them again: unarchive it and deploy it to run it again. Run history and builds are kept. Deleting an app that is already deleted, or archived with no workers, returns 200 and changes nothing. An active app that compute does not run as a connect app returns 400; archive it instead. Send no request body. The dev server returns 501.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x15\b\x01\x12\x11apps:write:delete\x82\xd3\xe4\x93\x02\x10*\x0e/apps/{app_id}\x12\xaa\a\n" +
+	"\vCreateBuild\x12\x1a.api.v2.CreateBuildRequest\x1a\x1b.api.v2.CreateBuildResponse\"\xe1\x06\x92A\xa9\x06\n" +
+	"\x06Builds\n" +
+	"\x04Beta\x12\x0eCreate a build\x1a\xf6\x05Build and docker save one linux/amd64 image locally. All image fields are required: tag (tag only, e.g. local), architecture (amd64), uploadSizeBytes (archive byte count), and uploadSha256 (archive SHA256, 64 lowercase hex characters without a prefix). Example: {\"name\":\"python-tools\",\"tag\":\"local\",\"architecture\":\"amd64\",\"uploadSizeBytes\":123,\"uploadSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}. Use the actual size and hash of your archive. PUT the tar or tar.gz to uploadUrl with every uploadHeaders entry and Content-Length equal to uploadSizeBytes; allow enough time for large uploads. After the PUT succeeds, call commit_build with name and data.id, then poll get_build until ready or failed. Requires image-build access.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:create\x82\xd3\xe4\x93\x02\x13:\x01*\"\x0e/builds/{name}\x12\xd2\x01\n" +
+	"\vCommitBuild\x12\x1a.api.v2.CommitBuildRequest\x1a\x15.api.v2.BuildResponse\"\x8f\x01\x92AF\n" +
+	"\x06Builds\n" +
+	"\x04Beta\x12$Commit an upload and start the buildb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:create\x82\xd3\xe4\x93\x02%:\x01*\" /builds/{name}/{build_id}/commit\x12\x9d\x01\n" +
+	"\bGetBuild\x12\x17.api.v2.GetBuildRequest\x1a\x15.api.v2.BuildResponse\"a\x92A-\n" +
+	"\x06Builds\n" +
+	"\x04Beta\x12\vGet a buildb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x13\b\x01\x12\x0fimages:read:get\x82\xd3\xe4\x93\x02\x14\x12\x12/builds/{build_id}\x12\xad\x01\n" +
+	"\n" +
+	"ListBuilds\x12\x19.api.v2.ListBuildsRequest\x1a\x1a.api.v2.ListBuildsResponse\"h\x92A>\n" +
+	"\x06Builds\n" +
+	"\x04Beta\x12\x1cList recent workspace buildsb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x14\b\x01\x12\x10images:read:list\x82\xd3\xe4\x93\x02\t\x12\a/builds\x12\xc0\x01\n" +
+	"\vCancelBuild\x12\x1a.api.v2.CancelBuildRequest\x1a\x15.api.v2.BuildResponse\"~\x92A<\n" +
+	"\x06Builds\n" +
+	"\x04Beta\x12\x1aCancel an unfinished buildb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:cancel\x82\xd3\xe4\x93\x02\x1e:\x01*\"\x19/builds/{build_id}/cancel\x12\x83\f\n" +
+	"\fCreateDeploy\x12\x1b.api.v2.CreateDeployRequest\x1a\x1c.api.v2.CreateDeployResponse\"\xb7\v\x92A\xfe\n" +
+	"\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12\x0fCreate a deploy\x1a\xc9\n" +
+	"Build and docker save one linux/amd64 image locally. All image fields are required: tag (tag only, e.g. local), architecture (amd64), uploadSizeBytes (archive byte count), and uploadSha256 (archive SHA256, 64 lowercase hex characters without a prefix). Provide config from the selected apps entry in inngest.toml with exactly one of serve or connect. Example: {\"name\":\"hello-compute\",\"tag\":\"local\",\"architecture\":\"amd64\",\"uploadSizeBytes\":123,\"uploadSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"config\":{\"serve\":{\"port\":8080,\"path\":\"/api/inngest\"}}}. Use the actual size and hash of your archive. Memory defaults to 2048 MiB, CPU to 1 vCPU, and connect replicas to 1. Serve path defaults to /api/inngest and an omitted port is discovered from the image's exposed ports at launch. Omitted serve_config settings use node defaults. PUT the tar or tar.gz to uploadUrl with every uploadHeaders entry and Content-Length equal to uploadSizeBytes; allow enough time for large uploads. After the PUT succeeds, call commit_deploy with name and data.id, then poll get_deploy until ready or failed. Ready means the artifact is published; for serve apps, also wait for data.sync.status to be synced, or inspect a failed sync before invoking a function. Runtime ENV, ENTRYPOINT, and CMD come from the image. Requires image-build access.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:create\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/deploys/{name}\x12\xd9\x01\n" +
+	"\fCommitDeploy\x12\x1b.api.v2.CommitDeployRequest\x1a\x16.api.v2.DeployResponse\"\x93\x01\x92AH\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12%Commit an upload and start the deployb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:create\x82\xd3\xe4\x93\x02':\x01*\"\"/deploys/{name}/{deploy_id}/commit\x12\xa4\x01\n" +
+	"\tGetDeploy\x12\x18.api.v2.GetDeployRequest\x1a\x16.api.v2.DeployResponse\"e\x92A/\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12\fGet a deployb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x13\b\x01\x12\x0fimages:read:get\x82\xd3\xe4\x93\x02\x16\x12\x14/deploys/{deploy_id}\x12\xb3\x01\n" +
+	"\vListDeploys\x12\x1a.api.v2.ListDeploysRequest\x1a\x1b.api.v2.ListDeploysResponse\"k\x92A@\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12\x1dList recent workspace deploysb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x14\b\x01\x12\x10images:read:list\x82\xd3\xe4\x93\x02\n" +
+	"\x12\b/deploys\x12\xc8\x01\n" +
+	"\fCancelDeploy\x12\x1b.api.v2.CancelDeployRequest\x1a\x16.api.v2.DeployResponse\"\x82\x01\x92A>\n" +
+	"\aDeploys\n" +
+	"\x04Beta\x12\x1bCancel an unfinished deployb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13images:write:cancel\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/deploys/{deploy_id}/cancel\x12\xc7\a\n" +
+	"\x0fListComputeLogs\x12\x1e.api.v2.ListComputeLogsRequest\x1a\x1f.api.v2.ListComputeLogsResponse\"\xf2\x06\x92A\xbb\x06\n" +
+	"\aCompute\n" +
+	"\x04Beta\x12\x11List compute logs\x1a\x84\x06Lists the lines that Inngest compute workloads in the environment printed, oldest first: hosted app instances (APP), image builds of apps (BUILD), the sync that runs a new build once to register its functions (DEPLOY), and sandboxes (SANDBOX). Lines printed together can share a timestamp, so keep the returned order. from is required, and one window covers at most 7 days; lines are kept for 30 days and appear a few seconds after they are printed. Pass page.cursor as cursor, with the same filters, to read the next page; a line that arrives after a page has passed its timestamp is not returned by later pages, so read windows that end a minute or more in the past for a complete listing. Lines have no log levels; stream is the only signal. The dev server returns 501.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16compute_logs:read:list\x82\xd3\xe4\x93\x02\x0f\x12\r/compute/logs\x12\xb9\x01\n" +
+	"\rCreateSandbox\x12\x1c.api.v2.CreateSandboxRequest\x1a\x1d.api.v2.CreateSandboxResponse\"k\x92A5\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x10Create a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16sandboxes:write:create\x82\xd3\xe4\x93\x02\x0f:\x01*\"\n" +
+	"/sandboxes\x12\xb1\x01\n" +
+	"\rListSandboxes\x12\x1c.api.v2.ListSandboxesRequest\x1a\x1d.api.v2.ListSandboxesResponse\"c\x92A3\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x0eList sandboxesb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13sandboxes:read:list\x82\xd3\xe4\x93\x02\f\x12\n" +
+	"/sandboxes\x12\xb3\x01\n" +
+	"\n" +
+	"GetSandbox\x12\x19.api.v2.GetSandboxRequest\x1a\x1a.api.v2.GetSandboxResponse\"n\x92A2\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\rGet a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12sandboxes:read:get\x82\xd3\xe4\x93\x02\x19\x12\x17/sandboxes/{sandbox_id}\x12\xc8\x01\n" +
+	"\x0eDestroySandbox\x12\x1d.api.v2.DestroySandboxRequest\x1a\x1e.api.v2.DestroySandboxResponse\"w\x92A6\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x11Destroy a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1b\b\x01\x12\x17sandboxes:write:destroy\x82\xd3\xe4\x93\x02\x19*\x17/sandboxes/{sandbox_id}\x12\xc4\x01\n" +
+	"\fPauseSandbox\x12\x1b.api.v2.PauseSandboxRequest\x1a\x1c.api.v2.PauseSandboxResponse\"y\x92A4\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x0fPause a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15sandboxes:write:pause\x82\xd3\xe4\x93\x02\x1f\"\x1d/sandboxes/{sandbox_id}/pause\x12\xca\x01\n" +
+	"\rResumeSandbox\x12\x1c.api.v2.ResumeSandboxRequest\x1a\x1d.api.v2.ResumeSandboxResponse\"|\x92A5\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x10Resume a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16sandboxes:write:resume\x82\xd3\xe4\x93\x02 \"\x1e/sandboxes/{sandbox_id}/resume\x12\xfb\x01\n" +
+	"\x15CreateSandboxSnapshot\x12$.api.v2.CreateSandboxSnapshotRequest\x1a%.api.v2.CreateSandboxSnapshotResponse\"\x94\x01\x92A>\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x19Create a sandbox snapshotb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18#\b\x01\x12\x1fsandboxes:write:create_snapshot\x82\xd3\xe4\x93\x02&:\x01*\"!/sandboxes/{sandbox_id}/snapshots\x12\xd8\x01\n" +
+	"\x14ListSandboxSnapshots\x12#.api.v2.ListSandboxSnapshotsRequest\x1a$.api.v2.ListSandboxSnapshotsResponse\"u\x92A;\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x16List sandbox snapshotsb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18!\b\x01\x12\x1dsandboxes:read:list_snapshots\x82\xd3\xe4\x93\x02\f\x12\n" +
+	"/snapshots\x12\xdf\x01\n" +
+	"\x12GetSandboxSnapshot\x12!.api.v2.GetSandboxSnapshotRequest\x1a\".api.v2.GetSandboxSnapshotResponse\"\x81\x01\x92A;\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x16Get a sandbox snapshotb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1f\b\x01\x12\x1bsandboxes:read:get_snapshot\x82\xd3\xe4\x93\x02\x1a\x12\x18/snapshots/{snapshot_id}\x12\xef\x01\n" +
+	"\x15DeleteSandboxSnapshot\x12$.api.v2.DeleteSandboxSnapshotRequest\x1a%.api.v2.DeleteSandboxSnapshotResponse\"\x88\x01\x92A>\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x19Delete a sandbox snapshotb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18#\b\x01\x12\x1fsandboxes:write:delete_snapshot\x82\xd3\xe4\x93\x02\x1a*\x18/snapshots/{snapshot_id}\x12\xd2\x01\n" +
+	"\vExecSandbox\x12\x1a.api.v2.ExecSandboxRequest\x1a\x1b.api.v2.ExecSandboxResponse\"\x89\x01\x92AC\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x1eExecute a command in a sandboxb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x18\b\x01\x12\x14sandboxes:write:exec\x82\xd3\xe4\x93\x02!:\x01*\"\x1c/sandboxes/{sandbox_id}/exec\x12\xde\x01\n" +
+	"\x11StreamSandboxLogs\x12 .api.v2.StreamSandboxLogsRequest\x1a!.api.v2.StreamSandboxLogsResponse\"\x81\x01\x92A8\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x13Stream sandbox logsb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1e\b\x01\x12\x1asandboxes:read:stream_logs\x82\xd3\xe4\x93\x02\x1e\x12\x1c/sandboxes/{sandbox_id}/logs0\x01\x12\xe1\x01\n" +
+	"\x10WriteSandboxFile\x12\x1f.api.v2.WriteSandboxFileRequest\x1a .api.v2.WriteSandboxFileResponse\"\x89\x01\x92A9\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x14Write a sandbox fileb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1e\b\x01\x12\x1asandboxes:write:write_file\x82\xd3\xe4\x93\x02%:\x04body\x1a\x1d/sandboxes/{sandbox_id}/files\x12\xcc\x01\n" +
+	"\x0fReadSandboxFile\x12\x1e.api.v2.ReadSandboxFileRequest\x1a\x14.google.api.HttpBody\"\x80\x01\x92A8\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x13Read a sandbox fileb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1c\b\x01\x12\x18sandboxes:read:read_file\x82\xd3\xe4\x93\x02\x1f\x12\x1d/sandboxes/{sandbox_id}/files0\x01\x12\xf1\x01\n" +
+	"\x13StartSandboxProcess\x12\".api.v2.StartSandboxProcessRequest\x1a#.api.v2.StartSandboxProcessResponse\"\x90\x01\x92A<\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x17Start a sandbox processb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18!\b\x01\x12\x1dsandboxes:write:start_process\x82\xd3\xe4\x93\x02&:\x01*\"!/sandboxes/{sandbox_id}/processes\x12\xf0\x01\n" +
+	"\x14ListSandboxProcesses\x12#.api.v2.ListSandboxProcessesRequest\x1a$.api.v2.ListSandboxProcessesResponse\"\x8c\x01\x92A;\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x16List sandbox processesb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18!\b\x01\x12\x1dsandboxes:read:list_processes\x82\xd3\xe4\x93\x02#\x12!/sandboxes/{sandbox_id}/processes\x12\xf0\x01\n" +
+	"\x11GetSandboxProcess\x12 .api.v2.GetSandboxProcessRequest\x1a!.api.v2.GetSandboxProcessResponse\"\x95\x01\x92A:\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x15Get a sandbox processb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1e\b\x01\x12\x1asandboxes:read:get_process\x82\xd3\xe4\x93\x020\x12./sandboxes/{sandbox_id}/processes/{process_id}\x12\x8b\x02\n" +
+	"\x14SignalSandboxProcess\x12#.api.v2.SignalSandboxProcessRequest\x1a$.api.v2.SignalSandboxProcessResponse\"\xa7\x01\x92A=\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x18Signal a sandbox processb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\"\b\x01\x12\x1esandboxes:write:signal_process\x82\xd3\xe4\x93\x02;:\x01*\"6/sandboxes/{sandbox_id}/processes/{process_id}/signals\x12\xfe\x01\n" +
+	"\x12WaitSandboxProcess\x12!.api.v2.WaitSandboxProcessRequest\x1a\".api.v2.WaitSandboxProcessResponse\"\xa0\x01\x92A?\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x1aWait for a sandbox processb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1f\b\x01\x12\x1bsandboxes:read:wait_process\x82\xd3\xe4\x93\x025\"3/sandboxes/{sandbox_id}/processes/{process_id}/wait\x12\x95\x02\n" +
+	"\x17GetSandboxProcessOutput\x12&.api.v2.GetSandboxProcessOutputRequest\x1a'.api.v2.GetSandboxProcessOutputResponse\"\xa8\x01\x92A?\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x1aGet sandbox process outputb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18%\b\x01\x12!sandboxes:read:get_process_output\x82\xd3\xe4\x93\x027\x125/sandboxes/{sandbox_id}/processes/{process_id}/output\x12\xad\x02\n" +
+	"\x1aStreamSandboxProcessOutput\x12).api.v2.StreamSandboxProcessOutputRequest\x1a*.api.v2.StreamSandboxProcessOutputResponse\"\xb5\x01\x92AB\n" +
+	"\tSandboxes\n" +
+	"\x04Beta\x12\x1dStream sandbox process outputb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18(\b\x01\x12$sandboxes:read:stream_process_output\x82\xd3\xe4\x93\x02>\x12</sandboxes/{sandbox_id}/processes/{process_id}/output/stream0\x01\x12\xea\x02\n" +
+	"\vCreateScore\x12\x1a.api.v2.CreateScoreRequest\x1a\x1b.api.v2.CreateScoreResponse\"\xa1\x02\x92A\xd9\x01\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\fCreate score\x1a\xaa\x01Submits one or more named scores for a function run, or for specific steps when step IDs are provided. Scores are recorded as run metadata and aggregated for experiments.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1b\b\x01\x12\x17runs:write:create_score\x82\xd3\xe4\x93\x02\x1f:\x06scores\"\x15/runs/{run_id}/scores\x12\x8b\a\n" +
+	"\aSyncApp\x12\x16.api.v2.SyncAppRequest\x1a\x17.api.v2.SyncAppResponse\"\xce\x06\x92A\x94\x06\n" +
+	"\x04Apps\n" +
+	"\x04Beta\x12\bSync app\x1a Sync an app at the provided URL.Jo\n" +
+	"\x03200\x12h\n" +
+	"AApp sync completed successfully or the app was already up to date\x12#\n" +
 	"!\x1a\x1f#/definitions/v2SyncAppResponseJL\n" +
 	"\x03400\x12E\n" +
 	" Bad Request - invalid input data\x12!\n" +
@@ -7287,26 +14437,205 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/apps/{app_id}/syncs\x12\xdb\x01\n" +
-	"\x10GetFunctionTrace\x12\x1f.api.v2.GetFunctionTraceRequest\x1a .api.v2.GetFunctionTraceResponse\"\x83\x01\x92Ad\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x13\b\x01\x12\x0fapps:write:sync\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/apps/{app_id}/syncs\x12\xb3\x03\n" +
+	"\fListAppSyncs\x12\x1b.api.v2.ListAppSyncsRequest\x1a\x1c.api.v2.ListAppSyncsResponse\"\xe7\x02\x92A\xab\x02\n" +
+	"\x04Apps\n" +
+	"\x04Beta\x12\x0eList app syncs\x1a\xfa\x01Lists app syncs newest first. Cloud keeps syncs until the app is deleted, with no separate retention window. The dev server does not support sync history and returns 501 for both list and get. Use GetApp latestSync for the dev server's current state.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x18\b\x01\x12\x14apps:read:list_syncs\x82\xd3\xe4\x93\x02\x16\x12\x14/apps/{app_id}/syncs\x12\xa7\x03\n" +
+	"\n" +
+	"GetAppSync\x12\x19.api.v2.GetAppSyncRequest\x1a\x1a.api.v2.GetAppSyncResponse\"\xe1\x02\x92A\x9d\x02\n" +
+	"\x04Apps\n" +
+	"\x04Beta\x12\fGet app sync\x1a\xee\x01Gets an app sync. Cloud keeps syncs until the app is deleted, with no separate retention window. The dev server does not support sync history and returns 501 for both list and get. Use GetApp latestSync for the dev server's current state.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12apps:read:get_sync\x82\xd3\xe4\x93\x02 \x12\x1e/apps/{app_id}/syncs/{sync_id}\x12\xf6\x01\n" +
+	"\x10GetFunctionTrace\x12\x1f.api.v2.GetFunctionTraceRequest\x1a .api.v2.GetFunctionTraceResponse\"\x9e\x01\x92Ad\n" +
 	"\x04Runs\n" +
 	"\x04Beta\x12\x12Get function trace\x1a0Fetches the trace tree for a single function runb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x16\x12\x14/runs/{run_id}/trace\x12\xfc\x01\n" +
-	"\vGetFunction\x12\x1a.api.v2.GetFunctionRequest\x1a\x1b.api.v2.GetFunctionResponse\"\xb3\x01\x92A\x81\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13runs:read:get_trace\x82\xd3\xe4\x93\x02\x16\x12\x14/runs/{run_id}/trace\x12\x96\x02\n" +
+	"\vGetFunction\x12\x1a.api.v2.GetFunctionRequest\x1a\x1b.api.v2.GetFunctionResponse\"\xcd\x01\x92A\x81\x01\n" +
 	"\tFunctions\n" +
 	"\x04Beta\x12\fGet function\x1aNFetches function configuration and status details for a function within an appb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02(\x12&/apps/{app_id}/functions/{function_id}\x12\xdd\x01\n" +
-	"\fGetFunctions\x12\x1b.api.v2.GetFunctionsRequest\x1a\x1c.api.v2.GetFunctionsResponse\"\x91\x01\x92An\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02(\x12&/apps/{app_id}/functions/{function_id}\x12\xa7\v\n" +
+	"\x12CreateCancellation\x12!.api.v2.CreateCancellationRequest\x1a\".api.v2.CreateCancellationResponse\"\xc9\n" +
+	"\x92A\xe8\t\n" +
+	"\x04Runs\n" +
+	"\x04Beta\x12\x15Create a cancellation\x1a\xf1\x04Cancels a function's runs queued between from and until, inclusive, with millisecond precision. until may be up to now plus five seconds. There is no cap on range width; a from far in the past includes all queued runs through until. Includes runs that have never started, even when the function is paused. Running runs stop before their next step; sleeping or waiting runs are cancelled when they next resume. A step already executing may finish. The optional if expression filters the triggering event. Returns 201 when created; cancellation happens asynchronously. Not idempotent: each request creates another cancellation.JM\n" +
+	"\x03201\x12F\n" +
+	"\x14Cancellation created\x12.\n" +
+	",\x1a*#/definitions/v2CreateCancellationResponseJH\n" +
+	"\x03400\x12A\n" +
+	"\x1cInvalid cancellation request\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJC\n" +
+	"\x03401\x12<\n" +
+	"\x17Authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ=\n" +
+	"\x03403\x126\n" +
+	"\x11Permission denied\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ>\n" +
+	"\x03404\x127\n" +
+	"\x12Function not found\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ?\n" +
+	"\x03429\x128\n" +
+	"\x13Rate limit exceeded\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJI\n" +
+	"\x03500\x12B\n" +
+	"\x1dUnable to create cancellation\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJT\n" +
+	"\x03501\x12M\n" +
+	"(Cancellation creation is not implemented\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16runs:write:bulk_cancel\x82\xd3\xe4\x93\x029:\x01*\"4/apps/{app_id}/functions/{function_id}/cancellations\x12\xb0\a\n" +
+	"\rPauseFunction\x12\x1c.api.v2.PauseFunctionRequest\x1a\x1d.api.v2.PauseFunctionResponse\"\xe1\x06\x92A\x8c\x06\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x10Pause a function\x1a\xd4\x05Pauses a function. Idempotent: pausing a paused function returns 200 and changes nothing. Send no request body. Runs already executing may continue. In Cloud, the pause can take up to a minute to apply, new runs are skipped while paused, and runs still unfinished after 7 days paused are cancelled, same as pausing in the dashboard. Wait for a pause or resume to finish before sending the opposite action: requests sent close together can be skipped or apply out of order. Confirm with GetFunction after the cache has refreshed and retry if needed. In the dev server, the pause applies right away, new runs stay queued, and it lasts until resumed or restarted. Use PauseFunctions to pause up to 500 functions in one request.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15functions:write:pause\x82\xd3\xe4\x93\x02.\",/apps/{app_id}/functions/{function_id}/pause\x12\xa3\b\n" +
+	"\x0eResumeFunction\x12\x1d.api.v2.ResumeFunctionRequest\x1a\x1e.api.v2.ResumeFunctionResponse\"\xd1\a\x92A\xfa\x06\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x11Resume a function\x1a\xc1\x06Resumes a paused function. Idempotent: resuming a function that is not paused returns 200 with isPaused: false. The dev server still wakes the queue so retries can recover a failed wake. Send no request body. In Cloud, the response reflects the requested state; the resume can take up to a minute to apply. A future scheduled pause returns 409 and is left unchanged. New runs skipped while paused are not recreated. Wait for a pause or resume to finish before sending the opposite action: requests sent close together can be skipped or apply out of order. Confirm with GetFunction after the cache has refreshed and retry if needed. In the dev server, resume clears the pause after waking the queue; a failed wake leaves the pause in place. Queued runs can then start. Use ResumeFunctions to resume up to 500 functions in one request.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16functions:write:resume\x82\xd3\xe4\x93\x02/\"-/apps/{app_id}/functions/{function_id}/resume\x12\x83\t\n" +
+	"\x0fArchiveFunction\x12\x1e.api.v2.ArchiveFunctionRequest\x1a\x1f.api.v2.ArchiveFunctionResponse\"\xae\b\x92A\xd5\a\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x12Archive a function\x1a\xca\x02Archives a function. Idempotent: archiving an archived function returns 200 and changes nothing. Archived functions stop receiving new runs from events and crons. In-flight runs are not cancelled. Pause state is kept. Syncing an app that still includes the function unarchives it. Send no request body. The dev server returns 501.JG\n" +
+	"\x03200\x12@\n" +
+	"\x11Function archived\x12+\n" +
+	")\x1a'#/definitions/v2ArchiveFunctionResponseJ;\n" +
+	"\x03400\x124\n" +
+	"\x0fInvalid request\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJC\n" +
+	"\x03401\x12<\n" +
+	"\x17Authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ=\n" +
+	"\x03403\x126\n" +
+	"\x11Permission denied\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ>\n" +
+	"\x03404\x127\n" +
+	"\x12Function not found\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ?\n" +
+	"\x03429\x128\n" +
+	"\x13Rate limit exceeded\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJF\n" +
+	"\x03500\x12?\n" +
+	"\x1aUnable to archive function\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJO\n" +
+	"\x03501\x12H\n" +
+	"#Function archive is not implemented\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00r+\n" +
+	")\n" +
+	"\rX-Inngest-Env\x12\x16Environment name or ID\x18\x01\x8a\xb5\x18\x1b\b\x01\x12\x17functions:write:archive\x82\xd3\xe4\x93\x020\"./apps/{app_id}/functions/{function_id}/archive\x12\xc8\a\n" +
+	"\x11UnarchiveFunction\x12 .api.v2.UnarchiveFunctionRequest\x1a!.api.v2.UnarchiveFunctionResponse\"\xed\x06\x92A\x90\x06\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x14Unarchive a function\x1a|Unarchives a function and restores its last synced configuration. Returns HTTP 200 with isArchived set to false. Cloud only.JK\n" +
+	"\x03200\x12D\n" +
+	"\x13Function unarchived\x12-\n" +
+	"+\x1a)#/definitions/v2UnarchiveFunctionResponseJ;\n" +
+	"\x03400\x124\n" +
+	"\x0fInvalid request\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJC\n" +
+	"\x03401\x12<\n" +
+	"\x17Authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ=\n" +
+	"\x03403\x126\n" +
+	"\x11Permission denied\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ>\n" +
+	"\x03404\x127\n" +
+	"\x12Function not found\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ?\n" +
+	"\x03429\x128\n" +
+	"\x13Rate limit exceeded\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJH\n" +
+	"\x03500\x12A\n" +
+	"\x1cUnable to unarchive function\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJQ\n" +
+	"\x03501\x12J\n" +
+	"%Function unarchive is not implemented\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00r+\n" +
+	")\n" +
+	"\rX-Inngest-Env\x12\x16Environment name or ID\x18\x01\x8a\xb5\x18\x1d\b\x01\x12\x19functions:write:unarchive\x82\xd3\xe4\x93\x022\"0/apps/{app_id}/functions/{function_id}/unarchive\x12\xea\b\n" +
+	"\x0ePauseFunctions\x12\x1d.api.v2.PauseFunctionsRequest\x1a\x1e.api.v2.PauseFunctionsResponse\"\x98\b\x92A\xce\a\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x0fPause functions\x1a\x97\aPauses functions in one app. Idempotent. Accepts up to 500 unique IDs, at most 256 bytes each, in a body of at most 256 KiB of JSON. Split larger sets into multiple requests. Cloud limits bulk calls to a lower rate (about 1 per 5 seconds on most plans), so quick retries can get a 429. Returns one result per ID in request order; failures do not stop the rest. An unknown app returns 200 with not_found for every ID, so check each result. The path app ID is used; any appId in the body is ignored. Running work may continue. In Cloud, pauses can take up to a minute to apply, new runs are skipped, and unfinished runs are cancelled after 7 days paused. In the dev server, pauses apply immediately, new runs stay queued, and pauses last until resumed or restarted. Wait for each pause or resume request to finish before sending the opposite action; confirm with GetFunction after the cache refreshes and retry if needed.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15functions:write:pause\x82\xd3\xe4\x93\x02#:\x01*\"\x1e/apps/{app_id}/functions/pause\x12\xb7\t\n" +
+	"\x0fResumeFunctions\x12\x1e.api.v2.ResumeFunctionsRequest\x1a\x1f.api.v2.ResumeFunctionsResponse\"\xe2\b\x92A\x96\b\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12\x10Resume functions\x1a\xde\aResumes functions in one app. Idempotent. Accepts up to 500 unique IDs, at most 256 bytes each, in a body of at most 256 KiB of JSON. Split larger sets into multiple requests. Cloud limits bulk calls to a lower rate (about 1 per 5 seconds on most plans), so quick retries can get a 429. Returns one result per ID in request order; failures do not stop the rest. An unknown app returns 200 with not_found for every ID, so check each result. The path app ID is used; any appId in the body is ignored. In Cloud, the response reflects the requested state; resumes can take up to a minute to apply. Future scheduled pauses return per-function errors and stay unchanged. Skipped runs are not recreated. In the dev server, each queue is woken before its pause is cleared; a failed wake leaves that function paused. Retries wake queues again. Wait for each pause or resume request to finish before sending the opposite action; confirm with GetFunction after the cache refreshes and retry if needed.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16functions:write:resume\x82\xd3\xe4\x93\x02$:\x01*\"\x1f/apps/{app_id}/functions/resume\x12\xf8\x01\n" +
+	"\fGetFunctions\x12\x1b.api.v2.GetFunctionsRequest\x1a\x1c.api.v2.GetFunctionsResponse\"\xac\x01\x92An\n" +
 	"\tFunctions\n" +
 	"\x04Beta\x12\rGet functions\x1a:Lists function configuration and status details for an appb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x1a\x12\x18/apps/{app_id}/functions\x12\xfc\v\n" +
-	"\x0eInvokeFunction\x12\x1d.api.v2.InvokeFunctionRequest\x1a\x1e.api.v2.InvokeFunctionResponse\"\xaa\v\x92A\xee\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13functions:read:list\x82\xd3\xe4\x93\x02\x1a\x12\x18/apps/{app_id}/functions\x12\xfc\x05\n" +
+	"\rListFunctions\x12\x1c.api.v2.ListFunctionsRequest\x1a\x1d.api.v2.ListFunctionsResponse\"\xad\x05\x92A\xfc\x04\n" +
+	"\tFunctions\n" +
+	"\x04Beta\x12 List functions in an environment\x1a\xb4\x04Lists functions across every app in the environment, in ascending internal-ID order, so one call replaces listing apps and then each app's functions. Each function includes its app ID, paused and archived state, triggers, configuration and the free-form metadata the SDK sent at sync. Use metadataType to return only functions whose metadata.type matches, for example agent. Functions in archived apps are not returned. Set archived to true to list archived functions instead. Paginate with the cursor from the previous page and the same metadataType and archived.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13functions:read:list\x82\xd3\xe4\x93\x02\f\x12\n" +
+	"/functions\x12\xc1\x04\n" +
+	"\n" +
+	"ListEvents\x12\x19.api.v2.ListEventsRequest\x1a\x1a.api.v2.ListEventsResponse\"\xfb\x03\x92A\xd0\x03\n" +
+	"\x06Events\n" +
+	"\x04Beta\x12\vList events\x1a\xa0\x03Lists events in descending internal-ID order, excluding internal inngest/ events. Time filters use received time; client-seeded IDs can differ from received-time order. Payloads are omitted unless include=payload. The dev server returns events stored in its database, which is in-memory by default and lost on restart. Cloud returns the same events as the dashboard and v1 API, subject to the plan's event retention.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x14\b\x01\x12\x10events:read:list\x82\xd3\xe4\x93\x02\t\x12\a/events\x12\xea\x03\n" +
+	"\bGetEvent\x12\x17.api.v2.GetEventRequest\x1a\x18.api.v2.GetEventResponse\"\xaa\x03\x92A\xf5\x02\n" +
+	"\x06Events\n" +
+	"\x04Beta\x12\fGet an event\x1a\xc4\x02Gets an event by its internal ID. Internal inngest/ events are not returned. Payloads are omitted unless include=payload. The dev server returns events stored in its database, which is in-memory by default and lost on restart. Cloud returns the same events as the dashboard and v1 API, subject to the plan's event retention.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x13\b\x01\x12\x0fevents:read:get\x82\xd3\xe4\x93\x02\x14\x12\x12/events/{event_id}\x12\x9b\t\n" +
+	"\tSendEvent\x12\x18.api.v2.SendEventRequest\x1a\x19.api.v2.SendEventResponse\"\xd8\b\x92A\xa9\b\n" +
+	"\x06Events\x12\n" +
+	"Send event\x1a\xfb\x02Sends one event for testing and debugging. The request accepts the name, data, user, id, and ts fields; send batches and other Event API fields through an Inngest SDK or the Event API. This endpoint uses REST API rate limits and is not intended for high-volume ingestion. Use the returned event ID with the event runs endpoint to inspect any function runs triggered by the event.J>\n" +
+	"\x03200\x127\n" +
+	"\x0eEvent accepted\x12%\n" +
+	"#\x1a!#/definitions/v2SendEventResponseJL\n" +
+	"\x03400\x12E\n" +
+	" Bad Request - invalid event data\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJR\n" +
+	"\x03401\x12K\n" +
+	"&Unauthorized - authentication required\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJi\n" +
+	"\x03403\x12b\n" +
+	"=Forbidden - events cannot be sent to the selected environment\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJg\n" +
+	"\x03413\x12`\n" +
+	";Payload Too Large - request body exceeds the endpoint limit\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJ\x89\x01\n" +
+	"\x03429\x12\x81\x01\n" +
+	"\\Too Many Requests - API rate limit exceeded. The request was rejected and no event was sent.\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJA\n" +
+	"\x03500\x12:\n" +
+	"\x15Internal Server Error\x12!\n" +
+	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x15\b\x01\x12\x11events:write:send\x82\xd3\xe4\x93\x02\f:\x01*\"\a/events\x12\x9a\f\n" +
+	"\x0eInvokeFunction\x12\x1d.api.v2.InvokeFunctionRequest\x1a\x1e.api.v2.InvokeFunctionResponse\"\xc8\v\x92A\xee\n" +
 	"\n" +
 	"\tFunctions\x12\x0fInvoke function\x1a\x81\x01Invokes a function, executing the function either asynchronously or synchronously based on the mode parameter in the request bodyJn\n" +
 	"\x03200\x12g\n" +
@@ -7344,11 +14673,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x022:\x01*\"-/apps/{app_id}/functions/{function_id}/invoke\x12\xd2\x04\n" +
-	"\x12ListInsightsTables\x12!.api.v2.ListInsightsTablesRequest\x1a\".api.v2.ListInsightsTablesResponse\"\xf4\x03\x92A\xd8\x03\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1a\b\x01\x12\x16functions:write:invoke\x82\xd3\xe4\x93\x022:\x01*\"-/apps/{app_id}/functions/{function_id}/invoke\x12\xe9\x04\n" +
+	"\x12ListInsightsTables\x12!.api.v2.ListInsightsTablesRequest\x1a\".api.v2.ListInsightsTablesResponse\"\x8b\x04\x92A\xce\x03\n" +
 	"\bInsights\n" +
-	"\x04Beta\n" +
-	"\bInternal\x12\x14List insights tables\x1aOLists the available tables that can be queried via the Insights query endpoint.JZ\n" +
+	"\x04Beta\x12\x14List insights tables\x1aOLists the available tables that can be queried via the Insights query endpoint.JZ\n" +
 	"\x03200\x12S\n" +
 	"!List of available insights tables\x12.\n" +
 	",\x1a*#/definitions/v2ListInsightsTablesResponseJR\n" +
@@ -7363,11 +14691,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x12\x12\x10/insights/tables\x12\xfe\x05\n" +
-	"\x18ListInsightsEventSchemas\x12'.api.v2.ListInsightsEventSchemasRequest\x1a(.api.v2.ListInsightsEventSchemasResponse\"\x8e\x05\x92A\xea\x04\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1d\b\x01\x12\x19insights:read:list_tables\x82\xd3\xe4\x93\x02\x12\x12\x10/insights/tables\x12\x9c\x06\n" +
+	"\x18ListInsightsEventSchemas\x12'.api.v2.ListInsightsEventSchemasRequest\x1a(.api.v2.ListInsightsEventSchemasResponse\"\xac\x05\x92A\xe0\x04\n" +
 	"\bInsights\n" +
-	"\x04Beta\n" +
-	"\bInternal\x12\x17List event type schemas\x1a\x80\x01Returns a paginated list of event type schemas, where each schema describes the shape of a specific event's data as nested JSON.Jc\n" +
+	"\x04Beta\x12\x17List event type schemas\x1a\x80\x01Returns a paginated list of event type schemas, where each schema describes the shape of a specific event's data as nested JSON.Jc\n" +
 	"\x03200\x12\\\n" +
 	"$Paginated list of event type schemas\x124\n" +
 	"2\x1a0#/definitions/v2ListInsightsEventSchemasResponseJR\n" +
@@ -7385,36 +14712,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x1a\x12\x18/insights/events/schemas\x12\x9e\x06\n" +
-	"\x13QueryInsightsPrompt\x12\".api.v2.QueryInsightsPromptRequest\x1a#.api.v2.QueryInsightsPromptResponse\"\xbd\x05\x92A\x98\x05\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18$\b\x01\x12 insights:read:list_event_schemas\x82\xd3\xe4\x93\x02\x1a\x12\x18/insights/events/schemas\x12\xa9\x06\n" +
+	"\rQueryInsights\x12\x1c.api.v2.QueryInsightsRequest\x1a\x1d.api.v2.QueryInsightsResponse\"\xda\x05\x92A\xa1\x05\n" +
 	"\bInsights\n" +
-	"\x04Beta\n" +
-	"\bInternal\x12#Generate insights query from prompt\x1a@Translates a natural language prompt into an Insights SQL query.JV\n" +
-	"\x03200\x12O\n" +
-	"\x1cQuery generated successfully\x12/\n" +
-	"-\x1a+#/definitions/v2QueryInsightsPromptResponseJL\n" +
-	"\x03400\x12E\n" +
-	" Bad Request - invalid input data\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJR\n" +
-	"\x03401\x12K\n" +
-	"&Unauthorized - authentication required\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJP\n" +
-	"\x03403\x12I\n" +
-	"$Forbidden - insufficient permissions\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJt\n" +
-	"\x03422\x12m\n" +
-	"HUnprocessable Entity - prompt could not be translated into a valid query\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJA\n" +
-	"\x03500\x12:\n" +
-	"\x15Internal Server Error\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
-	"\x0e\n" +
-	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/insights/query/prompt\x12\x98\x06\n" +
-	"\rQueryInsights\x12\x1c.api.v2.QueryInsightsRequest\x1a\x1d.api.v2.QueryInsightsResponse\"\xc9\x05\x92A\xab\x05\n" +
-	"\bInsights\n" +
-	"\x04Beta\n" +
-	"\bInternal\x12\x0eQuery insights\x1a,Query Insights using the provided SQL query.JO\n" +
+	"\x04Beta\x12\x0eQuery insights\x1a,Query Insights using the provided SQL query.JO\n" +
 	"\x03200\x12H\n" +
 	"\x1bQuery executed successfully\x12)\n" +
 	"'\x1a%#/definitions/v2QueryInsightsResponseJL\n" +
@@ -7438,18 +14739,75 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/insights/queryB\xfc\x04\x92A\xc5\x04\x12\x9b\x01\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13insights:read:query\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/insights/query\x12\xfe\x02\n" +
+	"\x0fListExperiments\x12\x1e.api.v2.ListExperimentsRequest\x1a\x1f.api.v2.ListExperimentsResponse\"\xa9\x02\x92A\xbe\x01\n" +
+	"\vExperiments\n" +
+	"\x04Beta\x12\x10List experiments\x1a\x84\x01Lists observed experiments in the authenticated environment. Use the nested app and function route to scope results to one function.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15experiments:read:list\x82\xd3\xe4\x93\x02DZ4\x122/apps/{app_id}/functions/{function_id}/experiments\x12\f/experiments\x12\xd1\x02\n" +
+	"\rGetExperiment\x12\x1c.api.v2.GetExperimentRequest\x1a\x1d.api.v2.GetExperimentResponse\"\x82\x02\x92A\x95\x01\n" +
+	"\vExperiments\n" +
+	"\x04Beta\x12\x19Get experiment aggregates\x1aSFetches variant run counts and score aggregates for one experiment on one function.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x18\b\x01\x12\x14experiments:read:get\x82\xd3\xe4\x93\x02G\x12E/apps/{app_id}/functions/{function_id}/experiments/{experiment_id=**}\x12\xfc\x01\n" +
+	"\x0fListSessionKeys\x12\x1e.api.v2.ListSessionKeysRequest\x1a\x1f.api.v2.ListSessionKeysResponse\"\xa7\x01\x92At\n" +
+	"\bSessions\n" +
+	"\x04Beta\x12\x11List session keys\x1a=Lists session keys observed in the authenticated environment.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x1b\b\x01\x12\x17sessions:read:list_keys\x82\xd3\xe4\x93\x02\v\x12\t/sessions\x12\x82\x02\n" +
+	"\fListSessions\x12\x1b.api.v2.ListSessionsRequest\x1a\x1c.api.v2.ListSessionsResponse\"\xb6\x01\x92Az\n" +
+	"\bSessions\n" +
+	"\x04Beta\x12\rList sessions\x1aGLists session IDs for one session key in the authenticated environment.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12sessions:read:list\x82\xd3\xe4\x93\x02\x19\x12\x17/sessions/{session_key}\x12\xa5\x02\n" +
+	"\x0fListSessionRuns\x12\x1e.api.v2.ListSessionRunsRequest\x1a\x1f.api.v2.ListSessionRunsResponse\"\xd0\x01\x92A\x82\x01\n" +
+	"\bSessions\n" +
+	"\x04Beta\x12\x11List session runs\x1aKLists runs associated with one session ID in the authenticated environment.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x12\b\x01\x12\x0eruns:read:list\x82\xd3\xe4\x93\x02.\x12,/sessions/{session_key}/{session_id=**}/runs\x12\xee\x03\n" +
+	"\x0eSubmitFeedback\x12\x1d.api.v2.SubmitFeedbackRequest\x1a\x1e.api.v2.SubmitFeedbackResponse\"\x9c\x03\x92A\xe7\x02\n" +
+	"\bFeedback\x12\x17Submit product feedback\x1a\xaf\x02Sends user-requested product feedback to Inngest support. Cloud only. Submit only feedback the user has asked to share; do not include credentials, secrets, or run payloads. Creates a support ticket, so retries may create duplicates. Requires feedback:write:create. No environment selection is required.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x19\b\x01\x12\x15feedback:write:create\x82\xd3\xe4\x93\x02\x0e:\x01*\"\t/feedback\x12\xe7\x02\n" +
+	"\x0eGetObjectInbox\x12\x1d.api.v2.GetObjectInboxRequest\x1a\x1e.api.v2.GetObjectInboxResponse\"\x95\x02\x92A\xc5\x01\n" +
+	"\tExecution\n" +
+	"\x04Beta\x12\x17Get object inbox events\x1a\x86\x01Fetches the unread events from an object inbox for a run.  Only events that were in the inbox at the run's first request are returned.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x11\b\x01\x12\rruns:read:get\x82\xd3\xe4\x93\x021\x12//execution/runs/{run_id}/object/inboxes/{inbox}\x12\xf1\x04\n" +
+	"\x0eGetObjectState\x12\x1d.api.v2.GetObjectStateRequest\x1a\x1e.api.v2.GetObjectStateResponse\"\x9f\x04\x92A\xcc\x03\n" +
+	"\tExecution\n" +
+	"\x04Beta\x12\x10Get object state\x1a\x94\x03Fetches the committed state of the instance of an object function for a key, and for a scope when the function is scoped. Read-only: a caller sees whatever the last run for the key committed. A key with no instance, one that never committed, or one that has expired returns null state and no version. Send the version you already have to get unchanged: true and no state when nothing has committed since.b\x10\n" +
+	"\x0e\n" +
+	"\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x16\b\x01\x12\x12functions:read:get\x82\xd3\xe4\x93\x02/\x12-/apps/{app_id}/functions/{function_id}/objectB\xbd\b\x92A\x86\b\x12\x9b\x01\n" +
 	"\x13Inngest REST API v2\x12}The v2 API delivers a significantly improved developer experience with consistent design patterns and enhanced functionality.2\x052.0.0\x1a\x0fapi.inngest.com\"\x03/v2*\x01\x02ZX\n" +
 	"V\n" +
 	"\n" +
 	"BearerAuth\x12H\b\x02\x123Bearer token authentication. Format: `Bearer {key}`\x1a\rAuthorization \x02j\x1e\n" +
-	"\aAccount\x12\x13Manage your accountj.\n" +
+	"\aAccount\x12\x13Manage your accountj#\n" +
+	"\bFeedback\x12\x17Submit product feedbackj.\n" +
 	"\fEnvironments\x12\x1eCreate and manage environmentsj%\n" +
 	"\x04Keys\x12\x1dManage event and signing keysj.\n" +
 	"\bWebhooks\x12\"Create and manage inbound webhooksj\x17\n" +
-	"\x04Apps\x12\x0fSync and managej(\n" +
+	"\x04Apps\x12\x0fSync and managej\x15\n" +
+	"\x06Events\x12\vSend eventsj(\n" +
 	"\tFunctions\x12\x1bInvoke and manage functionsj\x1d\n" +
-	"\x04Runs\x12\x15Inspect function runsj)\n" +
+	"\x04Runs\x12\x15Inspect function runsj#\n" +
+	"\tExecution\x12\x16Runtime execution APIsj)\n" +
+	"\bInsights\x12\x1dQuery event and function dataj9\n" +
+	"\tSandboxes\x12,Create and manage isolated compute sandboxesj0\n" +
+	"\x06Builds\x12&Build images for sandboxes and computej!\n" +
+	"\aDeploys\x12\x16Deploy apps to computej>\n" +
+	"\aCompute\x123Read the logs of compute builds, apps and sandboxesj9\n" +
+	"\vExperiments\x12*Inspect experiment variants and aggregatesj(\n" +
+	"\bSessions\x12\x1cInspect session-grouped runsj)\n" +
 	"\vPartner API\x12\x1aPartner account managementZ1github.com/inngest/inngest/proto/gen/api/v2;apiv2b\x06proto3"
 
 var (
@@ -7464,8 +14822,8 @@ func file_api_v2_service_proto_rawDescGZIP() []byte {
 	return file_api_v2_service_proto_rawDescData
 }
 
-var file_api_v2_service_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
-var file_api_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 98)
+var file_api_v2_service_proto_enumTypes = make([]protoimpl.EnumInfo, 14)
+var file_api_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 189)
 var file_api_v2_service_proto_goTypes = []any{
 	(FunctionRunStatus)(0),                        // 0: api.v2.FunctionRunStatus
 	(TraceSpanStatus)(0),                          // 1: api.v2.TraceSpanStatus
@@ -7476,296 +14834,718 @@ var file_api_v2_service_proto_goTypes = []any{
 	(AppMethod)(0),                                // 6: api.v2.AppMethod
 	(EnvType)(0),                                  // 7: api.v2.EnvType
 	(FilterType)(0),                               // 8: api.v2.FilterType
-	(InsightsOutputColumnType)(0),                 // 9: api.v2.InsightsOutputColumnType
-	(InsightsDiagnosticSeverity)(0),               // 10: api.v2.InsightsDiagnosticSeverity
-	(*HealthRequest)(nil),                         // 11: api.v2.HealthRequest
-	(*FetchAccountRequest)(nil),                   // 12: api.v2.FetchAccountRequest
-	(*HealthResponse)(nil),                        // 13: api.v2.HealthResponse
-	(*HealthData)(nil),                            // 14: api.v2.HealthData
-	(*Error)(nil),                                 // 15: api.v2.Error
-	(*ErrorResponse)(nil),                         // 16: api.v2.ErrorResponse
-	(*ResponseMetadata)(nil),                      // 17: api.v2.ResponseMetadata
-	(*FunctionRef)(nil),                           // 18: api.v2.FunctionRef
-	(*AppRef)(nil),                                // 19: api.v2.AppRef
-	(*FunctionApp)(nil),                           // 20: api.v2.FunctionApp
-	(*FunctionTrigger)(nil),                       // 21: api.v2.FunctionTrigger
-	(*FunctionFailureHandler)(nil),                // 22: api.v2.FunctionFailureHandler
-	(*FunctionCancellationConfiguration)(nil),     // 23: api.v2.FunctionCancellationConfiguration
-	(*FunctionRetryConfiguration)(nil),            // 24: api.v2.FunctionRetryConfiguration
-	(*FunctionEventsBatchConfiguration)(nil),      // 25: api.v2.FunctionEventsBatchConfiguration
-	(*FunctionConcurrencyLimitConfiguration)(nil), // 26: api.v2.FunctionConcurrencyLimitConfiguration
-	(*FunctionConcurrencyConfiguration)(nil),      // 27: api.v2.FunctionConcurrencyConfiguration
-	(*FunctionRateLimitConfiguration)(nil),        // 28: api.v2.FunctionRateLimitConfiguration
-	(*FunctionDebounceConfiguration)(nil),         // 29: api.v2.FunctionDebounceConfiguration
-	(*FunctionThrottleConfiguration)(nil),         // 30: api.v2.FunctionThrottleConfiguration
-	(*FunctionSingletonConfiguration)(nil),        // 31: api.v2.FunctionSingletonConfiguration
-	(*FunctionConfiguration)(nil),                 // 32: api.v2.FunctionConfiguration
-	(*Function)(nil),                              // 33: api.v2.Function
-	(*RunTrigger)(nil),                            // 34: api.v2.RunTrigger
-	(*FunctionRun)(nil),                           // 35: api.v2.FunctionRun
-	(*GetFunctionRunRequest)(nil),                 // 36: api.v2.GetFunctionRunRequest
-	(*GetFunctionRunResponse)(nil),                // 37: api.v2.GetFunctionRunResponse
-	(*GetEventRunsRequest)(nil),                   // 38: api.v2.GetEventRunsRequest
-	(*GetEventRunsResponse)(nil),                  // 39: api.v2.GetEventRunsResponse
-	(*RerunRequest)(nil),                          // 40: api.v2.RerunRequest
-	(*RerunFromStep)(nil),                         // 41: api.v2.RerunFromStep
-	(*RerunResponse)(nil),                         // 42: api.v2.RerunResponse
-	(*RerunData)(nil),                             // 43: api.v2.RerunData
-	(*TraceSpanMetadata)(nil),                     // 44: api.v2.TraceSpanMetadata
-	(*TraceSpan)(nil),                             // 45: api.v2.TraceSpan
-	(*FunctionTrace)(nil),                         // 46: api.v2.FunctionTrace
-	(*GetFunctionTraceRequest)(nil),               // 47: api.v2.GetFunctionTraceRequest
-	(*GetFunctionTraceResponse)(nil),              // 48: api.v2.GetFunctionTraceResponse
-	(*GetFunctionRequest)(nil),                    // 49: api.v2.GetFunctionRequest
-	(*GetFunctionResponse)(nil),                   // 50: api.v2.GetFunctionResponse
-	(*App)(nil),                                   // 51: api.v2.App
-	(*AppSync)(nil),                               // 52: api.v2.AppSync
-	(*GetAppRequest)(nil),                         // 53: api.v2.GetAppRequest
-	(*GetAppResponse)(nil),                        // 54: api.v2.GetAppResponse
-	(*GetFunctionsRequest)(nil),                   // 55: api.v2.GetFunctionsRequest
-	(*GetFunctionsResponse)(nil),                  // 56: api.v2.GetFunctionsResponse
-	(*CreateAccountRequest)(nil),                  // 57: api.v2.CreateAccountRequest
-	(*CreateAccountResponse)(nil),                 // 58: api.v2.CreateAccountResponse
-	(*CreateEnvRequest)(nil),                      // 59: api.v2.CreateEnvRequest
-	(*CreateEnvResponse)(nil),                     // 60: api.v2.CreateEnvResponse
-	(*Env)(nil),                                   // 61: api.v2.Env
-	(*CreateAccountData)(nil),                     // 62: api.v2.CreateAccountData
-	(*FetchAccountsRequest)(nil),                  // 63: api.v2.FetchAccountsRequest
-	(*FetchAccountsResponse)(nil),                 // 64: api.v2.FetchAccountsResponse
-	(*FetchAccountResponse)(nil),                  // 65: api.v2.FetchAccountResponse
-	(*Account)(nil),                               // 66: api.v2.Account
-	(*Page)(nil),                                  // 67: api.v2.Page
-	(*FetchAccountEventKeysRequest)(nil),          // 68: api.v2.FetchAccountEventKeysRequest
-	(*FetchAccountEventKeysResponse)(nil),         // 69: api.v2.FetchAccountEventKeysResponse
-	(*EventKey)(nil),                              // 70: api.v2.EventKey
-	(*FetchAccountEnvsRequest)(nil),               // 71: api.v2.FetchAccountEnvsRequest
-	(*FetchAccountEnvsResponse)(nil),              // 72: api.v2.FetchAccountEnvsResponse
-	(*FetchAccountSigningKeysRequest)(nil),        // 73: api.v2.FetchAccountSigningKeysRequest
-	(*FetchAccountSigningKeysResponse)(nil),       // 74: api.v2.FetchAccountSigningKeysResponse
-	(*SigningKey)(nil),                            // 75: api.v2.SigningKey
-	(*CreateWebhookRequest)(nil),                  // 76: api.v2.CreateWebhookRequest
-	(*CreateWebhookResponse)(nil),                 // 77: api.v2.CreateWebhookResponse
-	(*EventFilter)(nil),                           // 78: api.v2.EventFilter
-	(*ListWebhooksRequest)(nil),                   // 79: api.v2.ListWebhooksRequest
-	(*ListWebhooksResponse)(nil),                  // 80: api.v2.ListWebhooksResponse
-	(*Webhook)(nil),                               // 81: api.v2.Webhook
-	(*PatchEnvRequest)(nil),                       // 82: api.v2.PatchEnvRequest
-	(*PatchEnvsResponse)(nil),                     // 83: api.v2.PatchEnvsResponse
-	(*InvokeFunctionRequest)(nil),                 // 84: api.v2.InvokeFunctionRequest
-	(*InvokeFunctionResponse)(nil),                // 85: api.v2.InvokeFunctionResponse
-	(*InvokeFunctionData)(nil),                    // 86: api.v2.InvokeFunctionData
-	(*SyncAppRequest)(nil),                        // 87: api.v2.SyncAppRequest
-	(*SyncAppResponse)(nil),                       // 88: api.v2.SyncAppResponse
-	(*SyncAppData)(nil),                           // 89: api.v2.SyncAppData
-	(*SyncAppError)(nil),                          // 90: api.v2.SyncAppError
-	(*QueryInsightsRequest)(nil),                  // 91: api.v2.QueryInsightsRequest
-	(*QueryInsightsResponse)(nil),                 // 92: api.v2.QueryInsightsResponse
-	(*QueryInsightsData)(nil),                     // 93: api.v2.QueryInsightsData
-	(*InsightsOutputColumn)(nil),                  // 94: api.v2.InsightsOutputColumn
-	(*InsightsRow)(nil),                           // 95: api.v2.InsightsRow
-	(*InsightsDiagnostic)(nil),                    // 96: api.v2.InsightsDiagnostic
-	(*InsightsDiagnosticPosition)(nil),            // 97: api.v2.InsightsDiagnosticPosition
-	(*ListInsightsTablesRequest)(nil),             // 98: api.v2.ListInsightsTablesRequest
-	(*ListInsightsTablesResponse)(nil),            // 99: api.v2.ListInsightsTablesResponse
-	(*InsightsTable)(nil),                         // 100: api.v2.InsightsTable
-	(*InsightsTableColumn)(nil),                   // 101: api.v2.InsightsTableColumn
-	(*QueryInsightsPromptRequest)(nil),            // 102: api.v2.QueryInsightsPromptRequest
-	(*QueryInsightsPromptResponse)(nil),           // 103: api.v2.QueryInsightsPromptResponse
-	(*QueryInsightsPromptData)(nil),               // 104: api.v2.QueryInsightsPromptData
-	(*ListInsightsEventSchemasRequest)(nil),       // 105: api.v2.ListInsightsEventSchemasRequest
-	(*ListInsightsEventSchemasResponse)(nil),      // 106: api.v2.ListInsightsEventSchemasResponse
-	(*InsightsEventSchema)(nil),                   // 107: api.v2.InsightsEventSchema
-	nil,                                           // 108: api.v2.TraceSpanMetadata.ValuesEntry
-	(*timestamppb.Timestamp)(nil),                 // 109: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),                       // 110: google.protobuf.Struct
-	(*structpb.ListValue)(nil),                    // 111: google.protobuf.ListValue
-	(*structpb.Value)(nil),                        // 112: google.protobuf.Value
+	(InsightsColumnHint)(0),                       // 9: api.v2.InsightsColumnHint
+	(InsightsOutputColumnType)(0),                 // 10: api.v2.InsightsOutputColumnType
+	(InsightsDiagnosticSeverity)(0),               // 11: api.v2.InsightsDiagnosticSeverity
+	(ComputeLogKind)(0),                           // 12: api.v2.ComputeLogKind
+	(ComputeLogStream)(0),                         // 13: api.v2.ComputeLogStream
+	(*HealthRequest)(nil),                         // 14: api.v2.HealthRequest
+	(*FetchAccountRequest)(nil),                   // 15: api.v2.FetchAccountRequest
+	(*HealthResponse)(nil),                        // 16: api.v2.HealthResponse
+	(*HealthData)(nil),                            // 17: api.v2.HealthData
+	(*Error)(nil),                                 // 18: api.v2.Error
+	(*ErrorResponse)(nil),                         // 19: api.v2.ErrorResponse
+	(*ResponseMetadata)(nil),                      // 20: api.v2.ResponseMetadata
+	(*TimeRange)(nil),                             // 21: api.v2.TimeRange
+	(*FunctionRef)(nil),                           // 22: api.v2.FunctionRef
+	(*AppRef)(nil),                                // 23: api.v2.AppRef
+	(*FunctionApp)(nil),                           // 24: api.v2.FunctionApp
+	(*FunctionTrigger)(nil),                       // 25: api.v2.FunctionTrigger
+	(*FunctionFailureHandler)(nil),                // 26: api.v2.FunctionFailureHandler
+	(*FunctionCancellationConfiguration)(nil),     // 27: api.v2.FunctionCancellationConfiguration
+	(*FunctionRetryConfiguration)(nil),            // 28: api.v2.FunctionRetryConfiguration
+	(*FunctionEventsBatchConfiguration)(nil),      // 29: api.v2.FunctionEventsBatchConfiguration
+	(*FunctionConcurrencyLimitConfiguration)(nil), // 30: api.v2.FunctionConcurrencyLimitConfiguration
+	(*FunctionConcurrencyConfiguration)(nil),      // 31: api.v2.FunctionConcurrencyConfiguration
+	(*FunctionRateLimitConfiguration)(nil),        // 32: api.v2.FunctionRateLimitConfiguration
+	(*FunctionDebounceConfiguration)(nil),         // 33: api.v2.FunctionDebounceConfiguration
+	(*FunctionThrottleConfiguration)(nil),         // 34: api.v2.FunctionThrottleConfiguration
+	(*FunctionSingletonConfiguration)(nil),        // 35: api.v2.FunctionSingletonConfiguration
+	(*FunctionConfiguration)(nil),                 // 36: api.v2.FunctionConfiguration
+	(*Function)(nil),                              // 37: api.v2.Function
+	(*RunTrigger)(nil),                            // 38: api.v2.RunTrigger
+	(*FunctionRun)(nil),                           // 39: api.v2.FunctionRun
+	(*GetFunctionRunRequest)(nil),                 // 40: api.v2.GetFunctionRunRequest
+	(*GetFunctionRunResponse)(nil),                // 41: api.v2.GetFunctionRunResponse
+	(*GetEventRunsRequest)(nil),                   // 42: api.v2.GetEventRunsRequest
+	(*GetEventRunsResponse)(nil),                  // 43: api.v2.GetEventRunsResponse
+	(*RerunRequest)(nil),                          // 44: api.v2.RerunRequest
+	(*RerunFromStep)(nil),                         // 45: api.v2.RerunFromStep
+	(*RerunResponse)(nil),                         // 46: api.v2.RerunResponse
+	(*RerunData)(nil),                             // 47: api.v2.RerunData
+	(*TraceSpanMetadata)(nil),                     // 48: api.v2.TraceSpanMetadata
+	(*TraceSpan)(nil),                             // 49: api.v2.TraceSpan
+	(*FunctionTrace)(nil),                         // 50: api.v2.FunctionTrace
+	(*GetFunctionTraceRequest)(nil),               // 51: api.v2.GetFunctionTraceRequest
+	(*GetFunctionTraceResponse)(nil),              // 52: api.v2.GetFunctionTraceResponse
+	(*GetFunctionRequest)(nil),                    // 53: api.v2.GetFunctionRequest
+	(*GetFunctionResponse)(nil),                   // 54: api.v2.GetFunctionResponse
+	(*App)(nil),                                   // 55: api.v2.App
+	(*AppSync)(nil),                               // 56: api.v2.AppSync
+	(*GetAppRequest)(nil),                         // 57: api.v2.GetAppRequest
+	(*GetAppResponse)(nil),                        // 58: api.v2.GetAppResponse
+	(*DeleteAppRequest)(nil),                      // 59: api.v2.DeleteAppRequest
+	(*DeleteAppResponse)(nil),                     // 60: api.v2.DeleteAppResponse
+	(*GetAppsRequest)(nil),                        // 61: api.v2.GetAppsRequest
+	(*GetAppsResponse)(nil),                       // 62: api.v2.GetAppsResponse
+	(*GetFunctionsRequest)(nil),                   // 63: api.v2.GetFunctionsRequest
+	(*GetFunctionsResponse)(nil),                  // 64: api.v2.GetFunctionsResponse
+	(*ListFunctionsRequest)(nil),                  // 65: api.v2.ListFunctionsRequest
+	(*ListFunctionsResponse)(nil),                 // 66: api.v2.ListFunctionsResponse
+	(*CreateAccountRequest)(nil),                  // 67: api.v2.CreateAccountRequest
+	(*CreateAccountResponse)(nil),                 // 68: api.v2.CreateAccountResponse
+	(*CreateEnvRequest)(nil),                      // 69: api.v2.CreateEnvRequest
+	(*CreateEnvResponse)(nil),                     // 70: api.v2.CreateEnvResponse
+	(*Env)(nil),                                   // 71: api.v2.Env
+	(*CreateAccountData)(nil),                     // 72: api.v2.CreateAccountData
+	(*FetchAccountsRequest)(nil),                  // 73: api.v2.FetchAccountsRequest
+	(*FetchAccountsResponse)(nil),                 // 74: api.v2.FetchAccountsResponse
+	(*FetchAccountResponse)(nil),                  // 75: api.v2.FetchAccountResponse
+	(*GetAccountUsageRequest)(nil),                // 76: api.v2.GetAccountUsageRequest
+	(*AccountUsage)(nil),                          // 77: api.v2.AccountUsage
+	(*AccountUsageExecutionCap)(nil),              // 78: api.v2.AccountUsageExecutionCap
+	(*AccountUsageSeats)(nil),                     // 79: api.v2.AccountUsageSeats
+	(*AccountUsageLimits)(nil),                    // 80: api.v2.AccountUsageLimits
+	(*GetAccountUsageResponse)(nil),               // 81: api.v2.GetAccountUsageResponse
+	(*Account)(nil),                               // 82: api.v2.Account
+	(*Page)(nil),                                  // 83: api.v2.Page
+	(*FetchAccountEventKeysRequest)(nil),          // 84: api.v2.FetchAccountEventKeysRequest
+	(*FetchAccountEventKeysResponse)(nil),         // 85: api.v2.FetchAccountEventKeysResponse
+	(*EventKey)(nil),                              // 86: api.v2.EventKey
+	(*FetchAccountEnvsRequest)(nil),               // 87: api.v2.FetchAccountEnvsRequest
+	(*FetchAccountEnvsResponse)(nil),              // 88: api.v2.FetchAccountEnvsResponse
+	(*FetchAccountSigningKeysRequest)(nil),        // 89: api.v2.FetchAccountSigningKeysRequest
+	(*FetchAccountSigningKeysResponse)(nil),       // 90: api.v2.FetchAccountSigningKeysResponse
+	(*SigningKey)(nil),                            // 91: api.v2.SigningKey
+	(*CreateWebhookRequest)(nil),                  // 92: api.v2.CreateWebhookRequest
+	(*CreateWebhookResponse)(nil),                 // 93: api.v2.CreateWebhookResponse
+	(*EventFilter)(nil),                           // 94: api.v2.EventFilter
+	(*ListWebhooksRequest)(nil),                   // 95: api.v2.ListWebhooksRequest
+	(*ListWebhooksResponse)(nil),                  // 96: api.v2.ListWebhooksResponse
+	(*UpdateWebhookRequest)(nil),                  // 97: api.v2.UpdateWebhookRequest
+	(*UpdateWebhookResponse)(nil),                 // 98: api.v2.UpdateWebhookResponse
+	(*Webhook)(nil),                               // 99: api.v2.Webhook
+	(*PatchEnvRequest)(nil),                       // 100: api.v2.PatchEnvRequest
+	(*PatchEnvsResponse)(nil),                     // 101: api.v2.PatchEnvsResponse
+	(*SendEventRequest)(nil),                      // 102: api.v2.SendEventRequest
+	(*SendEventResponse)(nil),                     // 103: api.v2.SendEventResponse
+	(*SendEventData)(nil),                         // 104: api.v2.SendEventData
+	(*InvokeFunctionRequest)(nil),                 // 105: api.v2.InvokeFunctionRequest
+	(*InvokeFunctionResponse)(nil),                // 106: api.v2.InvokeFunctionResponse
+	(*InvokeFunctionData)(nil),                    // 107: api.v2.InvokeFunctionData
+	(*CreateScoreRequest)(nil),                    // 108: api.v2.CreateScoreRequest
+	(*CreateScoreInput)(nil),                      // 109: api.v2.CreateScoreInput
+	(*ScoreExperiment)(nil),                       // 110: api.v2.ScoreExperiment
+	(*CreateScoreResponse)(nil),                   // 111: api.v2.CreateScoreResponse
+	(*Score)(nil),                                 // 112: api.v2.Score
+	(*SyncAppRequest)(nil),                        // 113: api.v2.SyncAppRequest
+	(*SyncAppResponse)(nil),                       // 114: api.v2.SyncAppResponse
+	(*SyncAppData)(nil),                           // 115: api.v2.SyncAppData
+	(*SyncAppError)(nil),                          // 116: api.v2.SyncAppError
+	(*ListAppSyncsRequest)(nil),                   // 117: api.v2.ListAppSyncsRequest
+	(*ListAppSyncsResponse)(nil),                  // 118: api.v2.ListAppSyncsResponse
+	(*GetAppSyncRequest)(nil),                     // 119: api.v2.GetAppSyncRequest
+	(*GetAppSyncResponse)(nil),                    // 120: api.v2.GetAppSyncResponse
+	(*Sync)(nil),                                  // 121: api.v2.Sync
+	(*QueryInsightsRequest)(nil),                  // 122: api.v2.QueryInsightsRequest
+	(*QueryInsightsResponse)(nil),                 // 123: api.v2.QueryInsightsResponse
+	(*QueryInsightsData)(nil),                     // 124: api.v2.QueryInsightsData
+	(*InsightsQueryInfo)(nil),                     // 125: api.v2.InsightsQueryInfo
+	(*InsightsOutputColumn)(nil),                  // 126: api.v2.InsightsOutputColumn
+	(*InsightsPathHint)(nil),                      // 127: api.v2.InsightsPathHint
+	(*InsightsPathSegment)(nil),                   // 128: api.v2.InsightsPathSegment
+	(*InsightsRow)(nil),                           // 129: api.v2.InsightsRow
+	(*InsightsDiagnostic)(nil),                    // 130: api.v2.InsightsDiagnostic
+	(*InsightsDiagnosticPosition)(nil),            // 131: api.v2.InsightsDiagnosticPosition
+	(*ListInsightsTablesRequest)(nil),             // 132: api.v2.ListInsightsTablesRequest
+	(*ListInsightsTablesResponse)(nil),            // 133: api.v2.ListInsightsTablesResponse
+	(*InsightsTable)(nil),                         // 134: api.v2.InsightsTable
+	(*InsightsTableColumn)(nil),                   // 135: api.v2.InsightsTableColumn
+	(*ListInsightsEventSchemasRequest)(nil),       // 136: api.v2.ListInsightsEventSchemasRequest
+	(*ListInsightsEventSchemasResponse)(nil),      // 137: api.v2.ListInsightsEventSchemasResponse
+	(*InsightsEventSchema)(nil),                   // 138: api.v2.InsightsEventSchema
+	(*ListExperimentsRequest)(nil),                // 139: api.v2.ListExperimentsRequest
+	(*ListExperimentsResponse)(nil),               // 140: api.v2.ListExperimentsResponse
+	(*Experiment)(nil),                            // 141: api.v2.Experiment
+	(*GetExperimentRequest)(nil),                  // 142: api.v2.GetExperimentRequest
+	(*GetExperimentResponse)(nil),                 // 143: api.v2.GetExperimentResponse
+	(*ExperimentDetail)(nil),                      // 144: api.v2.ExperimentDetail
+	(*ExperimentVariantMetrics)(nil),              // 145: api.v2.ExperimentVariantMetrics
+	(*ExperimentVariantMetric)(nil),               // 146: api.v2.ExperimentVariantMetric
+	(*ExperimentVariantWeight)(nil),               // 147: api.v2.ExperimentVariantWeight
+	(*ListSessionKeysRequest)(nil),                // 148: api.v2.ListSessionKeysRequest
+	(*ListSessionKeysResponse)(nil),               // 149: api.v2.ListSessionKeysResponse
+	(*SessionKey)(nil),                            // 150: api.v2.SessionKey
+	(*ListSessionsRequest)(nil),                   // 151: api.v2.ListSessionsRequest
+	(*ListSessionsResponse)(nil),                  // 152: api.v2.ListSessionsResponse
+	(*SessionGroup)(nil),                          // 153: api.v2.SessionGroup
+	(*ListSessionRunsRequest)(nil),                // 154: api.v2.ListSessionRunsRequest
+	(*ListSessionRunsResponse)(nil),               // 155: api.v2.ListSessionRunsResponse
+	(*SessionRun)(nil),                            // 156: api.v2.SessionRun
+	(*ListRunsRequest)(nil),                       // 157: api.v2.ListRunsRequest
+	(*ListFunctionRunsRequest)(nil),               // 158: api.v2.ListFunctionRunsRequest
+	(*ListRunsResponse)(nil),                      // 159: api.v2.ListRunsResponse
+	(*ListFunctionRunsResponse)(nil),              // 160: api.v2.ListFunctionRunsResponse
+	(*CancelRunRequest)(nil),                      // 161: api.v2.CancelRunRequest
+	(*CancelRunResponse)(nil),                     // 162: api.v2.CancelRunResponse
+	(*CancelRunData)(nil),                         // 163: api.v2.CancelRunData
+	(*RunDeferredFrom)(nil),                       // 164: api.v2.RunDeferredFrom
+	(*PauseFunctionRequest)(nil),                  // 165: api.v2.PauseFunctionRequest
+	(*PauseFunctionResponse)(nil),                 // 166: api.v2.PauseFunctionResponse
+	(*ResumeFunctionRequest)(nil),                 // 167: api.v2.ResumeFunctionRequest
+	(*ResumeFunctionResponse)(nil),                // 168: api.v2.ResumeFunctionResponse
+	(*ArchiveFunctionRequest)(nil),                // 169: api.v2.ArchiveFunctionRequest
+	(*ArchiveFunctionResponse)(nil),               // 170: api.v2.ArchiveFunctionResponse
+	(*UnarchiveFunctionRequest)(nil),              // 171: api.v2.UnarchiveFunctionRequest
+	(*UnarchiveFunctionResponse)(nil),             // 172: api.v2.UnarchiveFunctionResponse
+	(*PauseFunctionsRequest)(nil),                 // 173: api.v2.PauseFunctionsRequest
+	(*PauseFunctionsResponse)(nil),                // 174: api.v2.PauseFunctionsResponse
+	(*ResumeFunctionsRequest)(nil),                // 175: api.v2.ResumeFunctionsRequest
+	(*ResumeFunctionsResponse)(nil),               // 176: api.v2.ResumeFunctionsResponse
+	(*FunctionPauseResult)(nil),                   // 177: api.v2.FunctionPauseResult
+	(*ListComputeLogsRequest)(nil),                // 178: api.v2.ListComputeLogsRequest
+	(*ComputeLogLine)(nil),                        // 179: api.v2.ComputeLogLine
+	(*ListComputeLogsResponse)(nil),               // 180: api.v2.ListComputeLogsResponse
+	(*ListEventsRequest)(nil),                     // 181: api.v2.ListEventsRequest
+	(*GetEventRequest)(nil),                       // 182: api.v2.GetEventRequest
+	(*ListEventsResponse)(nil),                    // 183: api.v2.ListEventsResponse
+	(*GetEventResponse)(nil),                      // 184: api.v2.GetEventResponse
+	(*Event)(nil),                                 // 185: api.v2.Event
+	(*EventSource)(nil),                           // 186: api.v2.EventSource
+	(*CreateReplayRequest)(nil),                   // 187: api.v2.CreateReplayRequest
+	(*CreateReplayResponse)(nil),                  // 188: api.v2.CreateReplayResponse
+	(*Replay)(nil),                                // 189: api.v2.Replay
+	(*CreateCancellationRequest)(nil),             // 190: api.v2.CreateCancellationRequest
+	(*CreateCancellationResponse)(nil),            // 191: api.v2.CreateCancellationResponse
+	(*Cancellation)(nil),                          // 192: api.v2.Cancellation
+	(*SubmitFeedbackRequest)(nil),                 // 193: api.v2.SubmitFeedbackRequest
+	(*SubmitFeedbackResponse)(nil),                // 194: api.v2.SubmitFeedbackResponse
+	(*FeedbackData)(nil),                          // 195: api.v2.FeedbackData
+	(*GetObjectInboxRequest)(nil),                 // 196: api.v2.GetObjectInboxRequest
+	(*ObjectInboxEvent)(nil),                      // 197: api.v2.ObjectInboxEvent
+	(*GetObjectInboxResponse)(nil),                // 198: api.v2.GetObjectInboxResponse
+	(*GetObjectStateRequest)(nil),                 // 199: api.v2.GetObjectStateRequest
+	(*ObjectState)(nil),                           // 200: api.v2.ObjectState
+	(*GetObjectStateResponse)(nil),                // 201: api.v2.GetObjectStateResponse
+	nil,                                           // 202: api.v2.TraceSpanMetadata.ValuesEntry
+	(*timestamppb.Timestamp)(nil),                 // 203: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),                       // 204: google.protobuf.Struct
+	(*structpb.ListValue)(nil),                    // 205: google.protobuf.ListValue
+	(*structpb.Value)(nil),                        // 206: google.protobuf.Value
+	(*CreateBuildRequest)(nil),                    // 207: api.v2.CreateBuildRequest
+	(*CommitBuildRequest)(nil),                    // 208: api.v2.CommitBuildRequest
+	(*GetBuildRequest)(nil),                       // 209: api.v2.GetBuildRequest
+	(*ListBuildsRequest)(nil),                     // 210: api.v2.ListBuildsRequest
+	(*CancelBuildRequest)(nil),                    // 211: api.v2.CancelBuildRequest
+	(*CreateDeployRequest)(nil),                   // 212: api.v2.CreateDeployRequest
+	(*CommitDeployRequest)(nil),                   // 213: api.v2.CommitDeployRequest
+	(*GetDeployRequest)(nil),                      // 214: api.v2.GetDeployRequest
+	(*ListDeploysRequest)(nil),                    // 215: api.v2.ListDeploysRequest
+	(*CancelDeployRequest)(nil),                   // 216: api.v2.CancelDeployRequest
+	(*CreateSandboxRequest)(nil),                  // 217: api.v2.CreateSandboxRequest
+	(*ListSandboxesRequest)(nil),                  // 218: api.v2.ListSandboxesRequest
+	(*GetSandboxRequest)(nil),                     // 219: api.v2.GetSandboxRequest
+	(*DestroySandboxRequest)(nil),                 // 220: api.v2.DestroySandboxRequest
+	(*PauseSandboxRequest)(nil),                   // 221: api.v2.PauseSandboxRequest
+	(*ResumeSandboxRequest)(nil),                  // 222: api.v2.ResumeSandboxRequest
+	(*CreateSandboxSnapshotRequest)(nil),          // 223: api.v2.CreateSandboxSnapshotRequest
+	(*ListSandboxSnapshotsRequest)(nil),           // 224: api.v2.ListSandboxSnapshotsRequest
+	(*GetSandboxSnapshotRequest)(nil),             // 225: api.v2.GetSandboxSnapshotRequest
+	(*DeleteSandboxSnapshotRequest)(nil),          // 226: api.v2.DeleteSandboxSnapshotRequest
+	(*ExecSandboxRequest)(nil),                    // 227: api.v2.ExecSandboxRequest
+	(*StreamSandboxLogsRequest)(nil),              // 228: api.v2.StreamSandboxLogsRequest
+	(*WriteSandboxFileRequest)(nil),               // 229: api.v2.WriteSandboxFileRequest
+	(*ReadSandboxFileRequest)(nil),                // 230: api.v2.ReadSandboxFileRequest
+	(*StartSandboxProcessRequest)(nil),            // 231: api.v2.StartSandboxProcessRequest
+	(*ListSandboxProcessesRequest)(nil),           // 232: api.v2.ListSandboxProcessesRequest
+	(*GetSandboxProcessRequest)(nil),              // 233: api.v2.GetSandboxProcessRequest
+	(*SignalSandboxProcessRequest)(nil),           // 234: api.v2.SignalSandboxProcessRequest
+	(*WaitSandboxProcessRequest)(nil),             // 235: api.v2.WaitSandboxProcessRequest
+	(*GetSandboxProcessOutputRequest)(nil),        // 236: api.v2.GetSandboxProcessOutputRequest
+	(*StreamSandboxProcessOutputRequest)(nil),     // 237: api.v2.StreamSandboxProcessOutputRequest
+	(*CreateBuildResponse)(nil),                   // 238: api.v2.CreateBuildResponse
+	(*BuildResponse)(nil),                         // 239: api.v2.BuildResponse
+	(*ListBuildsResponse)(nil),                    // 240: api.v2.ListBuildsResponse
+	(*CreateDeployResponse)(nil),                  // 241: api.v2.CreateDeployResponse
+	(*DeployResponse)(nil),                        // 242: api.v2.DeployResponse
+	(*ListDeploysResponse)(nil),                   // 243: api.v2.ListDeploysResponse
+	(*CreateSandboxResponse)(nil),                 // 244: api.v2.CreateSandboxResponse
+	(*ListSandboxesResponse)(nil),                 // 245: api.v2.ListSandboxesResponse
+	(*GetSandboxResponse)(nil),                    // 246: api.v2.GetSandboxResponse
+	(*DestroySandboxResponse)(nil),                // 247: api.v2.DestroySandboxResponse
+	(*PauseSandboxResponse)(nil),                  // 248: api.v2.PauseSandboxResponse
+	(*ResumeSandboxResponse)(nil),                 // 249: api.v2.ResumeSandboxResponse
+	(*CreateSandboxSnapshotResponse)(nil),         // 250: api.v2.CreateSandboxSnapshotResponse
+	(*ListSandboxSnapshotsResponse)(nil),          // 251: api.v2.ListSandboxSnapshotsResponse
+	(*GetSandboxSnapshotResponse)(nil),            // 252: api.v2.GetSandboxSnapshotResponse
+	(*DeleteSandboxSnapshotResponse)(nil),         // 253: api.v2.DeleteSandboxSnapshotResponse
+	(*ExecSandboxResponse)(nil),                   // 254: api.v2.ExecSandboxResponse
+	(*StreamSandboxLogsResponse)(nil),             // 255: api.v2.StreamSandboxLogsResponse
+	(*WriteSandboxFileResponse)(nil),              // 256: api.v2.WriteSandboxFileResponse
+	(*httpbody.HttpBody)(nil),                     // 257: google.api.HttpBody
+	(*StartSandboxProcessResponse)(nil),           // 258: api.v2.StartSandboxProcessResponse
+	(*ListSandboxProcessesResponse)(nil),          // 259: api.v2.ListSandboxProcessesResponse
+	(*GetSandboxProcessResponse)(nil),             // 260: api.v2.GetSandboxProcessResponse
+	(*SignalSandboxProcessResponse)(nil),          // 261: api.v2.SignalSandboxProcessResponse
+	(*WaitSandboxProcessResponse)(nil),            // 262: api.v2.WaitSandboxProcessResponse
+	(*GetSandboxProcessOutputResponse)(nil),       // 263: api.v2.GetSandboxProcessOutputResponse
+	(*StreamSandboxProcessOutputResponse)(nil),    // 264: api.v2.StreamSandboxProcessOutputResponse
 }
 var file_api_v2_service_proto_depIdxs = []int32{
-	14,  // 0: api.v2.HealthResponse.data:type_name -> api.v2.HealthData
-	17,  // 1: api.v2.HealthResponse.metadata:type_name -> api.v2.ResponseMetadata
-	15,  // 2: api.v2.ErrorResponse.errors:type_name -> api.v2.Error
-	109, // 3: api.v2.ResponseMetadata.fetched_at:type_name -> google.protobuf.Timestamp
-	109, // 4: api.v2.ResponseMetadata.cached_until:type_name -> google.protobuf.Timestamp
-	3,   // 5: api.v2.FunctionTrigger.type:type_name -> api.v2.FunctionTriggerType
-	4,   // 6: api.v2.FunctionConcurrencyConfiguration.scope:type_name -> api.v2.FunctionConcurrencyScope
-	26,  // 7: api.v2.FunctionConcurrencyConfiguration.limit:type_name -> api.v2.FunctionConcurrencyLimitConfiguration
-	5,   // 8: api.v2.FunctionSingletonConfiguration.mode:type_name -> api.v2.FunctionSingletonMode
-	23,  // 9: api.v2.FunctionConfiguration.cancellations:type_name -> api.v2.FunctionCancellationConfiguration
-	24,  // 10: api.v2.FunctionConfiguration.retries:type_name -> api.v2.FunctionRetryConfiguration
-	25,  // 11: api.v2.FunctionConfiguration.events_batch:type_name -> api.v2.FunctionEventsBatchConfiguration
-	27,  // 12: api.v2.FunctionConfiguration.concurrency:type_name -> api.v2.FunctionConcurrencyConfiguration
-	28,  // 13: api.v2.FunctionConfiguration.rate_limit:type_name -> api.v2.FunctionRateLimitConfiguration
-	29,  // 14: api.v2.FunctionConfiguration.debounce:type_name -> api.v2.FunctionDebounceConfiguration
-	30,  // 15: api.v2.FunctionConfiguration.throttle:type_name -> api.v2.FunctionThrottleConfiguration
-	31,  // 16: api.v2.FunctionConfiguration.singleton:type_name -> api.v2.FunctionSingletonConfiguration
-	20,  // 17: api.v2.Function.app:type_name -> api.v2.FunctionApp
-	21,  // 18: api.v2.Function.triggers:type_name -> api.v2.FunctionTrigger
-	22,  // 19: api.v2.Function.failure_handler:type_name -> api.v2.FunctionFailureHandler
-	32,  // 20: api.v2.Function.configuration:type_name -> api.v2.FunctionConfiguration
-	18,  // 21: api.v2.FunctionRun.function:type_name -> api.v2.FunctionRef
-	19,  // 22: api.v2.FunctionRun.app:type_name -> api.v2.AppRef
-	0,   // 23: api.v2.FunctionRun.status:type_name -> api.v2.FunctionRunStatus
-	109, // 24: api.v2.FunctionRun.queued_at:type_name -> google.protobuf.Timestamp
-	109, // 25: api.v2.FunctionRun.started_at:type_name -> google.protobuf.Timestamp
-	109, // 26: api.v2.FunctionRun.ended_at:type_name -> google.protobuf.Timestamp
-	34,  // 27: api.v2.FunctionRun.trigger:type_name -> api.v2.RunTrigger
-	110, // 28: api.v2.FunctionRun.output:type_name -> google.protobuf.Struct
-	35,  // 29: api.v2.GetFunctionRunResponse.data:type_name -> api.v2.FunctionRun
-	17,  // 30: api.v2.GetFunctionRunResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 31: api.v2.GetEventRunsResponse.data:type_name -> api.v2.FunctionRun
-	17,  // 32: api.v2.GetEventRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 33: api.v2.GetEventRunsResponse.page:type_name -> api.v2.Page
-	41,  // 34: api.v2.RerunRequest.from_step:type_name -> api.v2.RerunFromStep
-	111, // 35: api.v2.RerunFromStep.input:type_name -> google.protobuf.ListValue
-	43,  // 36: api.v2.RerunResponse.data:type_name -> api.v2.RerunData
-	17,  // 37: api.v2.RerunResponse.metadata:type_name -> api.v2.ResponseMetadata
-	108, // 38: api.v2.TraceSpanMetadata.values:type_name -> api.v2.TraceSpanMetadata.ValuesEntry
-	109, // 39: api.v2.TraceSpanMetadata.updated_at:type_name -> google.protobuf.Timestamp
-	1,   // 40: api.v2.TraceSpan.status:type_name -> api.v2.TraceSpanStatus
-	2,   // 41: api.v2.TraceSpan.step_op:type_name -> api.v2.TraceStepOp
-	109, // 42: api.v2.TraceSpan.queued_at:type_name -> google.protobuf.Timestamp
-	109, // 43: api.v2.TraceSpan.started_at:type_name -> google.protobuf.Timestamp
-	109, // 44: api.v2.TraceSpan.ended_at:type_name -> google.protobuf.Timestamp
-	110, // 45: api.v2.TraceSpan.input:type_name -> google.protobuf.Struct
-	110, // 46: api.v2.TraceSpan.output:type_name -> google.protobuf.Struct
-	44,  // 47: api.v2.TraceSpan.metadata:type_name -> api.v2.TraceSpanMetadata
-	45,  // 48: api.v2.TraceSpan.children:type_name -> api.v2.TraceSpan
-	45,  // 49: api.v2.FunctionTrace.root_span:type_name -> api.v2.TraceSpan
-	46,  // 50: api.v2.GetFunctionTraceResponse.data:type_name -> api.v2.FunctionTrace
-	17,  // 51: api.v2.GetFunctionTraceResponse.metadata:type_name -> api.v2.ResponseMetadata
-	33,  // 52: api.v2.GetFunctionResponse.data:type_name -> api.v2.Function
-	17,  // 53: api.v2.GetFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	6,   // 54: api.v2.App.method:type_name -> api.v2.AppMethod
-	109, // 55: api.v2.App.created_at:type_name -> google.protobuf.Timestamp
-	109, // 56: api.v2.App.archived_at:type_name -> google.protobuf.Timestamp
-	52,  // 57: api.v2.App.latest_sync:type_name -> api.v2.AppSync
-	109, // 58: api.v2.AppSync.synced_at:type_name -> google.protobuf.Timestamp
-	51,  // 59: api.v2.GetAppResponse.data:type_name -> api.v2.App
-	17,  // 60: api.v2.GetAppResponse.metadata:type_name -> api.v2.ResponseMetadata
-	33,  // 61: api.v2.GetFunctionsResponse.data:type_name -> api.v2.Function
-	17,  // 62: api.v2.GetFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 63: api.v2.GetFunctionsResponse.page:type_name -> api.v2.Page
-	62,  // 64: api.v2.CreateAccountResponse.data:type_name -> api.v2.CreateAccountData
-	17,  // 65: api.v2.CreateAccountResponse.metadata:type_name -> api.v2.ResponseMetadata
-	61,  // 66: api.v2.CreateEnvResponse.data:type_name -> api.v2.Env
-	17,  // 67: api.v2.CreateEnvResponse.metadata:type_name -> api.v2.ResponseMetadata
-	7,   // 68: api.v2.Env.type:type_name -> api.v2.EnvType
-	109, // 69: api.v2.Env.createdAt:type_name -> google.protobuf.Timestamp
-	109, // 70: api.v2.CreateAccountData.createdAt:type_name -> google.protobuf.Timestamp
-	109, // 71: api.v2.CreateAccountData.updatedAt:type_name -> google.protobuf.Timestamp
-	66,  // 72: api.v2.FetchAccountsResponse.data:type_name -> api.v2.Account
-	17,  // 73: api.v2.FetchAccountsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 74: api.v2.FetchAccountsResponse.page:type_name -> api.v2.Page
-	66,  // 75: api.v2.FetchAccountResponse.data:type_name -> api.v2.Account
-	17,  // 76: api.v2.FetchAccountResponse.metadata:type_name -> api.v2.ResponseMetadata
-	109, // 77: api.v2.Account.createdAt:type_name -> google.protobuf.Timestamp
-	109, // 78: api.v2.Account.updatedAt:type_name -> google.protobuf.Timestamp
-	70,  // 79: api.v2.FetchAccountEventKeysResponse.data:type_name -> api.v2.EventKey
-	17,  // 80: api.v2.FetchAccountEventKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 81: api.v2.FetchAccountEventKeysResponse.page:type_name -> api.v2.Page
-	109, // 82: api.v2.EventKey.createdAt:type_name -> google.protobuf.Timestamp
-	61,  // 83: api.v2.FetchAccountEnvsResponse.data:type_name -> api.v2.Env
-	17,  // 84: api.v2.FetchAccountEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 85: api.v2.FetchAccountEnvsResponse.page:type_name -> api.v2.Page
-	75,  // 86: api.v2.FetchAccountSigningKeysResponse.data:type_name -> api.v2.SigningKey
-	17,  // 87: api.v2.FetchAccountSigningKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 88: api.v2.FetchAccountSigningKeysResponse.page:type_name -> api.v2.Page
-	109, // 89: api.v2.SigningKey.createdAt:type_name -> google.protobuf.Timestamp
-	78,  // 90: api.v2.CreateWebhookRequest.event_filter:type_name -> api.v2.EventFilter
-	81,  // 91: api.v2.CreateWebhookResponse.data:type_name -> api.v2.Webhook
-	17,  // 92: api.v2.CreateWebhookResponse.metadata:type_name -> api.v2.ResponseMetadata
-	8,   // 93: api.v2.EventFilter.filter:type_name -> api.v2.FilterType
-	81,  // 94: api.v2.ListWebhooksResponse.data:type_name -> api.v2.Webhook
-	17,  // 95: api.v2.ListWebhooksResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 96: api.v2.ListWebhooksResponse.page:type_name -> api.v2.Page
-	78,  // 97: api.v2.Webhook.event_filter:type_name -> api.v2.EventFilter
-	109, // 98: api.v2.Webhook.createdAt:type_name -> google.protobuf.Timestamp
-	109, // 99: api.v2.Webhook.updatedAt:type_name -> google.protobuf.Timestamp
-	61,  // 100: api.v2.PatchEnvsResponse.data:type_name -> api.v2.Env
-	17,  // 101: api.v2.PatchEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	110, // 102: api.v2.InvokeFunctionRequest.data:type_name -> google.protobuf.Struct
-	86,  // 103: api.v2.InvokeFunctionResponse.data:type_name -> api.v2.InvokeFunctionData
-	17,  // 104: api.v2.InvokeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	109, // 105: api.v2.InvokeFunctionData.queued_at:type_name -> google.protobuf.Timestamp
-	109, // 106: api.v2.InvokeFunctionData.started_at:type_name -> google.protobuf.Timestamp
-	109, // 107: api.v2.InvokeFunctionData.completed_at:type_name -> google.protobuf.Timestamp
-	89,  // 108: api.v2.SyncAppResponse.data:type_name -> api.v2.SyncAppData
-	17,  // 109: api.v2.SyncAppResponse.metadata:type_name -> api.v2.ResponseMetadata
-	90,  // 110: api.v2.SyncAppData.error:type_name -> api.v2.SyncAppError
-	93,  // 111: api.v2.QueryInsightsResponse.data:type_name -> api.v2.QueryInsightsData
-	17,  // 112: api.v2.QueryInsightsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	94,  // 113: api.v2.QueryInsightsData.columns:type_name -> api.v2.InsightsOutputColumn
-	95,  // 114: api.v2.QueryInsightsData.rows:type_name -> api.v2.InsightsRow
-	96,  // 115: api.v2.QueryInsightsData.diagnostics:type_name -> api.v2.InsightsDiagnostic
-	9,   // 116: api.v2.InsightsOutputColumn.type:type_name -> api.v2.InsightsOutputColumnType
-	112, // 117: api.v2.InsightsRow.values:type_name -> google.protobuf.Value
-	10,  // 118: api.v2.InsightsDiagnostic.severity:type_name -> api.v2.InsightsDiagnosticSeverity
-	97,  // 119: api.v2.InsightsDiagnostic.position:type_name -> api.v2.InsightsDiagnosticPosition
-	100, // 120: api.v2.ListInsightsTablesResponse.data:type_name -> api.v2.InsightsTable
-	17,  // 121: api.v2.ListInsightsTablesResponse.metadata:type_name -> api.v2.ResponseMetadata
-	101, // 122: api.v2.InsightsTable.columns:type_name -> api.v2.InsightsTableColumn
-	104, // 123: api.v2.QueryInsightsPromptResponse.data:type_name -> api.v2.QueryInsightsPromptData
-	17,  // 124: api.v2.QueryInsightsPromptResponse.metadata:type_name -> api.v2.ResponseMetadata
-	107, // 125: api.v2.ListInsightsEventSchemasResponse.data:type_name -> api.v2.InsightsEventSchema
-	17,  // 126: api.v2.ListInsightsEventSchemasResponse.metadata:type_name -> api.v2.ResponseMetadata
-	67,  // 127: api.v2.ListInsightsEventSchemasResponse.page:type_name -> api.v2.Page
-	110, // 128: api.v2.InsightsEventSchema.schema:type_name -> google.protobuf.Struct
-	11,  // 129: api.v2.V2.Health:input_type -> api.v2.HealthRequest
-	11,  // 130: api.v2.V2._SchemaOnly:input_type -> api.v2.HealthRequest
-	57,  // 131: api.v2.V2.CreatePartnerAccount:input_type -> api.v2.CreateAccountRequest
-	59,  // 132: api.v2.V2.CreateEnv:input_type -> api.v2.CreateEnvRequest
-	63,  // 133: api.v2.V2.FetchPartnerAccounts:input_type -> api.v2.FetchAccountsRequest
-	12,  // 134: api.v2.V2.FetchAccount:input_type -> api.v2.FetchAccountRequest
-	71,  // 135: api.v2.V2.FetchAccountEnvs:input_type -> api.v2.FetchAccountEnvsRequest
-	68,  // 136: api.v2.V2.FetchAccountEventKeys:input_type -> api.v2.FetchAccountEventKeysRequest
-	73,  // 137: api.v2.V2.FetchAccountSigningKeys:input_type -> api.v2.FetchAccountSigningKeysRequest
-	76,  // 138: api.v2.V2.CreateWebhook:input_type -> api.v2.CreateWebhookRequest
-	79,  // 139: api.v2.V2.ListWebhooks:input_type -> api.v2.ListWebhooksRequest
-	82,  // 140: api.v2.V2.PatchEnv:input_type -> api.v2.PatchEnvRequest
-	36,  // 141: api.v2.V2.GetFunctionRun:input_type -> api.v2.GetFunctionRunRequest
-	38,  // 142: api.v2.V2.GetEventRuns:input_type -> api.v2.GetEventRunsRequest
-	40,  // 143: api.v2.V2.Rerun:input_type -> api.v2.RerunRequest
-	53,  // 144: api.v2.V2.GetApp:input_type -> api.v2.GetAppRequest
-	87,  // 145: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
-	47,  // 146: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
-	49,  // 147: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
-	55,  // 148: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
-	84,  // 149: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
-	98,  // 150: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
-	105, // 151: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
-	102, // 152: api.v2.V2.QueryInsightsPrompt:input_type -> api.v2.QueryInsightsPromptRequest
-	91,  // 153: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
-	13,  // 154: api.v2.V2.Health:output_type -> api.v2.HealthResponse
-	16,  // 155: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
-	58,  // 156: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
-	60,  // 157: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
-	64,  // 158: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
-	65,  // 159: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
-	72,  // 160: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
-	69,  // 161: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
-	74,  // 162: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
-	77,  // 163: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
-	80,  // 164: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
-	83,  // 165: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
-	37,  // 166: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
-	39,  // 167: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
-	42,  // 168: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
-	54,  // 169: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
-	88,  // 170: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
-	48,  // 171: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
-	50,  // 172: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
-	56,  // 173: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
-	85,  // 174: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
-	99,  // 175: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
-	106, // 176: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
-	103, // 177: api.v2.V2.QueryInsightsPrompt:output_type -> api.v2.QueryInsightsPromptResponse
-	92,  // 178: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
-	154, // [154:179] is the sub-list for method output_type
-	129, // [129:154] is the sub-list for method input_type
-	129, // [129:129] is the sub-list for extension type_name
-	129, // [129:129] is the sub-list for extension extendee
-	0,   // [0:129] is the sub-list for field type_name
+	17,  // 0: api.v2.HealthResponse.data:type_name -> api.v2.HealthData
+	20,  // 1: api.v2.HealthResponse.metadata:type_name -> api.v2.ResponseMetadata
+	18,  // 2: api.v2.ErrorResponse.errors:type_name -> api.v2.Error
+	203, // 3: api.v2.ResponseMetadata.fetched_at:type_name -> google.protobuf.Timestamp
+	203, // 4: api.v2.ResponseMetadata.cached_until:type_name -> google.protobuf.Timestamp
+	21,  // 5: api.v2.ResponseMetadata.time_range:type_name -> api.v2.TimeRange
+	203, // 6: api.v2.TimeRange.from:type_name -> google.protobuf.Timestamp
+	203, // 7: api.v2.TimeRange.until:type_name -> google.protobuf.Timestamp
+	23,  // 8: api.v2.FunctionRef.app:type_name -> api.v2.AppRef
+	3,   // 9: api.v2.FunctionTrigger.type:type_name -> api.v2.FunctionTriggerType
+	4,   // 10: api.v2.FunctionConcurrencyConfiguration.scope:type_name -> api.v2.FunctionConcurrencyScope
+	30,  // 11: api.v2.FunctionConcurrencyConfiguration.limit:type_name -> api.v2.FunctionConcurrencyLimitConfiguration
+	5,   // 12: api.v2.FunctionSingletonConfiguration.mode:type_name -> api.v2.FunctionSingletonMode
+	27,  // 13: api.v2.FunctionConfiguration.cancellations:type_name -> api.v2.FunctionCancellationConfiguration
+	28,  // 14: api.v2.FunctionConfiguration.retries:type_name -> api.v2.FunctionRetryConfiguration
+	29,  // 15: api.v2.FunctionConfiguration.events_batch:type_name -> api.v2.FunctionEventsBatchConfiguration
+	31,  // 16: api.v2.FunctionConfiguration.concurrency:type_name -> api.v2.FunctionConcurrencyConfiguration
+	32,  // 17: api.v2.FunctionConfiguration.rate_limit:type_name -> api.v2.FunctionRateLimitConfiguration
+	33,  // 18: api.v2.FunctionConfiguration.debounce:type_name -> api.v2.FunctionDebounceConfiguration
+	34,  // 19: api.v2.FunctionConfiguration.throttle:type_name -> api.v2.FunctionThrottleConfiguration
+	35,  // 20: api.v2.FunctionConfiguration.singleton:type_name -> api.v2.FunctionSingletonConfiguration
+	24,  // 21: api.v2.Function.app:type_name -> api.v2.FunctionApp
+	25,  // 22: api.v2.Function.triggers:type_name -> api.v2.FunctionTrigger
+	26,  // 23: api.v2.Function.failure_handler:type_name -> api.v2.FunctionFailureHandler
+	36,  // 24: api.v2.Function.configuration:type_name -> api.v2.FunctionConfiguration
+	204, // 25: api.v2.Function.metadata:type_name -> google.protobuf.Struct
+	22,  // 26: api.v2.FunctionRun.function:type_name -> api.v2.FunctionRef
+	23,  // 27: api.v2.FunctionRun.app:type_name -> api.v2.AppRef
+	0,   // 28: api.v2.FunctionRun.status:type_name -> api.v2.FunctionRunStatus
+	203, // 29: api.v2.FunctionRun.queued_at:type_name -> google.protobuf.Timestamp
+	203, // 30: api.v2.FunctionRun.started_at:type_name -> google.protobuf.Timestamp
+	203, // 31: api.v2.FunctionRun.ended_at:type_name -> google.protobuf.Timestamp
+	38,  // 32: api.v2.FunctionRun.trigger:type_name -> api.v2.RunTrigger
+	204, // 33: api.v2.FunctionRun.output:type_name -> google.protobuf.Struct
+	164, // 34: api.v2.FunctionRun.deferred_from:type_name -> api.v2.RunDeferredFrom
+	39,  // 35: api.v2.GetFunctionRunResponse.data:type_name -> api.v2.FunctionRun
+	20,  // 36: api.v2.GetFunctionRunResponse.metadata:type_name -> api.v2.ResponseMetadata
+	39,  // 37: api.v2.GetEventRunsResponse.data:type_name -> api.v2.FunctionRun
+	20,  // 38: api.v2.GetEventRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 39: api.v2.GetEventRunsResponse.page:type_name -> api.v2.Page
+	45,  // 40: api.v2.RerunRequest.from_step:type_name -> api.v2.RerunFromStep
+	205, // 41: api.v2.RerunFromStep.input:type_name -> google.protobuf.ListValue
+	47,  // 42: api.v2.RerunResponse.data:type_name -> api.v2.RerunData
+	20,  // 43: api.v2.RerunResponse.metadata:type_name -> api.v2.ResponseMetadata
+	202, // 44: api.v2.TraceSpanMetadata.values:type_name -> api.v2.TraceSpanMetadata.ValuesEntry
+	203, // 45: api.v2.TraceSpanMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	1,   // 46: api.v2.TraceSpan.status:type_name -> api.v2.TraceSpanStatus
+	2,   // 47: api.v2.TraceSpan.step_op:type_name -> api.v2.TraceStepOp
+	203, // 48: api.v2.TraceSpan.queued_at:type_name -> google.protobuf.Timestamp
+	203, // 49: api.v2.TraceSpan.started_at:type_name -> google.protobuf.Timestamp
+	203, // 50: api.v2.TraceSpan.ended_at:type_name -> google.protobuf.Timestamp
+	204, // 51: api.v2.TraceSpan.input:type_name -> google.protobuf.Struct
+	204, // 52: api.v2.TraceSpan.output:type_name -> google.protobuf.Struct
+	48,  // 53: api.v2.TraceSpan.metadata:type_name -> api.v2.TraceSpanMetadata
+	49,  // 54: api.v2.TraceSpan.children:type_name -> api.v2.TraceSpan
+	49,  // 55: api.v2.FunctionTrace.root_span:type_name -> api.v2.TraceSpan
+	50,  // 56: api.v2.GetFunctionTraceResponse.data:type_name -> api.v2.FunctionTrace
+	20,  // 57: api.v2.GetFunctionTraceResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 58: api.v2.GetFunctionResponse.data:type_name -> api.v2.Function
+	20,  // 59: api.v2.GetFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	6,   // 60: api.v2.App.method:type_name -> api.v2.AppMethod
+	203, // 61: api.v2.App.created_at:type_name -> google.protobuf.Timestamp
+	203, // 62: api.v2.App.archived_at:type_name -> google.protobuf.Timestamp
+	56,  // 63: api.v2.App.latest_sync:type_name -> api.v2.AppSync
+	203, // 64: api.v2.AppSync.synced_at:type_name -> google.protobuf.Timestamp
+	55,  // 65: api.v2.GetAppResponse.data:type_name -> api.v2.App
+	20,  // 66: api.v2.GetAppResponse.metadata:type_name -> api.v2.ResponseMetadata
+	55,  // 67: api.v2.DeleteAppResponse.data:type_name -> api.v2.App
+	20,  // 68: api.v2.DeleteAppResponse.metadata:type_name -> api.v2.ResponseMetadata
+	55,  // 69: api.v2.GetAppsResponse.data:type_name -> api.v2.App
+	20,  // 70: api.v2.GetAppsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 71: api.v2.GetAppsResponse.page:type_name -> api.v2.Page
+	37,  // 72: api.v2.GetFunctionsResponse.data:type_name -> api.v2.Function
+	20,  // 73: api.v2.GetFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 74: api.v2.GetFunctionsResponse.page:type_name -> api.v2.Page
+	37,  // 75: api.v2.ListFunctionsResponse.data:type_name -> api.v2.Function
+	20,  // 76: api.v2.ListFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 77: api.v2.ListFunctionsResponse.page:type_name -> api.v2.Page
+	72,  // 78: api.v2.CreateAccountResponse.data:type_name -> api.v2.CreateAccountData
+	20,  // 79: api.v2.CreateAccountResponse.metadata:type_name -> api.v2.ResponseMetadata
+	71,  // 80: api.v2.CreateEnvResponse.data:type_name -> api.v2.Env
+	20,  // 81: api.v2.CreateEnvResponse.metadata:type_name -> api.v2.ResponseMetadata
+	7,   // 82: api.v2.Env.type:type_name -> api.v2.EnvType
+	203, // 83: api.v2.Env.createdAt:type_name -> google.protobuf.Timestamp
+	203, // 84: api.v2.CreateAccountData.createdAt:type_name -> google.protobuf.Timestamp
+	203, // 85: api.v2.CreateAccountData.updatedAt:type_name -> google.protobuf.Timestamp
+	82,  // 86: api.v2.FetchAccountsResponse.data:type_name -> api.v2.Account
+	20,  // 87: api.v2.FetchAccountsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 88: api.v2.FetchAccountsResponse.page:type_name -> api.v2.Page
+	82,  // 89: api.v2.FetchAccountResponse.data:type_name -> api.v2.Account
+	20,  // 90: api.v2.FetchAccountResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 91: api.v2.AccountUsage.period_start:type_name -> google.protobuf.Timestamp
+	203, // 92: api.v2.AccountUsage.period_end:type_name -> google.protobuf.Timestamp
+	78,  // 93: api.v2.AccountUsage.execution_cap:type_name -> api.v2.AccountUsageExecutionCap
+	79,  // 94: api.v2.AccountUsage.seats:type_name -> api.v2.AccountUsageSeats
+	80,  // 95: api.v2.AccountUsage.limits:type_name -> api.v2.AccountUsageLimits
+	77,  // 96: api.v2.GetAccountUsageResponse.data:type_name -> api.v2.AccountUsage
+	20,  // 97: api.v2.GetAccountUsageResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 98: api.v2.Account.createdAt:type_name -> google.protobuf.Timestamp
+	203, // 99: api.v2.Account.updatedAt:type_name -> google.protobuf.Timestamp
+	86,  // 100: api.v2.FetchAccountEventKeysResponse.data:type_name -> api.v2.EventKey
+	20,  // 101: api.v2.FetchAccountEventKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 102: api.v2.FetchAccountEventKeysResponse.page:type_name -> api.v2.Page
+	203, // 103: api.v2.EventKey.createdAt:type_name -> google.protobuf.Timestamp
+	71,  // 104: api.v2.FetchAccountEnvsResponse.data:type_name -> api.v2.Env
+	20,  // 105: api.v2.FetchAccountEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 106: api.v2.FetchAccountEnvsResponse.page:type_name -> api.v2.Page
+	91,  // 107: api.v2.FetchAccountSigningKeysResponse.data:type_name -> api.v2.SigningKey
+	20,  // 108: api.v2.FetchAccountSigningKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 109: api.v2.FetchAccountSigningKeysResponse.page:type_name -> api.v2.Page
+	203, // 110: api.v2.SigningKey.createdAt:type_name -> google.protobuf.Timestamp
+	94,  // 111: api.v2.CreateWebhookRequest.event_filter:type_name -> api.v2.EventFilter
+	99,  // 112: api.v2.CreateWebhookResponse.data:type_name -> api.v2.Webhook
+	20,  // 113: api.v2.CreateWebhookResponse.metadata:type_name -> api.v2.ResponseMetadata
+	8,   // 114: api.v2.EventFilter.filter:type_name -> api.v2.FilterType
+	99,  // 115: api.v2.ListWebhooksResponse.data:type_name -> api.v2.Webhook
+	20,  // 116: api.v2.ListWebhooksResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 117: api.v2.ListWebhooksResponse.page:type_name -> api.v2.Page
+	99,  // 118: api.v2.UpdateWebhookResponse.data:type_name -> api.v2.Webhook
+	20,  // 119: api.v2.UpdateWebhookResponse.metadata:type_name -> api.v2.ResponseMetadata
+	94,  // 120: api.v2.Webhook.event_filter:type_name -> api.v2.EventFilter
+	203, // 121: api.v2.Webhook.createdAt:type_name -> google.protobuf.Timestamp
+	203, // 122: api.v2.Webhook.updatedAt:type_name -> google.protobuf.Timestamp
+	71,  // 123: api.v2.PatchEnvsResponse.data:type_name -> api.v2.Env
+	20,  // 124: api.v2.PatchEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	204, // 125: api.v2.SendEventRequest.data:type_name -> google.protobuf.Struct
+	204, // 126: api.v2.SendEventRequest.user:type_name -> google.protobuf.Struct
+	104, // 127: api.v2.SendEventResponse.data:type_name -> api.v2.SendEventData
+	20,  // 128: api.v2.SendEventResponse.metadata:type_name -> api.v2.ResponseMetadata
+	204, // 129: api.v2.InvokeFunctionRequest.data:type_name -> google.protobuf.Struct
+	107, // 130: api.v2.InvokeFunctionResponse.data:type_name -> api.v2.InvokeFunctionData
+	20,  // 131: api.v2.InvokeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 132: api.v2.InvokeFunctionData.queued_at:type_name -> google.protobuf.Timestamp
+	203, // 133: api.v2.InvokeFunctionData.started_at:type_name -> google.protobuf.Timestamp
+	203, // 134: api.v2.InvokeFunctionData.completed_at:type_name -> google.protobuf.Timestamp
+	109, // 135: api.v2.CreateScoreRequest.scores:type_name -> api.v2.CreateScoreInput
+	206, // 136: api.v2.CreateScoreInput.value:type_name -> google.protobuf.Value
+	110, // 137: api.v2.CreateScoreInput.experiment:type_name -> api.v2.ScoreExperiment
+	112, // 138: api.v2.CreateScoreResponse.data:type_name -> api.v2.Score
+	20,  // 139: api.v2.CreateScoreResponse.metadata:type_name -> api.v2.ResponseMetadata
+	206, // 140: api.v2.Score.value:type_name -> google.protobuf.Value
+	110, // 141: api.v2.Score.experiment:type_name -> api.v2.ScoreExperiment
+	115, // 142: api.v2.SyncAppResponse.data:type_name -> api.v2.SyncAppData
+	20,  // 143: api.v2.SyncAppResponse.metadata:type_name -> api.v2.ResponseMetadata
+	116, // 144: api.v2.SyncAppData.error:type_name -> api.v2.SyncAppError
+	121, // 145: api.v2.ListAppSyncsResponse.data:type_name -> api.v2.Sync
+	20,  // 146: api.v2.ListAppSyncsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 147: api.v2.ListAppSyncsResponse.page:type_name -> api.v2.Page
+	121, // 148: api.v2.GetAppSyncResponse.data:type_name -> api.v2.Sync
+	20,  // 149: api.v2.GetAppSyncResponse.metadata:type_name -> api.v2.ResponseMetadata
+	116, // 150: api.v2.Sync.error:type_name -> api.v2.SyncAppError
+	203, // 151: api.v2.Sync.created_at:type_name -> google.protobuf.Timestamp
+	124, // 152: api.v2.QueryInsightsResponse.data:type_name -> api.v2.QueryInsightsData
+	20,  // 153: api.v2.QueryInsightsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	126, // 154: api.v2.QueryInsightsData.columns:type_name -> api.v2.InsightsOutputColumn
+	129, // 155: api.v2.QueryInsightsData.rows:type_name -> api.v2.InsightsRow
+	130, // 156: api.v2.QueryInsightsData.diagnostics:type_name -> api.v2.InsightsDiagnostic
+	125, // 157: api.v2.QueryInsightsData.info:type_name -> api.v2.InsightsQueryInfo
+	10,  // 158: api.v2.InsightsOutputColumn.type:type_name -> api.v2.InsightsOutputColumnType
+	127, // 159: api.v2.InsightsOutputColumn.path_hints:type_name -> api.v2.InsightsPathHint
+	128, // 160: api.v2.InsightsPathHint.path:type_name -> api.v2.InsightsPathSegment
+	9,   // 161: api.v2.InsightsPathHint.hint:type_name -> api.v2.InsightsColumnHint
+	206, // 162: api.v2.InsightsRow.values:type_name -> google.protobuf.Value
+	11,  // 163: api.v2.InsightsDiagnostic.severity:type_name -> api.v2.InsightsDiagnosticSeverity
+	131, // 164: api.v2.InsightsDiagnostic.position:type_name -> api.v2.InsightsDiagnosticPosition
+	134, // 165: api.v2.ListInsightsTablesResponse.data:type_name -> api.v2.InsightsTable
+	20,  // 166: api.v2.ListInsightsTablesResponse.metadata:type_name -> api.v2.ResponseMetadata
+	135, // 167: api.v2.InsightsTable.columns:type_name -> api.v2.InsightsTableColumn
+	138, // 168: api.v2.ListInsightsEventSchemasResponse.data:type_name -> api.v2.InsightsEventSchema
+	20,  // 169: api.v2.ListInsightsEventSchemasResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 170: api.v2.ListInsightsEventSchemasResponse.page:type_name -> api.v2.Page
+	204, // 171: api.v2.InsightsEventSchema.schema:type_name -> google.protobuf.Struct
+	203, // 172: api.v2.ListExperimentsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 173: api.v2.ListExperimentsRequest.until:type_name -> google.protobuf.Timestamp
+	141, // 174: api.v2.ListExperimentsResponse.data:type_name -> api.v2.Experiment
+	20,  // 175: api.v2.ListExperimentsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 176: api.v2.ListExperimentsResponse.page:type_name -> api.v2.Page
+	22,  // 177: api.v2.Experiment.function:type_name -> api.v2.FunctionRef
+	203, // 178: api.v2.Experiment.first_seen:type_name -> google.protobuf.Timestamp
+	203, // 179: api.v2.Experiment.last_seen:type_name -> google.protobuf.Timestamp
+	203, // 180: api.v2.GetExperimentRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 181: api.v2.GetExperimentRequest.until:type_name -> google.protobuf.Timestamp
+	144, // 182: api.v2.GetExperimentResponse.data:type_name -> api.v2.ExperimentDetail
+	20,  // 183: api.v2.GetExperimentResponse.metadata:type_name -> api.v2.ResponseMetadata
+	145, // 184: api.v2.ExperimentDetail.variants:type_name -> api.v2.ExperimentVariantMetrics
+	147, // 185: api.v2.ExperimentDetail.variant_weights:type_name -> api.v2.ExperimentVariantWeight
+	203, // 186: api.v2.ExperimentDetail.first_seen:type_name -> google.protobuf.Timestamp
+	203, // 187: api.v2.ExperimentDetail.last_seen:type_name -> google.protobuf.Timestamp
+	146, // 188: api.v2.ExperimentVariantMetrics.metrics:type_name -> api.v2.ExperimentVariantMetric
+	150, // 189: api.v2.ListSessionKeysResponse.data:type_name -> api.v2.SessionKey
+	20,  // 190: api.v2.ListSessionKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 191: api.v2.ListSessionKeysResponse.page:type_name -> api.v2.Page
+	203, // 192: api.v2.SessionKey.created_at:type_name -> google.protobuf.Timestamp
+	203, // 193: api.v2.ListSessionsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 194: api.v2.ListSessionsRequest.until:type_name -> google.protobuf.Timestamp
+	153, // 195: api.v2.ListSessionsResponse.data:type_name -> api.v2.SessionGroup
+	20,  // 196: api.v2.ListSessionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 197: api.v2.ListSessionsResponse.page:type_name -> api.v2.Page
+	203, // 198: api.v2.SessionGroup.last_active_at:type_name -> google.protobuf.Timestamp
+	22,  // 199: api.v2.SessionGroup.functions:type_name -> api.v2.FunctionRef
+	203, // 200: api.v2.ListSessionRunsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 201: api.v2.ListSessionRunsRequest.until:type_name -> google.protobuf.Timestamp
+	156, // 202: api.v2.ListSessionRunsResponse.data:type_name -> api.v2.SessionRun
+	20,  // 203: api.v2.ListSessionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 204: api.v2.ListSessionRunsResponse.page:type_name -> api.v2.Page
+	22,  // 205: api.v2.SessionRun.function:type_name -> api.v2.FunctionRef
+	0,   // 206: api.v2.SessionRun.status:type_name -> api.v2.FunctionRunStatus
+	203, // 207: api.v2.SessionRun.queued_at:type_name -> google.protobuf.Timestamp
+	203, // 208: api.v2.SessionRun.started_at:type_name -> google.protobuf.Timestamp
+	203, // 209: api.v2.SessionRun.ended_at:type_name -> google.protobuf.Timestamp
+	203, // 210: api.v2.ListRunsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 211: api.v2.ListRunsRequest.until:type_name -> google.protobuf.Timestamp
+	203, // 212: api.v2.ListFunctionRunsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 213: api.v2.ListFunctionRunsRequest.until:type_name -> google.protobuf.Timestamp
+	39,  // 214: api.v2.ListRunsResponse.data:type_name -> api.v2.FunctionRun
+	20,  // 215: api.v2.ListRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 216: api.v2.ListRunsResponse.page:type_name -> api.v2.Page
+	39,  // 217: api.v2.ListFunctionRunsResponse.data:type_name -> api.v2.FunctionRun
+	20,  // 218: api.v2.ListFunctionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 219: api.v2.ListFunctionRunsResponse.page:type_name -> api.v2.Page
+	163, // 220: api.v2.CancelRunResponse.data:type_name -> api.v2.CancelRunData
+	20,  // 221: api.v2.CancelRunResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 222: api.v2.PauseFunctionResponse.data:type_name -> api.v2.Function
+	20,  // 223: api.v2.PauseFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 224: api.v2.ResumeFunctionResponse.data:type_name -> api.v2.Function
+	20,  // 225: api.v2.ResumeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 226: api.v2.ArchiveFunctionResponse.data:type_name -> api.v2.Function
+	20,  // 227: api.v2.ArchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 228: api.v2.UnarchiveFunctionResponse.data:type_name -> api.v2.Function
+	20,  // 229: api.v2.UnarchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	177, // 230: api.v2.PauseFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
+	20,  // 231: api.v2.PauseFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	177, // 232: api.v2.ResumeFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
+	20,  // 233: api.v2.ResumeFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	37,  // 234: api.v2.FunctionPauseResult.function:type_name -> api.v2.Function
+	18,  // 235: api.v2.FunctionPauseResult.error:type_name -> api.v2.Error
+	203, // 236: api.v2.ListComputeLogsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 237: api.v2.ListComputeLogsRequest.until:type_name -> google.protobuf.Timestamp
+	203, // 238: api.v2.ComputeLogLine.timestamp:type_name -> google.protobuf.Timestamp
+	12,  // 239: api.v2.ComputeLogLine.kind:type_name -> api.v2.ComputeLogKind
+	13,  // 240: api.v2.ComputeLogLine.stream:type_name -> api.v2.ComputeLogStream
+	179, // 241: api.v2.ListComputeLogsResponse.data:type_name -> api.v2.ComputeLogLine
+	20,  // 242: api.v2.ListComputeLogsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 243: api.v2.ListComputeLogsResponse.page:type_name -> api.v2.Page
+	203, // 244: api.v2.ListEventsRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 245: api.v2.ListEventsRequest.until:type_name -> google.protobuf.Timestamp
+	185, // 246: api.v2.ListEventsResponse.data:type_name -> api.v2.Event
+	20,  // 247: api.v2.ListEventsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	83,  // 248: api.v2.ListEventsResponse.page:type_name -> api.v2.Page
+	185, // 249: api.v2.GetEventResponse.data:type_name -> api.v2.Event
+	20,  // 250: api.v2.GetEventResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 251: api.v2.Event.received_at:type_name -> google.protobuf.Timestamp
+	203, // 252: api.v2.Event.occurred_at:type_name -> google.protobuf.Timestamp
+	186, // 253: api.v2.Event.source:type_name -> api.v2.EventSource
+	204, // 254: api.v2.Event.payload:type_name -> google.protobuf.Struct
+	203, // 255: api.v2.CreateReplayRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 256: api.v2.CreateReplayRequest.until:type_name -> google.protobuf.Timestamp
+	189, // 257: api.v2.CreateReplayResponse.data:type_name -> api.v2.Replay
+	20,  // 258: api.v2.CreateReplayResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 259: api.v2.Replay.created_at:type_name -> google.protobuf.Timestamp
+	203, // 260: api.v2.Replay.from:type_name -> google.protobuf.Timestamp
+	203, // 261: api.v2.Replay.until:type_name -> google.protobuf.Timestamp
+	203, // 262: api.v2.CreateCancellationRequest.from:type_name -> google.protobuf.Timestamp
+	203, // 263: api.v2.CreateCancellationRequest.until:type_name -> google.protobuf.Timestamp
+	192, // 264: api.v2.CreateCancellationResponse.data:type_name -> api.v2.Cancellation
+	20,  // 265: api.v2.CreateCancellationResponse.metadata:type_name -> api.v2.ResponseMetadata
+	203, // 266: api.v2.Cancellation.from:type_name -> google.protobuf.Timestamp
+	203, // 267: api.v2.Cancellation.until:type_name -> google.protobuf.Timestamp
+	203, // 268: api.v2.Cancellation.created_at:type_name -> google.protobuf.Timestamp
+	195, // 269: api.v2.SubmitFeedbackResponse.data:type_name -> api.v2.FeedbackData
+	20,  // 270: api.v2.SubmitFeedbackResponse.metadata:type_name -> api.v2.ResponseMetadata
+	204, // 271: api.v2.ObjectInboxEvent.event:type_name -> google.protobuf.Struct
+	197, // 272: api.v2.GetObjectInboxResponse.data:type_name -> api.v2.ObjectInboxEvent
+	20,  // 273: api.v2.GetObjectInboxResponse.metadata:type_name -> api.v2.ResponseMetadata
+	206, // 274: api.v2.ObjectState.state:type_name -> google.protobuf.Value
+	200, // 275: api.v2.GetObjectStateResponse.data:type_name -> api.v2.ObjectState
+	20,  // 276: api.v2.GetObjectStateResponse.metadata:type_name -> api.v2.ResponseMetadata
+	14,  // 277: api.v2.V2.Health:input_type -> api.v2.HealthRequest
+	14,  // 278: api.v2.V2._SchemaOnly:input_type -> api.v2.HealthRequest
+	67,  // 279: api.v2.V2.CreatePartnerAccount:input_type -> api.v2.CreateAccountRequest
+	69,  // 280: api.v2.V2.CreateEnv:input_type -> api.v2.CreateEnvRequest
+	73,  // 281: api.v2.V2.FetchPartnerAccounts:input_type -> api.v2.FetchAccountsRequest
+	15,  // 282: api.v2.V2.FetchAccount:input_type -> api.v2.FetchAccountRequest
+	76,  // 283: api.v2.V2.GetAccountUsage:input_type -> api.v2.GetAccountUsageRequest
+	87,  // 284: api.v2.V2.FetchAccountEnvs:input_type -> api.v2.FetchAccountEnvsRequest
+	84,  // 285: api.v2.V2.FetchAccountEventKeys:input_type -> api.v2.FetchAccountEventKeysRequest
+	89,  // 286: api.v2.V2.FetchAccountSigningKeys:input_type -> api.v2.FetchAccountSigningKeysRequest
+	92,  // 287: api.v2.V2.CreateWebhook:input_type -> api.v2.CreateWebhookRequest
+	95,  // 288: api.v2.V2.ListWebhooks:input_type -> api.v2.ListWebhooksRequest
+	97,  // 289: api.v2.V2.UpdateWebhook:input_type -> api.v2.UpdateWebhookRequest
+	100, // 290: api.v2.V2.PatchEnv:input_type -> api.v2.PatchEnvRequest
+	40,  // 291: api.v2.V2.GetFunctionRun:input_type -> api.v2.GetFunctionRunRequest
+	157, // 292: api.v2.V2.ListRuns:input_type -> api.v2.ListRunsRequest
+	158, // 293: api.v2.V2.ListFunctionRuns:input_type -> api.v2.ListFunctionRunsRequest
+	42,  // 294: api.v2.V2.GetEventRuns:input_type -> api.v2.GetEventRunsRequest
+	187, // 295: api.v2.V2.CreateReplay:input_type -> api.v2.CreateReplayRequest
+	44,  // 296: api.v2.V2.Rerun:input_type -> api.v2.RerunRequest
+	161, // 297: api.v2.V2.CancelRun:input_type -> api.v2.CancelRunRequest
+	57,  // 298: api.v2.V2.GetApp:input_type -> api.v2.GetAppRequest
+	61,  // 299: api.v2.V2.GetApps:input_type -> api.v2.GetAppsRequest
+	59,  // 300: api.v2.V2.DeleteApp:input_type -> api.v2.DeleteAppRequest
+	207, // 301: api.v2.V2.CreateBuild:input_type -> api.v2.CreateBuildRequest
+	208, // 302: api.v2.V2.CommitBuild:input_type -> api.v2.CommitBuildRequest
+	209, // 303: api.v2.V2.GetBuild:input_type -> api.v2.GetBuildRequest
+	210, // 304: api.v2.V2.ListBuilds:input_type -> api.v2.ListBuildsRequest
+	211, // 305: api.v2.V2.CancelBuild:input_type -> api.v2.CancelBuildRequest
+	212, // 306: api.v2.V2.CreateDeploy:input_type -> api.v2.CreateDeployRequest
+	213, // 307: api.v2.V2.CommitDeploy:input_type -> api.v2.CommitDeployRequest
+	214, // 308: api.v2.V2.GetDeploy:input_type -> api.v2.GetDeployRequest
+	215, // 309: api.v2.V2.ListDeploys:input_type -> api.v2.ListDeploysRequest
+	216, // 310: api.v2.V2.CancelDeploy:input_type -> api.v2.CancelDeployRequest
+	178, // 311: api.v2.V2.ListComputeLogs:input_type -> api.v2.ListComputeLogsRequest
+	217, // 312: api.v2.V2.CreateSandbox:input_type -> api.v2.CreateSandboxRequest
+	218, // 313: api.v2.V2.ListSandboxes:input_type -> api.v2.ListSandboxesRequest
+	219, // 314: api.v2.V2.GetSandbox:input_type -> api.v2.GetSandboxRequest
+	220, // 315: api.v2.V2.DestroySandbox:input_type -> api.v2.DestroySandboxRequest
+	221, // 316: api.v2.V2.PauseSandbox:input_type -> api.v2.PauseSandboxRequest
+	222, // 317: api.v2.V2.ResumeSandbox:input_type -> api.v2.ResumeSandboxRequest
+	223, // 318: api.v2.V2.CreateSandboxSnapshot:input_type -> api.v2.CreateSandboxSnapshotRequest
+	224, // 319: api.v2.V2.ListSandboxSnapshots:input_type -> api.v2.ListSandboxSnapshotsRequest
+	225, // 320: api.v2.V2.GetSandboxSnapshot:input_type -> api.v2.GetSandboxSnapshotRequest
+	226, // 321: api.v2.V2.DeleteSandboxSnapshot:input_type -> api.v2.DeleteSandboxSnapshotRequest
+	227, // 322: api.v2.V2.ExecSandbox:input_type -> api.v2.ExecSandboxRequest
+	228, // 323: api.v2.V2.StreamSandboxLogs:input_type -> api.v2.StreamSandboxLogsRequest
+	229, // 324: api.v2.V2.WriteSandboxFile:input_type -> api.v2.WriteSandboxFileRequest
+	230, // 325: api.v2.V2.ReadSandboxFile:input_type -> api.v2.ReadSandboxFileRequest
+	231, // 326: api.v2.V2.StartSandboxProcess:input_type -> api.v2.StartSandboxProcessRequest
+	232, // 327: api.v2.V2.ListSandboxProcesses:input_type -> api.v2.ListSandboxProcessesRequest
+	233, // 328: api.v2.V2.GetSandboxProcess:input_type -> api.v2.GetSandboxProcessRequest
+	234, // 329: api.v2.V2.SignalSandboxProcess:input_type -> api.v2.SignalSandboxProcessRequest
+	235, // 330: api.v2.V2.WaitSandboxProcess:input_type -> api.v2.WaitSandboxProcessRequest
+	236, // 331: api.v2.V2.GetSandboxProcessOutput:input_type -> api.v2.GetSandboxProcessOutputRequest
+	237, // 332: api.v2.V2.StreamSandboxProcessOutput:input_type -> api.v2.StreamSandboxProcessOutputRequest
+	108, // 333: api.v2.V2.CreateScore:input_type -> api.v2.CreateScoreRequest
+	113, // 334: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
+	117, // 335: api.v2.V2.ListAppSyncs:input_type -> api.v2.ListAppSyncsRequest
+	119, // 336: api.v2.V2.GetAppSync:input_type -> api.v2.GetAppSyncRequest
+	51,  // 337: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
+	53,  // 338: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
+	190, // 339: api.v2.V2.CreateCancellation:input_type -> api.v2.CreateCancellationRequest
+	165, // 340: api.v2.V2.PauseFunction:input_type -> api.v2.PauseFunctionRequest
+	167, // 341: api.v2.V2.ResumeFunction:input_type -> api.v2.ResumeFunctionRequest
+	169, // 342: api.v2.V2.ArchiveFunction:input_type -> api.v2.ArchiveFunctionRequest
+	171, // 343: api.v2.V2.UnarchiveFunction:input_type -> api.v2.UnarchiveFunctionRequest
+	173, // 344: api.v2.V2.PauseFunctions:input_type -> api.v2.PauseFunctionsRequest
+	175, // 345: api.v2.V2.ResumeFunctions:input_type -> api.v2.ResumeFunctionsRequest
+	63,  // 346: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
+	65,  // 347: api.v2.V2.ListFunctions:input_type -> api.v2.ListFunctionsRequest
+	181, // 348: api.v2.V2.ListEvents:input_type -> api.v2.ListEventsRequest
+	182, // 349: api.v2.V2.GetEvent:input_type -> api.v2.GetEventRequest
+	102, // 350: api.v2.V2.SendEvent:input_type -> api.v2.SendEventRequest
+	105, // 351: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
+	132, // 352: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
+	136, // 353: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
+	122, // 354: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
+	139, // 355: api.v2.V2.ListExperiments:input_type -> api.v2.ListExperimentsRequest
+	142, // 356: api.v2.V2.GetExperiment:input_type -> api.v2.GetExperimentRequest
+	148, // 357: api.v2.V2.ListSessionKeys:input_type -> api.v2.ListSessionKeysRequest
+	151, // 358: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
+	154, // 359: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
+	193, // 360: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
+	196, // 361: api.v2.V2.GetObjectInbox:input_type -> api.v2.GetObjectInboxRequest
+	199, // 362: api.v2.V2.GetObjectState:input_type -> api.v2.GetObjectStateRequest
+	16,  // 363: api.v2.V2.Health:output_type -> api.v2.HealthResponse
+	19,  // 364: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
+	68,  // 365: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
+	70,  // 366: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
+	74,  // 367: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
+	75,  // 368: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
+	81,  // 369: api.v2.V2.GetAccountUsage:output_type -> api.v2.GetAccountUsageResponse
+	88,  // 370: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
+	85,  // 371: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
+	90,  // 372: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
+	93,  // 373: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
+	96,  // 374: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
+	98,  // 375: api.v2.V2.UpdateWebhook:output_type -> api.v2.UpdateWebhookResponse
+	101, // 376: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
+	41,  // 377: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
+	159, // 378: api.v2.V2.ListRuns:output_type -> api.v2.ListRunsResponse
+	160, // 379: api.v2.V2.ListFunctionRuns:output_type -> api.v2.ListFunctionRunsResponse
+	43,  // 380: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
+	188, // 381: api.v2.V2.CreateReplay:output_type -> api.v2.CreateReplayResponse
+	46,  // 382: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
+	162, // 383: api.v2.V2.CancelRun:output_type -> api.v2.CancelRunResponse
+	58,  // 384: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
+	62,  // 385: api.v2.V2.GetApps:output_type -> api.v2.GetAppsResponse
+	60,  // 386: api.v2.V2.DeleteApp:output_type -> api.v2.DeleteAppResponse
+	238, // 387: api.v2.V2.CreateBuild:output_type -> api.v2.CreateBuildResponse
+	239, // 388: api.v2.V2.CommitBuild:output_type -> api.v2.BuildResponse
+	239, // 389: api.v2.V2.GetBuild:output_type -> api.v2.BuildResponse
+	240, // 390: api.v2.V2.ListBuilds:output_type -> api.v2.ListBuildsResponse
+	239, // 391: api.v2.V2.CancelBuild:output_type -> api.v2.BuildResponse
+	241, // 392: api.v2.V2.CreateDeploy:output_type -> api.v2.CreateDeployResponse
+	242, // 393: api.v2.V2.CommitDeploy:output_type -> api.v2.DeployResponse
+	242, // 394: api.v2.V2.GetDeploy:output_type -> api.v2.DeployResponse
+	243, // 395: api.v2.V2.ListDeploys:output_type -> api.v2.ListDeploysResponse
+	242, // 396: api.v2.V2.CancelDeploy:output_type -> api.v2.DeployResponse
+	180, // 397: api.v2.V2.ListComputeLogs:output_type -> api.v2.ListComputeLogsResponse
+	244, // 398: api.v2.V2.CreateSandbox:output_type -> api.v2.CreateSandboxResponse
+	245, // 399: api.v2.V2.ListSandboxes:output_type -> api.v2.ListSandboxesResponse
+	246, // 400: api.v2.V2.GetSandbox:output_type -> api.v2.GetSandboxResponse
+	247, // 401: api.v2.V2.DestroySandbox:output_type -> api.v2.DestroySandboxResponse
+	248, // 402: api.v2.V2.PauseSandbox:output_type -> api.v2.PauseSandboxResponse
+	249, // 403: api.v2.V2.ResumeSandbox:output_type -> api.v2.ResumeSandboxResponse
+	250, // 404: api.v2.V2.CreateSandboxSnapshot:output_type -> api.v2.CreateSandboxSnapshotResponse
+	251, // 405: api.v2.V2.ListSandboxSnapshots:output_type -> api.v2.ListSandboxSnapshotsResponse
+	252, // 406: api.v2.V2.GetSandboxSnapshot:output_type -> api.v2.GetSandboxSnapshotResponse
+	253, // 407: api.v2.V2.DeleteSandboxSnapshot:output_type -> api.v2.DeleteSandboxSnapshotResponse
+	254, // 408: api.v2.V2.ExecSandbox:output_type -> api.v2.ExecSandboxResponse
+	255, // 409: api.v2.V2.StreamSandboxLogs:output_type -> api.v2.StreamSandboxLogsResponse
+	256, // 410: api.v2.V2.WriteSandboxFile:output_type -> api.v2.WriteSandboxFileResponse
+	257, // 411: api.v2.V2.ReadSandboxFile:output_type -> google.api.HttpBody
+	258, // 412: api.v2.V2.StartSandboxProcess:output_type -> api.v2.StartSandboxProcessResponse
+	259, // 413: api.v2.V2.ListSandboxProcesses:output_type -> api.v2.ListSandboxProcessesResponse
+	260, // 414: api.v2.V2.GetSandboxProcess:output_type -> api.v2.GetSandboxProcessResponse
+	261, // 415: api.v2.V2.SignalSandboxProcess:output_type -> api.v2.SignalSandboxProcessResponse
+	262, // 416: api.v2.V2.WaitSandboxProcess:output_type -> api.v2.WaitSandboxProcessResponse
+	263, // 417: api.v2.V2.GetSandboxProcessOutput:output_type -> api.v2.GetSandboxProcessOutputResponse
+	264, // 418: api.v2.V2.StreamSandboxProcessOutput:output_type -> api.v2.StreamSandboxProcessOutputResponse
+	111, // 419: api.v2.V2.CreateScore:output_type -> api.v2.CreateScoreResponse
+	114, // 420: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
+	118, // 421: api.v2.V2.ListAppSyncs:output_type -> api.v2.ListAppSyncsResponse
+	120, // 422: api.v2.V2.GetAppSync:output_type -> api.v2.GetAppSyncResponse
+	52,  // 423: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
+	54,  // 424: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
+	191, // 425: api.v2.V2.CreateCancellation:output_type -> api.v2.CreateCancellationResponse
+	166, // 426: api.v2.V2.PauseFunction:output_type -> api.v2.PauseFunctionResponse
+	168, // 427: api.v2.V2.ResumeFunction:output_type -> api.v2.ResumeFunctionResponse
+	170, // 428: api.v2.V2.ArchiveFunction:output_type -> api.v2.ArchiveFunctionResponse
+	172, // 429: api.v2.V2.UnarchiveFunction:output_type -> api.v2.UnarchiveFunctionResponse
+	174, // 430: api.v2.V2.PauseFunctions:output_type -> api.v2.PauseFunctionsResponse
+	176, // 431: api.v2.V2.ResumeFunctions:output_type -> api.v2.ResumeFunctionsResponse
+	64,  // 432: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
+	66,  // 433: api.v2.V2.ListFunctions:output_type -> api.v2.ListFunctionsResponse
+	183, // 434: api.v2.V2.ListEvents:output_type -> api.v2.ListEventsResponse
+	184, // 435: api.v2.V2.GetEvent:output_type -> api.v2.GetEventResponse
+	103, // 436: api.v2.V2.SendEvent:output_type -> api.v2.SendEventResponse
+	106, // 437: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
+	133, // 438: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
+	137, // 439: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
+	123, // 440: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
+	140, // 441: api.v2.V2.ListExperiments:output_type -> api.v2.ListExperimentsResponse
+	143, // 442: api.v2.V2.GetExperiment:output_type -> api.v2.GetExperimentResponse
+	149, // 443: api.v2.V2.ListSessionKeys:output_type -> api.v2.ListSessionKeysResponse
+	152, // 444: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
+	155, // 445: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
+	194, // 446: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
+	198, // 447: api.v2.V2.GetObjectInbox:output_type -> api.v2.GetObjectInboxResponse
+	201, // 448: api.v2.V2.GetObjectState:output_type -> api.v2.GetObjectStateResponse
+	363, // [363:449] is the sub-list for method output_type
+	277, // [277:363] is the sub-list for method input_type
+	277, // [277:277] is the sub-list for extension type_name
+	277, // [277:277] is the sub-list for extension extendee
+	0,   // [0:277] is the sub-list for field type_name
 }
 
 func init() { file_api_v2_service_proto_init() }
@@ -7773,9 +15553,12 @@ func file_api_v2_service_proto_init() {
 	if File_api_v2_service_proto != nil {
 		return
 	}
+	file_api_v2_sandbox_proto_init()
+	file_api_v2_image_proto_init()
+	file_api_v2_deploy_proto_init()
 	file_api_v2_options_proto_init()
-	file_api_v2_service_proto_msgTypes[10].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[12].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[8].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[11].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[13].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[14].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[15].OneofWrappers = []any{}
@@ -7789,37 +15572,73 @@ func file_api_v2_service_proto_init() {
 	file_api_v2_service_proto_msgTypes[23].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[24].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[25].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[27].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[29].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[26].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[28].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[30].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[34].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[36].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[40].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[31].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[35].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[37].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[41].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[44].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[46].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[48].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[52].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[56].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[57].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[60].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[62].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[42].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[47].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[49].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[51].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[53].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[55].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[59].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[63].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[65].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[68].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[66].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[69].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[70].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[71].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[73].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[75].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[78].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[81].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[83].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[85].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[94].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[86].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[88].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[91].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[93].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[95].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[98].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[101].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[103].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[107].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[111].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[114].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[116].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[122].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[125].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[128].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[134].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[137].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[140].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[142].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[143].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[144].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[150].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[163].OneofWrappers = []any{
+		(*FunctionPauseResult_Function)(nil),
+		(*FunctionPauseResult_Error)(nil),
+	}
+	file_api_v2_service_proto_msgTypes[164].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[167].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[171].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[172].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[176].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[178].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[179].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[182].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[185].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_v2_service_proto_rawDesc), len(file_api_v2_service_proto_rawDesc)),
-			NumEnums:      11,
-			NumMessages:   98,
+			NumEnums:      14,
+			NumMessages:   189,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

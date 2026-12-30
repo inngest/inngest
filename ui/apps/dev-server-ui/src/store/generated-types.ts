@@ -52,6 +52,7 @@ export type App = {
   id: Scalars['ID'];
   method: AppMethod;
   name: Scalars['String'];
+  sdkFeatureReadiness: SdkFeatureReadiness;
   sdkLanguage: Scalars['String'];
   sdkVersion: Scalars['String'];
   url: Maybe<Scalars['String']>;
@@ -60,6 +61,7 @@ export type App = {
 export enum AppMethod {
   Api = 'API',
   Connect = 'CONNECT',
+  InngestServe = 'INNGEST_SERVE',
   Serve = 'SERVE',
 }
 
@@ -171,57 +173,10 @@ export type CreateAppInput = {
   url: Scalars['String'];
 };
 
-export type CreateDebugSessionInput = {
-  functionSlug: Scalars['String'];
-  runID?: InputMaybe<Scalars['String']>;
-  workspaceId?: Scalars['ID'];
-};
-
-export type CreateDebugSessionResponse = {
-  __typename?: 'CreateDebugSessionResponse';
-  debugRunID: Scalars['ULID'];
-  debugSessionID: Scalars['ULID'];
-};
-
 export type DebounceConfiguration = {
   __typename?: 'DebounceConfiguration';
   key: Maybe<Scalars['String']>;
   period: Scalars['String'];
-};
-
-export type DebugRun = {
-  __typename?: 'DebugRun';
-  debugTraces: Maybe<Array<RunTraceSpan>>;
-};
-
-export type DebugRunQuery = {
-  debugRunID?: InputMaybe<Scalars['String']>;
-  functionSlug: Scalars['String'];
-  runID?: InputMaybe<Scalars['String']>;
-  workspaceId?: Scalars['ID'];
-};
-
-export type DebugSession = {
-  __typename?: 'DebugSession';
-  debugRuns: Maybe<Array<DebugSessionRun>>;
-};
-
-export type DebugSessionQuery = {
-  debugSessionID?: InputMaybe<Scalars['String']>;
-  functionSlug: Scalars['String'];
-  runID?: InputMaybe<Scalars['String']>;
-  workspaceId?: Scalars['ID'];
-};
-
-export type DebugSessionRun = {
-  __typename?: 'DebugSessionRun';
-  debugRunID: Maybe<Scalars['ULID']>;
-  endedAt: Maybe<Scalars['Time']>;
-  queuedAt: Scalars['Time'];
-  startedAt: Maybe<Scalars['Time']>;
-  status: RunTraceSpanStatus;
-  tags: Maybe<Array<Scalars['String']>>;
-  versions: Maybe<Array<Scalars['String']>>;
 };
 
 export type Event = {
@@ -429,10 +384,6 @@ export type FunctionRunV2 = {
   triggerIDs: Array<Scalars['ULID']>;
 };
 
-export type FunctionRunV2TraceArgs = {
-  preview: InputMaybe<Scalars['Boolean']>;
-};
-
 export type FunctionRunV2Edge = {
   __typename?: 'FunctionRunV2Edge';
   cursor: Scalars['String'];
@@ -497,6 +448,78 @@ export enum HistoryType {
   StepWaiting = 'StepWaiting',
 }
 
+export enum InsightsColumnHint {
+  AppId = 'APP_ID',
+  EventId = 'EVENT_ID',
+  FunctionId = 'FUNCTION_ID',
+  RunId = 'RUN_ID',
+  Session = 'SESSION',
+}
+
+export enum InsightsColumnType {
+  Boolean = 'BOOLEAN',
+  Datetime = 'DATETIME',
+  Json = 'JSON',
+  Number = 'NUMBER',
+  String = 'STRING',
+  Unknown = 'UNKNOWN',
+}
+
+export type InsightsDiagnostic = {
+  __typename?: 'InsightsDiagnostic';
+  code: Scalars['String'];
+  end: InsightsDiagnosticPosition;
+  message: Scalars['String'];
+  severity: InsightsDiagnosticSeverity;
+  start: InsightsDiagnosticPosition;
+};
+
+export type InsightsDiagnosticPosition = {
+  __typename?: 'InsightsDiagnosticPosition';
+  column: Scalars['Int'];
+  line: Scalars['Int'];
+};
+
+export enum InsightsDiagnosticSeverity {
+  Error = 'ERROR',
+  Info = 'INFO',
+  Warning = 'WARNING',
+}
+
+export type InsightsPathHint = {
+  __typename?: 'InsightsPathHint';
+  hint: InsightsColumnHint;
+  path: Array<InsightsPathSegment>;
+};
+
+export type InsightsPathSegment = {
+  __typename?: 'InsightsPathSegment';
+  key: Maybe<Scalars['String']>;
+  wildcard: Scalars['Boolean'];
+};
+
+export type InsightsQueryColumn = {
+  __typename?: 'InsightsQueryColumn';
+  name: Scalars['String'];
+  pathHints: Array<InsightsPathHint>;
+  type: InsightsColumnType;
+};
+
+export type InsightsQueryInfo = {
+  __typename?: 'InsightsQueryInfo';
+  limited: Scalars['Boolean'];
+  primaryTable: Maybe<Scalars['String']>;
+  tables: Array<Scalars['String']>;
+};
+
+export type InsightsQueryResult = {
+  __typename?: 'InsightsQueryResult';
+  columns: Array<InsightsQueryColumn>;
+  diagnostics: Array<InsightsDiagnostic>;
+  info: InsightsQueryInfo;
+  rows: Array<Array<Maybe<Scalars['Unknown']>>>;
+};
+
 export type InvokeStepInfo = {
   __typename?: 'InvokeStepInfo';
   functionID: Scalars['String'];
@@ -511,7 +534,6 @@ export type Mutation = {
   __typename?: 'Mutation';
   cancelRun: FunctionRun;
   createApp: App;
-  createDebugSession: CreateDebugSessionResponse;
   deleteApp: Scalars['String'];
   deleteAppByName: Scalars['Boolean'];
   invokeFunction: Maybe<Scalars['Boolean']>;
@@ -527,10 +549,6 @@ export type MutationCreateAppArgs = {
   input: CreateAppInput;
 };
 
-export type MutationCreateDebugSessionArgs = {
-  input: CreateDebugSessionInput;
-};
-
 export type MutationDeleteAppArgs = {
   id: Scalars['String'];
 };
@@ -544,6 +562,7 @@ export type MutationInvokeFunctionArgs = {
   debugRunID: InputMaybe<Scalars['ULID']>;
   debugSessionID: InputMaybe<Scalars['ULID']>;
   functionSlug: Scalars['String'];
+  meta: InputMaybe<Scalars['Map']>;
   user: InputMaybe<Scalars['Map']>;
 };
 
@@ -575,8 +594,6 @@ export type Query = {
   __typename?: 'Query';
   app: Maybe<App>;
   apps: Array<App>;
-  debugRun: Maybe<DebugRun>;
-  debugSession: Maybe<DebugSession>;
   event: Maybe<Event>;
   eventV2: EventV2;
   events: Maybe<Array<Event>>;
@@ -584,11 +601,15 @@ export type Query = {
   functionBySlug: Maybe<Function>;
   functionRun: Maybe<FunctionRun>;
   functions: Maybe<Array<Function>>;
+  insights: InsightsQueryResult;
   run: Maybe<FunctionRunV2>;
   runTrace: RunTraceSpan;
   runTraceSpanOutputByID: RunTraceSpanOutput;
   runTrigger: RunTraceTrigger;
   runs: RunsV2Connection;
+  sessionKeys: SessionKeysConnection;
+  sessionRuns: SessionRunsConnection;
+  sessions: SessionGroupsConnection;
   stream: Array<StreamItem>;
   workerConnection: Maybe<ConnectV1WorkerConnection>;
   workerConnections: ConnectV1WorkerConnectionsConnection;
@@ -600,14 +621,6 @@ export type QueryAppArgs = {
 
 export type QueryAppsArgs = {
   filter: InputMaybe<AppsFilterV1>;
-};
-
-export type QueryDebugRunArgs = {
-  query: DebugRunQuery;
-};
-
-export type QueryDebugSessionArgs = {
-  query: DebugSessionQuery;
 };
 
 export type QueryEventArgs = {
@@ -636,6 +649,10 @@ export type QueryFunctionRunArgs = {
   query: FunctionRunQuery;
 };
 
+export type QueryInsightsArgs = {
+  sql: Scalars['String'];
+};
+
 export type QueryRunArgs = {
   runID: Scalars['String'];
 };
@@ -657,7 +674,28 @@ export type QueryRunsArgs = {
   filter: RunsFilterV2;
   first?: Scalars['Int'];
   orderBy: Array<RunsV2OrderBy>;
-  preview: InputMaybe<Scalars['Boolean']>;
+};
+
+export type QuerySessionKeysArgs = {
+  after: InputMaybe<Scalars['String']>;
+  first?: Scalars['Int'];
+  search: InputMaybe<Scalars['String']>;
+};
+
+export type QuerySessionRunsArgs = {
+  after: InputMaybe<Scalars['String']>;
+  first?: Scalars['Int'];
+  sessionId: Scalars['String'];
+  sessionKey: Scalars['String'];
+  timeRange: InputMaybe<TimeRangeInput>;
+};
+
+export type QuerySessionsArgs = {
+  after: InputMaybe<Scalars['String']>;
+  first?: Scalars['Int'];
+  sessionIdSearch: InputMaybe<Scalars['String']>;
+  sessionKey: Scalars['String'];
+  timeRange: InputMaybe<TimeRangeInput>;
 };
 
 export type QueryStreamArgs = {
@@ -800,11 +838,21 @@ export type RunStepInfo = {
   type: Maybe<Scalars['String']>;
 };
 
+export type RunTraceConcurrencyKey = {
+  __typename?: 'RunTraceConcurrencyKey';
+  expression: Scalars['String'];
+  expressionTruncated: Scalars['Boolean'];
+  scope: Scalars['String'];
+  value: Scalars['String'];
+  valueTruncated: Scalars['Boolean'];
+};
+
 export type RunTraceSpan = {
   __typename?: 'RunTraceSpan';
   appID: Scalars['UUID'];
   attempts: Maybe<Scalars['Int']>;
   childrenSpans: Array<RunTraceSpan>;
+  customConcurrencyKeys: Array<RunTraceConcurrencyKey>;
   debugPaused: Scalars['Boolean'];
   debugRunID: Maybe<Scalars['ULID']>;
   debugSessionID: Maybe<Scalars['ULID']>;
@@ -812,10 +860,12 @@ export type RunTraceSpan = {
   endedAt: Maybe<Scalars['Time']>;
   functionID: Scalars['UUID'];
   groupID: Maybe<Scalars['String']>;
+  groupKind: Maybe<Scalars['String']>;
   isRoot: Scalars['Boolean'];
   isUserland: Scalars['Boolean'];
   metadata: Array<SpanMetadata>;
   name: Scalars['String'];
+  origin: Maybe<Scalars['String']>;
   outputID: Maybe<Scalars['String']>;
   parentSpan: Maybe<RunTraceSpan>;
   parentSpanID: Maybe<Scalars['String']>;
@@ -833,6 +883,7 @@ export type RunTraceSpan = {
   stepInfo: Maybe<StepInfo>;
   stepOp: Maybe<StepOp>;
   stepType: Scalars['String'];
+  ticks: Array<SpanTick>;
   traceID: Scalars['String'];
   userlandSpan: Maybe<UserlandSpan>;
 };
@@ -894,10 +945,6 @@ export type RunsV2Connection = {
   totalCount: Scalars['Int'];
 };
 
-export type RunsV2ConnectionTotalCountArgs = {
-  preview: InputMaybe<Scalars['Boolean']>;
-};
-
 export type RunsV2OrderBy = {
   direction: RunsOrderByDirection;
   field: RunsV2OrderByField;
@@ -908,6 +955,71 @@ export enum RunsV2OrderByField {
   QueuedAt = 'QUEUED_AT',
   StartedAt = 'STARTED_AT',
 }
+
+export type SdkFeatureReadiness = {
+  __typename?: 'SDKFeatureReadiness';
+  aiMetadataExtraction: Maybe<SdkFeatureStatus>;
+  extendedTraces: Maybe<SdkFeatureStatus>;
+};
+
+export type SdkFeatureStatus = {
+  __typename?: 'SDKFeatureStatus';
+  ready: Scalars['Boolean'];
+  reason: Maybe<Scalars['Int']>;
+};
+
+export type SessionFunction = {
+  __typename?: 'SessionFunction';
+  name: Scalars['String'];
+  slug: Scalars['String'];
+};
+
+export type SessionGroup = {
+  __typename?: 'SessionGroup';
+  failedRunCount: Scalars['Int'];
+  failureRate: Scalars['Float'];
+  functions: Array<SessionFunction>;
+  lastActiveAt: Scalars['Time'];
+  runCount: Scalars['Int'];
+  sessionId: Scalars['String'];
+  sessionKey: Scalars['String'];
+};
+
+export type SessionGroupsConnection = {
+  __typename?: 'SessionGroupsConnection';
+  nodes: Array<SessionGroup>;
+  pageInfo: PageInfo;
+};
+
+export type SessionKey = {
+  __typename?: 'SessionKey';
+  createdAt: Scalars['Time'];
+  sessionKey: Scalars['String'];
+};
+
+export type SessionKeysConnection = {
+  __typename?: 'SessionKeysConnection';
+  nodes: Array<SessionKey>;
+  pageInfo: PageInfo;
+};
+
+export type SessionRun = {
+  __typename?: 'SessionRun';
+  endedAt: Maybe<Scalars['Time']>;
+  eventName: Maybe<Scalars['String']>;
+  functionSlug: Scalars['String'];
+  id: Scalars['String'];
+  queuedAt: Scalars['Time'];
+  startedAt: Maybe<Scalars['Time']>;
+  status: Scalars['String'];
+};
+
+export type SessionRunsConnection = {
+  __typename?: 'SessionRunsConnection';
+  nodes: Array<SessionRun>;
+  pageInfo: PageInfo;
+  totalCount: Scalars['Int'];
+};
 
 export type SingletonConfiguration = {
   __typename?: 'SingletonConfiguration';
@@ -927,10 +1039,20 @@ export type SleepStepInfo = {
 
 export type SpanMetadata = {
   __typename?: 'SpanMetadata';
+  isUser: Scalars['Boolean'];
+  /** The kind, with or without its userland/inngest prefix depending on the trace store; isUser disambiguates. */
   kind: Scalars['SpanMetadataKind'];
   scope: Scalars['SpanMetadataScope'];
   updatedAt: Scalars['Time'];
   values: Scalars['SpanMetadataValues'];
+};
+
+export type SpanTick = {
+  __typename?: 'SpanTick';
+  at: Scalars['Time'];
+  id: Scalars['String'];
+  readAt: Maybe<Scalars['Time']>;
+  sources: Array<Scalars['String']>;
 };
 
 export type StepError = {
@@ -978,9 +1100,11 @@ export type StepInfo =
 
 export enum StepOp {
   AiGateway = 'AI_GATEWAY',
+  InboxRead = 'INBOX_READ',
   Invoke = 'INVOKE',
   Run = 'RUN',
   Sleep = 'SLEEP',
+  Subscribe = 'SUBSCRIBE',
   WaitForEvent = 'WAIT_FOR_EVENT',
   WaitForSignal = 'WAIT_FOR_SIGNAL',
 }
@@ -1013,6 +1137,11 @@ export type ThrottleConfiguration = {
   key: Maybe<Scalars['String']>;
   limit: Scalars['Int'];
   period: Scalars['String'];
+};
+
+export type TimeRangeInput = {
+  from: Scalars['Time'];
+  until?: InputMaybe<Scalars['Time']>;
 };
 
 export type UpdateAppInput = {
@@ -1214,6 +1343,19 @@ export type GetAppsQuery = {
     functionCount: number;
     autodiscovered: boolean;
     method: AppMethod;
+    sdkFeatureReadiness: {
+      __typename?: 'SDKFeatureReadiness';
+      aiMetadataExtraction: {
+        __typename?: 'SDKFeatureStatus';
+        ready: boolean;
+        reason: number | null;
+      } | null;
+      extendedTraces: {
+        __typename?: 'SDKFeatureStatus';
+        ready: boolean;
+        reason: number | null;
+      } | null;
+    };
     functions: Array<{
       __typename?: 'Function';
       name: string;
@@ -1246,6 +1388,19 @@ export type GetAppQuery = {
     functionCount: number;
     autodiscovered: boolean;
     method: AppMethod;
+    sdkFeatureReadiness: {
+      __typename?: 'SDKFeatureReadiness';
+      aiMetadataExtraction: {
+        __typename?: 'SDKFeatureStatus';
+        ready: boolean;
+        reason: number | null;
+      } | null;
+      extendedTraces: {
+        __typename?: 'SDKFeatureStatus';
+        ready: boolean;
+        reason: number | null;
+      } | null;
+    };
     functions: Array<{
       __typename?: 'Function';
       name: string;
@@ -1290,6 +1445,7 @@ export type DeleteAppMutation = { __typename?: 'Mutation'; deleteApp: string };
 export type InvokeFunctionMutationVariables = Exact<{
   functionSlug: Scalars['String'];
   data: InputMaybe<Scalars['Map']>;
+  meta: InputMaybe<Scalars['Map']>;
   user: InputMaybe<Scalars['Map']>;
   debugSessionID?: InputMaybe<Scalars['ULID']>;
   debugRunID?: InputMaybe<Scalars['ULID']>;
@@ -1333,7 +1489,6 @@ export type GetRunsQueryVariables = Exact<{
   timeField: RunsV2OrderByField;
   functionRunCursor?: InputMaybe<Scalars['String']>;
   celQuery?: InputMaybe<Scalars['String']>;
-  preview?: InputMaybe<Scalars['Boolean']>;
   isDeferred?: InputMaybe<Scalars['Boolean']>;
 }>;
 
@@ -1353,7 +1508,6 @@ export type GetRunsQuery = {
         endedAt: any | null;
         startedAt: any | null;
         status: FunctionRunStatus;
-        hasAI: boolean;
         isDeferred: boolean;
         app: { __typename?: 'App'; externalID: string; name: string };
         function: { __typename?: 'Function'; name: string; slug: string };
@@ -1378,7 +1532,6 @@ export type CountRunsQueryVariables = Exact<{
   startTime: Scalars['Time'];
   status: InputMaybe<Array<FunctionRunStatus> | FunctionRunStatus>;
   timeField: RunsV2OrderByField;
-  preview?: InputMaybe<Scalars['Boolean']>;
   isDeferred?: InputMaybe<Scalars['Boolean']>;
 }>;
 
@@ -1406,6 +1559,8 @@ export type TraceDetailsFragment = {
   stepID: string | null;
   stepOp: StepOp | null;
   stepType: string;
+  groupKind: string | null;
+  origin: string | null;
   userlandSpan: {
     __typename?: 'UserlandSpan';
     spanName: string | null;
@@ -1420,8 +1575,16 @@ export type TraceDetailsFragment = {
     __typename?: 'SpanMetadata';
     scope: any;
     kind: any;
+    isUser: boolean;
     values: any;
     updatedAt: any;
+  }>;
+  ticks: Array<{
+    __typename?: 'SpanTick';
+    id: string;
+    sources: Array<string>;
+    at: any;
+    readAt: any | null;
   }>;
   stepInfo:
     | {
@@ -1459,7 +1622,6 @@ export type TraceDetailsFragment = {
 
 export type GetRunQueryVariables = Exact<{
   runID: Scalars['String'];
-  preview: InputMaybe<Scalars['Boolean']>;
 }>;
 
 export type GetRunQuery = {
@@ -1467,7 +1629,6 @@ export type GetRunQuery = {
   run: {
     __typename?: 'FunctionRunV2';
     status: FunctionRunStatus;
-    hasAI: boolean;
     function: {
       __typename?: 'Function';
       id: string;
@@ -1494,6 +1655,8 @@ export type GetRunQuery = {
       stepID: string | null;
       stepOp: StepOp | null;
       stepType: string;
+      groupKind: string | null;
+      origin: string | null;
       childrenSpans: Array<{
         __typename?: 'RunTraceSpan';
         name: string;
@@ -1513,6 +1676,8 @@ export type GetRunQuery = {
         stepID: string | null;
         stepOp: StepOp | null;
         stepType: string;
+        groupKind: string | null;
+        origin: string | null;
         childrenSpans: Array<{
           __typename?: 'RunTraceSpan';
           name: string;
@@ -1532,6 +1697,8 @@ export type GetRunQuery = {
           stepID: string | null;
           stepOp: StepOp | null;
           stepType: string;
+          groupKind: string | null;
+          origin: string | null;
           childrenSpans: Array<{
             __typename?: 'RunTraceSpan';
             name: string;
@@ -1551,6 +1718,8 @@ export type GetRunQuery = {
             stepID: string | null;
             stepOp: StepOp | null;
             stepType: string;
+            groupKind: string | null;
+            origin: string | null;
             childrenSpans: Array<{
               __typename?: 'RunTraceSpan';
               name: string;
@@ -1570,6 +1739,245 @@ export type GetRunQuery = {
               stepID: string | null;
               stepOp: StepOp | null;
               stepType: string;
+              groupKind: string | null;
+              origin: string | null;
+              childrenSpans: Array<{
+                __typename?: 'RunTraceSpan';
+                name: string;
+                status: RunTraceSpanStatus;
+                attempts: number | null;
+                queuedAt: any;
+                scheduledAt: any | null;
+                startedAt: any | null;
+                endedAt: any | null;
+                isRoot: boolean;
+                isUserland: boolean;
+                outputID: string | null;
+                groupID: string | null;
+                debugRunID: any | null;
+                debugSessionID: any | null;
+                spanID: string;
+                stepID: string | null;
+                stepOp: StepOp | null;
+                stepType: string;
+                groupKind: string | null;
+                origin: string | null;
+                childrenSpans: Array<{
+                  __typename?: 'RunTraceSpan';
+                  name: string;
+                  status: RunTraceSpanStatus;
+                  attempts: number | null;
+                  queuedAt: any;
+                  scheduledAt: any | null;
+                  startedAt: any | null;
+                  endedAt: any | null;
+                  isRoot: boolean;
+                  isUserland: boolean;
+                  outputID: string | null;
+                  groupID: string | null;
+                  debugRunID: any | null;
+                  debugSessionID: any | null;
+                  spanID: string;
+                  stepID: string | null;
+                  stepOp: StepOp | null;
+                  stepType: string;
+                  groupKind: string | null;
+                  origin: string | null;
+                  childrenSpans: Array<{
+                    __typename?: 'RunTraceSpan';
+                    name: string;
+                    status: RunTraceSpanStatus;
+                    attempts: number | null;
+                    queuedAt: any;
+                    scheduledAt: any | null;
+                    startedAt: any | null;
+                    endedAt: any | null;
+                    isRoot: boolean;
+                    isUserland: boolean;
+                    outputID: string | null;
+                    groupID: string | null;
+                    debugRunID: any | null;
+                    debugSessionID: any | null;
+                    spanID: string;
+                    stepID: string | null;
+                    stepOp: StepOp | null;
+                    stepType: string;
+                    groupKind: string | null;
+                    origin: string | null;
+                    userlandSpan: {
+                      __typename?: 'UserlandSpan';
+                      spanName: string | null;
+                      spanKind: string | null;
+                      serviceName: string | null;
+                      scopeName: string | null;
+                      scopeVersion: string | null;
+                      spanAttrs: any | null;
+                      resourceAttrs: any | null;
+                    } | null;
+                    metadata: Array<{
+                      __typename?: 'SpanMetadata';
+                      scope: any;
+                      kind: any;
+                      isUser: boolean;
+                      values: any;
+                      updatedAt: any;
+                    }>;
+                    ticks: Array<{
+                      __typename?: 'SpanTick';
+                      id: string;
+                      sources: Array<string>;
+                      at: any;
+                      readAt: any | null;
+                    }>;
+                    stepInfo:
+                      | {
+                          __typename: 'InvokeStepInfo';
+                          triggeringEventID: any;
+                          functionID: string;
+                          timeout: any;
+                          returnEventID: any | null;
+                          runID: any | null;
+                          timedOut: boolean | null;
+                        }
+                      | { __typename: 'RunStepInfo'; type: string | null }
+                      | { __typename: 'SleepStepInfo'; sleepUntil: any }
+                      | {
+                          __typename: 'WaitForEventStepInfo';
+                          eventName: string;
+                          expression: string | null;
+                          timeout: any;
+                          foundEventID: any | null;
+                          timedOut: boolean | null;
+                        }
+                      | {
+                          __typename: 'WaitForSignalStepInfo';
+                          signal: string;
+                          timeout: any;
+                          timedOut: boolean | null;
+                        }
+                      | null;
+                    response: {
+                      __typename?: 'RunTraceSpanResponseInfo';
+                      statusCode: number;
+                      headers: any;
+                    } | null;
+                  }>;
+                  userlandSpan: {
+                    __typename?: 'UserlandSpan';
+                    spanName: string | null;
+                    spanKind: string | null;
+                    serviceName: string | null;
+                    scopeName: string | null;
+                    scopeVersion: string | null;
+                    spanAttrs: any | null;
+                    resourceAttrs: any | null;
+                  } | null;
+                  metadata: Array<{
+                    __typename?: 'SpanMetadata';
+                    scope: any;
+                    kind: any;
+                    isUser: boolean;
+                    values: any;
+                    updatedAt: any;
+                  }>;
+                  ticks: Array<{
+                    __typename?: 'SpanTick';
+                    id: string;
+                    sources: Array<string>;
+                    at: any;
+                    readAt: any | null;
+                  }>;
+                  stepInfo:
+                    | {
+                        __typename: 'InvokeStepInfo';
+                        triggeringEventID: any;
+                        functionID: string;
+                        timeout: any;
+                        returnEventID: any | null;
+                        runID: any | null;
+                        timedOut: boolean | null;
+                      }
+                    | { __typename: 'RunStepInfo'; type: string | null }
+                    | { __typename: 'SleepStepInfo'; sleepUntil: any }
+                    | {
+                        __typename: 'WaitForEventStepInfo';
+                        eventName: string;
+                        expression: string | null;
+                        timeout: any;
+                        foundEventID: any | null;
+                        timedOut: boolean | null;
+                      }
+                    | {
+                        __typename: 'WaitForSignalStepInfo';
+                        signal: string;
+                        timeout: any;
+                        timedOut: boolean | null;
+                      }
+                    | null;
+                  response: {
+                    __typename?: 'RunTraceSpanResponseInfo';
+                    statusCode: number;
+                    headers: any;
+                  } | null;
+                }>;
+                userlandSpan: {
+                  __typename?: 'UserlandSpan';
+                  spanName: string | null;
+                  spanKind: string | null;
+                  serviceName: string | null;
+                  scopeName: string | null;
+                  scopeVersion: string | null;
+                  spanAttrs: any | null;
+                  resourceAttrs: any | null;
+                } | null;
+                metadata: Array<{
+                  __typename?: 'SpanMetadata';
+                  scope: any;
+                  kind: any;
+                  isUser: boolean;
+                  values: any;
+                  updatedAt: any;
+                }>;
+                ticks: Array<{
+                  __typename?: 'SpanTick';
+                  id: string;
+                  sources: Array<string>;
+                  at: any;
+                  readAt: any | null;
+                }>;
+                stepInfo:
+                  | {
+                      __typename: 'InvokeStepInfo';
+                      triggeringEventID: any;
+                      functionID: string;
+                      timeout: any;
+                      returnEventID: any | null;
+                      runID: any | null;
+                      timedOut: boolean | null;
+                    }
+                  | { __typename: 'RunStepInfo'; type: string | null }
+                  | { __typename: 'SleepStepInfo'; sleepUntil: any }
+                  | {
+                      __typename: 'WaitForEventStepInfo';
+                      eventName: string;
+                      expression: string | null;
+                      timeout: any;
+                      foundEventID: any | null;
+                      timedOut: boolean | null;
+                    }
+                  | {
+                      __typename: 'WaitForSignalStepInfo';
+                      signal: string;
+                      timeout: any;
+                      timedOut: boolean | null;
+                    }
+                  | null;
+                response: {
+                  __typename?: 'RunTraceSpanResponseInfo';
+                  statusCode: number;
+                  headers: any;
+                } | null;
+              }>;
               userlandSpan: {
                 __typename?: 'UserlandSpan';
                 spanName: string | null;
@@ -1584,8 +1992,16 @@ export type GetRunQuery = {
                 __typename?: 'SpanMetadata';
                 scope: any;
                 kind: any;
+                isUser: boolean;
                 values: any;
                 updatedAt: any;
+              }>;
+              ticks: Array<{
+                __typename?: 'SpanTick';
+                id: string;
+                sources: Array<string>;
+                at: any;
+                readAt: any | null;
               }>;
               stepInfo:
                 | {
@@ -1634,8 +2050,16 @@ export type GetRunQuery = {
               __typename?: 'SpanMetadata';
               scope: any;
               kind: any;
+              isUser: boolean;
               values: any;
               updatedAt: any;
+            }>;
+            ticks: Array<{
+              __typename?: 'SpanTick';
+              id: string;
+              sources: Array<string>;
+              at: any;
+              readAt: any | null;
             }>;
             stepInfo:
               | {
@@ -1684,8 +2108,16 @@ export type GetRunQuery = {
             __typename?: 'SpanMetadata';
             scope: any;
             kind: any;
+            isUser: boolean;
             values: any;
             updatedAt: any;
+          }>;
+          ticks: Array<{
+            __typename?: 'SpanTick';
+            id: string;
+            sources: Array<string>;
+            at: any;
+            readAt: any | null;
           }>;
           stepInfo:
             | {
@@ -1734,8 +2166,16 @@ export type GetRunQuery = {
           __typename?: 'SpanMetadata';
           scope: any;
           kind: any;
+          isUser: boolean;
           values: any;
           updatedAt: any;
+        }>;
+        ticks: Array<{
+          __typename?: 'SpanTick';
+          id: string;
+          sources: Array<string>;
+          at: any;
+          readAt: any | null;
         }>;
         stepInfo:
           | {
@@ -1784,8 +2224,16 @@ export type GetRunQuery = {
         __typename?: 'SpanMetadata';
         scope: any;
         kind: any;
+        isUser: boolean;
         values: any;
         updatedAt: any;
+      }>;
+      ticks: Array<{
+        __typename?: 'SpanTick';
+        id: string;
+        sources: Array<string>;
+        at: any;
+        readAt: any | null;
       }>;
       stepInfo:
         | {
@@ -1895,6 +2343,8 @@ export type GetRunTraceQuery = {
     stepID: string | null;
     stepOp: StepOp | null;
     stepType: string;
+    groupKind: string | null;
+    origin: string | null;
     childrenSpans: Array<{
       __typename?: 'RunTraceSpan';
       name: string;
@@ -1914,6 +2364,8 @@ export type GetRunTraceQuery = {
       stepID: string | null;
       stepOp: StepOp | null;
       stepType: string;
+      groupKind: string | null;
+      origin: string | null;
       childrenSpans: Array<{
         __typename?: 'RunTraceSpan';
         name: string;
@@ -1933,6 +2385,8 @@ export type GetRunTraceQuery = {
         stepID: string | null;
         stepOp: StepOp | null;
         stepType: string;
+        groupKind: string | null;
+        origin: string | null;
         childrenSpans: Array<{
           __typename?: 'RunTraceSpan';
           name: string;
@@ -1952,6 +2406,8 @@ export type GetRunTraceQuery = {
           stepID: string | null;
           stepOp: StepOp | null;
           stepType: string;
+          groupKind: string | null;
+          origin: string | null;
           childrenSpans: Array<{
             __typename?: 'RunTraceSpan';
             name: string;
@@ -1971,6 +2427,8 @@ export type GetRunTraceQuery = {
             stepID: string | null;
             stepOp: StepOp | null;
             stepType: string;
+            groupKind: string | null;
+            origin: string | null;
             userlandSpan: {
               __typename?: 'UserlandSpan';
               spanName: string | null;
@@ -1985,8 +2443,16 @@ export type GetRunTraceQuery = {
               __typename?: 'SpanMetadata';
               scope: any;
               kind: any;
+              isUser: boolean;
               values: any;
               updatedAt: any;
+            }>;
+            ticks: Array<{
+              __typename?: 'SpanTick';
+              id: string;
+              sources: Array<string>;
+              at: any;
+              readAt: any | null;
             }>;
             stepInfo:
               | {
@@ -2035,8 +2501,16 @@ export type GetRunTraceQuery = {
             __typename?: 'SpanMetadata';
             scope: any;
             kind: any;
+            isUser: boolean;
             values: any;
             updatedAt: any;
+          }>;
+          ticks: Array<{
+            __typename?: 'SpanTick';
+            id: string;
+            sources: Array<string>;
+            at: any;
+            readAt: any | null;
           }>;
           stepInfo:
             | {
@@ -2085,8 +2559,16 @@ export type GetRunTraceQuery = {
           __typename?: 'SpanMetadata';
           scope: any;
           kind: any;
+          isUser: boolean;
           values: any;
           updatedAt: any;
+        }>;
+        ticks: Array<{
+          __typename?: 'SpanTick';
+          id: string;
+          sources: Array<string>;
+          at: any;
+          readAt: any | null;
         }>;
         stepInfo:
           | {
@@ -2135,8 +2617,16 @@ export type GetRunTraceQuery = {
         __typename?: 'SpanMetadata';
         scope: any;
         kind: any;
+        isUser: boolean;
         values: any;
         updatedAt: any;
+      }>;
+      ticks: Array<{
+        __typename?: 'SpanTick';
+        id: string;
+        sources: Array<string>;
+        at: any;
+        readAt: any | null;
       }>;
       stepInfo:
         | {
@@ -2185,8 +2675,16 @@ export type GetRunTraceQuery = {
       __typename?: 'SpanMetadata';
       scope: any;
       kind: any;
+      isUser: boolean;
       values: any;
       updatedAt: any;
+    }>;
+    ticks: Array<{
+      __typename?: 'SpanTick';
+      id: string;
+      sources: Array<string>;
+      at: any;
+      readAt: any | null;
     }>;
     stepInfo:
       | {
@@ -2426,323 +2924,59 @@ export type GetEventV2RunsQuery = {
   };
 };
 
-export type CreateDebugSessionMutationVariables = Exact<{
-  input: CreateDebugSessionInput;
+export type QuickstartRunsQueryVariables = Exact<{
+  functionIDs: Array<Scalars['UUID']> | Scalars['UUID'];
+  from: Scalars['Time'];
+  status: InputMaybe<Array<FunctionRunStatus> | FunctionRunStatus>;
 }>;
 
-export type CreateDebugSessionMutation = {
-  __typename?: 'Mutation';
-  createDebugSession: {
-    __typename?: 'CreateDebugSessionResponse';
-    debugSessionID: any;
-    debugRunID: any;
-  };
-};
 
-export type GetDebugRunQueryVariables = Exact<{
-  query: DebugRunQuery;
+export type QuickstartRunsQuery = { __typename?: 'Query', runs: { __typename?: 'RunsV2Connection', edges: Array<{ __typename?: 'FunctionRunV2Edge', node: { __typename?: 'FunctionRunV2', id: any, appID: any, status: FunctionRunStatus, queuedAt: any, endedAt: any | null, function: { __typename?: 'Function', id: string, name: string, slug: string } } }>, pageInfo: { __typename?: 'PageInfo', hasNextPage: boolean } } };
+
+export type ExecuteInsightsQueryQueryVariables = Exact<{
+  sql: Scalars['String'];
 }>;
 
-export type GetDebugRunQuery = {
+export type ExecuteInsightsQueryQuery = {
   __typename?: 'Query';
-  debugRun: {
-    __typename?: 'DebugRun';
-    debugTraces: Array<{
-      __typename?: 'RunTraceSpan';
+  insights: {
+    __typename?: 'InsightsQueryResult';
+    rows: Array<Array<any | null>>;
+    columns: Array<{
+      __typename?: 'InsightsQueryColumn';
       name: string;
-      status: RunTraceSpanStatus;
-      attempts: number | null;
-      queuedAt: any;
-      scheduledAt: any | null;
-      startedAt: any | null;
-      endedAt: any | null;
-      isRoot: boolean;
-      isUserland: boolean;
-      outputID: string | null;
-      groupID: string | null;
-      debugRunID: any | null;
-      debugSessionID: any | null;
-      spanID: string;
-      stepID: string | null;
-      stepOp: StepOp | null;
-      stepType: string;
-      childrenSpans: Array<{
-        __typename?: 'RunTraceSpan';
-        name: string;
-        status: RunTraceSpanStatus;
-        attempts: number | null;
-        queuedAt: any;
-        scheduledAt: any | null;
-        startedAt: any | null;
-        endedAt: any | null;
-        isRoot: boolean;
-        isUserland: boolean;
-        outputID: string | null;
-        groupID: string | null;
-        debugRunID: any | null;
-        debugSessionID: any | null;
-        spanID: string;
-        stepID: string | null;
-        stepOp: StepOp | null;
-        stepType: string;
-        childrenSpans: Array<{
-          __typename?: 'RunTraceSpan';
-          name: string;
-          status: RunTraceSpanStatus;
-          attempts: number | null;
-          queuedAt: any;
-          scheduledAt: any | null;
-          startedAt: any | null;
-          endedAt: any | null;
-          isRoot: boolean;
-          isUserland: boolean;
-          outputID: string | null;
-          groupID: string | null;
-          debugRunID: any | null;
-          debugSessionID: any | null;
-          spanID: string;
-          stepID: string | null;
-          stepOp: StepOp | null;
-          stepType: string;
-          childrenSpans: Array<{
-            __typename?: 'RunTraceSpan';
-            name: string;
-            status: RunTraceSpanStatus;
-            attempts: number | null;
-            queuedAt: any;
-            scheduledAt: any | null;
-            startedAt: any | null;
-            endedAt: any | null;
-            isRoot: boolean;
-            isUserland: boolean;
-            outputID: string | null;
-            groupID: string | null;
-            debugRunID: any | null;
-            debugSessionID: any | null;
-            spanID: string;
-            stepID: string | null;
-            stepOp: StepOp | null;
-            stepType: string;
-            userlandSpan: {
-              __typename?: 'UserlandSpan';
-              spanName: string | null;
-              spanKind: string | null;
-              serviceName: string | null;
-              scopeName: string | null;
-              scopeVersion: string | null;
-              spanAttrs: any | null;
-              resourceAttrs: any | null;
-            } | null;
-            metadata: Array<{
-              __typename?: 'SpanMetadata';
-              scope: any;
-              kind: any;
-              values: any;
-              updatedAt: any;
-            }>;
-            stepInfo:
-              | {
-                  __typename: 'InvokeStepInfo';
-                  triggeringEventID: any;
-                  functionID: string;
-                  timeout: any;
-                  returnEventID: any | null;
-                  runID: any | null;
-                  timedOut: boolean | null;
-                }
-              | { __typename: 'RunStepInfo'; type: string | null }
-              | { __typename: 'SleepStepInfo'; sleepUntil: any }
-              | {
-                  __typename: 'WaitForEventStepInfo';
-                  eventName: string;
-                  expression: string | null;
-                  timeout: any;
-                  foundEventID: any | null;
-                  timedOut: boolean | null;
-                }
-              | {
-                  __typename: 'WaitForSignalStepInfo';
-                  signal: string;
-                  timeout: any;
-                  timedOut: boolean | null;
-                }
-              | null;
-            response: {
-              __typename?: 'RunTraceSpanResponseInfo';
-              statusCode: number;
-              headers: any;
-            } | null;
-          }>;
-          userlandSpan: {
-            __typename?: 'UserlandSpan';
-            spanName: string | null;
-            spanKind: string | null;
-            serviceName: string | null;
-            scopeName: string | null;
-            scopeVersion: string | null;
-            spanAttrs: any | null;
-            resourceAttrs: any | null;
-          } | null;
-          metadata: Array<{
-            __typename?: 'SpanMetadata';
-            scope: any;
-            kind: any;
-            values: any;
-            updatedAt: any;
-          }>;
-          stepInfo:
-            | {
-                __typename: 'InvokeStepInfo';
-                triggeringEventID: any;
-                functionID: string;
-                timeout: any;
-                returnEventID: any | null;
-                runID: any | null;
-                timedOut: boolean | null;
-              }
-            | { __typename: 'RunStepInfo'; type: string | null }
-            | { __typename: 'SleepStepInfo'; sleepUntil: any }
-            | {
-                __typename: 'WaitForEventStepInfo';
-                eventName: string;
-                expression: string | null;
-                timeout: any;
-                foundEventID: any | null;
-                timedOut: boolean | null;
-              }
-            | {
-                __typename: 'WaitForSignalStepInfo';
-                signal: string;
-                timeout: any;
-                timedOut: boolean | null;
-              }
-            | null;
-          response: {
-            __typename?: 'RunTraceSpanResponseInfo';
-            statusCode: number;
-            headers: any;
-          } | null;
+      type: InsightsColumnType;
+      pathHints: Array<{
+        __typename?: 'InsightsPathHint';
+        hint: InsightsColumnHint;
+        path: Array<{
+          __typename?: 'InsightsPathSegment';
+          key: string | null;
+          wildcard: boolean;
         }>;
-        userlandSpan: {
-          __typename?: 'UserlandSpan';
-          spanName: string | null;
-          spanKind: string | null;
-          serviceName: string | null;
-          scopeName: string | null;
-          scopeVersion: string | null;
-          spanAttrs: any | null;
-          resourceAttrs: any | null;
-        } | null;
-        metadata: Array<{
-          __typename?: 'SpanMetadata';
-          scope: any;
-          kind: any;
-          values: any;
-          updatedAt: any;
-        }>;
-        stepInfo:
-          | {
-              __typename: 'InvokeStepInfo';
-              triggeringEventID: any;
-              functionID: string;
-              timeout: any;
-              returnEventID: any | null;
-              runID: any | null;
-              timedOut: boolean | null;
-            }
-          | { __typename: 'RunStepInfo'; type: string | null }
-          | { __typename: 'SleepStepInfo'; sleepUntil: any }
-          | {
-              __typename: 'WaitForEventStepInfo';
-              eventName: string;
-              expression: string | null;
-              timeout: any;
-              foundEventID: any | null;
-              timedOut: boolean | null;
-            }
-          | {
-              __typename: 'WaitForSignalStepInfo';
-              signal: string;
-              timeout: any;
-              timedOut: boolean | null;
-            }
-          | null;
-        response: {
-          __typename?: 'RunTraceSpanResponseInfo';
-          statusCode: number;
-          headers: any;
-        } | null;
       }>;
-      userlandSpan: {
-        __typename?: 'UserlandSpan';
-        spanName: string | null;
-        spanKind: string | null;
-        serviceName: string | null;
-        scopeName: string | null;
-        scopeVersion: string | null;
-        spanAttrs: any | null;
-        resourceAttrs: any | null;
-      } | null;
-      metadata: Array<{
-        __typename?: 'SpanMetadata';
-        scope: any;
-        kind: any;
-        values: any;
-        updatedAt: any;
-      }>;
-      stepInfo:
-        | {
-            __typename: 'InvokeStepInfo';
-            triggeringEventID: any;
-            functionID: string;
-            timeout: any;
-            returnEventID: any | null;
-            runID: any | null;
-            timedOut: boolean | null;
-          }
-        | { __typename: 'RunStepInfo'; type: string | null }
-        | { __typename: 'SleepStepInfo'; sleepUntil: any }
-        | {
-            __typename: 'WaitForEventStepInfo';
-            eventName: string;
-            expression: string | null;
-            timeout: any;
-            foundEventID: any | null;
-            timedOut: boolean | null;
-          }
-        | {
-            __typename: 'WaitForSignalStepInfo';
-            signal: string;
-            timeout: any;
-            timedOut: boolean | null;
-          }
-        | null;
-      response: {
-        __typename?: 'RunTraceSpanResponseInfo';
-        statusCode: number;
-        headers: any;
-      } | null;
-    }> | null;
-  } | null;
-};
-
-export type GetDebugSessionQueryVariables = Exact<{
-  query: DebugSessionQuery;
-}>;
-
-export type GetDebugSessionQuery = {
-  __typename?: 'Query';
-  debugSession: {
-    __typename?: 'DebugSession';
-    debugRuns: Array<{
-      __typename?: 'DebugSessionRun';
-      status: RunTraceSpanStatus;
-      queuedAt: any;
-      startedAt: any | null;
-      endedAt: any | null;
-      debugRunID: any | null;
-      tags: Array<string> | null;
-      versions: Array<string> | null;
-    }> | null;
-  } | null;
+    }>;
+    info: {
+      __typename?: 'InsightsQueryInfo';
+      primaryTable: string | null;
+      tables: Array<string>;
+      limited: boolean;
+    };
+    diagnostics: Array<{
+      __typename?: 'InsightsDiagnostic';
+      severity: InsightsDiagnosticSeverity;
+      code: string;
+      message: string;
+      start: {
+        __typename?: 'InsightsDiagnosticPosition';
+        line: number;
+        column: number;
+      };
+      end: {
+        __typename?: 'InsightsDiagnosticPosition';
+        line: number;
+        column: number;
+      };
+    }>;
+  };
 };

@@ -2,6 +2,7 @@ package coreapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/inngest/inngest/pkg/api"
 	"github.com/inngest/inngest/pkg/api/tel"
+	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/config"
 	connectv0 "github.com/inngest/inngest/pkg/connect/rest/v0"
 	"github.com/inngest/inngest/pkg/consts"
@@ -34,12 +36,22 @@ import (
 type Options struct {
 	Data cqrs.Manager
 
+	// DuckDB is the dual-write DuckDB connection, threaded through to
+	// resolvers.Resolver so insights can execute against it
+	// directly — nil unless --duckdb dual-write started successfully.
+	DuckDB *sql.DB
+
+	// ClickHouse is the dual-write ClickHouse driver handle, threaded through
+	// to resolvers.Resolver so Insights and Sessions can execute against it
+	// directly — nil unless --clickhouse dual-write started successfully.
+	ClickHouse *chdriver.Handle
+
 	AuthMiddleware func(http.Handler) http.Handler
 	Config         config.Config
 	Logger         logger.Logger
 	Runner         runner.Runner
 	State          state.Manager
-	Queue          queue.JobQueueReader
+	QueueReader    queue.RunQueueReader
 	EventHandler   api.EventHandler
 	Executor       execution.Executor
 	HistoryReader  history_reader.Reader
@@ -97,9 +109,11 @@ func NewCoreApi(o Options) (*CoreAPI, error) {
 	if o.isGraphQLEnabled() {
 		a.resolver = &resolvers.Resolver{
 			Data:            o.Data,
+			DuckDB:          o.DuckDB,
+			ClickHouse:      o.ClickHouse,
 			HistoryReader:   o.HistoryReader,
 			Runner:          o.Runner,
-			Queue:           o.Queue,
+			QueueReader:     o.QueueReader,
 			EventHandler:    o.EventHandler,
 			Executor:        o.Executor,
 			ServerKind:      o.Config.GetServerKind(),

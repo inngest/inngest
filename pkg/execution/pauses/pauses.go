@@ -100,6 +100,12 @@ type Manager interface {
 	// or from block storage, depending on the pause
 	PauseByID(ctx context.Context, index Index, pauseID uuid.UUID) (*state.Pause, error)
 
+	// BufferedPauseByID fetches a pause only from the buffer, never from block storage.
+	// It can return any buffered pause. state.ErrPauseNotFound means the pause is
+	// absent from the buffer, not necessarily from block storage. Use PauseByID
+	// when flushed pauses must also be found. Signal pauses always remain buffered.
+	BufferedPauseByID(ctx context.Context, index Index, pauseID uuid.UUID) (*state.Pause, error)
+
 	// Write writes one or more pauses to the backing store.  Note that the index
 	// for each pause must be the same.
 	//
@@ -208,10 +214,10 @@ type Bufferer interface {
 	PauseBySignalID(ctx context.Context, envID uuid.UUID, signalID string) (*state.Pause, error)
 
 	// PauseIDsForRun returns all pause IDs associated with a run.
-	PauseIDsForRun(ctx context.Context, runID ulid.ULID) ([]uuid.UUID, error)
+	PauseIDsForRun(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) ([]uuid.UUID, error)
 
 	// DeleteRunPausesIndex deletes the index tracking pauses for a run.
-	DeleteRunPausesIndex(ctx context.Context, runID ulid.ULID) error
+	DeleteRunPausesIndex(ctx context.Context, runID ulid.ULID, workspaceID uuid.UUID) error
 }
 
 // BlockStore is an implementation that reads and writes blocks.

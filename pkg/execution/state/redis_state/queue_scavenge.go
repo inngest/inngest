@@ -3,6 +3,7 @@ package redis_state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,6 +56,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 	// Each of the items is a concurrency queue with lost items.
 	var resultErr error
 	for _, partitionID := range pKeys {
+		peekSize := q.ScavengePeekSizeForQueue(partitionID)
 		scavengePartition := func(queueKey string, kind string) (int, int, error) {
 			start := q.Clock.Now()
 			defer func() {
@@ -72,7 +74,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 				Min("-inf").
 				Max(now).
 				Byscore().
-				Limit(0, osqueue.ScavengeConcurrencyQueuePeekSize).
+				Limit(0, peekSize).
 				Build()
 			itemIDs, err := client.Do(ctx, cmd).AsStrSlice()
 			if err != nil && err != rueidis.Nil {
@@ -112,8 +114,14 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 					resultErr = multierror.Append(resultErr, fmt.Errorf("error unmarshalling job '%s': %w", item, err))
 					continue
 				}
+				if qi.IsLeased(q.Clock.Now()) {
+					continue // A stale index entry must not scavenge a fresh lease.
+				}
 				qi.ScavengeCount++
-				if err := q.Requeue(ctx, qi, q.Clock.Now()); err != nil {
+				if err := q.Requeue(ctx, qi, q.Clock.Now(), osqueue.RequeueMatchItemLease()); err != nil {
+					if errors.Is(err, osqueue.ErrQueueItemLeaseMismatch) {
+						continue // A worker or migration owns a newer lease.
+					}
 					resultErr = multierror.Append(resultErr, fmt.Errorf("error requeueing job '%s': %w", item, err))
 					continue
 				}
@@ -143,7 +151,7 @@ func (q *queue) Scavenge(ctx context.Context, limit int) (int, error) {
 			},
 		})
 
-		if peekedFromIndex < osqueue.ScavengeConcurrencyQueuePeekSize {
+		if int64(peekedFromIndex) < peekSize {
 			// Atomically attempt to drop empty pointer if we've processed all items
 			err := q.dropPartitionPointerIfEmpty(
 				ctx,

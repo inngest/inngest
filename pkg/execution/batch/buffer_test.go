@@ -1,8 +1,13 @@
 package batch
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/state/redis_state"
 	"github.com/inngest/inngest/pkg/inngest"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/oklog/ulid/v2"
 	"github.com/redis/rueidis"
 	"github.com/stretchr/testify/require"
@@ -25,6 +31,162 @@ func TestMain(m *testing.M) {
 		goleak.IgnoreTopFunction("github.com/karlseguin/ccache/v2.(*Cache).worker"),
 		goleak.IgnoreTopFunction("github.com/redis/rueidis.(*call).LazyDo.func1"),
 	)
+}
+
+type scheduleErrorBatchManager struct {
+	BatchManager
+	err error
+}
+
+func (m scheduleErrorBatchManager) BulkAppend(context.Context, []BatchItem, inngest.Function) (*BulkAppendResult, error) {
+	return &BulkAppendResult{
+		Status:       "new",
+		BatchID:      ulid.Make().String(),
+		BatchPointer: "batch-pointer",
+		Committed:    1,
+	}, nil
+}
+
+func (m scheduleErrorBatchManager) ScheduleExecution(context.Context, ScheduleBatchOpts) error {
+	return m.err
+}
+
+func TestScheduleBatchExecutionErrorLog(t *testing.T) {
+	var output bytes.Buffer
+	log := logger.FromSlog(slog.New(slog.NewJSONHandler(&output, nil)), slog.LevelDebug)
+	buffer := newAppendBuffer(time.Second, 1, 1, log)
+	batchID := ulid.MustParse("01K0T21HZW9DHDZ5P5TQKBN1E6")
+	functionID := uuid.MustParse("2bbf4f69-6e0d-466f-9cdd-2cfa2f684c8b")
+	scheduledAt := time.Date(2026, time.August, 13, 12, 30, 0, 0, time.UTC)
+
+	// Return a synthetic scheduling failure to exercise the scheduleErr != nil logging path.
+	require.NotPanics(t, func() {
+		err := buffer.scheduleBatchExecution(
+			context.Background(),
+			scheduleErrorBatchManager{err: errors.New("schedule failed")},
+			batchID.String(),
+			&BulkAppendResult{BatchPointer: "pointer"},
+			BatchItem{},
+			inngest.Function{ID: functionID},
+			scheduledAt,
+			"new",
+		)
+		require.ErrorContains(t, err, "schedule failed")
+	})
+
+	entry := map[string]any{}
+	require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
+	require.Equal(t, "schedule failed", entry["error"])
+	require.Equal(t, batchID.String(), entry["batchID"])
+	require.Equal(t, functionID.String(), entry["function_id"])
+	require.Equal(t, "new", entry["schedule_type"])
+	require.Equal(t, scheduledAt.Format(time.RFC3339), entry["scheduled_at"])
+}
+
+func TestAppendBufferFlushReturnsSchedulingError(t *testing.T) {
+	scheduleErr := errors.New("queue unavailable")
+	pending := &pendingResult{done: make(chan struct{})}
+	fn := inngest.Function{
+		ID: uuid.New(),
+		EventBatch: &inngest.EventBatchConfig{
+			MaxSize: 10,
+			Timeout: "30s",
+		},
+	}
+	item := BatchItem{
+		WorkspaceID: uuid.New(),
+		FunctionID:  fn.ID,
+		EventID:     ulid.Make(),
+	}
+	buf := &batchBuffer{
+		items: []pendingItem{{
+			item:    item,
+			fn:      fn,
+			pending: pending,
+		}},
+		pendingResults: map[string]*pendingResult{item.EventID.String(): pending},
+		fn:             fn,
+		createdAt:      time.Now(),
+	}
+	buffer := newAppendBuffer(time.Second, 10, 1024, logger.VoidLogger())
+	buffer.totalPendingItems.Store(1)
+
+	buffer.flush(buf, scheduleErrorBatchManager{err: scheduleErr}, "timer")
+
+	select {
+	case <-time.After(time.Second):
+		t.Fatal("flush did not notify the pending append")
+	case <-pending.done:
+		// flush completed and notified the pending append
+	}
+	require.ErrorIs(t, pending.err, scheduleErr)
+}
+
+func TestBufferedOverfullSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		maxCount     int
+		bufferEvents int
+		batchSizes   []int
+	}{
+		{name: "exact byte boundary", maxCount: 50, bufferEvents: 2, batchSizes: []int{4, 4}},
+		{name: "event larger than buffer budget", maxCount: 50, bufferEvents: 0, batchSizes: []int{3, 3, 2}},
+		{name: "count bound still applies", maxCount: 3, bufferEvents: 2, batchSizes: []int{3, 3, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := miniredis.RunT(t)
+			rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
+			require.NoError(t, err)
+			t.Cleanup(rc.Close)
+			ctx := t.Context()
+			fn := inngest.Function{ID: uuid.New(), EventBatch: &inngest.EventBatchConfig{MaxSize: tc.maxCount, Timeout: "60s"}}
+			var evt event.Event
+			require.NoError(t, json.Unmarshal([]byte(`{"name":"test/bytes","data":{"value":"`+strings.Repeat("<", 100)+`"}}`), &evt))
+			item := BatchItem{FunctionID: fn.ID, Event: evt}
+			encoded, err := json.Marshal(item)
+			require.NoError(t, err)
+			require.Greater(t, len(encoded), item.Event.Size())
+			q := &fakeProducer{}
+			bm := NewRedisBatchManager(redis_state.NewBatchClient(rc, redis_state.QueueDefaultKey), q,
+				WithRedisBatchSizeLimit(3*len(encoded)), WithBufferMaxByteSize(max(1, tc.bufferEvents*len(encoded))))
+			buffer := bm.(*redisBatchManager).buffer
+			// Arrange the snapshot concurrent appenders can leave before flush
+			// obtains the lock. No timing race is needed to reproduce the overflow.
+			buf := buffer.getOrCreateBuffer(bufferKey{FunctionID: fn.ID}, fn)
+			var expected []ulid.ULID
+			for range 8 {
+				item.EventID = ulid.Make()
+				expected = append(expected, item.EventID)
+				encoded, err := json.Marshal(item)
+				require.NoError(t, err)
+				buf.items = append(buf.items, pendingItem{item: item, fn: fn, encoded: encoded, pending: &pendingResult{done: make(chan struct{})}})
+				buf.byteSize += len(encoded)
+			}
+			buffer.totalPendingItems.Store(int64(len(buf.items)))
+			buffer.totalPendingBytes.Store(int64(buf.byteSize))
+			// Two-event chunks cross the three-event byte threshold at four;
+			// one-event chunks reach it at three. This distinguishes accepting
+			// an exact buffer boundary from splitting prematurely.
+			require.NoError(t, bm.Close())
+			batches := map[ulid.ULID]bool{}
+			for _, job := range q.items {
+				batches[job.item.Payload.(ScheduleBatchPayload).BatchID] = true
+			}
+			var actual []ulid.ULID
+			var batchSizes []int
+			for id := range batches {
+				stored, err := bm.RetrieveItems(ctx, uuid.Nil, fn.ID, id)
+				require.NoError(t, err)
+				batchSizes = append(batchSizes, len(stored))
+				for _, stored := range stored {
+					actual = append(actual, stored.EventID)
+					require.Equal(t, evt.Data, stored.Event.Data)
+				}
+			}
+			require.ElementsMatch(t, tc.batchSizes, batchSizes)
+			require.ElementsMatch(t, expected, actual, "every event must remain in a scheduled batch exactly once")
+		})
+	}
 }
 
 func TestBulkAppend(t *testing.T) {
@@ -82,8 +244,10 @@ func TestBulkAppend(t *testing.T) {
 		require.Equal(t, 0, result.Duplicates)
 
 		// Verify items are in Redis
-		info, err := rbm.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := rbm.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 3)
 	})
 
@@ -132,8 +296,10 @@ func TestBulkAppend(t *testing.T) {
 		require.Equal(t, 1, result.Duplicates)
 
 		// Verify only 2 items in Redis
-		info, err := rbm.GetBatchInfo(context.Background(), newFnId, "")
+		infos, err := rbm.GetBatchInfo(context.Background(), newFnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 2)
 	})
 
@@ -240,14 +406,17 @@ func TestBufferedBatchManager(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
+		require.NotEmpty(t, result.BatchID)
 		require.Equal(t, enums.BatchAppend, result.Status) // Buffer handles scheduling internally
 
 		// Should have waited for timer (100ms)
 		require.GreaterOrEqual(t, elapsed, 90*time.Millisecond)
 
 		// Verify item is in Redis
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 1)
 	})
 
@@ -293,11 +462,14 @@ func TestBufferedBatchManager(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			require.NoError(t, errors[i])
 			require.NotNil(t, results[i])
+			require.NotEmpty(t, results[i].BatchID)
 		}
 
 		// Verify all items are in Redis
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 3)
 	})
 
@@ -342,6 +514,7 @@ func TestBufferedBatchManager(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Equal(t, enums.BatchItemExists, result.Status)
+		require.NotEmpty(t, result.BatchID)
 	})
 
 	t.Run("context cancellation unblocks", func(t *testing.T) {
@@ -433,8 +606,10 @@ func TestBufferedBatchManager(t *testing.T) {
 		// Verify item is in Redis - use a fresh manager without buffering for verification
 		verifier := NewRedisBatchManager(bc, nil)
 		defer verifier.Close()
-		info, err := verifier.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := verifier.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 1)
 	})
 
@@ -467,12 +642,15 @@ func TestBufferedBatchManager(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
+		require.NotEmpty(t, result.BatchID)
 		// Should be fast (no buffering delay)
 		require.Less(t, elapsed, 50*time.Millisecond)
 
 		// Verify item is in Redis
-		info, err := direct.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := direct.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 1)
 	})
 }
@@ -536,8 +714,10 @@ func TestBufferedBatchManagerConcurrency(t *testing.T) {
 	require.Equal(t, int32(numGoroutines), successCount.Load(), "all appends should succeed")
 
 	// Verify all items are in Redis
-	info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+	infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	info := infos[0]
 	require.Len(t, info.Items, numGoroutines)
 }
 
@@ -586,6 +766,7 @@ func TestBufferedFlushDurationClamping(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
+		require.NotEmpty(t, result.BatchID)
 		require.Equal(t, enums.BatchAppend, result.Status) // Buffer handles scheduling internally
 
 		// Should have flushed at ~100ms (function timeout), not 5s (buffer max)
@@ -624,6 +805,7 @@ func TestBufferedFlushDurationClamping(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
+		require.NotEmpty(t, result.BatchID)
 		require.Equal(t, enums.BatchAppend, result.Status) // Buffer handles scheduling internally
 
 		// Should have flushed at ~100ms (buffer max), not waiting for 60s
@@ -675,16 +857,20 @@ func TestBufferedIdempotence(t *testing.T) {
 		// First append - should succeed (buffer handles scheduling, returns Append status)
 		result1, err := buffered.Append(context.Background(), bi, fn)
 		require.NoError(t, err)
+		require.NotEmpty(t, result1.BatchID)
 		require.Equal(t, enums.BatchAppend, result1.Status)
 
 		// Second append with same eventID - should be detected as duplicate by Redis
 		result2, err := buffered.Append(context.Background(), bi, fn)
 		require.NoError(t, err)
+		require.NotEmpty(t, result2.BatchID)
 		require.Equal(t, enums.BatchItemExists, result2.Status)
 
 		// Verify only 1 item in Redis
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 1)
 	})
 
@@ -764,13 +950,18 @@ func TestBufferedIdempotence(t *testing.T) {
 		require.NoError(t, errs[2])
 
 		// With buffering, scheduling is handled internally so all non-duplicate items return Append
+		require.NotEmpty(t, results[0].BatchID)
+		require.NotEmpty(t, results[1].BatchID)
+		require.NotEmpty(t, results[2].BatchID)
 		require.Equal(t, enums.BatchAppend, results[0].Status)
 		require.Equal(t, enums.BatchAppend, results[1].Status)
 		require.Equal(t, enums.BatchItemExists, results[2].Status)
 
 		// Verify only 2 items in Redis
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 2)
 	})
 }
@@ -835,6 +1026,7 @@ func TestBufferedBatchFull(t *testing.T) {
 		for i := 0; i < 5; i++ {
 			require.NoError(t, errs[i], "append %d failed", i)
 			require.NotNil(t, results[i], "result %d is nil", i)
+			require.NotEmpty(t, results[i].BatchID, "result %d should include batch ID", i)
 			require.Equal(t, enums.BatchAppend, results[i].Status, "result %d should be BatchAppend", i)
 		}
 
@@ -842,7 +1034,7 @@ func TestBufferedBatchFull(t *testing.T) {
 		// Retrieve items using the batch ID from one of the results.
 		batchID, err := ulid.Parse(results[0].BatchID)
 		require.NoError(t, err)
-		items, err := buffered.RetrieveItems(context.Background(), fnId, batchID)
+		items, err := buffered.RetrieveItems(context.Background(), uuid.Nil, fnId, batchID)
 		require.NoError(t, err)
 		require.Len(t, items, 5, "filled batch should have 5 items")
 	})
@@ -894,12 +1086,15 @@ func TestBufferedBatchFull(t *testing.T) {
 		for i := 0; i < 5; i++ {
 			require.NoError(t, errs[i], "append %d failed", i)
 			require.NotNil(t, results[i], "result %d is nil", i)
+			require.NotEmpty(t, results[i].BatchID, "result %d should include batch ID", i)
 		}
 
 		// All 5 events should be committed (3 in first batch, 2 in overflow)
 		// The batch pointer now points to the overflow batch with 2 items
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, "")
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, "")
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 2, "overflow batch should have 2 items")
 	})
 }
@@ -927,7 +1122,7 @@ func TestBufferedBatchManagerMultipleBufferKeys(t *testing.T) {
 		EventBatch: &inngest.EventBatchConfig{
 			MaxSize: 10,
 			Timeout: "60s",
-			Key:     strPtr("event.data.tenant"),
+			Key:     new("event.data.tenant"),
 		},
 	}
 
@@ -947,8 +1142,10 @@ func TestBufferedBatchManagerMultipleBufferKeys(t *testing.T) {
 				EventID:     ulid.MustNew(ulid.Now(), rand.Reader),
 				Event:       event.Event{Name: "test/event", Data: map[string]any{"tenant": tenantName}},
 			}
-			_, appendErr := buffered.Append(context.Background(), bi, fn)
+			result, appendErr := buffered.Append(context.Background(), bi, fn)
 			require.NoError(t, appendErr)
+			require.NotNil(t, result)
+			require.NotEmpty(t, result.BatchID)
 		}(tenant)
 	}
 
@@ -956,8 +1153,10 @@ func TestBufferedBatchManagerMultipleBufferKeys(t *testing.T) {
 
 	// Each tenant should have their own batch
 	for _, tenant := range tenants {
-		info, err := buffered.GetBatchInfo(context.Background(), fnId, tenant)
+		infos, err := buffered.GetBatchInfo(context.Background(), fnId, tenant)
 		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		info := infos[0]
 		require.Len(t, info.Items, 1, "tenant %s should have 1 item", tenant)
 	}
 }
@@ -976,7 +1175,8 @@ func TestBufferedByteSize(t *testing.T) {
 
 	t.Run("byte size flush triggers before count limit", func(t *testing.T) {
 		// Low byte-size limit (500B), high count limit (1000), long timer (5s).
-		// Events with large Data should trigger a byte-size flush well before count or timer.
+		// Raw input fits under the limit, but JSON escaping and BatchItem metadata
+		// make each encoded item exceed it. Flush on the bytes actually sent.
 		buffered := NewRedisBatchManager(bc, nil,
 			WithBufferSettings(5*time.Second, 1000),
 			WithBufferMaxByteSize(500),
@@ -992,7 +1192,6 @@ func TestBufferedByteSize(t *testing.T) {
 			},
 		}
 
-		// Each event is ~200+ bytes of JSON, so 3 should exceed 500B.
 		var wg sync.WaitGroup
 		results := make([]*BatchAppendResult, 3)
 		errs := make([]error, 3)
@@ -1002,21 +1201,20 @@ func TestBufferedByteSize(t *testing.T) {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
+				var evt event.Event
+				require.NoError(t, json.Unmarshal([]byte(`{"name":"test/bytesize","data":{"payload":"`+strings.Repeat("<", 100)+`"}}`), &evt))
 				bi := BatchItem{
 					AccountID:   uuid.New(),
 					WorkspaceID: uuid.New(),
 					AppID:       uuid.New(),
 					FunctionID:  fnId,
 					EventID:     ulid.MustNew(ulid.Now(), rand.Reader),
-					Event: event.Event{
-						Name: "test/bytesize",
-						Data: map[string]any{
-							"payload": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
-								"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-							"idx": idx,
-						},
-					},
+					Event:       evt,
 				}
+				encoded, err := json.Marshal(bi)
+				require.NoError(t, err)
+				require.Less(t, 3*evt.Size(), 500, "the old accounting would not flush these events")
+				require.Greater(t, len(encoded), 500)
 				results[idx], errs[idx] = buffered.Append(context.Background(), bi, fn)
 			}(i)
 		}
@@ -1027,21 +1225,17 @@ func TestBufferedByteSize(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			require.NoError(t, errs[i], "append %d failed", i)
 			require.NotNil(t, results[i], "result %d is nil", i)
+			require.NotEmpty(t, results[i].BatchID, "result %d should include batch ID", i)
 		}
 
 		// Should have flushed quickly via byte-size, not waited 5s for timer
 		require.Less(t, elapsed, 500*time.Millisecond, "should flush on byte size, not wait for timer")
+		require.Zero(t, buffered.(*redisBatchManager).buffer.totalPendingBytes.Load())
 	})
 
 	t.Run("byte size resets after flush", func(t *testing.T) {
 		// Verify that two consecutive batches each flush at the byte-size threshold independently.
 		// Appends are concurrent within each batch since Append blocks until flush.
-		buffered := NewRedisBatchManager(bc, nil,
-			WithBufferSettings(5*time.Second, 1000),
-			WithBufferMaxByteSize(500),
-		)
-		defer buffered.Close()
-
 		fnId := uuid.New()
 		fn := inngest.Function{
 			ID: fnId,
@@ -1068,14 +1262,24 @@ func TestBufferedByteSize(t *testing.T) {
 			}
 		}
 
-		// First batch: 3 concurrent items should exceed 500B and flush
+		encoded, err := json.Marshal(makeLargeItem())
+		require.NoError(t, err)
+		buffered := NewRedisBatchManager(bc, nil,
+			WithBufferSettings(5*time.Second, 1000),
+			WithBufferMaxByteSize(3*len(encoded)),
+		)
+		defer buffered.Close()
+
+		// First batch: exactly 3 encoded items reach the threshold and flush.
 		var wg1 sync.WaitGroup
 		for i := 0; i < 3; i++ {
 			wg1.Add(1)
 			go func() {
 				defer wg1.Done()
-				_, appendErr := buffered.Append(context.Background(), makeLargeItem(), fn)
+				result, appendErr := buffered.Append(context.Background(), makeLargeItem(), fn)
 				require.NoError(t, appendErr)
+				require.NotNil(t, result)
+				require.NotEmpty(t, result.BatchID)
 			}()
 		}
 		wg1.Wait()
@@ -1087,8 +1291,10 @@ func TestBufferedByteSize(t *testing.T) {
 			wg2.Add(1)
 			go func() {
 				defer wg2.Done()
-				_, appendErr := buffered.Append(context.Background(), makeLargeItem(), fn)
+				result, appendErr := buffered.Append(context.Background(), makeLargeItem(), fn)
 				require.NoError(t, appendErr)
+				require.NotNil(t, result)
+				require.NotEmpty(t, result.BatchID)
 			}()
 		}
 		wg2.Wait()
@@ -1096,5 +1302,62 @@ func TestBufferedByteSize(t *testing.T) {
 
 		// If byte size wasn't reset, second batch would wait for the 5s timer
 		require.Less(t, elapsed, 500*time.Millisecond, "second batch should flush on byte size too")
+		require.Zero(t, buffered.(*redisBatchManager).buffer.totalPendingBytes.Load())
 	})
+}
+
+func TestBufferedOverflowScheduling(t *testing.T) {
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	defer rc.Close()
+
+	ctx := context.Background()
+	bc := redis_state.NewBatchClient(rc, redis_state.QueueDefaultKey)
+
+	fnID := uuid.New()
+	fn := inngest.Function{
+		ID:         fnID,
+		EventBatch: &inngest.EventBatchConfig{MaxSize: 3, Timeout: "60s"},
+	}
+	newItem := func() BatchItem {
+		return BatchItem{FunctionID: fnID, EventID: ulid.Make()}
+	}
+
+	// 2/3 full, so the next flush of 3 overflows.
+	prefill, err := NewRedisBatchManager(bc, nil, WithoutBuffer()).BulkAppend(ctx, []BatchItem{newItem(), newItem()}, fn)
+	require.NoError(t, err)
+
+	q := &fakeProducer{}
+	buffered := NewRedisBatchManager(bc, q, WithBufferSettings(5*time.Second, 3))
+	defer buffered.Close()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := range errs {
+		wg.Go(func() {
+			_, errs[i] = buffered.Append(ctx, newItem(), fn)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+
+	require.Len(t, q.items, 2)
+
+	full := q.items[0].item.Payload.(ScheduleBatchPayload)
+	require.Equal(t, prefill.BatchID, full.BatchID.String())
+	require.WithinDuration(t, time.Now(), q.items[0].at, 5*time.Second)
+
+	next := q.items[1].item.Payload.(ScheduleBatchPayload)
+	require.NotEqual(t, full.BatchID, next.BatchID)
+	require.WithinDuration(t, time.Now().Add(time.Minute), q.items[1].at, 5*time.Second)
+
+	items, err := buffered.RetrieveItems(ctx, uuid.Nil, fnID, next.BatchID)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
 }
