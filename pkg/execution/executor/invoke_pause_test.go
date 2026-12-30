@@ -51,9 +51,10 @@ func invokePauseFixture() (state.Pause, event.InternalEvent) {
 
 type invokeLookupManager struct {
 	pauses.Manager
-	lookup  func() (*state.Pause, error)
-	byID    func(pauses.Index, uuid.UUID) (*state.Pause, error)
-	deletes int
+	lookup    func() (*state.Pause, error)
+	byID      func(pauses.Index, uuid.UUID) (*state.Pause, error)
+	deleteErr error
+	deletes   int
 }
 
 func (m *invokeLookupManager) PauseByInvokeCorrelationID(context.Context, uuid.UUID, string) (*state.Pause, error) {
@@ -64,7 +65,14 @@ func (m *invokeLookupManager) PauseByID(_ context.Context, index pauses.Index, i
 }
 func (m *invokeLookupManager) Delete(context.Context, pauses.Index, state.Pause, ...state.DeletePauseOpt) error {
 	m.deletes++
-	return nil
+	return m.deleteErr
+}
+func (m *invokeLookupManager) ConsumePause(ctx context.Context, rs sv2.RunService, pause state.Pause, opts state.ConsumePauseOpts) (state.ConsumePauseResult, func() error, error) {
+	res, err := rs.ConsumePause(ctx, pause, opts)
+	if err != nil {
+		return res, nil, err
+	}
+	return res, func() error { return nil }, nil
 }
 
 func TestHandleInvokeFinishLookup(t *testing.T) {
@@ -300,6 +308,153 @@ func TestHandleInvokeFinishBlockStorageReadError(t *testing.T) {
 			err := e.HandleInvokeFinish(context.Background(), evt)
 			require.ErrorIs(t, err, tt.wantErr)
 			require.Equal(t, tt.wantBlockLookups, blocks.lookups)
+		})
+	}
+}
+
+func TestHandleInvokeFinishRunNotFoundDeletesOrphanedPause(t *testing.T) {
+	ctx := context.Background()
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{r.Addr()}, DisableCache: true})
+	require.NoError(t, err)
+	t.Cleanup(rc.Close)
+
+	unsharded := redis_state.NewUnshardedClient(rc, redis_state.StateDefaultKey, redis_state.QueueDefaultKey)
+	pauseStore := redis_state.NewPauseStore(unsharded.Pauses())
+	mgr, err := redis_state.New(ctx, redis_state.WithShardedClient(redis_state.NewShardedClient(redis_state.ShardedClientOpts{
+		UnshardedClient: unsharded, FunctionRunStateClient: rc, BatchClient: rc,
+		StateDefaultKey: redis_state.StateDefaultKey, QueueDefaultKey: redis_state.QueueDefaultKey, FnRunIsSharded: redis_state.AlwaysShardOnRun,
+	})), redis_state.WithPauseDeleter(pauseStore))
+	require.NoError(t, err)
+
+	rs := redis_state.MustRunServiceV2(mgr)
+	pm := pauses.NewPauseStoreManager(unsharded)
+	p, evt := invokePauseFixture()
+
+	// Save the invoke pause without parent run state to simulate an orphaned
+	// invoke pause left behind after the parent run was cancelled/deleted.
+	_, err = pauseStore.SavePause(ctx, p)
+	require.NoError(t, err)
+
+	q := &dedupeQueue{}
+	e := &executor{pm: pm, smv2: rs, queue: q, log: logger.From(ctx), tracerProvider: tracing.NewNoopTracerProvider()}
+
+	require.NoError(t, e.HandleInvokeFinish(ctx, evt))
+	require.Empty(t, q.enqueued)
+
+	// Orphaned pause and its invoke correlation index entry should be deleted.
+	_, err = pm.PauseByID(ctx, pauses.Index{WorkspaceID: p.WorkspaceID, EventName: event.FnFinishedName}, p.ID)
+	require.ErrorIs(t, err, state.ErrPauseNotFound)
+	_, err = pm.PauseByInvokeCorrelationID(ctx, p.WorkspaceID, *p.InvokeCorrelationID)
+	require.ErrorIs(t, err, state.ErrInvokePauseNotFound)
+
+	// Subsequent deliveries see ErrInvokePauseNotFound.
+	require.ErrorIs(t, e.HandleInvokeFinish(ctx, evt), state.ErrInvokePauseNotFound)
+}
+
+type invokeRunServiceStub struct {
+	sv2.RunService
+	loadMetadataErr error
+	consumePauseErr error
+}
+
+func (s *invokeRunServiceStub) LoadMetadata(_ context.Context, id sv2.ID, _ ...sv2.LoadMetadataOption) (sv2.Metadata, error) {
+	if s.loadMetadataErr != nil {
+		return sv2.Metadata{}, s.loadMetadataErr
+	}
+	return sv2.Metadata{ID: id}, nil
+}
+
+func (s *invokeRunServiceStub) ConsumePause(context.Context, state.Pause, state.ConsumePauseOpts) (state.ConsumePauseResult, error) {
+	return state.ConsumePauseResult{}, s.consumePauseErr
+}
+
+func TestHandleInvokeFinishResumeErrors(t *testing.T) {
+	transientErr := errors.New("redis timeout")
+	deleteErr := errors.New("redis delete failed")
+
+	tests := []struct {
+		name            string
+		loadMetadataErr error
+		consumePauseErr error
+		deleteErr       error
+		wantErr         error
+		wantNotRunNotFd bool
+		wantDelete      bool
+	}{
+		{
+			name:            "LoadMetadata ErrRunNotFound deletes orphaned pause",
+			loadMetadataErr: state.ErrRunNotFound,
+			wantDelete:      true,
+		},
+		{
+			name:            "LoadMetadata wrapped ErrRunNotFound deletes orphaned pause",
+			loadMetadataErr: fmt.Errorf("wrapped: %w", state.ErrRunNotFound),
+			wantDelete:      true,
+		},
+		{
+			name:            "LoadMetadata ErrMetadataNotFound deletes orphaned pause",
+			loadMetadataErr: sv2.ErrMetadataNotFound,
+			wantDelete:      true,
+		},
+		{
+			name:            "ConsumePause wrapped ErrRunNotFound deletes orphaned pause",
+			consumePauseErr: fmt.Errorf("error consuming pause: %w", state.ErrRunNotFound),
+			wantDelete:      true,
+		},
+		{
+			name:            "Delete failure returns retryable error without wrapping ErrRunNotFound",
+			loadMetadataErr: state.ErrRunNotFound,
+			deleteErr:       deleteErr,
+			wantErr:         deleteErr,
+			wantNotRunNotFd: true,
+			wantDelete:      true,
+		},
+		{
+			name:            "Delete ErrPauseNotFound is treated as already cleaned up",
+			loadMetadataErr: state.ErrRunNotFound,
+			deleteErr:       state.ErrPauseNotFound,
+			wantDelete:      true,
+		},
+		{
+			name:            "LoadMetadata transient error is returned without deleting pause",
+			loadMetadataErr: transientErr,
+			wantErr:         transientErr,
+			wantDelete:      false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, evt := invokePauseFixture()
+			pm := &invokeLookupManager{
+				byID: func(pauses.Index, uuid.UUID) (*state.Pause, error) {
+					return &p, nil
+				},
+				deleteErr: tt.deleteErr,
+			}
+			rs := &invokeRunServiceStub{
+				loadMetadataErr: tt.loadMetadataErr,
+				consumePauseErr: tt.consumePauseErr,
+			}
+			e := &executor{
+				pm:             pm,
+				smv2:           rs,
+				queue:          &dedupeQueue{},
+				log:            logger.From(context.Background()),
+				tracerProvider: tracing.NewNoopTracerProvider(),
+			}
+
+			err := e.HandleInvokeFinish(context.Background(), evt)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				if tt.wantNotRunNotFd {
+					require.False(t, sv2.IsRunNotFound(err))
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantDelete, pm.deletes == 1)
 		})
 	}
 }
