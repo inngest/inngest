@@ -109,6 +109,17 @@ func DriverResponseOutputAttrs(resp *state.DriverResponse) *meta.SerializableAtt
 // from the step or non-step spans that describe the work it performed.
 func ExecutionDriverResponseAttrs(resp *state.DriverResponse) *meta.SerializableAttrs {
 	attrs := DriverResponseMetadataAttrs(resp)
+	// The trace renderer uses request metadata to group attempts and hide
+	// discovery requests, even when another span owns the output.
+	if resp.IsDiscoveryResponse() && !resp.IsGatewayRequest() {
+		meta.AddAttr(attrs, meta.Attrs.DropSpan, new(true))
+	}
+	if resp.IsFunctionResult() {
+		meta.AddAttr(attrs, meta.Attrs.IsFunctionOutput, new(true))
+	}
+	if op := resp.TraceVisibleStepExecution(); op != nil {
+		attrs = attrs.Merge(generatorAttrs(op, false))
+	}
 	if resp.Retryable() {
 		meta.AddAttr(attrs, meta.Attrs.Retryable, new(true))
 	}
@@ -138,10 +149,10 @@ func DriverResponseMetadataAttrs(resp *state.DriverResponse) *meta.SerializableA
 }
 
 func GeneratorAttrs(op *state.GeneratorOpcode) *meta.SerializableAttrs {
-	return generatorAttrs(op)
+	return generatorAttrs(op, true)
 }
 
-func generatorAttrs(op *state.GeneratorOpcode) *meta.SerializableAttrs {
+func generatorAttrs(op *state.GeneratorOpcode, includeOutput bool) *meta.SerializableAttrs {
 	// Generic attributes for all steps
 	stepName := op.UserDefinedName()
 	rawAttrs := meta.NewAttrSet(
@@ -232,11 +243,12 @@ func generatorAttrs(op *state.GeneratorOpcode) *meta.SerializableAttrs {
 
 	case enums.OpcodeStep, enums.OpcodeStepRun, enums.OpcodeStepError, enums.OpcodeStepFailed:
 		{
-			// Output (success or error)
-			if output, err := op.Output(); err == nil {
-				meta.AddAttr(rawAttrs, meta.Attrs.StepOutput, &output)
-			} else {
-				rawAttrs.AddErr(fmt.Errorf("failed to get step output: %w", err))
+			if includeOutput {
+				if output, err := op.Output(); err == nil {
+					meta.AddAttr(rawAttrs, meta.Attrs.StepOutput, &output)
+				} else {
+					rawAttrs.AddErr(fmt.Errorf("failed to get step output: %w", err))
+				}
 			}
 
 			// Run type (sub-types of step.run)

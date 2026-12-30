@@ -348,6 +348,9 @@ func TestDriverResponseSpanOutput(t *testing.T) {
 		resp := &state.DriverResponse{StatusCode: 206, Generator: []*state.GeneratorOpcode{op}}
 		request := tracing.ExecutionDriverResponseAttrs(resp)
 		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		require.Equal(t, &op.ID, request.Get(meta.Attrs.StepID.Key()))
+		require.Equal(t, &op.Op, request.Get(meta.Attrs.StepOp.Key()))
+		require.Equal(t, tracing.FinalizedStepDynamicSeed(op.ID), responseOutputSeed(&runInstance{resp: resp}))
 		require.Equal(t, &meta.ResponseOps{{Op: op.Op, ID: op.ID, Name: op.Name}}, request.Get(meta.Attrs.ResponseSteps.Key()))
 		require.Equal(t, new(206), request.Get(meta.Attrs.ResponseStatusCode.Key()))
 
@@ -355,11 +358,30 @@ func TestDriverResponseSpanOutput(t *testing.T) {
 		require.Equal(t, new(`{"data":42}`), step.Get(meta.Attrs.StepOutput.Key()))
 	})
 
+	t.Run("retry attempts reference their own output", func(t *testing.T) {
+		op := &state.GeneratorOpcode{Op: enums.OpcodeStepError, ID: "step", Error: &state.UserError{}}
+		run := &runInstance{
+			item: queue.Item{Attempt: 1, MaxAttempts: new(3)},
+			resp: &state.DriverResponse{Generator: []*state.GeneratorOpcode{op}},
+		}
+		require.Equal(t, tracing.RetryStepDynamicSeed(op.ID, 1), responseOutputSeed(run))
+		op.Error.NoRetry = true
+		require.Equal(t, tracing.FinalizedStepDynamicSeed(op.ID), responseOutputSeed(run))
+	})
+
+	t.Run("discovery requests have no output reference", func(t *testing.T) {
+		resp := &state.DriverResponse{Generator: []*state.GeneratorOpcode{{Op: enums.OpcodeStepPlanned}}}
+		require.Nil(t, responseOutputSeed(&runInstance{resp: resp}))
+		require.Equal(t, new(true), tracing.ExecutionDriverResponseAttrs(resp).Get(meta.Attrs.DropSpan.Key()))
+	})
+
 	t.Run("function output stays on the run and non-step spans", func(t *testing.T) {
 		resp := state.DriverResponse{StatusCode: 200, Output: "42"}
 		request := tracing.ExecutionDriverResponseAttrs(&resp)
 		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
-		require.Nil(t, request.Get(meta.Attrs.IsFunctionOutput.Key()))
+		require.Equal(t, new(true), request.Get(meta.Attrs.IsFunctionOutput.Key()))
+		item := queue.Item{GroupID: "group", Attempt: 1}
+		require.Equal(t, tracing.NonStepDynamicSeed(item), responseOutputSeed(&runInstance{resp: &resp, item: item}))
 
 		run := finalizeSpanAttributes(execution.FinalizeOpts{
 			Response: execution.FinalizeResponse{Type: execution.FinalizeResponseDriver, DriverResponse: resp},
