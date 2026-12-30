@@ -125,3 +125,30 @@ func TestRedisBlockLeaser_Revoke(t *testing.T) {
 	err = leaser.Revoke(ctx, index, leaseID1)
 	require.NoError(t, err) // Should not error as Del is idempotent
 }
+
+func TestRedisBlockLeaser_RevokeKeepsANewerLease(t *testing.T) {
+	s, leaser := setupRedisBlockLeaser(t)
+	defer s.Close()
+
+	ctx := context.Background()
+	index := Index{
+		WorkspaceID: uuid.New(),
+		EventName:   "event1",
+	}
+
+	expired, err := leaser.Lease(ctx, index)
+	require.NoError(t, err)
+
+	// The lease expires before its worker is done, and another worker takes it.
+	s.FastForward(6 * time.Second)
+	_, err = leaser.Lease(ctx, index)
+	require.NoError(t, err)
+
+	// The first worker revoking its expired lease leaves the new one in place.
+	err = leaser.Revoke(ctx, index, expired)
+	require.NoError(t, err)
+
+	_, err = leaser.Lease(ctx, index)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already leased")
+}
