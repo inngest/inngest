@@ -529,7 +529,7 @@ func TestWaitForEvent_Timeout(t *testing.T) {
 		func(ctx context.Context, input inngestgo.Input[DebounceEvent]) (any, error) {
 			runID = input.InputCtx.RunID
 
-			_, _ = step.WaitForEvent[any](
+			_, err := step.WaitForEvent[any](
 				ctx,
 				"wait",
 				step.WaitForEventOpts{
@@ -538,6 +538,9 @@ func TestWaitForEvent_Timeout(t *testing.T) {
 					Timeout: 5 * time.Second,
 				},
 			)
+			if err == step.ErrEventNotReceived {
+				return "TIMED OUT", nil
+			}
 
 			return "DONE", nil
 		},
@@ -581,9 +584,7 @@ func TestWaitForEvent_Timeout(t *testing.T) {
 
 	rootSpanID := run.Trace.SpanID
 
-	time.Sleep(5 * time.Second)
-
-	t.Run("on timeout", func(t *testing.T) {
+	t.Run("in progress wait", func(t *testing.T) {
 		span := run.Trace.ChildSpans[0]
 		assert.Equal(t, "dummy", span.Name)
 		assert.Equal(t, 0, span.Attempts)
@@ -602,6 +603,35 @@ func TestWaitForEvent_Timeout(t *testing.T) {
 
 		assert.Equal(t, waitEvtName, stepInfo.EventName)
 		assert.Nil(t, stepInfo.TimedOut)
+		assert.Nil(t, stepInfo.FoundEventID)
+	})
+
+	t.Run("on timeout", func(t *testing.T) {
+		// Fetch the run again: the traces above were read before the timeout.
+		run := c.WaitForRunTraces(ctx, t, &runID, client.WaitForRunTracesOptions{
+			Status:         models.FunctionStatusCompleted,
+			Timeout:        15 * time.Second,
+			ChildSpanCount: 1,
+		})
+
+		// output test
+		require.NotNil(t, run.Trace.OutputID)
+		output := c.RunSpanOutput(ctx, *run.Trace.OutputID)
+		c.ExpectSpanOutput(t, "TIMED OUT", output)
+
+		span, _ := run.Trace.FindStep(t, "dummy")
+		assert.Equal(t, models.RunTraceSpanStatusCompleted.String(), span.Status)
+		assert.Equal(t, models.StepOpWaitForEvent.String(), span.StepOp)
+		assert.NotNil(t, span.EndedAt)
+
+		var stepInfo models.WaitForEventStepInfo
+		byt, err := json.Marshal(span.StepInfo)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(byt, &stepInfo))
+
+		assert.Equal(t, waitEvtName, stepInfo.EventName)
+		require.NotNil(t, stepInfo.TimedOut)
+		assert.True(t, *stepInfo.TimedOut)
 		assert.Nil(t, stepInfo.FoundEventID)
 	})
 }
