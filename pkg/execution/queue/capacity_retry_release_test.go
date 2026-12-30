@@ -65,6 +65,16 @@ func TestCapacityRetryReleasesEachLease(t *testing.T) {
 				contender := item
 				contender.ID = fmt.Sprintf("blocked-%d", attempt)
 				require.Nil(t, acquire(&contender), "the single slot must be occupied during execution")
+				if attempt == 1 {
+					// A late replay of the first attempt's release must not free
+					// the slot that the second attempt now holds.
+					require.Len(t, observedManager.releases, 1)
+					replay, err := observedManager.Release(ctx, &observedManager.releases[0])
+					require.NoError(t, err)
+					require.True(t, replay.OperationIdempotencyHit)
+					contender.ID = "next-job"
+					require.Nil(t, acquire(&contender), "replaying the first release must not free the second lease")
+				}
 				_, err := processor.ProcessItem(ctx, ProcessItem{I: item, CapacityLease: capacity}, func(_ context.Context, info RunInfo, _ Item) (RunResult, error) {
 					if earlyRelease {
 						require.NoError(t, info.CapacityLease.Release())
@@ -91,10 +101,12 @@ func TestCapacityRetryReleasesEachLease(t *testing.T) {
 // Observe real release responses without replacing capacity behavior.
 type capacityReleaseEvidence struct {
 	constraintapi.CapacityManager
-	t *testing.T
+	t        *testing.T
+	releases []constraintapi.CapacityReleaseRequest
 }
 
 func (m *capacityReleaseEvidence) Release(ctx context.Context, req *constraintapi.CapacityReleaseRequest) (*constraintapi.CapacityReleaseResponse, errs.InternalError) {
+	m.releases = append(m.releases, *req)
 	response, err := m.CapacityManager.Release(ctx, req)
 	if err != nil {
 		m.t.Logf("release key=%s lease=%s error=%v", req.IdempotencyKey, req.LeaseID, err)
