@@ -10,8 +10,11 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution"
 	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/tracing"
+	"github.com/inngest/inngest/pkg/tracing/meta"
 	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -337,4 +340,69 @@ func TestFinalizeRemoveJobs_NoItemsNoSweep(t *testing.T) {
 
 	require.Equal(t, 1, shard.sweepCount, "should only scan once when queue is empty")
 	require.Equal(t, int32(0), shard.dequeueCount.Load())
+}
+
+func TestDriverResponseSpanOutput(t *testing.T) {
+	t.Run("step output stays on the step span", func(t *testing.T) {
+		op := &state.GeneratorOpcode{Op: enums.OpcodeStepRun, ID: "id", Name: "step", Data: []byte("42")}
+		resp := &state.DriverResponse{StatusCode: 206, Generator: []*state.GeneratorOpcode{op}}
+		request := tracing.ExecutionDriverResponseAttrs(resp)
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		require.Equal(t, &op.ID, request.Get(meta.Attrs.StepID.Key()))
+		require.Equal(t, &op.Op, request.Get(meta.Attrs.StepOp.Key()))
+		require.Equal(t, tracing.FinalizedStepDynamicSeed(op.ID), responseOutputSeed(&runInstance{resp: resp}))
+		require.Equal(t, &meta.ResponseOps{{Op: op.Op, ID: op.ID, Name: op.Name}}, request.Get(meta.Attrs.ResponseSteps.Key()))
+		require.Equal(t, new(206), request.Get(meta.Attrs.ResponseStatusCode.Key()))
+
+		step := tracing.GeneratorAttrs(op)
+		require.Equal(t, new(`{"data":42}`), step.Get(meta.Attrs.StepOutput.Key()))
+	})
+
+	t.Run("retry attempts reference their own output", func(t *testing.T) {
+		op := &state.GeneratorOpcode{Op: enums.OpcodeStepError, ID: "step", Error: &state.UserError{}}
+		run := &runInstance{
+			item: queue.Item{Attempt: 1, MaxAttempts: new(3)},
+			resp: &state.DriverResponse{Generator: []*state.GeneratorOpcode{op}},
+		}
+		require.Equal(t, tracing.RetryStepDynamicSeed(op.ID, 1), responseOutputSeed(run))
+		op.Error.NoRetry = true
+		require.Equal(t, tracing.FinalizedStepDynamicSeed(op.ID), responseOutputSeed(run))
+	})
+
+	t.Run("discovery requests have no output reference", func(t *testing.T) {
+		resp := &state.DriverResponse{Generator: []*state.GeneratorOpcode{{Op: enums.OpcodeStepPlanned}}}
+		require.Nil(t, responseOutputSeed(&runInstance{resp: resp}))
+		require.Equal(t, new(true), tracing.ExecutionDriverResponseAttrs(resp).Get(meta.Attrs.DropSpan.Key()))
+	})
+
+	t.Run("function output stays on the run and non-step spans", func(t *testing.T) {
+		resp := state.DriverResponse{StatusCode: 200, Output: "42"}
+		request := tracing.ExecutionDriverResponseAttrs(&resp)
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		require.Equal(t, new(true), request.Get(meta.Attrs.IsFunctionOutput.Key()))
+		item := queue.Item{GroupID: "group", Attempt: 1}
+		require.Equal(t, tracing.NonStepDynamicSeed(item), responseOutputSeed(&runInstance{resp: &resp, item: item}))
+
+		run := finalizeSpanAttributes(execution.FinalizeOpts{
+			Response: execution.FinalizeResponse{Type: execution.FinalizeResponseDriver, DriverResponse: resp},
+		})
+		require.Equal(t, new(200), run.Get(meta.Attrs.ResponseStatusCode.Key()))
+		for _, attrs := range []*meta.SerializableAttrs{run, tracing.DriverResponseOutputAttrs(&resp)} {
+			output, ok := meta.GetAttr(attrs, meta.Attrs.StepOutput)
+			require.True(t, ok)
+			require.JSONEq(t, `{"data":42}`, *output)
+			require.Equal(t, new(true), attrs.Get(meta.Attrs.IsFunctionOutput.Key()))
+			require.Equal(t, new(len(*output)), attrs.Get(meta.Attrs.ResponseOutputSize.Key()))
+		}
+	})
+
+	t.Run("retryable errors retain request metadata and non-step output", func(t *testing.T) {
+		resp := &state.DriverResponse{StatusCode: 500, Err: new("failed")}
+		request := tracing.ExecutionDriverResponseAttrs(resp)
+		require.Equal(t, new(true), request.Get(meta.Attrs.Retryable.Key()))
+		require.Nil(t, request.Get(meta.Attrs.StepOutput.Key()))
+		output, ok := meta.GetAttr(tracing.DriverResponseOutputAttrs(resp), meta.Attrs.StepOutput)
+		require.True(t, ok)
+		require.JSONEq(t, `{"error":"failed"}`, *output)
+	})
 }

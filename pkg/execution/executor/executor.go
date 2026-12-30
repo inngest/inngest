@@ -2217,12 +2217,13 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 			return nil, err
 		}
 
-		// XX: This is going to drop any sleep requests, because DriverResponseAttrs
-		// forces the drop field if resp.IsDiscoveryResponse() is true.
-		// NOTE: we should make this not emit output if we also emit a step span containing the output.
-		// We're emitting both for now to be safe and ensure we don't lose data,
-		// but ideally the step span should be the one emitting output if it's present, and this span should not emit output in that case. This is because the step span is the one that will be visible to users, and we don't want to have duplicate output attributes on both spans. The step span will also have more context about the step, so it makes more sense for it to have the output.
-		responseAttrs := tracing.DriverResponseAttrs(resp, nil)
+		instance.resp = resp
+		responseAttrs := tracing.ExecutionDriverResponseAttrs(resp)
+		// Keep each attempt's output addressable without copying its payload.
+		if seed := responseOutputSeed(&instance); seed != nil {
+			id := tracing.DeterministicSpanConfig(seed).SpanID.String()
+			meta.AddAttr(responseAttrs, meta.Attrs.StepOutputRef, &id)
+		}
 
 		updateOpts := &tracing.UpdateSpanOptions{
 			Debug:      &tracing.SpanDebugData{Location: "executor.ExecutePost"},
@@ -2250,10 +2251,6 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		}
 
 		_ = e.tracerProvider.UpdateSpan(ctx, updateOpts)
-
-		// Now we have a response, update the run instance.  We need to do this as request
-		// offloads must mutate the response directly.
-		instance.resp = resp
 
 		// Extract HTTP timing metadata from httpstat if available.
 		// This captures the detailed connection timing breakdown (DNS, TCP, TLS, TTFB, transfer)
@@ -6495,6 +6492,27 @@ func (e *executor) opcodeTiming(ctx context.Context, runCtx execution.RunContext
 	return queuedAt, scheduledAt, startedAt, endedAt
 }
 
+func responseOutputSeed(runCtx execution.RunContext) []byte {
+	resp := runCtx.DriverResponse()
+	if resp.IsFunctionResult() {
+		return tracing.NonStepDynamicSeed(runCtx.LifecycleItem())
+	}
+	if op := resp.TraceVisibleStepExecution(); op != nil {
+		switch op.Op {
+		case enums.OpcodeStep, enums.OpcodeStepRun, enums.OpcodeStepError, enums.OpcodeStepFailed:
+			return stepOutputSeed(op, runCtx)
+		}
+	}
+	return nil
+}
+
+func stepOutputSeed(gen *state.GeneratorOpcode, runCtx execution.RunContext) []byte {
+	if gen.Op == enums.OpcodeStepError && gen.Error != nil && IsStepRetryable(gen, runCtx) {
+		return tracing.RetryStepDynamicSeed(gen.ID, runCtx.AttemptCount())
+	}
+	return tracing.FinalizedStepDynamicSeed(gen.ID)
+}
+
 func (e *executor) emitStepSpan(ctx context.Context, runCtx execution.RunContext, gen *state.GeneratorOpcode, extraMetadata []metadata.Structured, extraAttrs *meta.SerializableAttrs) {
 	md := runCtx.Metadata()
 	lifecycleItem := runCtx.LifecycleItem()
@@ -6503,12 +6521,11 @@ func (e *executor) emitStepSpan(ctx context.Context, runCtx execution.RunContext
 	attempt := runCtx.AttemptCount()
 	meta.AddAttr(attrs, meta.Attrs.StepAttempt, &attempt)
 
-	seed := tracing.FinalizedStepDynamicSeed(gen.ID)
+	seed := stepOutputSeed(gen, runCtx)
 	switch gen.Op {
 	case enums.OpcodeStepError:
 		if IsStepRetryable(gen, runCtx) {
 			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusErrored))
-			seed = tracing.RetryStepDynamicSeed(gen.ID, attempt)
 		} else {
 			meta.AddAttr(attrs, meta.Attrs.DynamicStatus, new(enums.StepStatusFailed))
 		}

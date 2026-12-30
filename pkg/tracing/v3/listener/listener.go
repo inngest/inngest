@@ -1040,11 +1040,11 @@ func (l *listener) OnStepFinished(ctx context.Context, md sv2.Metadata, item que
 		if err == nil && fnOutput != "" {
 			meta.AddAttr(attrs, meta.Attrs.StepOutput, &fnOutput)
 		}
-		// Same redaction tracing.DriverResponseAttrs applies.
+		// Same redaction tracing.DriverResponseMetadataAttrs applies.
 		redactedHeaders := headers.Compact(headers.Redact(resp.Header))
 		meta.AddAttr(attrs, meta.Attrs.ResponseHeaders, &redactedHeaders)
 
-		// Same fallback tracing.DriverResponseAttrs uses: resp.OutputSize is
+		// Same fallback tracing.DriverResponseOutputAttrs uses: resp.OutputSize is
 		// the driver-reported payload size, but falls back to the extracted
 		// function output's own length when the driver didn't report one.
 		size := resp.OutputSize
@@ -1055,7 +1055,7 @@ func (l *listener) OnStepFinished(ctx context.Context, md sv2.Metadata, item que
 		meta.AddAttr(attrs, meta.Attrs.ResponseStatusCode, &resp.StatusCode)
 
 		// Every opcode the SDK reported in this response, the same debugging
-		// attribute tracing.DriverResponseAttrs always adds regardless of
+		// attribute tracing.DriverResponseMetadataAttrs always adds regardless of
 		// how many ops the response carries.
 		steps := make(meta.ResponseOps, len(resp.Generator))
 		for i, s := range resp.Generator {

@@ -801,18 +801,15 @@ func (e *executor) finalizeEvents(ctx context.Context, opts execution.FinalizeOp
 }
 
 func finalizeSpanAttributes(f execution.FinalizeOpts) *meta.SerializableAttrs {
-	// We're explicitly not setting any output span reference here and passing
-	// `nil` instead. We do this because we need to be setting the function
-	// output twice - once for the execution itself and once for the run span -
-	// in order to appropriately filter this in Cloud and other data stores.
-
 	switch f.Response.Type {
 	case execution.FinalizeResponseAPI:
 		return apiAttributes(f.Response.APIResponse)
 	case execution.FinalizeResponseRunComplete:
 		return runCompleteAttrs(f.Response.RunComplete)
 	case execution.FinalizeResponseDriver:
-		return tracing.DriverResponseAttrs(&f.Response.DriverResponse, nil)
+		// The run and non-step spans both need the function result for filtering.
+		resp := &f.Response.DriverResponse
+		return tracing.DriverResponseMetadataAttrs(resp).Merge(tracing.DriverResponseOutputAttrs(resp))
 	}
 
 	panic("unknown finalize response type")
