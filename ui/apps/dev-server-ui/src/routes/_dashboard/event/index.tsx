@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { createFileRoute, useLocation } from '@tanstack/react-router';
 import { EventDetails } from '@inngest/components/Events/EventDetails';
 import { useReplayModal } from '@inngest/components/Events/useReplayModal';
@@ -17,7 +17,7 @@ export const Route = createFileRoute('/_dashboard/event/')({
   component: EventComponent,
 });
 
-function EventComponent() {
+export function EventComponent() {
   const [parsedEventID] = useSearchParam('eventID');
   const searchStr = useLocation({ select: (l) => l.searchStr });
   const eventID = readEventIDSearchParam(parsedEventID, searchStr);
@@ -25,12 +25,23 @@ function EventComponent() {
   const { isModalVisible, selectedEvent, openModal, closeModal } =
     useReplayModal();
 
-  const latestEventIDRef = useRef(eventID);
+  const isMountedRef = useRef(true);
+  const latestEventIDRef = useRef<string | undefined>(eventID);
   latestEventIDRef.current = eventID;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    latestEventIDRef.current = eventID;
+    return () => {
+      isMountedRef.current = false;
+      latestEventIDRef.current = undefined;
+    };
+  }, [eventID]);
 
   const handleResolvedEventID = useCallback(
     (internalID: string, requestedEventID: string) => {
       if (
+        isMountedRef.current &&
         requestedEventID === latestEventIDRef.current &&
         internalID !== latestEventIDRef.current
       ) {
