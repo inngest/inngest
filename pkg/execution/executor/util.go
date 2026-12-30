@@ -192,3 +192,18 @@ func IsStepRetryable(gen *state.GeneratorOpcode, runCtx execution.RunContext) bo
 
 	return true
 }
+
+// isRetriedStepError reports whether op is a step error that will be retried,
+// ie. one whose span uses the per-attempt seed (tracing.RetryStepDynamicSeed)
+// rather than the step's finalized seed.  It must match the seed emitStepSpan
+// picks, else step metadata attaches to a span that doesn't exist.
+func isRetriedStepError(op *state.GeneratorOpcode, runCtx execution.RunContext) bool {
+	switch op.Op {
+	case enums.OpcodeStepError:
+		return IsStepRetryable(op, runCtx)
+	case enums.OpcodeGateway, enums.OpcodeAIGateway:
+		return op.Error != nil && IsStepRetryable(op, runCtx)
+	default:
+		return false
+	}
+}
