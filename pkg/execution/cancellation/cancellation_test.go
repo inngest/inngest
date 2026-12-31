@@ -37,6 +37,31 @@ func TestCheckerOnlyCancelsRunsQueuedInRange(t *testing.T) {
 	require.Equal(t, match.ID, got.ID)
 }
 
+func TestCheckerAppliesOtherCancellationsWhenOneExpressionFails(t *testing.T) {
+	at := time.UnixMilli(1_700_000_000_000)
+	runID := ulid.MustNew(ulid.Timestamp(at), nil)
+	evt := map[string]any{"data": map[string]any{"reason": "duplicate"}}
+	match := cqrs.Cancellation{ID: ulid.Make(), StartedBefore: at, If: new("event.data.reason == 'duplicate'")}
+
+	for name, expr := range map[string]string{
+		"not a boolean":    "event.data.reason",
+		"does not compile": "event.data.reason ==",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := cqrs.Cancellation{ID: ulid.Make(), StartedBefore: at, If: &expr}
+
+			got, err := NewChecker(staticReader{bad, match}).IsCancelled(t.Context(), uuid.New(), uuid.New(), runID, evt)
+			require.NoError(t, err)
+			require.Equal(t, match.ID, got.ID)
+
+			// with nothing else to apply, the failure is still reported.
+			got, err = NewChecker(staticReader{bad}).IsCancelled(t.Context(), uuid.New(), uuid.New(), runID, evt)
+			require.Error(t, err)
+			require.Nil(t, got)
+		})
+	}
+}
+
 func TestRedisReadAtExcludesCancellationsOutOfRange(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rc, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{mr.Addr()}, DisableCache: true})
