@@ -2,6 +2,7 @@ package cancellation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -53,6 +54,10 @@ func (c checker) IsCancelled(ctx context.Context, wsID, fnID uuid.UUID, runID ul
 		return nil, err
 	}
 
+	// a cancellation whose expression fails must not stop the others from
+	// applying;  the failure is reported only if none of them match.
+	var evalErr error
+
 	for _, i := range all {
 		cancel := i
 
@@ -70,7 +75,8 @@ func (c checker) IsCancelled(ctx context.Context, wsID, fnID uuid.UUID, runID ul
 			"event": event,
 		})
 		if err != nil {
-			return nil, err
+			evalErr = errors.Join(evalErr, fmt.Errorf("cancellation %s: %w", cancel.ID, err))
+			continue
 		}
 		if ok {
 			return &cancel, nil
@@ -78,7 +84,7 @@ func (c checker) IsCancelled(ctx context.Context, wsID, fnID uuid.UUID, runID ul
 	}
 
 	// None of the cancellations match.
-	return nil, nil
+	return nil, evalErr
 }
 
 func ContainsTime(c cqrs.Cancellation, at time.Time) bool {

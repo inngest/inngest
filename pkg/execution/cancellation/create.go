@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/expressions"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -20,6 +21,12 @@ type CreateBulkRunOpts struct {
 }
 
 func CreateBulkRun(ctx context.Context, writer cqrs.CancellationWriter, opts CreateBulkRunOpts) (*cqrs.Cancellation, error) {
+	if opts.If != nil {
+		if err := expressions.Validate(ctx, nil, *opts.If); err != nil {
+			return nil, err
+		}
+	}
+
 	c := cqrs.Cancellation{
 		CreatedAt:     time.Now(),
 		ID:            ulid.MustNew(ulid.Now(), rand.Reader),
