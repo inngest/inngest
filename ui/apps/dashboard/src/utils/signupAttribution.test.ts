@@ -487,6 +487,17 @@ describe('getGoogleAttribution', () => {
     vi.useRealTimers();
   });
 
+  it('keeps the first click time for the same URL click across reads', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-25T13:00:00Z'));
+    setLocation('?gclid=same_click');
+    expect(getGoogleAttribution().clickTs).toBe('2026-09-25T13:00:00.000Z');
+
+    vi.setSystemTime(new Date('2026-09-25T13:00:20Z'));
+    expect(getGoogleAttribution().clickTs).toBe('2026-09-25T13:00:00.000Z');
+    vi.useRealTimers();
+  });
+
   it('is included in the Clerk signup metadata', () => {
     setCookie(
       'ajs_anonymous_id=anon; _ga=GA1.1.1.2; _gcl_aw=GCL.1790347814.abc',

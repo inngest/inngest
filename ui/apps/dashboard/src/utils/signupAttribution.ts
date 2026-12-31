@@ -145,6 +145,17 @@ export const parseGclCookie = (
   };
 };
 
+// When the click IDs on the URL were first seen.  The signup form re-reads
+// attribution for a while after it mounts, so reuse the first time rather
+// than moving the click time forward on every read.
+let urlClickSeen: { key: string; atMs: number } | undefined;
+
+const urlClickTime = (clickIds: Record<string, string>): number => {
+  const key = JSON.stringify(clickIds);
+  if (urlClickSeen?.key !== key) urlClickSeen = { key, atMs: Date.now() };
+  return urlClickSeen.atMs;
+};
+
 export const getGoogleAttribution = (): Record<string, string> => {
   const attribution: Record<string, string> = {};
 
@@ -165,7 +176,7 @@ export const getGoogleAttribution = (): Record<string, string> => {
   let clickedAtMs: number | undefined;
   if (Object.keys(urlClickIds).length > 0) {
     Object.assign(attribution, urlClickIds);
-    clickedAtMs = Date.now();
+    clickedAtMs = urlClickTime(urlClickIds);
   } else {
     const gclid = parseGclCookie(readCookie('_gcl_aw'));
     const gbraid = parseGclCookie(readCookie('_gcl_gb'));
