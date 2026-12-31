@@ -56,6 +56,40 @@ func TestReconstructUsesExecutorStepSpans(t *testing.T) {
 	}, newState.Steps)
 }
 
+func TestReconstructKeepsLargeIntegersInStepOutput(t *testing.T) {
+	runID := ulid.Make()
+	stepID := "step-1"
+	fromStepID := "step-2"
+	outputSpanID := "output-span-id"
+	outputID := encodedOutputID(t, "trace-id", outputSpanID)
+
+	root := &cqrs.OtelSpan{
+		Children: []*cqrs.OtelSpan{
+			executorStepSpan(stepID, time.UnixMilli(1), &outputID, nil),
+			executorStepSpan(fromStepID, time.UnixMilli(3), nil, nil),
+		},
+	}
+
+	newState := &sv2.CreateState{}
+	_, err := reconstruct(context.Background(), fakeReconstructTraceReader{
+		root: root,
+		outputs: map[string]*cqrs.SpanOutput{
+			outputSpanID: {Data: []byte(`{"id":9007199254740993}`)},
+		},
+	}, execution.ScheduleRequest{
+		OriginalRunID: &runID,
+		FromStep: &execution.ScheduleRequestFromStep{
+			StepID: fromStepID,
+		},
+	}, newState)
+
+	require.NoError(t, err)
+	require.Len(t, newState.Steps, 1)
+	data, err := json.Marshal(newState.Steps[0].Data)
+	require.NoError(t, err)
+	require.Equal(t, `{"data":{"id":9007199254740993}}`, string(data))
+}
+
 func TestReconstructUsesHighestAttemptStepSpanForDuplicateStepIDs(t *testing.T) {
 	runID := ulid.Make()
 	traceID := "trace-id"

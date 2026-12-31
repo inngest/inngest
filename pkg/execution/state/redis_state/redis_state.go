@@ -303,20 +303,14 @@ func (m shardedMgr) New(ctx context.Context, input state.Input) (state.State, er
 		return nil, err
 	}
 
-	var stepsByt []byte
-	if len(input.Steps) > 0 {
-		stepsByt, err = json.Marshal(input.Steps)
-		if err != nil {
-			return nil, fmt.Errorf("error storing run state in redis when marshalling steps: %w", err)
-		}
+	stepsByt, stepsSize, err := encodeMemoizedSteps(input.Steps)
+	if err != nil {
+		return nil, fmt.Errorf("error storing run state in redis when marshalling steps: %w", err)
 	}
 
-	var stepInputsByt []byte
-	if len(input.StepInputs) > 0 {
-		stepInputsByt, err = json.Marshal(input.StepInputs)
-		if err != nil {
-			return nil, fmt.Errorf("error storing run state in redis when marshalling step inputs: %w", err)
-		}
+	stepInputsByt, stepInputsSize, err := encodeMemoizedSteps(input.StepInputs)
+	if err != nil {
+		return nil, fmt.Errorf("error storing run state in redis when marshalling step inputs: %w", err)
 	}
 
 	rv := consts.RequestVersionUnknown
@@ -333,7 +327,7 @@ func (m shardedMgr) New(ctx context.Context, input state.Input) (state.State, er
 		Status:         enums.RunStatusScheduled,
 		SpanID:         input.SpanID,
 		EventSize:      len(events),
-		StateSize:      len(events) + len(stepsByt) + len(stepInputsByt),
+		StateSize:      len(events) + stepsSize + stepInputsSize,
 		StepCount:      len(input.Steps),
 	}
 	if !input.ScheduledAt.IsZero() {
@@ -397,6 +391,30 @@ func (m shardedMgr) New(ctx context.Context, input state.Input) (state.State, er
 	default:
 		return nil, fmt.Errorf("unknown status %d when attempting to create function state", status)
 	}
+}
+
+// encodeMemoizedSteps encodes pre-memoized steps for new.lua, with each step's
+// data already encoded as a string so that the script stores it verbatim.  A
+// cjson round trip turns [] into {} and keeps only 14 digits of a number.
+//
+// size is the number of bytes of step data that will be stored.
+func encodeMemoizedSteps(steps []state.MemoizedStep) (byt []byte, size int, err error) {
+	if len(steps) == 0 {
+		return nil, 0, nil
+	}
+
+	encoded := make([]state.MemoizedStep, len(steps))
+	for i, step := range steps {
+		data, err := json.Marshal(step.Data)
+		if err != nil {
+			return nil, 0, err
+		}
+		encoded[i] = state.MemoizedStep{ID: step.ID, Data: string(data)}
+		size += len(data)
+	}
+
+	byt, err = json.Marshal(encoded)
+	return byt, size, err
 }
 
 // idempotencyCheck checks if the function state already exists, and return the runID of the existing state
