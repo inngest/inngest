@@ -43,39 +43,22 @@ describe('useSignupMetadata', () => {
     expect(result.current).toEqual(gaIds);
   });
 
-  it('keeps polling after the GA IDs appear until a click ID shows up', () => {
+  it('picks up an ad pixel cookie written after the Google IDs', () => {
+    mocks.current = { ...gaIds, gclid: 'click_id' };
     const { result } = renderHook(() => useSignupMetadata());
 
-    mocks.current = { ...gaIds };
-    advance(1000);
-    const callsWithGaOnly = mocks.getSignupMetadata.mock.calls.length;
-
-    // GA IDs alone must not stop the polling.
+    // The Meta pixel writes _fbp after the Google cookies are already there.
+    mocks.current = { ...gaIds, gclid: 'click_id', fbp: 'fb.1.1.123' };
     advance(3000);
-    expect(mocks.getSignupMetadata.mock.calls.length).toBe(callsWithGaOnly + 3);
 
-    // The Conversion Linker writes its cookie later.
-    mocks.current = { ...gaIds, gclid: 'late_click_id' };
-    advance(1000);
-    expect(result.current).toEqual({ ...gaIds, gclid: 'late_click_id' });
-
-    // Everything is present, so polling stops.
-    const callsWhenComplete = mocks.getSignupMetadata.mock.calls.length;
-    advance(5000);
-    expect(mocks.getSignupMetadata.mock.calls.length).toBe(callsWhenComplete);
+    expect(result.current).toEqual({
+      ...gaIds,
+      gclid: 'click_id',
+      fbp: 'fb.1.1.123',
+    });
   });
 
-  it('stops immediately when everything is already present at mount', () => {
-    mocks.current = { ...gaIds, gbraid: 'wbraid_or_gbraid' };
-    renderHook(() => useSignupMetadata());
-    const calls = mocks.getSignupMetadata.mock.calls.length;
-
-    advance(5000);
-
-    expect(mocks.getSignupMetadata.mock.calls.length).toBe(calls);
-  });
-
-  it('gives up after a bounded number of refreshes when there is no click ID', () => {
+  it('stops after a bounded number of refreshes', () => {
     mocks.current = { ...gaIds };
     renderHook(() => useSignupMetadata());
 

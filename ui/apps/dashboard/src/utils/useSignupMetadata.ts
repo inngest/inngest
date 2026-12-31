@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 
 import { getSignupMetadata } from './signupAttribution';
 
-// GTM can write GA and click cookies after the auth form mounts.
+// GTM can write GA, click and ad pixel cookies after the auth form mounts, in
+// any order, so keep reading for the whole window rather than stopping once
+// the Google IDs are present.
 const REFRESH_INTERVAL_MS = 1000;
 const MAX_REFRESHES = 20;
 
@@ -14,29 +16,22 @@ const isSameRecord = (a: Record<string, string>, b: Record<string, string>) => {
   );
 };
 
-const isComplete = (metadata: Record<string, string>): boolean =>
-  Boolean(
-    metadata.gaClientId &&
-      metadata.gaSessionId &&
-      (metadata.gclid || metadata.gbraid || metadata.wbraid),
-  );
-
 export const useSignupMetadata = (): Record<string, string> => {
   const [metadata, setMetadata] = useState(getSignupMetadata);
 
   useEffect(() => {
-    const refresh = (): boolean => {
+    const refresh = () => {
       const next = getSignupMetadata();
       setMetadata((prev) => (isSameRecord(prev, next) ? prev : next));
-      return isComplete(next);
     };
 
-    if (refresh()) return;
+    refresh();
 
     let refreshes = 0;
     const timer = window.setInterval(() => {
       refreshes += 1;
-      if (refresh() || refreshes >= MAX_REFRESHES) window.clearInterval(timer);
+      refresh();
+      if (refreshes >= MAX_REFRESHES) window.clearInterval(timer);
     }, REFRESH_INTERVAL_MS);
 
     return () => window.clearInterval(timer);

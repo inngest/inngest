@@ -145,6 +145,17 @@ export const parseGclCookie = (
   };
 };
 
+// When the click IDs on the URL were first seen.  The signup form re-reads
+// attribution for a while after it mounts, so reuse the first time rather
+// than moving the click time forward on every read.
+let urlClickSeen: { key: string; atMs: number } | undefined;
+
+const urlClickTime = (clickIds: Record<string, string>): number => {
+  const key = JSON.stringify(clickIds);
+  if (urlClickSeen?.key !== key) urlClickSeen = { key, atMs: Date.now() };
+  return urlClickSeen.atMs;
+};
+
 export const getGoogleAttribution = (): Record<string, string> => {
   const attribution: Record<string, string> = {};
 
@@ -165,7 +176,7 @@ export const getGoogleAttribution = (): Record<string, string> => {
   let clickedAtMs: number | undefined;
   if (Object.keys(urlClickIds).length > 0) {
     Object.assign(attribution, urlClickIds);
-    clickedAtMs = Date.now();
+    clickedAtMs = urlClickTime(urlClickIds);
   } else {
     const gclid = parseGclCookie(readCookie('_gcl_aw'));
     const gbraid = parseGclCookie(readCookie('_gcl_gb'));
@@ -180,6 +191,84 @@ export const getGoogleAttribution = (): Record<string, string> => {
     attribution.clickTs = new Date(clickedAtMs).toISOString();
   }
 
+  return attribution;
+};
+
+// Ad pixels in GTM keep their click and browser IDs in first-party cookies on
+// .inngest.com. They only run, and only set these, with Marketing consent, and
+// DataGrail clears them on opt-out, so this reads cookies only (never the URL):
+// a value here means the visitor allowed Marketing.
+const AD_COOKIE_PATTERN = /^[A-Za-z0-9._-]{1,512}$/;
+const MAX_USER_AGENT_LENGTH = 512;
+
+const readAdCookie = (name: string): string | undefined => {
+  const raw = readCookie(name);
+  if (!raw) return undefined;
+  try {
+    const value = decodeURIComponent(raw);
+    return AD_COOKIE_PATTERN.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// X keeps `_twclid` as JSON: {"twclid":"...","timestamp":"...",...}.
+export const parseTwclidCookie = (
+  value: string | undefined,
+): string | undefined => {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(value));
+    const twclid =
+      parsed && typeof parsed === 'object'
+        ? (parsed as Record<string, unknown>).twclid
+        : undefined;
+    return typeof twclid === 'string' && AD_COOKIE_PATTERN.test(twclid)
+      ? twclid
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// TikTok keeps `ttclid` as `<click ID>.<ms timestamp>`.
+export const parseTtclidCookie = (
+  value: string | undefined,
+): string | undefined => value?.match(/^(.+)\.\d{13}$/)?.[1] ?? value;
+
+export const getAdPlatformAttribution = (): Record<string, string> => {
+  if (typeof document === 'undefined') return {};
+
+  const attribution: Record<string, string> = {};
+  const add = (key: string, value: string | undefined) => {
+    if (value && AD_COOKIE_PATTERN.test(value)) attribution[key] = value;
+  };
+
+  try {
+    add('rdtCid', readAdCookie('_rdt_cid')); // Reddit
+    add('rdtUuid', readAdCookie('_rdt_uuid'));
+    add('liFatId', readAdCookie('li_fat_id')); // LinkedIn
+    add('fbc', readAdCookie('_fbc')); // Meta, already in Meta's fbc format
+    add('fbp', readAdCookie('_fbp'));
+    add('ttclid', parseTtclidCookie(readAdCookie('ttclid'))); // TikTok
+    add('ttp', readAdCookie('_ttp'));
+    add('twclid', parseTwclidCookie(readCookie('_twclid'))); // X
+
+    // Meta requires the user agent for website events, and the others match
+    // better with it. Only sent alongside an ad ID (so with Marketing consent).
+    const userAgent =
+      typeof navigator === 'undefined' ? undefined : navigator.userAgent;
+    if (
+      Object.keys(attribution).length > 0 &&
+      userAgent &&
+      userAgent.length <= MAX_USER_AGENT_LENGTH &&
+      !hasControlCharacter(userAgent)
+    ) {
+      attribution.userAgent = userAgent;
+    }
+  } catch {
+    // best effort
+  }
   return attribution;
 };
 
@@ -288,6 +377,7 @@ export const getSignupMetadata = (): Record<string, string> => {
     ...(anonymousID && { anonymousID }),
     ...getSignupAttribution(),
     ...getGoogleAttribution(),
+    ...getAdPlatformAttribution(),
     ...getSignupLinkAttribution(),
   };
 };

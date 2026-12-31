@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSignupLinkAttribution,
   ensureFirstTouch,
+  getAdPlatformAttribution,
   getGoogleAttribution,
   getSignupAttribution,
   getSignupLinkAttribution,
@@ -10,6 +11,8 @@ import {
   parseGaClientId,
   parseGaSessionId,
   parseGclCookie,
+  parseTtclidCookie,
+  parseTwclidCookie,
 } from './signupAttribution';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -484,6 +487,17 @@ describe('getGoogleAttribution', () => {
     vi.useRealTimers();
   });
 
+  it('keeps the first click time for the same URL click across reads', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-25T13:00:00Z'));
+    setLocation('?gclid=same_click');
+    expect(getGoogleAttribution().clickTs).toBe('2026-09-25T13:00:00.000Z');
+
+    vi.setSystemTime(new Date('2026-09-25T13:00:20Z'));
+    expect(getGoogleAttribution().clickTs).toBe('2026-09-25T13:00:00.000Z');
+    vi.useRealTimers();
+  });
+
   it('is included in the Clerk signup metadata', () => {
     setCookie(
       'ajs_anonymous_id=anon; _ga=GA1.1.1.2; _gcl_aw=GCL.1790347814.abc',
@@ -493,6 +507,97 @@ describe('getGoogleAttribution', () => {
       gaClientId: '1.2',
       gclid: 'abc',
       clickTs: new Date(1790347814000).toISOString(),
+    });
+  });
+});
+
+describe('parseTwclidCookie', () => {
+  it('reads the click ID from the X pixel cookie', () => {
+    expect(
+      parseTwclidCookie(
+        encodeURIComponent(
+          '{"pixelVersion":"2.4.15","timestamp":"1798599312271","twclid":"tw_click-1","source":1}',
+        ),
+      ),
+    ).toBe('tw_click-1');
+  });
+
+  it('drops malformed values', () => {
+    expect(parseTwclidCookie(undefined)).toBeUndefined();
+    expect(parseTwclidCookie('not json')).toBeUndefined();
+    expect(parseTwclidCookie('{"twclid":"bad value"}')).toBeUndefined();
+  });
+});
+
+describe('parseTtclidCookie', () => {
+  it('strips the timestamp TikTok appends', () => {
+    expect(parseTtclidCookie('E.C.P.abc123.1798599312511')).toBe(
+      'E.C.P.abc123',
+    );
+  });
+
+  it('keeps values without a timestamp', () => {
+    expect(parseTtclidCookie('abc123')).toBe('abc123');
+  });
+});
+
+describe('getAdPlatformAttribution', () => {
+  const userAgent = 'Mozilla/5.0 (Macintosh) Chrome/131.0';
+
+  it('returns nothing without cookies or a browser', () => {
+    expect(getAdPlatformAttribution()).toEqual({});
+    setCookie('');
+    vi.stubGlobal('navigator', { userAgent });
+    expect(getAdPlatformAttribution()).toEqual({});
+  });
+
+  it('reads each pixel cookie and adds the user agent', () => {
+    setCookie(
+      [
+        '_rdt_cid=rdt-click',
+        '_rdt_uuid=1798599312433.a253401f-7f19-4ab6-967e-04cc8e97857c',
+        'li_fat_id=li-click',
+        '_fbc=fb.1.1798599312413.fb_click',
+        '_fbp=fb.1.1798599312417.751637779631121456',
+        'ttclid=tt-click.1798599312511',
+        '_ttp=01MB2DZ13ZRZQCVZ1CRZACZD6E_.tt.1.1798599312511',
+        `_twclid=${encodeURIComponent('{"twclid":"tw-click","source":1}')}`,
+      ].join('; '),
+    );
+    vi.stubGlobal('navigator', { userAgent });
+    expect(getAdPlatformAttribution()).toEqual({
+      rdtCid: 'rdt-click',
+      rdtUuid: '1798599312433.a253401f-7f19-4ab6-967e-04cc8e97857c',
+      liFatId: 'li-click',
+      fbc: 'fb.1.1798599312413.fb_click',
+      fbp: 'fb.1.1798599312417.751637779631121456',
+      ttclid: 'tt-click',
+      ttp: '01MB2DZ13ZRZQCVZ1CRZACZD6E_.tt.1.1798599312511',
+      twclid: 'tw-click',
+      userAgent,
+    });
+  });
+
+  it('ignores click IDs on the URL, which can arrive before consent', () => {
+    setCookie('');
+    vi.stubGlobal('window', {
+      location: { search: '?rdt_cid=x&li_fat_id=y&fbclid=z&ttclid=t&twclid=w' },
+    });
+    expect(getAdPlatformAttribution()).toEqual({});
+  });
+
+  it('drops malformed cookie values', () => {
+    setCookie('_rdt_cid=bad%20value; _fbp=fb.1.1.2');
+    vi.stubGlobal('navigator', { userAgent: '' });
+    expect(getAdPlatformAttribution()).toEqual({ fbp: 'fb.1.1.2' });
+  });
+
+  it('is included in the Clerk signup metadata', () => {
+    setCookie('ajs_anonymous_id=anon; _rdt_cid=rdt-click');
+    vi.stubGlobal('navigator', { userAgent: '' });
+    expect(getSignupMetadata()).toEqual({
+      anonymousID: 'anon',
+      rdtCid: 'rdt-click',
     });
   });
 });
