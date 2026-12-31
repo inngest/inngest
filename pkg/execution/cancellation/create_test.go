@@ -68,6 +68,12 @@ func TestCreateBulkRun(t *testing.T) {
 	require.Nil(t, rejected)
 	require.Len(t, writer.records, 2)
 
+	// the check must not be stricter than the checker, which does not type check.
+	loose := opts
+	loose.If = new("0 || (event.data.cancel == true)")
+	_, err = CreateBulkRun(t.Context(), writer, loose)
+	require.NoError(t, err)
+
 	writer.err = errors.New("write failed")
 	result, err := CreateBulkRun(t.Context(), writer, opts)
 	require.Nil(t, result)

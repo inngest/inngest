@@ -21,8 +21,10 @@ type CreateBulkRunOpts struct {
 }
 
 func CreateBulkRun(ctx context.Context, writer cqrs.CancellationWriter, opts CreateBulkRunOpts) (*cqrs.Cancellation, error) {
+	// parse the way the checker does;  a type check would reject expressions
+	// which evaluate today.
 	if opts.If != nil {
-		if err := expressions.Validate(ctx, nil, *opts.If); err != nil {
+		if _, err := expressions.NewExpressionEvaluator(ctx, *opts.If); err != nil {
 			return nil, err
 		}
 	}
