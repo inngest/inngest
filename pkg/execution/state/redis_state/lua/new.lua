@@ -31,12 +31,13 @@ for k, v in pairs(metadataJson) do
   redis.call("HSET", metadataKey, k, tostring(v))
 end
 
--- Save pre-memoized steps
+-- Save pre-memoized steps.  Data arrives as an already encoded JSON string and
+-- is stored verbatim: re-encoding it with cjson turns [] into {} and rounds numbers.
 if steps ~= nil and #steps > 0 then
   local stepsArray = cjson.decode(steps)
 
   for _, step in ipairs(stepsArray) do
-    redis.call("HSET", stepKey, step.id, cjson.encode(step.data))
+    redis.call("HSET", stepKey, step.id, step.data)
     redis.call("RPUSH", stepStackKey, step.id)
   end
 end
@@ -46,7 +47,7 @@ if stepInputs ~= nil and #stepInputs > 0 then
   local stepInputsArray = cjson.decode(stepInputs)
 
   for _, stepInput in ipairs(stepInputsArray) do
-    redis.call("HSET", stepInputsKey, stepInput.id, cjson.encode(stepInput.data))
+    redis.call("HSET", stepInputsKey, stepInput.id, stepInput.data)
   end
 end
 

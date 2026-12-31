@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,8 +80,11 @@ func reconstruct(ctx context.Context, tr cqrs.TraceReader, req execution.Schedul
 			return nil, fmt.Errorf("error loading span output: %w", err)
 		}
 
+		// UseNumber keeps large integers exact when the data is encoded again.
 		var data any
-		_ = json.Unmarshal(output.Data, &data)
+		dec := json.NewDecoder(bytes.NewReader(output.Data))
+		dec.UseNumber()
+		_ = dec.Decode(&data)
 
 		memoizedStep := state.MemoizedStep{
 			ID:   step.id,
