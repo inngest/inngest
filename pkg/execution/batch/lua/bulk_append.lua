@@ -89,7 +89,9 @@ end
 
 -- Get current batch length
 local currentLen = redis.call("LLEN", batchKey)
-local capacity = batchLimit - currentLen
+-- The limit may have been lowered below the length of an open batch.  Clamp to 0 so that every
+-- event overflows, instead of indexing eventsToAdd from a negative position below.
+local capacity = math.max(batchLimit - currentLen, 0)
 
 -- Determine how many events fit in current batch
 local eventsForCurrentBatch = {}
