@@ -30,6 +30,7 @@ import { Route as authOrganizationListSplatRouteImport } from './routes/(auth)/o
 import { Route as authSignInSplatRouteImport } from './routes/(auth)/sign-in.$'
 import { Route as authSignUpSplatRouteImport } from './routes/(auth)/sign-up.$'
 import { Route as AuthedBillingIndexRouteImport } from './routes/_authed/billing/index'
+import { Route as AuthedComputeRequestConfirmationRouteImport } from './routes/_authed/compute.request-confirmation'
 import { Route as AuthedCreateEnvironmentIndexRouteImport } from './routes/_authed/create-environment/index'
 import { Route as AuthedEnvIndexRouteImport } from './routes/_authed/env/index'
 import { Route as AuthedEnvEnvSlugRouteRouteImport } from './routes/_authed/env/$envSlug/route'
@@ -222,6 +223,12 @@ const AuthedBillingIndexRoute = AuthedBillingIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AuthedBillingRouteRoute,
 } as any)
+const AuthedComputeRequestConfirmationRoute =
+  AuthedComputeRequestConfirmationRouteImport.update({
+    id: '/compute/request-confirmation',
+    path: '/compute/request-confirmation',
+    getParentRoute: () => AuthedRoute,
+  } as any)
 const AuthedCreateEnvironmentIndexRoute =
   AuthedCreateEnvironmentIndexRouteImport.update({
     id: '/create-environment/',
@@ -751,6 +758,7 @@ export interface FileRoutesByFullPath {
   '/organization-list/$': typeof authOrganizationListSplatRoute
   '/sign-in/$': typeof authSignInSplatRoute
   '/sign-up/$': typeof authSignUpSplatRoute
+  '/compute/request-confirmation': typeof AuthedComputeRequestConfirmationRoute
   '/api/realtime/token': typeof ApiRealtimeTokenRoute
   '/billing/': typeof AuthedBillingIndexRoute
   '/create-environment/': typeof AuthedCreateEnvironmentIndexRoute
@@ -857,6 +865,7 @@ export interface FileRoutesByTo {
   '/organization-list/$': typeof authOrganizationListSplatRoute
   '/sign-in/$': typeof authSignInSplatRoute
   '/sign-up/$': typeof authSignUpSplatRoute
+  '/compute/request-confirmation': typeof AuthedComputeRequestConfirmationRoute
   '/api/realtime/token': typeof ApiRealtimeTokenRoute
   '/billing': typeof AuthedBillingIndexRoute
   '/create-environment': typeof AuthedCreateEnvironmentIndexRoute
@@ -956,6 +965,7 @@ export interface FileRoutesById {
   '/(auth)/organization-list/$': typeof authOrganizationListSplatRoute
   '/(auth)/sign-in/$': typeof authSignInSplatRoute
   '/(auth)/sign-up/$': typeof authSignUpSplatRoute
+  '/_authed/compute/request-confirmation': typeof AuthedComputeRequestConfirmationRoute
   '/api/realtime/token': typeof ApiRealtimeTokenRoute
   '/_authed/billing/': typeof AuthedBillingIndexRoute
   '/_authed/create-environment/': typeof AuthedCreateEnvironmentIndexRoute
@@ -1066,6 +1076,7 @@ export interface FileRouteTypes {
     | '/organization-list/$'
     | '/sign-in/$'
     | '/sign-up/$'
+    | '/compute/request-confirmation'
     | '/api/realtime/token'
     | '/billing/'
     | '/create-environment/'
@@ -1172,6 +1183,7 @@ export interface FileRouteTypes {
     | '/organization-list/$'
     | '/sign-in/$'
     | '/sign-up/$'
+    | '/compute/request-confirmation'
     | '/api/realtime/token'
     | '/billing'
     | '/create-environment'
@@ -1270,6 +1282,7 @@ export interface FileRouteTypes {
     | '/(auth)/organization-list/$'
     | '/(auth)/sign-in/$'
     | '/(auth)/sign-up/$'
+    | '/_authed/compute/request-confirmation'
     | '/api/realtime/token'
     | '/_authed/billing/'
     | '/_authed/create-environment/'
@@ -1527,6 +1540,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/billing/'
       preLoaderRoute: typeof AuthedBillingIndexRouteImport
       parentRoute: typeof AuthedBillingRouteRoute
+    }
+    '/_authed/compute/request-confirmation': {
+      id: '/_authed/compute/request-confirmation'
+      path: '/compute/request-confirmation'
+      fullPath: '/compute/request-confirmation'
+      preLoaderRoute: typeof AuthedComputeRequestConfirmationRouteImport
+      parentRoute: typeof AuthedRoute
     }
     '/_authed/create-environment/': {
       id: '/_authed/create-environment/'
@@ -2522,6 +2542,7 @@ interface AuthedRouteChildren {
   AuthedSettingsRouteRoute: typeof AuthedSettingsRouteRouteWithChildren
   AuthedVerifyRoute: typeof AuthedVerifyRoute
   AuthedEnvEnvSlugRouteRoute: typeof AuthedEnvEnvSlugRouteRouteWithChildren
+  AuthedComputeRequestConfirmationRoute: typeof AuthedComputeRequestConfirmationRoute
   AuthedCreateEnvironmentIndexRoute: typeof AuthedCreateEnvironmentIndexRoute
   AuthedEnvIndexRoute: typeof AuthedEnvIndexRoute
   AuthedIntegrationsVercelIndexRoute: typeof AuthedIntegrationsVercelIndexRoute
@@ -2538,6 +2559,7 @@ const AuthedRouteChildren: AuthedRouteChildren = {
   AuthedSettingsRouteRoute: AuthedSettingsRouteRouteWithChildren,
   AuthedVerifyRoute: AuthedVerifyRoute,
   AuthedEnvEnvSlugRouteRoute: AuthedEnvEnvSlugRouteRouteWithChildren,
+  AuthedComputeRequestConfirmationRoute: AuthedComputeRequestConfirmationRoute,
   AuthedCreateEnvironmentIndexRoute: AuthedCreateEnvironmentIndexRoute,
   AuthedEnvIndexRoute: AuthedEnvIndexRoute,
   AuthedIntegrationsVercelIndexRoute: AuthedIntegrationsVercelIndexRoute,
