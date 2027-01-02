@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.60.1] - 2027-01-02
+
+### 🧪 Testing
+
+- Run Valkey tests on 8.0.1 and 9.2.2 (#5523)
+
 ## [v1.60.0] - 2026-12-24
 
 ### 🚀 Features
@@ -26,6 +32,10 @@ All notable changes to this project will be documented in this file.
 ### 🚜 Refactor
 
 - *(tracing/v3)* Extract backend-neutral trace v3 listener and batcher (#5450)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.60.0 (#5513)
 
 ## [v1.59.0] - 2026-12-21
 
